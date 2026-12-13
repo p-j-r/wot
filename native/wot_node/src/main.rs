@@ -23,7 +23,7 @@ use wot_node::{MtlsBrainClient, NodeConfig, WotNode, WsOpenParams};
 #[command(name = "wot-node", about = "Wot compute-host cache, workspace, and sandbox daemon")]
 struct Cli {
     /// Path to `config/node.toml`.
-    #[arg(long, default_value = "/etc/eh-hand/node.toml")]
+    #[arg(long, default_value = "/etc/wot-node/node.toml")]
     config: PathBuf,
 
     /// Machine capabilities granted at pairing (`host`, `sign_results`).

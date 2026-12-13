@@ -22,6 +22,7 @@ pub mod local_mode;
 pub mod manpages;
 pub mod overview;
 pub mod prompt;
+pub mod schema;
 
 /// Workspace mode stored in `.wot-ws/workspace.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

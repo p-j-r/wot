@@ -2512,3 +2512,31 @@ fn available_disk_bytes(path: &Path) -> u64 {
         0
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sample_node_toml_parses_and_has_no_legacy_eh_hand_paths() {
+        let raw = include_str!("../../../config/node.toml");
+        assert!(
+            !raw.contains("eh-hand"),
+            "config/node.toml must not contain legacy eh-hand paths:\n{raw}"
+        );
+        let cfg = NodeConfig::from_toml_str(raw).expect("config/node.toml must parse");
+        assert_eq!(cfg.machine_id, "worker-linux-01");
+        assert_eq!(cfg.device_key_path, PathBuf::from("/etc/wot-node/node.key"));
+        assert_eq!(
+            cfg.exec_signing_key_path,
+            Some(PathBuf::from("/etc/wot-node/exec.key"))
+        );
+        assert_eq!(cfg.staging_dir, PathBuf::from("/var/lib/wot-node/staging"));
+        assert_eq!(cfg.scratch_dir, PathBuf::from("/var/lib/wot-node/scratch"));
+        assert_eq!(cfg.cache_dir, PathBuf::from("/var/cache/wot-node"));
+        assert_eq!(
+            cfg.sccache_sock,
+            PathBuf::from("/var/run/wot-node/sccache.sock")
+        );
+    }
+}

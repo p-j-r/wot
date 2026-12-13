@@ -1,0 +1,368 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Optional release version override (defaults to tag name or 0.1.0-<sha>)
+        type: string
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  client:
+    name: Client Bundle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Determine release version and target
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            if [ -z "$raw" ]; then
+              raw="0.1.0-${GITHUB_SHA::7}"
+            fi
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          version="${raw#v}"
+          target="$(rustc -vV | awk '/^host:/ {print $2}')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+
+      - name: Build client binaries (wot_cli)
+        working-directory: native
+        run: cargo build --release -p wot_cli
+
+      - name: Assemble wot-client archive and checksum
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          target="${{ steps.meta.outputs.target }}"
+          pkg="wot-client-${version}-${target}"
+          stage="stage/${pkg}"
+
+          mkdir -p "${stage}/bin" "${stage}/completions" "${stage}/man/man1" "${stage}/config" dist
+          cp native/target/release/wot "${stage}/bin/wot"
+          cp native/target/release/wot-git-shim "${stage}/bin/wot-git-shim"
+          chmod +x "${stage}/bin/wot" "${stage}/bin/wot-git-shim"
+
+          "${stage}/bin/wot" completions bash > "${stage}/completions/wot.bash"
+          "${stage}/bin/wot" completions zsh > "${stage}/completions/_wot"
+          "${stage}/bin/wot" completions fish > "${stage}/completions/wot.fish"
+          "${stage}/bin/wot" manpages --out "${stage}/man/man1"
+
+          cp config/workstation.toml.example "${stage}/config/workstation.toml.example"
+          cp README.md "${stage}/README.md"
+          cp AGENTS.md "${stage}/AGENTS.md"
+          cp SKILL.md "${stage}/SKILL.md"
+
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            else
+              shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Upload client release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-client-${{ matrix.os }}
+          retention-days: 1
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+  server:
+    name: Server Bundle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf compiler (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install protobuf compiler (macOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Setup Erlang/OTP and rebar3
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
+          rebar3-version: '3'
+
+      - name: Cache rebar3 dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rebar3
+          key: ${{ runner.os }}-release-beam-27-${{ hashFiles('rebar.lock', 'rebar.config') }}
+          restore-keys: |
+            ${{ runner.os }}-release-beam-27-
+
+      - name: Determine release version and target
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            if [ -z "$raw" ]; then
+              raw="0.1.0-${GITHUB_SHA::7}"
+            fi
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          version="${raw#v}"
+          target="$(rustc -vV | awk '/^host:/ {print $2}')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+
+      - name: Build server native binaries (wot_engine, wot_git)
+        working-directory: native
+        run: cargo build --release -p wot_engine -p wot_git
+
+      - name: Stage server binaries into priv/bin
+        run: |
+          mkdir -p apps/wot_core/priv/bin
+          cp native/target/release/wot-engine apps/wot_core/priv/bin/wot-engine
+          cp native/target/release/wot-git apps/wot_core/priv/bin/wot-git
+          chmod +x apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git
+
+      - name: Assemble portable ERTS wotd release
+        run: rebar3 as prod release
+
+      - name: Assemble wot-server archive and checksum
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          target="${{ steps.meta.outputs.target }}"
+          pkg="wot-server-${version}-${target}"
+          stage="stage/${pkg}"
+
+          mkdir -p "${stage}/config" "${stage}/docs" dist
+          cp -RPp _build/prod/rel/wotd "${stage}/wotd"
+          cp config/wotd.toml "${stage}/config/wotd.toml"
+          cp config/acls.toml "${stage}/config/acls.toml"
+          cp config/sys.config "${stage}/config/sys.config"
+          cp docs/operator-guide.md "${stage}/docs/operator-guide.md"
+
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            else
+              shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Upload server release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-server-${{ matrix.os }}
+          retention-days: 1
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+  node:
+    name: Node Bundle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Determine release version and target
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            if [ -z "$raw" ]; then
+              raw="0.1.0-${GITHUB_SHA::7}"
+            fi
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          version="${raw#v}"
+          target="$(rustc -vV | awk '/^host:/ {print $2}')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "target=${target}" >> "$GITHUB_OUTPUT"
+
+      - name: Build node binaries (wot_node)
+        working-directory: native
+        run: cargo build --release -p wot_node
+
+      - name: Assemble wot-node archive and checksum
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          target="${{ steps.meta.outputs.target }}"
+          pkg="wot-node-${version}-${target}"
+          stage="stage/${pkg}"
+
+          mkdir -p "${stage}/bin" "${stage}/config" "${stage}/docs" dist
+          cp native/target/release/wot-node "${stage}/bin/wot-node"
+          cp native/target/release/wot-sandbox-exec "${stage}/bin/wot-sandbox-exec"
+          chmod +x "${stage}/bin/wot-node" "${stage}/bin/wot-sandbox-exec"
+
+          cp config/node.toml "${stage}/config/node.toml"
+          cp docs/operator-guide.md "${stage}/docs/operator-guide.md"
+
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            else
+              shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Upload node release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-node-${{ matrix.os }}
+          retention-days: 1
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+  vsix:
+    name: VSCodium Extension (.vsix)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            if [ -z "$raw" ]; then
+              raw="0.1.0-${GITHUB_SHA::7}"
+            fi
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          version="${raw#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Compile VSCodium extension
+        run: npx --yes -p typescript@5 tsc -p ide/vscodium-wot/tsconfig.json
+
+      - name: Package .vsix and checksum
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          (
+            cd ide/vscodium-wot
+            npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository -o "../../dist/vscodium-wot-${version}.vsix"
+          )
+          (
+            cd dist
+            sha256sum "vscodium-wot-${version}.vsix" > "vscodium-wot-${version}.vsix.sha256"
+          )
+
+      - name: Upload VSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-vsix
+          retention-days: 1
+          path: |
+            dist/*.vsix
+            dist/*.vsix.sha256
+
+  publish:
+    name: Publish Release Bundle
+    needs: [client, server, node, vsix]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS
+        run: |
+          cd dist
+          LC_ALL=C sha256sum *.tar.gz *.vsix > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Upload combined release-bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          retention-days: 30
+          path: dist/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/*.vsix
+            dist/*.vsix.sha256
+            dist/SHA256SUMS

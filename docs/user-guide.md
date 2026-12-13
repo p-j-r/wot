@@ -1,0 +1,315 @@
+# Wot User Guide
+
+This guide covers everything human developers need to install, configure, and use Wot day to day—from standalone `--plain` repositories to team-connected stacks, reviews, conflict resolution, and offline bundles.
+
+For editor extensions, see [`ide/vscodium-wot/README.md`](../ide/vscodium-wot/README.md) and [`ide/neovim-wot/README.md`](../ide/neovim-wot/README.md). For central brain and build-cluster administration, see the [Operator Guide](operator-guide.md).
+
+---
+
+## 1. Installation (Client Only)
+
+End users only need the client artifacts—zero Erlang/OTP, server binaries, or build-cluster daemons are required:
+
+- **Linux / macOS installer script:** Run [`../install.sh`](../install.sh) to download, SHA-256 verify, and install `wot`, `wot-git-shim`, shell completions, and manpages from the `wot-client` release archive (supports `--prefix <dir>`, `--version <tag>`, `--from-archive <path>`, `--no-completions`, `--no-manpages`, and `--dry-run`).
+- **Homebrew:** Install via [`../packaging/homebrew/wot.rb`](../packaging/homebrew/wot.rb):
+  ```bash
+  brew install --formula ./packaging/homebrew/wot.rb
+  ```
+- **Build just the CLI from source (Rust stable):**
+  ```bash
+  make install-cli               # Installs binaries, completions, and manpages to ~/.local
+  # or binaries only: cargo install --path native/wot_cli
+  ```
+
+### Shell Completions & Manpages
+
+Generate completions for `bash`, `zsh`, or `fish`, and roff manpages (`wot.1` and `wot-<subcmd>.1`):
+
+```bash
+wot completions zsh > "${ZDOTDIR:-$HOME}/.zfunc/_wot"
+wot completions bash > ~/.local/share/bash-completion/completions/wot
+wot completions fish > ~/.config/fish/completions/wot.fish
+
+wot manpages --out ~/.local/share/man/man1
+```
+
+---
+
+## 2. Configuration (`workstation.toml` & Repository Settings)
+
+Wot reads its workstation configuration from `~/.config/wot/workstation.toml`, or from `--config <PATH>` / `WOT_CONFIG`. Start from the example template in [`../config/workstation.toml.example`](../config/workstation.toml.example):
+
+```toml
+[user]
+user_id = "alice"
+name = "Alice Author"
+email = "alice@example.com"
+login_key_path = "~/.ssh/id_ed25519"
+brain_ed25519_pubkey = ""
+
+[workstation]
+open_mode = "local_full"                         # "local_full" | "sparse"
+change_notify_hint = true
+local_store_dir = "~/.local/state/wot/local_store"
+local_pack_cache_max_bytes = 21474836480         # 20 GiB
+# brain_addr = "brain.example.com:9443"
+
+[ui]
+editor = "$EDITOR"
+pager = "less -FRX"
+merge_tool = "builtin_tui"
+diff_algorithm = "histogram"
+short_change_prefix_min = 4
+color = "auto"
+```
+
+### Environment Overrides & Local State Layout
+
+- **Config & store overrides:** `WOT_CONFIG`, `WOT_LOCAL_STORE_DIR`, `WOT_STATE_DIR`, `WOT_BRAIN_ADDR`, `WOT_BRAIN_PUBKEY`, `WOT_USER_ID`, `WOT_EDITOR`, `MERGE_TOOL`, `WOT_NO_AUTO_DAEMON=1`.
+- **State directory (`~/.local/state/wot/` on Unix, `%LOCALAPPDATA%\wot\` on Windows):**
+  - `local_store/` — local `FjallPackStore` (single-writer via `wot _daemon`)
+  - `prompts/<ws_id>.bin` — binary prompt status read in `<= 5 ms` by `wot prompt`
+  - `workspaces.json` — registered checkouts across `wot _daemon` restarts
+  - `session.json` (`0600`) — active user session token
+  - `ws_daemon.sock`, `scm.sock`, and `daemon.cookie` (`0600`) — local IPC endpoints
+- **Per-repository files:**
+  - `.wotignore` and default scratch exclusions (`target/`, `node_modules/`, `.venv/`, `dist/`) prevent build artifacts from polluting working-copy snapshots.
+  - `.wot/config.toml` (and `.eh/project.toml`) configure repository-level `[workspace]` (`scratch_paths`, `protected_paths`), `[access]` (`auto_approve_if`), and `[verify]` check overrides.
+  - `OWNERS` files control directory-level approval policies.
+
+---
+
+## 3. Workspace Modes: `--plain` vs. Brain-Connected
+
+Wot workspaces contain **no `.git` directory**. Instead, `<ws_root>/.wot-ws/workspace.toml` records `ws_id`, `repo_id`, and `mode`:
+
+| Mode | Command | When to Use |
+| :--- | :--- | :--- |
+| **`plain`** | `wot open --plain <repo> [dir]` | Standalone offline repo stored under `<ws>/.wot-ws/local_store`. Zero daemon or brain required. |
+| **`local_full`** | `wot open <repo> [dir] --local-full` | Brain-connected full checkout backed by local `ObjectCache` + CoW (`clonefile`/`FICLONE`/ReFS/copy) and auto-started `wot _daemon`. |
+| **`sparse`** | `wot open <repo> [dir] --sparse --paths <prefix>...` | Brain-connected partial checkout materializing only selected path prefixes for large monorepos. |
+
+### Signing In to a Central Brain (`wot auth`)
+
+When connecting to a team brain (`workstation.brain_addr` + pinned `user.brain_ed25519_pubkey`):
+
+```bash
+wot auth login                                    # Uses login_key_path or ~/.config/wot/user.key
+wot auth login --ssh-key ~/.ssh/id_ed25519_sk     # FIDO2 hardware key (touch prompt for UP)
+wot auth status                                   # Inspect current session & hardware flags
+wot auth logout                                   # Clear local session.json
+```
+
+`wot auth login` signs a `brain_spki_sha256`-bound challenge using `ssh-keygen -Y sign -n wot-login-v1`, preventing MitM and credential replay.
+
+---
+
+## 4. Daily Commands & Managing Stacks
+
+Wot has no staging index (`add`), no `checkout`, and no `stash` (those Git verbs exit `2` if passed to `wot`). Your working tree automatically snapshots into the active change `@` before every command.
+
+### Everyday Inspection & Creation
+
+| Command | Purpose |
+| :--- | :--- |
+| `wot` | Overview: `@`, touched files, compact stack & `main@N` graph, checks, and `wot_radar` |
+| `wot open <repo> [dir]` | Open a `--plain`, `--local-full`, or `--sparse` workspace |
+| `wot st` | Snapshot working copy into `@` and show changed files, conflicts, and radar warnings |
+| `wot start [revset] [-m "<msg>"]` | Start a new change stacked on `@` (or on `main@N` / any revset) |
+| `wot switch <revset>` | Move `@` to another change (`k..z` prefix, UUID, or revset) |
+| `wot desc [revset] [-m "<msg>"]` | Set description inline or open `$EDITOR` / `WOT_EDITOR` prefilled with changed files (`#` lines ignored) |
+| `wot diff [revset] [-p <path>...]` | Histogram unified diff (handles multi-hunk text, binary blobs, and executable mode changes) |
+| `wot graph [-r <revset>]` | Show stack & `main@N` graph (alias: `wot log`; defaults to `mine() \| main`) |
+| `wot radar [paths...]` | Show nearby active edits by peers or agents from `wot_radar` |
+| `wot inspect <ws_id>` | Inspect another workspace's snapshot read-only via the brain |
+
+### Reorganizing Stacked Changes
+
+Every stack rewrite supports `--dry-run` (and `--json`) to preview what would change without mutating anything:
+
+```bash
+# Split `@` interactively (TUI picker) or by moving specific paths into a parent change
+wot split -i
+wot split src/part_a.rs --dry-run
+wot split src/part_a.rs
+
+# Fold `@` into its parent `@-` (or specify --from / --into)
+wot fold --from @ --into @-
+
+# Rebase a change (and its descendants) cleanly onto another revision
+wot move kmqw --onto main@tip --dry-run
+wot move kmqw --onto main@tip
+
+# Discard an unsynced local change
+wot drop kmqw --dry-run
+wot drop kmqw
+```
+
+> **Interactive `wot split` TUI keys:** `j`/`k` or arrows to move, `Space` to toggle file/hunk, `Tab` to expand/collapse file hunks, `a` to select/toggle, `Enter` to confirm, `q` to cancel.
+
+### Revset Queries (`wot graph -r ...`)
+
+`wot_revset` supports composable queries wherever a `<revset>` is accepted:
+
+- **Selectors:** `@` (current change), `main` / `main@tip`, `main@N`, `<k..z>` prefix, `change:<uuid>`, `rev:<blake3:...>`
+- **Operators:** `x-` (first parent, chainable like `@--`), `x..y` (ancestry range), `~x` (negation), `x & y` (intersection), `x | y` (union), `(x)`
+- **Functions:** `mine()`, `by(<user>)`, `delegated()`, `conflicts()`, `stack(<x>)`, `ancestors(<x>)`, `descendants(<x>)`
+- **File path fallback:** Bare paths (e.g. `wot graph -r src/lib.rs`) query landed `main@N` history for that path.
+
+---
+
+## 5. Resolving Conflicts (Origin-Labelled)
+
+When `wot move` or `wot sync --rebase` encounters overlapping edits, Wot never aborts mid-rebase or traps you in a detached state. Conflicts are stored as first-class objects and rendered with explicit origin labels:
+
+```text
+<<<<<<< your change: kmqw
+...your lines...
+||||||| base
+...common base lines...
+=======
+...incoming lines...
+>>>>>>> incoming
+```
+
+For binary files or modify-vs-delete conflicts, Wot writes a `.wot-conflict.<filename>` sidecar describing `your change:` vs `incoming:`.
+
+### Interactive TUI (`wot resolve`) & External `$MERGE_TOOL`
+
+Run `wot resolve` (or `wot resolve <path>`) to open the 3-pane / unified conflict resolver TUI:
+
+- `j` / `k` (or Up/Down): scroll
+- `n` / `p`: next / previous conflicted file
+- `v`: toggle 3-pane (`your change:` | `base` | `incoming`) vs unified marker view
+- `1` or `m`: keep your change (`--keep-mine`)
+- `2` or `i`: keep incoming (`--keep-incoming`)
+- `3` or `b`: keep base (`--keep-base`)
+- `4` or `B`: keep both sides
+- `e`: inline edit buffer (`Enter` saves, `Esc` cancels)
+- `Enter` or `s`: confirm all resolutions
+- `q` or `Esc`: cancel without applying
+
+If `MERGE_TOOL` (or `ui.merge_tool` when set to something other than `"builtin_tui"`) is configured, `wot resolve` passes explicit `$WOT_MINE`, `$WOT_BASE`, `$WOT_INCOMING`, and `$WOT_MERGED` temporary files.
+
+### One-Shot CLI Flags
+
+```bash
+wot resolve src/lib.rs --keep-mine
+wot resolve src/lib.rs --keep-incoming
+wot resolve src/lib.rs --keep-base
+wot resolve src/lib.rs --file ./manually_merged.rs
+```
+
+---
+
+## 6. Undo, Redo & Operation History
+
+Every mutating workspace command (`start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `sync`, `scm_revert_hunk`) records a before/after snapshot in the `local_ops` journal:
+
+```bash
+wot undo                        # Revert the previous workspace operation
+wot redo                        # Re-apply an undone operation
+wot history                     # List op_seq, short op_id, and command (* marks current)
+wot history --restore <op_id>   # Jump directly to any prior operation ID or prefix
+```
+
+- **Pre-sync changes:** `undo`/`redo`/`history --restore` restore exact working trees, `@`, and stack metadata locally.
+- **Post-sync changes:** `undo` generates compensating forward revisions on `change/<id>` and refuses silent rollback of permanently landed `main@N` revisions.
+
+---
+
+## 7. Syncing, Offline Bundles, Reviews & Landing
+
+### Brain Sync, Export Names & GC Pins
+
+```bash
+wot sync --dry-run              # Preview pushed changes, dropped landed changes, and conflicts
+wot sync --rebase               # Push unsynced changes, pull main@N, and rebase open changes
+
+wot export-name set wip -r @    # Bind an exportable name to a change
+wot export-name list
+wot export-name delete wip
+
+wot pin goal-123 blake3:...     # Protect objects from server GC until unpinned
+wot unpin goal-123
+```
+
+### Offline `GRVBNDL1` Bundles (`wot bundle`)
+
+Share stacks across air-gapped machines or `--plain` workspaces using BLAKE3-verified `GRVBNDL1` bundles:
+
+```bash
+wot bundle create "stack(@)" -o feature.wotbundle
+wot bundle import feature.wotbundle
+```
+
+`wot bundle import` verifies the bundle checksum, preserves original `by` authorship chains, and imports changes cleanly without mutating `main`.
+
+### Builds, Checks, Reviews, Handoffs & Submit
+
+```bash
+wot build --rev @               # Trigger build on paired wot-node cluster
+wot check --affected            # Run ratified checks affected by modified inputs
+
+wot review                      # Open TUI diff + inline comment + approval screen
+wot review --summary            # Print non-interactive review summary
+
+wot comment kmqw -m "Consider splitting this helper" --path src/lib.rs --line 42
+wot comment kmqw -m "Fixed in latest rev" --thread <thread-uuid>
+
+wot approve kmqw --rev blake3:... --verdict approve   # Also: reject | request_changes
+wot handoff kmqw --to bob -m "Please take over benchmarks"
+
+wot submit                      # Submit `@` to the Mode A/B landing train
+wot submit --stack              # Submit `@` and its open ancestors together
+```
+
+> **Interactive `wot review` TUI keys:** `j`/`k` navigate lines, `n`/`p` switch files, `c` create inline comment, `r` reply to thread at cursor, `a` approve (user session required), `x` request changes, `q`/`Esc` quit.
+
+---
+
+## 8. `wot-git-shim` for Build Scripts
+
+Some build tools (such as Cargo `build.rs` scripts using `vergen` or `git describe`) expect a `git` binary on `PATH`. Install or symlink `wot-git-shim` as `git` in build/sandbox environments:
+
+- Inside a Wot workspace (detected via `.wot-ws`, `WOT_WORKSPACE`, or `WOT_REV`), `wot-git-shim` answers read-only queries (`rev-parse`, `status --porcelain`, `log`, `describe --always`, `show`, `ls-files`, `diff`) using `WOT_REV`, `WOT_BRANCH`, `WOT_DESC`, `WOT_TAG`, `WOT_AUTHOR_NAME`, and `WOT_AUTHOR_EMAIL`.
+- All 26 mutating Git subcommands (plus `diff --output`) exit `1` with a plain-English `wot` instruction.
+- For temporary Git repositories strictly under `$TMPDIR` (such as Cargo dependency checkouts), `wot-git-shim` verifies every path component with `O_NOFOLLOW`, strips all `GIT_*` override variables, and invokes `real_git_bin` with hardened flags (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`).
+
+---
+
+## 9. Shell Prompt Integration & Watch
+
+`wot prompt` reads `prompts/<ws_id>.bin` directly in `<= 5 ms` without opening `fjall` or contacting `wot _daemon`, and exits silently with empty output outside Wot workspaces:
+
+```bash
+# Zsh (~/.zshrc)
+setopt PROMPT_SUBST
+PROMPT='$(wot prompt) %~ %# '
+
+# Bash (~/.bashrc)
+PS1='$(wot prompt) \w \$ '
+
+# Fish (~/.config/fish/config.fish)
+function fish_right_prompt
+    wot prompt
+end
+```
+
+Example output: `wot:my-repo:kmqw@main#12 [*2 !1 ↑1]` (`*dirty`, `!conflicts`, `↑unsynced`, or `offline`).
+Run `wot watch` (or `wot watch --once`) to refresh workspace snapshots and `prompts/<ws_id>.bin` continuously or on demand.
+
+---
+
+## 10. Verifying Local Store Integrity (`wot verify --local`)
+
+Verify local pack segments (`GRVPACK1`/`GREC`), 64 KiB Bao outboards (`GBAO`), deterministic CBOR schemas, §4.3 paths, ref-log SHA-256 chains, and graph reachability:
+
+```bash
+wot verify --local
+wot verify --local --strict --full --unreachable
+wot verify --local --check case_collision=ignore
+wot verify --store ~/.local/state/wot/local_store --json
+```
+
+You can persist check severity overrides (`ignore`, `warn`, or `error`) under `[verify]` in `.wot/config.toml`. Fatal corruption checks (`bad_pack_header`, `bad_pack_footer`, `bad_record_crc`, `bad_compression`, `bad_blake3`, `bad_bao`, `missing_object`, `broken_ref_log_chain`, `index_mismatch`, `invalid_cbor`, `invalid_object_tag`) cannot be downgraded.

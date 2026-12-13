@@ -1,0 +1,1322 @@
+//! Single source of truth for categorized CLI help, `wot schema`, and `wot guide`.
+//!
+//! Strictly enforces Wot's HCI invariants: zero Git-inherited mutating CLI verbs
+//! (`clone`, `add`, `checkout`, `stash`) and zero `"ours"` / `"theirs"` conflict labels.
+
+use std::fmt::{self, Write as _};
+use std::path::Path;
+
+use clap::ValueEnum;
+use serde::Serialize;
+use wot_proto::ExitCode;
+
+use crate::{WorkspaceMarkerMode, find_workspace_root};
+
+/// CLI help and schema categories in exact display order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum CommandCategory {
+    WorkspaceEditing,
+    StacksGraph,
+    ReviewChecksLanding,
+    SyncAuthOffline,
+    AdminOwner,
+    SetupDiagnostics,
+}
+
+/// Alias used by `wot schema --category <CAT>`.
+pub type SchemaCategory = CommandCategory;
+
+impl CommandCategory {
+    /// All six categories in exact display order.
+    pub const ALL: [Self; 6] = [
+        Self::WorkspaceEditing,
+        Self::StacksGraph,
+        Self::ReviewChecksLanding,
+        Self::SyncAuthOffline,
+        Self::AdminOwner,
+        Self::SetupDiagnostics,
+    ];
+
+    /// Kebab-case identifier matching `--category`.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::WorkspaceEditing => "workspace-editing",
+            Self::StacksGraph => "stacks-graph",
+            Self::ReviewChecksLanding => "review-checks-landing",
+            Self::SyncAuthOffline => "sync-auth-offline",
+            Self::AdminOwner => "admin-owner",
+            Self::SetupDiagnostics => "setup-diagnostics",
+        }
+    }
+
+    /// Human-readable category heading.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WorkspaceEditing => "Workspace & Editing",
+            Self::StacksGraph => "Stacks & Graph",
+            Self::ReviewChecksLanding => "Review, Checks & Landing",
+            Self::SyncAuthOffline => "Sync, Auth & Offline",
+            Self::AdminOwner => "Admin / Owner Only",
+            Self::SetupDiagnostics => "Setup & Diagnostics",
+        }
+    }
+}
+
+impl fmt::Display for CommandCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Audience classification for `wot schema --audience <AUDIENCE>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum CommandAudience {
+    Everyone,
+    AgentSafe,
+    OwnerOnly,
+    Setup,
+}
+
+/// Machine- and human-readable metadata for a visible top-level `wot` subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CommandMeta {
+    pub name: &'static str,
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+    pub category: CommandCategory,
+    pub audience: CommandAudience,
+    pub safe_for_agents: bool,
+    pub mutates_state: bool,
+    pub works_in_plain_mode: bool,
+    pub requires_brain: bool,
+    pub requires_owner_session: bool,
+    pub supports_json: bool,
+    pub supports_dry_run: bool,
+    pub summary: &'static str,
+}
+
+/// Complete catalog of every visible top-level `wot` subcommand.
+pub const COMMAND_CATALOG: &[CommandMeta] = &[
+    // ── Workspace & Editing ──────────────────────────────────────────────────
+    CommandMeta {
+        name: "open",
+        canonical: "wot open",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Open a workspace directory for a repository",
+    },
+    CommandMeta {
+        name: "start",
+        canonical: "wot start",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Start a new change stacked on a target revision",
+    },
+    CommandMeta {
+        name: "switch",
+        canonical: "wot switch",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Switch the working copy to another change",
+    },
+    CommandMeta {
+        name: "st",
+        canonical: "wot st",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Show changed files, conflicts, and radar warnings in @",
+    },
+    CommandMeta {
+        name: "diff",
+        canonical: "wot diff",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Show unified diffs for a change",
+    },
+    CommandMeta {
+        name: "desc",
+        canonical: "wot desc",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Edit or set the description of a change",
+    },
+    CommandMeta {
+        name: "resolve",
+        canonical: "wot resolve",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Resolve conflicted paths using your change:, base:, and incoming: labels",
+    },
+    CommandMeta {
+        name: "undo",
+        canonical: "wot undo",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Undo the previous workspace operation",
+    },
+    CommandMeta {
+        name: "redo",
+        canonical: "wot redo",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Redo the previously undone workspace operation",
+    },
+    CommandMeta {
+        name: "history",
+        canonical: "wot history",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Show workspace operation history or restore a past state",
+    },
+    // ── Stacks & Graph ───────────────────────────────────────────────────────
+    CommandMeta {
+        name: "graph",
+        canonical: "wot graph",
+        aliases: &["log"],
+        category: CommandCategory::StacksGraph,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Show compact stack and main@N graph",
+    },
+    CommandMeta {
+        name: "split",
+        canonical: "wot split",
+        aliases: &[],
+        category: CommandCategory::StacksGraph,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: true,
+        summary: "Split a change into two stacked changes",
+    },
+    CommandMeta {
+        name: "fold",
+        canonical: "wot fold",
+        aliases: &[],
+        category: CommandCategory::StacksGraph,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: true,
+        summary: "Fold one change into another",
+    },
+    CommandMeta {
+        name: "move",
+        canonical: "wot move",
+        aliases: &[],
+        category: CommandCategory::StacksGraph,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: true,
+        summary: "Move a change onto another revision",
+    },
+    CommandMeta {
+        name: "drop",
+        canonical: "wot drop",
+        aliases: &[],
+        category: CommandCategory::StacksGraph,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: true,
+        summary: "Drop an unsynced local change",
+    },
+    CommandMeta {
+        name: "inspect",
+        canonical: "wot inspect",
+        aliases: &[],
+        category: CommandCategory::StacksGraph,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Inspect a workspace snapshot read-only",
+    },
+    CommandMeta {
+        name: "radar",
+        canonical: "wot radar",
+        aliases: &[],
+        category: CommandCategory::StacksGraph,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Show overlapping active edits from wot_radar",
+    },
+    // ── Review, Checks & Landing ─────────────────────────────────────────────
+    CommandMeta {
+        name: "build",
+        canonical: "wot build",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Build a revision on the build cluster",
+    },
+    CommandMeta {
+        name: "check",
+        canonical: "wot check",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Run ratified checks for a change",
+    },
+    CommandMeta {
+        name: "submit",
+        canonical: "wot submit",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Submit a change or stack to the landing train",
+    },
+    CommandMeta {
+        name: "review",
+        canonical: "wot review",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::Everyone,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Review a change with inline threads and approval",
+    },
+    CommandMeta {
+        name: "comment",
+        canonical: "wot comment",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Post a review comment on a change or specific file line",
+    },
+    CommandMeta {
+        name: "approve",
+        canonical: "wot approve",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::Everyone,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Record an approval or rejection verdict (human session required)",
+    },
+    CommandMeta {
+        name: "handoff",
+        canonical: "wot handoff",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Hand off a change to another user or agent principal",
+    },
+    // ── Sync, Auth & Offline ─────────────────────────────────────────────────
+    CommandMeta {
+        name: "auth",
+        canonical: "wot auth",
+        aliases: &[],
+        category: CommandCategory::SyncAuthOffline,
+        audience: CommandAudience::Everyone,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Auth sessions (status is read-only/agent-safe; login requires human session)",
+    },
+    CommandMeta {
+        name: "sync",
+        canonical: "wot sync",
+        aliases: &[],
+        category: CommandCategory::SyncAuthOffline,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: true,
+        summary: "Sync local changes with the central brain",
+    },
+    CommandMeta {
+        name: "bundle",
+        canonical: "wot bundle",
+        aliases: &[],
+        category: CommandCategory::SyncAuthOffline,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Create or import offline GRVBNDL1 bundles",
+    },
+    CommandMeta {
+        name: "token",
+        canonical: "wot token",
+        aliases: &[],
+        category: CommandCategory::SyncAuthOffline,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Create a narrowed delegation session token (human owner session)",
+    },
+    CommandMeta {
+        name: "export-name",
+        canonical: "wot export-name",
+        aliases: &[],
+        category: CommandCategory::SyncAuthOffline,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Manage exported git-visible names for changes",
+    },
+    CommandMeta {
+        name: "pin",
+        canonical: "wot pin",
+        aliases: &[],
+        category: CommandCategory::SyncAuthOffline,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Pin objects for a goal so garbage collection retains them",
+    },
+    CommandMeta {
+        name: "unpin",
+        canonical: "wot unpin",
+        aliases: &[],
+        category: CommandCategory::SyncAuthOffline,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Unpin objects for a goal",
+    },
+    // ── Admin / Owner Only ───────────────────────────────────────────────────
+    CommandMeta {
+        name: "admin",
+        canonical: "wot admin",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Brain-owner and administrator operations",
+    },
+    CommandMeta {
+        name: "machine",
+        canonical: "wot admin machine",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Pair, revoke, or list compute machines",
+    },
+    CommandMeta {
+        name: "user",
+        canonical: "wot admin user",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Create, update login key, or disable users",
+    },
+    CommandMeta {
+        name: "purge",
+        canonical: "wot admin purge",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Physically purge a blob across brain and workstations",
+    },
+    CommandMeta {
+        name: "flaky",
+        canonical: "wot admin flaky",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Manage quarantined flaky checks",
+    },
+    CommandMeta {
+        name: "release",
+        canonical: "wot admin release",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Manage release branches",
+    },
+    CommandMeta {
+        name: "git",
+        canonical: "wot admin git",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Bridge import/export operations with external git remotes",
+    },
+    // ── Setup & Diagnostics ──────────────────────────────────────────────────
+    CommandMeta {
+        name: "verify",
+        canonical: "wot verify",
+        aliases: &[],
+        category: CommandCategory::SetupDiagnostics,
+        audience: CommandAudience::Setup,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Verify local or brain object-store integrity",
+    },
+    CommandMeta {
+        name: "watch",
+        canonical: "wot watch",
+        aliases: &[],
+        category: CommandCategory::SetupDiagnostics,
+        audience: CommandAudience::Setup,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: false,
+        supports_dry_run: false,
+        summary: "Watch workspace changes and update prompt status",
+    },
+    CommandMeta {
+        name: "prompt",
+        canonical: "wot prompt",
+        aliases: &[],
+        category: CommandCategory::SetupDiagnostics,
+        audience: CommandAudience::Setup,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: false,
+        supports_dry_run: false,
+        summary: "Print compact shell prompt status (<= 5 ms)",
+    },
+    CommandMeta {
+        name: "completions",
+        canonical: "wot completions",
+        aliases: &[],
+        category: CommandCategory::SetupDiagnostics,
+        audience: CommandAudience::Setup,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: false,
+        supports_dry_run: false,
+        summary: "Generate shell completions (bash, zsh, fish)",
+    },
+    CommandMeta {
+        name: "manpages",
+        canonical: "wot manpages",
+        aliases: &[],
+        category: CommandCategory::SetupDiagnostics,
+        audience: CommandAudience::Setup,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Generate roff manpages",
+    },
+    CommandMeta {
+        name: "schema",
+        canonical: "wot schema",
+        aliases: &[],
+        category: CommandCategory::SetupDiagnostics,
+        audience: CommandAudience::Setup,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Emit machine-readable CLI schema and workspace discovery (JSON)",
+    },
+    CommandMeta {
+        name: "guide",
+        canonical: "wot guide",
+        aliases: &[],
+        category: CommandCategory::SetupDiagnostics,
+        audience: CommandAudience::Setup,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        summary: "Show onboarding guide for humans and agents",
+    },
+];
+
+/// Build the grouped `clap` `help_template` string rendered by both `wot -h` and `wot --help`.
+#[must_use]
+pub fn build_grouped_help_template() -> String {
+    let mut out = String::from("{about-with-newline}\n{usage-heading} {usage}\n\n");
+    let width = COMMAND_CATALOG
+        .iter()
+        .map(|m| m.name.len())
+        .max()
+        .unwrap_or(11);
+
+    for (idx, &category) in CommandCategory::ALL.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "{}:", category.label());
+        for meta in COMMAND_CATALOG.iter().filter(|m| m.category == category) {
+            let direct_canonical = format!("wot {}", meta.name);
+            let desc = if meta.canonical != direct_canonical {
+                format!("{} (alias for '{}')", meta.summary, meta.canonical)
+            } else if !meta.aliases.is_empty() {
+                format!("{} [alias: {}]", meta.summary, meta.aliases.join(", "))
+            } else {
+                meta.summary.to_owned()
+            };
+            let _ = writeln!(out, "  {:<width$}  {desc}", meta.name);
+        }
+    }
+
+    out.push_str("\nOptions:\n{options}");
+    out
+}
+
+/// Best-effort workspace detection returned by `wot schema` and `wot guide`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceDiscovery {
+    pub detected: bool,
+    pub root: Option<String>,
+    pub ws_id: Option<String>,
+    pub repo_id: Option<String>,
+    pub mode: &'static str,
+    pub eh_token_present: bool,
+}
+
+/// Detect the active Wot workspace and credential mode without failing outside a workspace.
+#[must_use]
+pub fn detect_workspace_info(ws_override: Option<&str>, plain_flag: bool) -> WorkspaceDiscovery {
+    let eh_token_present = std::env::var_os("EH_TOKEN").is_some_and(|v| !v.is_empty());
+    let cwd = std::env::current_dir().ok();
+
+    let found = if let Some(ws) = ws_override {
+        let p = Path::new(ws);
+        if p.exists() {
+            find_workspace_root(p)
+        } else {
+            cwd.as_deref().and_then(find_workspace_root)
+        }
+    } else if let Some(env_ws) = std::env::var_os("WOT_WORKSPACE").filter(|v| !v.is_empty()) {
+        find_workspace_root(Path::new(&env_ws))
+            .or_else(|| cwd.as_deref().and_then(find_workspace_root))
+    } else {
+        cwd.as_deref().and_then(find_workspace_root)
+    };
+
+    match found {
+        Some((root, marker)) => {
+            let mode = if plain_flag || marker.mode == WorkspaceMarkerMode::Plain {
+                "plain"
+            } else {
+                match marker.mode {
+                    WorkspaceMarkerMode::LocalFull => "local_full",
+                    WorkspaceMarkerMode::Sparse => "sparse",
+                    WorkspaceMarkerMode::Plain => "plain",
+                }
+            };
+            WorkspaceDiscovery {
+                detected: true,
+                root: Some(root.to_string_lossy().into_owned()),
+                ws_id: Some(marker.ws_id),
+                repo_id: Some(marker.repo_id),
+                mode,
+                eh_token_present,
+            }
+        }
+        None => WorkspaceDiscovery {
+            detected: false,
+            root: None,
+            ws_id: None,
+            repo_id: None,
+            mode: "none",
+            eh_token_present,
+        },
+    }
+}
+
+const fn matches_audience(cmd: &CommandMeta, filter: CommandAudience) -> bool {
+    match filter {
+        CommandAudience::Everyone => !matches!(cmd.audience, CommandAudience::OwnerOnly),
+        CommandAudience::AgentSafe => cmd.safe_for_agents,
+        CommandAudience::OwnerOnly => matches!(cmd.audience, CommandAudience::OwnerOnly),
+        CommandAudience::Setup => matches!(cmd.audience, CommandAudience::Setup),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+struct ExitCodeSchema {
+    code: u8,
+    name: &'static str,
+    description: &'static str,
+}
+
+fn exit_code_entries() -> [ExitCodeSchema; 6] {
+    [
+        ExitCodeSchema {
+            code: ExitCode::Ok.as_u8(),
+            name: "ok",
+            description: "Success",
+        },
+        ExitCodeSchema {
+            code: ExitCode::DomainError.as_u8(),
+            name: "domain_error",
+            description: "Domain or state error (not found, conflict, failed check, missing approval)",
+        },
+        ExitCodeSchema {
+            code: ExitCode::CliSyntax.as_u8(),
+            name: "cli_syntax",
+            description: "Command-line syntax error or unrecognized subcommand",
+        },
+        ExitCodeSchema {
+            code: ExitCode::PermissionDenied.as_u8(),
+            name: "permission_denied",
+            description: "Permission, grant, ACL, or user-session requirement denied (including EH_TOKEN on owner actions)",
+        },
+        ExitCodeSchema {
+            code: ExitCode::BudgetOrQuota.as_u8(),
+            name: "budget_or_quota",
+            description: "Storage budget, disk space, or quota exceeded (ENOSPC / EIO)",
+        },
+        ExitCodeSchema {
+            code: ExitCode::TimeoutOrTransport.as_u8(),
+            name: "timeout_or_transport",
+            description: "Timeout, brain unreachable, or wire transport error",
+        },
+    ]
+}
+
+/// Build the structured JSON schema emitted by `wot schema`.
+#[must_use]
+pub fn build_schema_json(
+    category: Option<SchemaCategory>,
+    audience: Option<CommandAudience>,
+    ws_override: Option<&str>,
+    plain_flag: bool,
+) -> serde_json::Value {
+    let workspace = detect_workspace_info(ws_override, plain_flag);
+    let categories: Vec<serde_json::Value> = CommandCategory::ALL
+        .iter()
+        .map(|&cat| {
+            let count = COMMAND_CATALOG.iter().filter(|m| m.category == cat).count();
+            serde_json::json!({
+                "id": cat.id(),
+                "title": cat.label(),
+                "command_count": count,
+            })
+        })
+        .collect();
+
+    let commands: Vec<&CommandMeta> = COMMAND_CATALOG
+        .iter()
+        .filter(|m| {
+            category.is_none_or(|c| m.category == c)
+                && audience.is_none_or(|a| matches_audience(m, a))
+        })
+        .collect();
+
+    serde_json::json!({
+        "schema_version": 1,
+        "tool": "wot",
+        "version": env!("CARGO_PKG_VERSION"),
+        "workspace": workspace,
+        "exit_codes": exit_code_entries(),
+        "error_format": {
+            "parts": ["reason", "context", "next_cmd"],
+            "next_cmd_prefix": "Run: ",
+        },
+        "hci_invariants": {
+            "forbidden_git_verbs": ["clone", "add", "checkout", "stash"],
+            "conflict_origin_labels": ["your change:", "base:", "incoming:"],
+            "colocated_git_dir": false,
+        },
+        "recommended_agent_loop": [
+            "wot schema",
+            "wot --json st",
+            "wot start -m \"<summary>\"",
+            "wot --json diff",
+            "wot --json check",
+            "wot submit",
+            "wot undo",
+        ],
+        "categories": categories,
+        "commands": commands,
+    })
+}
+
+/// Topic selector for `wot guide --topic <TOPIC>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum GuideTopic {
+    All,
+    Quickstart,
+    Agent,
+    Conflicts,
+    Stacks,
+    Admin,
+}
+
+impl GuideTopic {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Quickstart => "quickstart",
+            Self::Agent => "agent",
+            Self::Conflicts => "conflicts",
+            Self::Stacks => "stacks",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct GuideSection {
+    id: &'static str,
+    title: &'static str,
+    lines: Vec<&'static str>,
+}
+
+fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
+    let all = [
+        GuideSection {
+            id: "quickstart",
+            title: "Quickstart (Human & Local Plain Mode)",
+            lines: vec![
+                "Wot manages local-first, content-addressed changes with zero colocated .git directory and zero staging index.",
+                "Standalone plain mode (no central brain needed): `wot open --plain <repo> [dir]`.",
+                "Connected workstation mode: `wot auth login`, then `wot open <repo> [dir]`.",
+                "Daily commands: `wot` (overview), `wot st`, `wot start -m \"<summary>\"`, `wot diff`, `wot desc`, `wot undo` / `wot redo`.",
+                "Ship work to main@N: `wot check`, `wot submit` (or `wot sync` to pull main@N and push local changes).",
+            ],
+        },
+        GuideSection {
+            id: "agent",
+            title: "AI Agent Workflow, Exit Codes & wot-git-shim",
+            lines: vec![
+                "Discover safe commands and workspace state: `wot schema --audience agent-safe`.",
+                "Recommended loop: `wot schema` -> `wot --json st` -> `wot start -m \"<summary>\"` -> `wot --json diff` -> `wot --json check` -> `wot submit` -> `wot undo`.",
+                "Exit codes: 0=ok, 1=domain_error, 2=cli_syntax, 3=permission_denied, 4=budget_or_quota, 5=timeout_or_transport.",
+                "Errors always use 3 parts: plain-English reason, indented context lines, and `Run: <exact next command>`.",
+                "Session credentials: `wot auth status` works for agents; `wot auth login`, `wot approve`, `wot token`, and `wot admin ...` refuse `EH_TOKEN` (exit 3).",
+                "wot-git-shim: inside a Wot workspace, read-only git queries (`rev-parse`, `status --porcelain`, `log -n 1`, `describe --always`, `show`, `ls-files`, `diff`) succeed while mutating git commands fail (exit 1); real git only runs under verified `$TMPDIR` paths with `GIT_*` stripped.",
+            ],
+        },
+        GuideSection {
+            id: "conflicts",
+            title: "Conflict Resolution (Origin Labels)",
+            lines: vec![
+                "Conflicts are non-blocking: Wot writes `your change:` / `base:` / `incoming:` markers (plus `.wot-conflict.<name>` sidecars) and never uses legacy conflict labels.",
+                "Interactive resolution: `wot resolve` (opens built-in TUI or configured `[ui].merge_tool`).",
+                "Non-interactive resolution: `wot resolve <path> --keep-mine`, `--keep-incoming`, `--keep-base`, or `--file <resolved_path>`.",
+                "Recovery: `wot undo` restores the prior workspace state and working-copy tree.",
+            ],
+        },
+        GuideSection {
+            id: "stacks",
+            title: "Stacks, k..z Change IDs & Offline Bundles",
+            lines: vec![
+                "Every change has a stable UUID and short `k..z` prefix; `@` denotes the active change and `@-` denotes its parent.",
+                "Inspect and reshape stacks: `wot graph` (`wot log`), `wot start`, `wot switch <rev>`, `wot split`, `wot fold`, `wot move <rev> --onto <dst>`, `wot drop <rev>`.",
+                "Preview stack rewrites safely with `--dry-run` on `split`, `fold`, `move`, `drop`, and `sync`.",
+                "Share stacks offline without a brain: `wot bundle create <revset> -o stack.wotbundle` and `wot bundle import stack.wotbundle`.",
+            ],
+        },
+        GuideSection {
+            id: "admin",
+            title: "Admin / Brain-Owner Only Commands (`wot admin`)",
+            lines: vec![
+                "Canonical namespace: `wot admin <subcommand>` (top-level `machine`, `user`, `purge`, `flaky`, `release`, `git` remain supported aliases).",
+                "Subcommands: `wot admin machine`, `wot admin user`, `wot admin purge`, `wot admin flaky`, `wot admin release`, `wot admin git`.",
+                "Owner commands (plus `wot token create` and `wot verify --brain`) require a human user session without `EH_TOKEN`.",
+                "Safe diagnostic alternative for agents and developers: `wot verify --local` (or `--store <PATH>`).",
+            ],
+        },
+    ];
+
+    all.into_iter()
+        .filter(|s| match topic {
+            GuideTopic::All => true,
+            GuideTopic::Quickstart => s.id == "quickstart",
+            GuideTopic::Agent => s.id == "agent",
+            GuideTopic::Conflicts => s.id == "conflicts",
+            GuideTopic::Stacks => s.id == "stacks",
+            GuideTopic::Admin => s.id == "admin",
+        })
+        .collect()
+}
+
+/// Render the onboarding guide in plain text or structured JSON (`json_out == true`).
+#[must_use]
+pub fn render_guide(
+    topic: GuideTopic,
+    json_out: bool,
+    ws_override: Option<&str>,
+    plain_flag: bool,
+) -> String {
+    let workspace = detect_workspace_info(ws_override, plain_flag);
+    let sections = guide_sections(topic);
+
+    if json_out {
+        let safe_commands: Vec<&'static str> = COMMAND_CATALOG
+            .iter()
+            .filter(|m| m.safe_for_agents)
+            .map(|m| m.name)
+            .collect();
+        let restricted_commands: Vec<&'static str> = COMMAND_CATALOG
+            .iter()
+            .filter(|m| !m.safe_for_agents)
+            .map(|m| m.name)
+            .collect();
+        let payload = serde_json::json!({
+            "tool": "wot",
+            "version": env!("CARGO_PKG_VERSION"),
+            "topic": topic.as_str(),
+            "workspace": workspace,
+            "exit_codes": exit_code_entries(),
+            "conflict_origin_labels": ["your change:", "base:", "incoming:"],
+            "safe_commands": safe_commands,
+            "restricted_commands": restricted_commands,
+            "git_shim": {
+                "read_only_workspace_queries": [
+                    "rev-parse",
+                    "status --porcelain",
+                    "log -n 1",
+                    "describe --always",
+                    "show",
+                    "ls-files",
+                    "diff"
+                ],
+                "mutating_verbs_refused": true,
+                "real_git_tmpdir_only": true
+            },
+            "sections": sections,
+        });
+        return serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned());
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Wot Onboarding Guide (topic: {})", topic.as_str());
+    if workspace.detected {
+        let _ = writeln!(
+            out,
+            "Workspace: detected (repo={}, ws={}, mode={}, root={}, eh_token={})",
+            workspace.repo_id.as_deref().unwrap_or("unknown"),
+            workspace.ws_id.as_deref().unwrap_or("unknown"),
+            workspace.mode,
+            workspace.root.as_deref().unwrap_or(""),
+            workspace.eh_token_present
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Workspace: none detected in current directory (mode=none, eh_token={})",
+            workspace.eh_token_present
+        );
+    }
+
+    for sec in sections {
+        let _ = writeln!(out, "\n## {}", sec.title);
+        for line in sec.lines {
+            let _ = writeln!(out, "  - {line}");
+        }
+    }
+
+    out.trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use wot_workstation::WorkstationConfig;
+
+    use super::*;
+    use crate::commands::{Cli, cli_command};
+    use clap::CommandFactory;
+
+    fn assert_no_forbidden_terms(text: &str, label: &str) {
+        let lower = text.to_ascii_lowercase();
+        for tok in lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            assert!(
+                tok != "ours" && tok != "theirs",
+                "{label} contains forbidden word '{tok}':\n{text}"
+            );
+        }
+        assert!(
+            !lower.contains("ours") && !lower.contains("theirs"),
+            "{label} contains forbidden substring 'ours'/'theirs':\n{text}"
+        );
+    }
+
+    #[test]
+    fn command_catalog_matches_visible_clap_subcommands_1_to_1() {
+        let cmd = Cli::command();
+        let clap_names: BTreeSet<String> = cmd
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+            .map(|s| s.get_name().to_owned())
+            .collect();
+
+        let mut catalog_names = BTreeSet::new();
+        for meta in COMMAND_CATALOG {
+            assert!(
+                catalog_names.insert(meta.name.to_owned()),
+                "duplicate COMMAND_CATALOG entry: {}",
+                meta.name
+            );
+        }
+
+        assert_eq!(
+            clap_names, catalog_names,
+            "COMMAND_CATALOG must match visible Cli::command() subcommands 1-to-1"
+        );
+    }
+
+    #[test]
+    fn grouped_help_matches_short_and_long_byte_for_byte() {
+        let short_err = cli_command()
+            .try_get_matches_from(["wot", "-h"])
+            .expect_err("-h triggers DisplayHelp");
+        let long_err = cli_command()
+            .try_get_matches_from(["wot", "--help"])
+            .expect_err("--help triggers DisplayHelp");
+        assert_eq!(short_err.kind(), clap::error::ErrorKind::DisplayHelp);
+        assert_eq!(long_err.kind(), clap::error::ErrorKind::DisplayHelp);
+
+        let short_help = short_err.render().to_string();
+        let long_help = long_err.render().to_string();
+        assert_eq!(
+            short_help, long_help,
+            "wot -h and wot --help must produce byte-for-byte identical output"
+        );
+        for cat in CommandCategory::ALL {
+            assert!(
+                short_help.contains(cat.label()),
+                "grouped help missing category heading '{}'",
+                cat.label()
+            );
+        }
+        assert!(short_help.contains("[alias: log]"));
+        assert!(short_help.contains("(alias for 'wot admin machine')"));
+    }
+
+    #[test]
+    fn zero_forbidden_terms_in_help_schema_and_guides() {
+        let mut cmd = cli_command();
+        let help = cmd.render_help().to_string();
+        assert_no_forbidden_terms(&help, "wot --help");
+
+        let help_lower = help.to_ascii_lowercase();
+        for verb in ["\n  clone ", "\n  add ", "\n  checkout ", "\n  stash "] {
+            assert!(
+                !help_lower.contains(verb),
+                "forbidden git verb '{verb}' found in grouped help:\n{help}"
+            );
+        }
+
+        let schema_all = serde_json::to_string_pretty(&build_schema_json(None, None, None, false))
+            .expect("serialize schema");
+        assert_no_forbidden_terms(&schema_all, "wot schema");
+
+        for cat in CommandCategory::ALL {
+            let filtered = serde_json::to_string_pretty(&build_schema_json(
+                Some(cat),
+                None,
+                None,
+                false,
+            ))
+            .expect("serialize category schema");
+            assert_no_forbidden_terms(&filtered, "wot schema --category");
+        }
+
+        for aud in [
+            CommandAudience::Everyone,
+            CommandAudience::AgentSafe,
+            CommandAudience::OwnerOnly,
+            CommandAudience::Setup,
+        ] {
+            let filtered = serde_json::to_string_pretty(&build_schema_json(
+                None,
+                Some(aud),
+                None,
+                false,
+            ))
+            .expect("serialize audience schema");
+            assert_no_forbidden_terms(&filtered, "wot schema --audience");
+        }
+
+        for topic in [
+            GuideTopic::All,
+            GuideTopic::Quickstart,
+            GuideTopic::Agent,
+            GuideTopic::Conflicts,
+            GuideTopic::Stacks,
+            GuideTopic::Admin,
+        ] {
+            let text = render_guide(topic, false, None, false);
+            assert_no_forbidden_terms(&text, "wot guide text");
+            let json = render_guide(topic, true, None, false);
+            assert_no_forbidden_terms(&json, "wot guide json");
+        }
+    }
+
+    #[test]
+    fn workstation_toml_example_parses_via_workstation_config() {
+        let raw = include_str!("../../../config/workstation.toml.example");
+        let cfg = WorkstationConfig::from_toml_str(raw)
+            .expect("config/workstation.toml.example must parse via WorkstationConfig::from_toml_str");
+        assert_eq!(cfg.user.user_id, "alice");
+        assert_eq!(cfg.user.name, "Alice Author");
+        assert_eq!(cfg.user.email, "alice@example.com");
+        assert_eq!(cfg.user.login_key_path, "~/.ssh/id_ed25519");
+        assert!(cfg.workstation.change_notify_hint);
+        assert_eq!(cfg.ui.merge_tool, "builtin_tui");
+        assert_eq!(cfg.ui.short_change_prefix_min, 4);
+    }
+}

@@ -1,0 +1,42 @@
+# Example Wot workstation configuration (~/.config/wot/workstation.toml).
+# Pass --config <PATH> or set WOT_CONFIG=<PATH> to override the default path.
+
+[user]
+# User identifier registered with the central Wot brain.
+user_id = "alice"
+# Display name recorded in revision authorship metadata.
+name = "Alice Author"
+# Email address recorded in revision authorship metadata.
+email = "alice@example.com"
+# SSH Ed25519 or sk- FIDO2 hardware key used by `wot auth login`.
+login_key_path = "~/.ssh/id_ed25519"
+# Pinned 32-byte Ed25519 public key of the brain (64 hex chars or standard base64).
+# Leave empty when using standalone `--plain` local mode.
+brain_ed25519_pubkey = ""
+
+[workstation]
+# Workspace materialization mode for `wot open`: "local_full" or "sparse".
+open_mode = "local_full"
+# Use OS filesystem watcher notifications as dirty hints (stat verification still runs).
+change_notify_hint = true
+# Path to the local Fjall/pack object store (`~/` and `%LOCALAPPDATA%\\` are expanded).
+local_store_dir = "~/.local/state/wot/local_store"
+# Maximum bytes retained in the local pack cache (default: 20 GiB).
+local_pack_cache_max_bytes = 21474836480
+# Optional central brain endpoint (`host:port` or `unix:///path/to/api.sock`).
+# Comment out or omit to operate in standalone `--plain` local mode.
+# brain_addr = "127.0.0.1:9443"
+
+[ui]
+# Editor invoked by `wot desc` when `-m` is omitted.
+editor = "$EDITOR"
+# Pager used for long diffs and stack graphs.
+pager = "less -FRX"
+# Conflict resolution tool ("builtin_tui" or external 3-way merge tool command).
+merge_tool = "builtin_tui"
+# Diff algorithm used when formatting unified diffs ("histogram").
+diff_algorithm = "histogram"
+# Minimum k..z change-ID prefix length displayed by CLI and TUI views.
+short_change_prefix_min = 4
+# Terminal color preference ("auto", "always", or "never").
+color = "auto"

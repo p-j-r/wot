@@ -1,0 +1,190 @@
+# Wot Agent & Harness Integrator Guide
+
+This guide defines the complete CLI, JSON, exit-code, sandbox, and Erlang `eh` harness bridge contract for autonomous coding agents and harness integrators.
+
+For the concise root entrypoint, see [`../AGENTS.md`](../AGENTS.md) and [`../SKILL.md`](../SKILL.md).
+
+---
+
+## 1. First-Step Discovery (`wot schema` & `wot guide`)
+
+Avoid trial-and-error flag guessing. Wot provides self-describing, machine-readable discovery commands:
+
+```bash
+wot schema --json
+wot schema --category workspace-editing --json
+wot schema --audience agent-safe --json
+
+wot guide --topic agent --json
+```
+
+- Supported `wot schema --category` values: `workspace-editing`, `stacks-graph`, `review-checks-landing`, `sync-auth-offline`, `admin-owner`, `setup-diagnostics`.
+- Supported `wot schema --audience` values: `everyone`, `agent-safe`, `owner-only`, `setup`.
+- Supported `wot guide --topic` values: `all`, `quickstart`, `agent`, `conflicts`, `stacks`, `admin`.
+
+---
+
+## 2. Workspace Detection & Operating Modes
+
+Wot repositories **never** use a `.git` directory. Walk upward from the working directory to find `<ws_root>/.wot-ws/workspace.toml`:
+
+```toml
+ws_id = "ws-kmqwrstz"
+repo_id = "my-repo"
+mode = "plain"       # "plain" | "local_full" | "sparse"
+brain_addr = "..."   # present when connected
+sparse_paths = []    # populated when mode == "sparse"
+```
+
+| Mode | Behavior |
+| :--- | :--- |
+| **`plain`** | Standalone local repository in `<ws_root>/.wot-ws/local_store`. Local commands work offline; brain-only commands (`sync`, `submit`, `build`, `check`, `handoff`, `inspect`, `review` network actions) return exit `5` (`brain_unreachable`). |
+| **`local_full`** | Full workspace materialized from the central brain (`wotd`) via `wot _daemon`. |
+| **`sparse`** | Partial workspace materializing only `sparse_paths`. |
+| **Not in workspace** | Workspace commands fail with exit `1`, context `cwd: <path>`, and `Run: wot open <repo> [dir] --local-full`. |
+
+You can override workspace selection explicitly via `--ws <path_or_id>`, `--repo <repo_id>`, `WOT_WORKSPACE`, or `--plain`.
+
+---
+
+## 3. Structured `--json` Workflow
+
+Pass `--json` globally and use non-interactive flags so `wot` never blocks on `$EDITOR` or `ratatui` TUI screens:
+
+```bash
+# Status (auto-snapshots working tree into `@` first)
+wot --json st
+
+# Unified diff (filtered by revset or path)
+wot --json diff
+wot --json diff @- -p src/lib.rs
+
+# Stack & main@N graph (alias: `wot log`)
+wot --json graph -r "mine() | main"
+
+# Nearby overlapping edits from wot_radar
+wot --json radar
+
+# Non-interactive edits & stack management
+wot --json start -m "feat: implement parser"
+wot --json desc -m "feat: implement parser + tests"
+wot --json split --dry-run src/parser.rs
+wot --json split src/parser.rs
+wot --json move <k_to_z> --onto <dest_revset> --dry-run
+wot --json fold --from @ --into @- --dry-run
+wot --json drop <k_to_z> --dry-run
+
+# Ratified checks & local store verification
+wot --json check --affected
+wot --json verify --local --strict --full
+
+# Conflict resolution (origin labels: `your change:` / `base:` / `incoming:`)
+wot --json resolve <path> --keep-mine
+wot --json resolve <path> --keep-incoming
+wot --json resolve <path> --keep-base
+wot --json resolve <path> --file <resolved_file>
+
+# Operation journal recovery
+wot --json undo
+wot --json redo
+wot --json history
+wot --json history --restore <op_id_prefix>
+
+# Review summary, comments, handoff, bundles, and landing
+wot --json review --summary
+wot --json comment @ -m "Verified edge cases" --path src/parser.rs --line 18
+wot --json handoff @ --to alice -m "Ready for owner review"
+wot --json submit --stack
+wot --json bundle create "stack(@)" -o feature.wotbundle
+```
+
+### Key JSON Payload Shapes
+
+- **`wot --json st` (`WorkstationStatusReport`):**
+  `ws_id`, `repo`, `current_change_id`, `current_prefix`, `description`, `main_seq`, `unsynced_count`, `files` (`[{path, op, is_conflict, symlink_fallback}]`), `conflicts`, `symlink_fallbacks`, `radar_warnings`, `connected`.
+- **`--dry-run` (`SyncDryRunReport` on `split`, `fold`, `move`, `drop`, `sync`):**
+  `action`, `would_mutate`, `changes_to_move_or_push`, `landed_to_drop`, `conflict_paths`, `refs_to_update`, `summary`.
+- **`wot --json verify` (`VerifyReport`):**
+  `ok`, `store_kind`, `objects_scanned`, `segments_checked`, `bao_checked`, `refs_checked`, `ref_log_entries_checked`, `purged_tombstones`, `reachable_objects`, `unreachable_objects`, `warning_count`, `error_count`, `findings`.
+
+---
+
+## 4. Deterministic Exit Codes (`0..=5`) & 3-Part Errors
+
+Every CLI error maps deterministically via `wot_proto::ExitCode` (`native/wot_proto/src/errors.rs`) and renders a 3-part message to `stderr` (`native/wot_cli/src/lib.rs`):
+
+```text
+<plain-English reason>
+  <indented context lines: k..z IDs, paths, origin labels, or brain addr>
+Run: <exact next command>
+```
+
+| Exit Code | Enum Variant | Mapped `WireErrorCode`s & Conditions |
+| :---: | :--- | :--- |
+| **`0`** | `Ok` | Success (including `--help`, `--version`, and clean `wot verify`) |
+| **`1`** | `DomainError` | `not_found`, `cas_mismatch`, `missing_object`, `purged`, `lease_rejected`, `purged_content_present`, `path_invalid`, `case_collision`, `size_limit_exceeded`, `exact_match_ambiguous`, `exact_match_missing`, `ambiguous_prefix`, `waiting_on_parent`, `check_failed`, `owners_approval_missing`, `windows_unsafe_path`, failing `wot verify`, outside workspace |
+| **`2`** | `CliSyntax` | Invalid flags/subcommands (including Git verbs `clone`/`add`/`checkout`/`stash`), missing `--config` path, conflicting flags (`--brain --local`), fatal check downgrade (`--check bad_blake3=warn`) |
+| **`3`** | `PermissionDenied` | `grant_denied`, `acl_denied`, `unauthenticated`, `user_session_required` (e.g., `EH_TOKEN` on user/owner ops), `hardware_key_required`, `capability_missing`, `attribution_mismatch` |
+| **`4`** | `BudgetOrQuota` | `enospc` (storage full, quota exceeded, or fail-closed `audit_dir` failure) |
+| **`5`** | `TimeoutOrTransport` | `brain_unreachable` (including brain commands in `--plain` mode), `frame_too_large` (`> 4 MiB` control or `> 1 MiB` stream) |
+
+---
+
+## 5. Safety, Sandboxing & Privilege Boundaries
+
+### `wot-git-shim` in Agent Sandboxes
+
+When `wot-git-shim` is installed as `git` in an agent sandbox:
+- **Mutating Git commands fail (`exit 1`):** `commit`, `push`, `pull`, `fetch`, `merge`, `rebase`, `checkout`, `switch`, `reset`, `revert`, `cherry-pick`, `add`, `rm`, `mv`, `stash`, `tag`, `init`, `clone`, `am`, `apply`, `clean`, `gc`, `prune`, `remote`, `config`, `branch`, and `diff --output` are refused inside Wot workspaces with a plain-English `wot` hint.
+- **Read-only metadata queries succeed (`exit 0`):** `rev-parse` (`HEAD`, `@`, `--show-toplevel`, `--is-inside-work-tree`, `--is-bare-repository`, `--git-dir`, `--short`, `--abbrev-ref`), `status` (`--porcelain`), `log`, `describe`, `show`, `ls-files` (`-z`), and `diff` (`--name-only`, `--stat`, `--quiet`).
+- **`$TMPDIR` real-git passthrough:** Invocations targeting genuine Git repositories strictly inside `$TMPDIR` verify every path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` with `O_NOFOLLOW` (no symlinks), strip all `GIT_*` override variables, and execute `real_git_bin` with `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
+
+### `EH_TOKEN` & Owner-Action Boundaries
+
+When `EH_TOKEN` is set in the environment (or a request authenticates via brain `tokens_file`):
+- `wot` **refuses** `wot auth login`, `wot approve`, `wot token create`, `wot verify --brain`, and all `wot admin <machine|user|purge|flaky|release|git>` commands (and their top-level aliases) with exit `3` (`user_session_required`).
+- Server-side `wot_api_srv` independently enforces `is_owner_action_op/1` and `wot_auth:check_owner_action/4`, rejecting agent sessions even if a client bypasses CLI guards.
+- Agent sessions cannot fetch raw objects by hash (`fetch_obj`, `get_obj_*`), self-approve (`allow_owners_approval` is always forced `false` on delegated/clamped grants), or write protected files (`OWNERS`, `.eh/**`, `.wot/**`, or repo `protected_paths`).
+
+### Minting Narrowed Agent Tokens (`wot token create`)
+
+A human user (without `EH_TOKEN`) mints a time-bounded, attenuated delegation token from a grant file:
+
+```bash
+wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
+```
+
+---
+
+## 6. `apps/wot_cli_bridge` Integration (`eh` Harness)
+
+### Grant Enforcement ([`../apps/wot_cli_bridge/src/wot_eh_grant.erl`](../apps/wot_cli_bridge/src/wot_eh_grant.erl))
+
+`wot_eh_grant` implements `eh_grant.vc` parsing, subset verification, monotonic clamping, and local sandbox `fs.deny` protection:
+
+- **Grant dimensions:** `repos` (`all` or list), `ro` prefixes, `rw` prefixes, `deny` prefixes, `cli_allow` (`all` or method list), `profile` (`default` | `read_only`), `allow_owners_approval` (boolean; stripped to `false` on `validate_and_clamp/2` / `read_only`), and `fs` (`deny`, `ro`).
+- **Mandatory local `fs.deny` (`mandatory_local_fs_deny/0`):** Automatically appended to every clamped sandbox grant so agents running on a workstation can never read user credentials or IPC sockets:
+  - `~/.config/wot*`, `~/.local/state/wot*`, `~/.ssh`
+  - `ws_daemon.sock`, `scm.sock`
+  - `%APPDATA%\wot*`, `%LOCALAPPDATA%\wot*`, `\\.\pipe\wot-*`
+- **Deterministic CBOR (`encode_cbor/1`):** Encodes `{0?: repos, 1: ro, 2: rw, 3: deny, 4?: cli_allow, 5: allow_owners_approval}` matching Rust `wot_vcs::traits::encode_grant_cbor`.
+- **Subset checks (`verify_subset/2`) & attenuation (`attenuate/2`):** Sub-agents can only narrow (`{repo, R}`, `{subdir, P}`, `read_only`, or a stricter child map), never widen `repos`, `ro`, `rw`, `deny`, `cli_allow`, `profile`, or `allow_owners_approval`.
+
+### Event Bus & Execution Pool Adapters ([`../apps/wot_cli_bridge/src/wot_eh_events.erl`](../apps/wot_cli_bridge/src/wot_eh_events.erl))
+
+- **7 Canonical §14.1 Events (`supported_events/0`):**
+  `change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, and `handoff_requested`.
+  Subscribers receive `{wot_eh_event, Event, Payload}` (or invoke `fun(Event, Payload)`), and events emit `[wot, eh, event]` telemetry.
+- **Sandboxed Execution & Host Space Adapters:**
+  - `exec_action(ActionCbor, InputRoot, TimeoutS)` / `wot_exec_action/3`: Routes to `eh_exec_pool` when present or falls back to `wot_place`, requiring a paired machine holding `sign_results`.
+  - `space_disk_stat(MachineId)` and `space_evict_cache(MachineId, TargetBytes)`: Route to `eh_space` or `wot_place` for build-node disk telemetry and cache eviction.
+
+### `eh` §2.2 Wire Framing Summary
+
+All port and socket RPCs between `wotd`, `wot-engine`, `wot-git`, `wot-node`, and `wot` clients share the 8-byte binary-framed envelope:
+
+```text
+<<FrameLen:32/big, JsonLen:32/big, JsonHeader:JsonLen/binary, RawPayload/binary>>
+```
+
+where `FrameLen = 4 + JsonLen + byte_size(RawPayload)`, `MAX_CONTROL_FRAME = 4 MiB`, `MAX_STREAM_CHUNK = 1 MiB`, `v = 1`, and Erlang External Term Format (`<<131, ...>>`) frames are rejected fail-closed prior to allocation.

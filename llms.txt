@@ -1,0 +1,35 @@
+# Wot
+
+> Wot is a local-first, content-addressed version control system built for humans and AI agents. It eliminates `.git` directories, staging indexes, and Git's mutating CLI verbs in favor of auto-snapshotted working copies, stable `k..z` change IDs, reversible `undo`/`redo`, viewpoint-neutral conflict labels (`your change:` / `base:` / `incoming:`), standalone `--plain` repositories, and an optional central brain (`wotd`) with isolated remote build nodes (`wot-node`).
+
+## Agent Entrypoints
+
+- [Agent Contract](AGENTS.md): Root AI agent rules for operating inside Wot repositories and contributing to the Wot codebase.
+- [Agent Skill](SKILL.md): Step-by-step `wot-vcs` workflow skill with non-interactive `--json` commands and exit-code recovery.
+- [Agent & Harness Guide](docs/agent-guide.md): Full CLI/JSON contract, `wot schema` / `wot guide`, exit codes `0..=5`, `wot-git-shim`, `EH_TOKEN` boundaries, and `apps/wot_cli_bridge` grant/event APIs.
+
+## Documentation
+
+- [Project Overview & Quickstart](README.md): User-first introduction, end-user installation (zero Erlang/OTP required), 60-second `--plain` quickstart, and audience navigation.
+- [User Guide](docs/user-guide.md): Complete human workflow guide covering installation, `workstation.toml`, `--plain` vs. `--local-full`/`--sparse`, stacks, conflict resolution, `undo`/`redo`, offline `GRVBNDL1` bundles, reviews, `wot-git-shim`, shell prompt, and `wot verify --local`.
+- [Operator Guide](docs/operator-guide.md): Deploying the Central Brain (`wot-server`: `wotd`, `wot-engine`, `wot-git`) and pairing Build Cluster runners (`wot-node`, `wot-sandbox-exec`), TLS/FIDO2 auth, ACLs, and `wot admin` operations.
+- [VSCodium Extension](ide/vscodium-wot/README.md): Native VSCodium SCM integration over `scm-server` (zero `.git` dependency).
+- [Neovim Plugin](ide/neovim-wot/README.md): Native Neovim gutter hunks, inline blame, and `wot_radar` notifications over `scm.sock`.
+- [Contributor Guide](CONTRIBUTING.md): Monorepo architecture (`apps/`, `native/`, `ide/`, `config/`, `test/`), toolchains, `Makefile` build/lint/test/perf targets, and invariants.
+
+## Reference & Architecture
+
+- [Separation & Exposure Plan](FEATURES.md): Audience runtime matrix and demarcation between end users, agents, operators, and contributors.
+- [Decisions & Measurements Log](DECISIONS.md): Dependency locks, wire constants, Q1–Q13 measurements, baselines, platform adaptations, and design deviations.
+- [Git Coverage Mapping](test/t/GIT_COVERAGE.md): Mapping of upstream Git `t0xxx`–`t9xxx` suites to Wot TAP tests, Rust crates, Erlang CT suites, and explicit N/A omissions.
+- [Git Interop Corpus](test/git-compat/README.md): Round-trip `wot-git` import/export, `wot verify`, and `wot-git-shim` verification harness.
+- [Performance Suite](test/perf/README.md): Scaled benchmark scripts (`p0001`–`p0006`) comparing Wot vs. Wot or Wot vs. Git.
+- [Installer Script](install.sh): End-user `wot-client` installer for Linux and macOS.
+- [Homebrew Formula](packaging/homebrew/wot.rb): Homebrew package formula for `wot` and `wot-git-shim`.
+- [Workstation Config Example](config/workstation.toml.example): Client configuration template (`~/.config/wot/workstation.toml`).
+- [Brain Server Config](config/wotd.toml): Central brain (`wotd`) server, store, ref shard, cache, disk watermark, landing train, and git bridge settings.
+- [Repository ACL Config](config/acls.toml): Path-prefix read/write groups and repository rules.
+- [OTP System Config](config/sys.config): Erlang/OTP application environment configuration for `wot_core` and `wot_api`.
+- [Compute Node Config](config/node.toml): Build-cluster `wot-node` paths, resource limits, and brain TLS pinning settings.
+- [Agent Grant Enforcement](apps/wot_cli_bridge/src/wot_eh_grant.erl): Erlang `eh_grant.vc` parser, subset verifier, mandatory `fs.deny`, and protected-path enforcement.
+- [Harness Event & Exec Bridge](apps/wot_cli_bridge/src/wot_eh_events.erl): Event bus (`change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, `handoff_requested`) and `wot_exec_action` / `eh_space` adapters.

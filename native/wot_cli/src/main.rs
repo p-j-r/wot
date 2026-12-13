@@ -2,13 +2,13 @@
 
 use std::process::ExitCode as StdExitCode;
 
-use clap::Parser;
-use wot_cli::commands::{Cli, dispatch};
+use clap::FromArgMatches;
+use wot_cli::commands::{Cli, cli_command, dispatch};
 use wot_proto::ExitCode;
 
 fn main() -> StdExitCode {
-    let cli = match Cli::try_parse() {
-        Ok(c) => c,
+    let matches = match cli_command().try_get_matches() {
+        Ok(m) => m,
         Err(err) => {
             let is_help_or_version = matches!(
                 err.kind(),
@@ -20,6 +20,14 @@ fn main() -> StdExitCode {
             } else {
                 ExitCode::CliSyntax.into_process_exit_code()
             };
+        }
+    };
+
+    let cli = match Cli::from_arg_matches(&matches) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = err.print();
+            return ExitCode::CliSyntax.into_process_exit_code();
         }
     };
 

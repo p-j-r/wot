@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -51,6 +51,7 @@ use crate::local_mode::{
 use crate::manpages::generate_manpages;
 use crate::overview::{GraphEntryView, format_overview};
 use crate::prompt::run_prompt;
+use crate::schema::{CommandAudience, GuideTopic, SchemaCategory, build_grouped_help_template, build_schema_json, render_guide};
 use crate::{
     CliError, PersistedWorkspaceEntry, WorkspaceMarker, WorkspaceMarkerMode,
     build_caller_session, find_workspace_root, load_workstation_config,
@@ -175,6 +176,9 @@ pub enum Commands {
     /// Record an approval or rejection verdict on a change revision.
     Approve(ApproveArgs),
 
+    /// Brain-owner and administrator operations (`machine`, `user`, `purge`, `flaky`, `release`, `git`).
+    Admin(AdminCmd),
+
     /// Manage quarantined flaky checks (owner action).
     Flaky(FlakyCmd),
 
@@ -220,9 +224,21 @@ pub enum Commands {
     /// Generate roff manpages.
     Manpages(ManpagesArgs),
 
+    /// Emit machine-readable CLI capability schema and workspace discovery (JSON).
+    Schema(SchemaArgs),
+
+    /// Print human and AI-agent onboarding guide for Wot.
+    Guide(GuideArgs),
+
     /// Internal workstation daemon (`ws_daemon.sock` + `scm.sock`).
     #[command(name = "_daemon", hide = true)]
     Daemon,
+}
+
+/// Build the top-level `clap::Command` with grouped category help layout.
+#[must_use]
+pub fn cli_command() -> clap::Command {
+    Cli::command().help_template(build_grouped_help_template())
 }
 
 #[derive(Debug, Args)]
@@ -529,6 +545,28 @@ pub struct ApproveArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct AdminCmd {
+    #[command(subcommand)]
+    pub sub: AdminSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminSub {
+    /// Pair, revoke, or list compute machines (brain owner only).
+    Machine(MachineCmd),
+    /// Add, update key, or disable users (brain owner only).
+    User(UserCmd),
+    /// Physically purge a blob across brain and workstations (root owner only).
+    Purge(PurgeArgs),
+    /// Clear quarantined flaky checks (owner action).
+    Flaky(FlakyCmd),
+    /// Manage release branches (owner action).
+    Release(ReleaseCmd),
+    /// Bridge import/export operations with external git remotes (owner action).
+    Git(GitBridgeCmd),
+}
+
+#[derive(Debug, Args)]
 pub struct FlakyCmd {
     #[command(subcommand)]
     pub sub: FlakySub,
@@ -738,8 +776,26 @@ pub struct ManpagesArgs {
     pub out: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+pub struct SchemaArgs {
+    /// Filter schema commands by category.
+    #[arg(long, value_enum, value_name = "CAT")]
+    pub category: Option<SchemaCategory>,
+
+    /// Filter schema commands by caller audience.
+    #[arg(long, value_enum, value_name = "AUDIENCE")]
+    pub audience: Option<CommandAudience>,
+}
+
+#[derive(Debug, Args)]
+pub struct GuideArgs {
+    /// Onboarding topic to display.
+    #[arg(long, value_enum, default_value_t = GuideTopic::All, value_name = "TOPIC")]
+    pub topic: GuideTopic,
+}
+
 /// Top-level synchronous dispatch: keeps fast-path commands (`prompt`, `completions`,
-/// `manpages`) free of Tokio runtime startup overhead.
+/// `manpages`, `schema`, `guide`) free of Tokio runtime startup overhead.
 pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     match &cli.command {
         Some(Commands::Prompt(args)) => {
@@ -764,6 +820,24 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
             } else if let Some(dir) = &args.out {
                 println!("Generated {} manpage(s) in {}", files.len(), dir.display());
             }
+            return Ok(());
+        }
+        Some(Commands::Schema(args)) => {
+            let payload = build_schema_json(
+                args.category,
+                args.audience,
+                cli.ws.as_deref(),
+                cli.plain,
+            );
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
+            );
+            return Ok(());
+        }
+        Some(Commands::Guide(args)) => {
+            let rendered = render_guide(args.topic, cli.json, cli.ws.as_deref(), cli.plain);
+            println!("{rendered}");
             return Ok(());
         }
         _ => {}
@@ -1344,25 +1418,15 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
             print_json_or_pretty(&data, json_out);
             Ok(())
         }
-        Some(Commands::Flaky(cmd)) => {
-            ensure_not_agent_eh_token("wot flaky clear")?;
-            let (addr, _pk, tok) = require_brain_only(&cfg, "flaky")?;
-            let FlakySub::Clear { repo, check_name } = cmd.sub;
-            let (data, _) = call_brain_op(
-                &addr,
-                Some(&tok),
-                "flaky clear",
-                WireOp::ApiCall {
-                    method: "flaky_clear".to_owned(),
-                    caller_principal: format!("user:{}", cfg.user.user_id),
-                    args: serde_json::json!({ "repo": repo, "check_name": check_name }),
-                },
-                Vec::new(),
-            )
-            .await?;
-            print_json_or_pretty(&data, json_out);
-            Ok(())
-        }
+        Some(Commands::Admin(cmd)) => match cmd.sub {
+            AdminSub::Machine(sub) => handle_machine(&cfg, sub, json_out).await,
+            AdminSub::User(sub) => handle_user(&cfg, sub, json_out).await,
+            AdminSub::Purge(sub) => handle_purge(&cfg, sub, json_out).await,
+            AdminSub::Flaky(sub) => handle_flaky(&cfg, sub, json_out).await,
+            AdminSub::Release(sub) => handle_release(&cfg, sub, json_out).await,
+            AdminSub::Git(sub) => handle_git_bridge(&cfg, sub, json_out).await,
+        },
+        Some(Commands::Flaky(cmd)) => handle_flaky(&cfg, cmd, json_out).await,
         Some(Commands::Pin(args)) => {
             let (addr, _pk, tok) = require_brain_only(&cfg, "pin")?;
             let target_ids: Vec<ObjectId> = args
@@ -1403,157 +1467,11 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
             print_json_or_pretty(&data, json_out);
             Ok(())
         }
-        Some(Commands::Release(cmd)) => {
-            ensure_not_agent_eh_token("wot release cherry-pick")?;
-            let (addr, _pk, tok) = require_brain_only(&cfg, "release cherry-pick")?;
-            let ReleaseSub::CherryPick {
-                repo,
-                release,
-                main_ref,
-            } = cmd.sub;
-            let seq_str = main_ref.strip_prefix("main@").unwrap_or(&main_ref);
-            let main_seq: u64 = seq_str.parse().map_err(|_| {
-                CliError::syntax(
-                    format!("Expected main@<N> sequence number, got '{main_ref}'."),
-                    "wot release cherry-pick <repo> <release> main@42",
-                )
-            })?;
-            let (data, _) = call_brain_op(
-                &addr,
-                Some(&tok),
-                "release cherry-pick",
-                WireOp::ReleaseCherryPick {
-                    repo,
-                    release_name: release,
-                    main_seq,
-                },
-                Vec::new(),
-            )
-            .await?;
-            print_json_or_pretty(&data, json_out);
-            Ok(())
-        }
-        Some(Commands::Git(cmd)) => {
-            ensure_not_agent_eh_token("wot git")?;
-            let (addr, _pk, tok) = require_brain_only(&cfg, "git")?;
-            let op = match cmd.sub {
-                GitBridgeSub::Import {
-                    repo,
-                    url,
-                    branch,
-                    incremental,
-                } => WireOp::GitImport {
-                    repo,
-                    url,
-                    branch,
-                    incremental,
-                },
-                GitBridgeSub::Export {
-                    repo,
-                    target,
-                    force_with_lease,
-                } => WireOp::GitExport {
-                    repo,
-                    target,
-                    force_with_lease,
-                },
-            };
-            let (data, _) = call_brain_op(&addr, Some(&tok), "git", op, Vec::new()).await?;
-            print_json_or_pretty(&data, json_out);
-            Ok(())
-        }
-        Some(Commands::Purge(args)) => {
-            ensure_not_agent_eh_token("wot purge")?;
-            let (addr, _pk, tok) = require_brain_only(&cfg, "purge")?;
-            let blob_id: ObjectId = args.blake3.parse().map_err(|e| {
-                CliError::syntax(format!("Invalid blake3 ID '{}': {e}", args.blake3), "wot purge <repo> blake3:...")
-            })?;
-            let now_ns = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-                .unwrap_or(1);
-            let (data, _) = call_brain_op(
-                &addr,
-                Some(&tok),
-                "purge",
-                WireOp::PurgeBlob {
-                    repo: args.repo,
-                    blob_id,
-                    epoch: if args.allow_purged_stub { 1 } else { 0 },
-                    purged_ns: now_ns,
-                },
-                Vec::new(),
-            )
-            .await?;
-            print_json_or_pretty(&data, json_out);
-            Ok(())
-        }
-        Some(Commands::Machine(cmd)) => {
-            ensure_not_agent_eh_token("wot machine")?;
-            let (addr, _pk, tok) = require_brain_only(&cfg, "machine")?;
-            let op = match cmd.sub {
-                MachineSub::Pair {
-                    machine_id,
-                    pubkey,
-                    caps,
-                } => {
-                    let mut parsed_caps = Vec::new();
-                    for c in caps {
-                        match c.trim() {
-                            "host" => parsed_caps.push(MachineCapability::Host),
-                            "sign_results" => parsed_caps.push(MachineCapability::SignResults),
-                            other => {
-                                return Err(CliError::syntax(
-                                    format!("Unknown machine capability '{other}' (expected 'host' or 'sign_results')."),
-                                    "wot machine pair <id> --pubkey <hex> --cap host,sign_results",
-                                ));
-                            }
-                        }
-                    }
-                    WireOp::MachinePair {
-                        machine_id,
-                        device_pubkey: pubkey,
-                        capabilities: parsed_caps,
-                    }
-                }
-                MachineSub::Revoke { machine_id } => WireOp::MachineRevoke { machine_id },
-                MachineSub::List => WireOp::MachineList {},
-            };
-            let (data, _) = call_brain_op(&addr, Some(&tok), "machine", op, Vec::new()).await?;
-            print_json_or_pretty(&data, json_out);
-            Ok(())
-        }
-        Some(Commands::User(cmd)) => {
-            ensure_not_agent_eh_token("wot user")?;
-            let (addr, _pk, tok) = require_brain_only(&cfg, "user")?;
-            let op = match cmd.sub {
-                UserSub::Add {
-                    user_id,
-                    email,
-                    login_key,
-                    name,
-                } => {
-                    let key_str = load_key_material(&login_key)?;
-                    WireOp::UserAdd {
-                        display_name: name.unwrap_or_else(|| user_id.clone()),
-                        user_id,
-                        email,
-                        login_key: key_str,
-                    }
-                }
-                UserSub::SetKey { user_id, login_key } => {
-                    let key_str = load_key_material(&login_key)?;
-                    WireOp::UserSetLoginKey {
-                        user_id,
-                        login_key: key_str,
-                    }
-                }
-                UserSub::Disable { user_id } => WireOp::UserDisable { user_id },
-            };
-            let (data, _) = call_brain_op(&addr, Some(&tok), "user", op, Vec::new()).await?;
-            print_json_or_pretty(&data, json_out);
-            Ok(())
-        }
+        Some(Commands::Release(cmd)) => handle_release(&cfg, cmd, json_out).await,
+        Some(Commands::Git(cmd)) => handle_git_bridge(&cfg, cmd, json_out).await,
+        Some(Commands::Purge(args)) => handle_purge(&cfg, args, json_out).await,
+        Some(Commands::Machine(cmd)) => handle_machine(&cfg, cmd, json_out).await,
+        Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out).await,
         Some(Commands::Token(cmd)) => {
             ensure_not_agent_eh_token("wot token create")?;
             let (addr, _pk, tok) = require_brain_only(&cfg, "token create")?;
@@ -1630,10 +1548,204 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
             )
             .await
         }
-        Some(Commands::Prompt(_) | Commands::Completions(_) | Commands::Manpages(_) | Commands::Daemon) => {
+        Some(
+            Commands::Prompt(_)
+            | Commands::Completions(_)
+            | Commands::Manpages(_)
+            | Commands::Schema(_)
+            | Commands::Guide(_)
+            | Commands::Daemon,
+        ) => {
             unreachable!("handled before async dispatch")
         }
     }
+}
+
+async fn handle_flaky(cfg: &WorkstationConfig, cmd: FlakyCmd, json_out: bool) -> Result<(), CliError> {
+    ensure_not_agent_eh_token("wot admin flaky clear")?;
+    let (addr, _pk, tok) = require_brain_only(cfg, "admin flaky")?;
+    let FlakySub::Clear { repo, check_name } = cmd.sub;
+    let (data, _) = call_brain_op(
+        &addr,
+        Some(&tok),
+        "flaky clear",
+        WireOp::ApiCall {
+            method: "flaky_clear".to_owned(),
+            caller_principal: format!("user:{}", cfg.user.user_id),
+            args: serde_json::json!({ "repo": repo, "check_name": check_name }),
+        },
+        Vec::new(),
+    )
+    .await?;
+    print_json_or_pretty(&data, json_out);
+    Ok(())
+}
+
+async fn handle_release(cfg: &WorkstationConfig, cmd: ReleaseCmd, json_out: bool) -> Result<(), CliError> {
+    ensure_not_agent_eh_token("wot admin release cherry-pick")?;
+    let (addr, _pk, tok) = require_brain_only(cfg, "admin release cherry-pick")?;
+    let ReleaseSub::CherryPick {
+        repo,
+        release,
+        main_ref,
+    } = cmd.sub;
+    let seq_str = main_ref.strip_prefix("main@").unwrap_or(&main_ref);
+    let main_seq: u64 = seq_str.parse().map_err(|_| {
+        CliError::syntax(
+            format!("Expected main@<N> sequence number, got '{main_ref}'."),
+            "wot admin release cherry-pick <repo> <release> main@42",
+        )
+    })?;
+    let (data, _) = call_brain_op(
+        &addr,
+        Some(&tok),
+        "release cherry-pick",
+        WireOp::ReleaseCherryPick {
+            repo,
+            release_name: release,
+            main_seq,
+        },
+        Vec::new(),
+    )
+    .await?;
+    print_json_or_pretty(&data, json_out);
+    Ok(())
+}
+
+async fn handle_git_bridge(
+    cfg: &WorkstationConfig,
+    cmd: GitBridgeCmd,
+    json_out: bool,
+) -> Result<(), CliError> {
+    ensure_not_agent_eh_token("wot admin git")?;
+    let (addr, _pk, tok) = require_brain_only(cfg, "admin git")?;
+    let op = match cmd.sub {
+        GitBridgeSub::Import {
+            repo,
+            url,
+            branch,
+            incremental,
+        } => WireOp::GitImport {
+            repo,
+            url,
+            branch,
+            incremental,
+        },
+        GitBridgeSub::Export {
+            repo,
+            target,
+            force_with_lease,
+        } => WireOp::GitExport {
+            repo,
+            target,
+            force_with_lease,
+        },
+    };
+    let (data, _) = call_brain_op(&addr, Some(&tok), "git", op, Vec::new()).await?;
+    print_json_or_pretty(&data, json_out);
+    Ok(())
+}
+
+async fn handle_purge(cfg: &WorkstationConfig, args: PurgeArgs, json_out: bool) -> Result<(), CliError> {
+    ensure_not_agent_eh_token("wot admin purge")?;
+    let (addr, _pk, tok) = require_brain_only(cfg, "admin purge")?;
+    let blob_id: ObjectId = args.blake3.parse().map_err(|e| {
+        CliError::syntax(
+            format!("Invalid blake3 ID '{}': {e}", args.blake3),
+            "wot admin purge <repo> blake3:...",
+        )
+    })?;
+    let now_ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(1);
+    let (data, _) = call_brain_op(
+        &addr,
+        Some(&tok),
+        "purge",
+        WireOp::PurgeBlob {
+            repo: args.repo,
+            blob_id,
+            epoch: if args.allow_purged_stub { 1 } else { 0 },
+            purged_ns: now_ns,
+        },
+        Vec::new(),
+    )
+    .await?;
+    print_json_or_pretty(&data, json_out);
+    Ok(())
+}
+
+async fn handle_machine(
+    cfg: &WorkstationConfig,
+    cmd: MachineCmd,
+    json_out: bool,
+) -> Result<(), CliError> {
+    ensure_not_agent_eh_token("wot admin machine")?;
+    let (addr, _pk, tok) = require_brain_only(cfg, "admin machine")?;
+    let op = match cmd.sub {
+        MachineSub::Pair {
+            machine_id,
+            pubkey,
+            caps,
+        } => {
+            let mut parsed_caps = Vec::new();
+            for c in caps {
+                match c.trim() {
+                    "host" => parsed_caps.push(MachineCapability::Host),
+                    "sign_results" => parsed_caps.push(MachineCapability::SignResults),
+                    other => {
+                        return Err(CliError::syntax(
+                            format!("Unknown machine capability '{other}' (expected 'host' or 'sign_results')."),
+                            "wot admin machine pair <id> --pubkey <hex> --cap host,sign_results",
+                        ));
+                    }
+                }
+            }
+            WireOp::MachinePair {
+                machine_id,
+                device_pubkey: pubkey,
+                capabilities: parsed_caps,
+            }
+        }
+        MachineSub::Revoke { machine_id } => WireOp::MachineRevoke { machine_id },
+        MachineSub::List => WireOp::MachineList {},
+    };
+    let (data, _) = call_brain_op(&addr, Some(&tok), "machine", op, Vec::new()).await?;
+    print_json_or_pretty(&data, json_out);
+    Ok(())
+}
+
+async fn handle_user(cfg: &WorkstationConfig, cmd: UserCmd, json_out: bool) -> Result<(), CliError> {
+    ensure_not_agent_eh_token("wot admin user")?;
+    let (addr, _pk, tok) = require_brain_only(cfg, "admin user")?;
+    let op = match cmd.sub {
+        UserSub::Add {
+            user_id,
+            email,
+            login_key,
+            name,
+        } => {
+            let key_str = load_key_material(&login_key)?;
+            WireOp::UserAdd {
+                display_name: name.unwrap_or_else(|| user_id.clone()),
+                user_id,
+                email,
+                login_key: key_str,
+            }
+        }
+        UserSub::SetKey { user_id, login_key } => {
+            let key_str = load_key_material(&login_key)?;
+            WireOp::UserSetLoginKey {
+                user_id,
+                login_key: key_str,
+            }
+        }
+        UserSub::Disable { user_id } => WireOp::UserDisable { user_id },
+    };
+    let (data, _) = call_brain_op(&addr, Some(&tok), "user", op, Vec::new()).await?;
+    print_json_or_pretty(&data, json_out);
+    Ok(())
 }
 
 // ─────────────────────────────── Workspace Context & Helpers ───────────────────────────────
