@@ -31,39 +31,50 @@ use wot_cache_mount::cow::{
     AclMask, ClonePolicy, HostFs, MaterializeOptions, MountEntry, MountEntryKind, SymlinkMode,
     clone_file_with, materialize_tree,
 };
-use wot_cache_mount::plain::BaseEntry;
+use wot_cache_mount::plain::{BaseEntry, ChangeKind, ScanOptions, scan_workspace_changes};
 use wot_merge::{
-    RenderedConflict, ResolveChoice, ViewerContext, compute_changed_entries, load_conflict,
-    load_revision, load_tree, read_blob_bytes, render_conflict,
+    MergeBaseSpec, MergeContext, RenderedConflict, ResolveChoice, RevisionOrTree, ViewerContext,
+    compute_changed_entries, load_conflict, load_revision, load_tree, read_blob_bytes,
+    render_conflict, three_way_merge_trees,
 };
 use wot_model::{
-    ChangeId, ChangeStatus, EntryId, EntryKind, IntKeyMap, OpenChangeIndex, PrincipalKind,
-    Provenance, RevisionObject, SessionContext, Timestamps, TreeObject, WotObject,
-    check_windows_unsafe, detect_case_collisions, validate_repo_path, validate_symlink_target,
+    ChangeId, ChangeStatus, CoAuthor, EntryId, EntryKind, IntKeyMap, OpenChangeIndex,
+    PrincipalKind, Provenance, RevisionObject, SessionContext, Timestamps, TreeEntry, TreeObject,
+    WotObject, check_windows_unsafe, detect_case_collisions, validate_repo_path,
+    validate_symlink_target,
 };
 use wot_proto::{
     ConflictChoice as WireConflictChoice, Frame, FrameError, FrameLimits, ObjectId, WireError,
     WireErrorCode, WireOp, WireReply, WireRequest, WireVerdict, WsCmdAction, try_decode_frame,
 };
 use wot_revset::{EvalContext, eval_revset};
-use wot_store::fjall_kv::{MainSeqEntry, change_meta_key, main_seq_key, ws_rec_key};
-use wot_store::{KvPartition, StoreBackend, StoreError, shard_for_ref};
+use wot_store::fjall_kv::{
+    MainSeqEntry, change_ids_rev_key, change_meta_key, main_seq_key, ws_rec_key,
+};
+use wot_store::{KvPartition, StoreBackend, StoreError, object_children, shard_for_ref};
 use wot_vcs::sync::{
     ImportedChangeResult, SyncChangeHeadRef, SyncPullResponse, SyncPushChange, SyncPushRequest,
     SyncPushResponse, bundle_import_changes, decode_pack_stream, encode_pack_stream, sync_pull,
     sync_push,
 };
 use wot_vcs::traits::{ChangeMeta, VcsConfig, change_ref_name, main_tip, read_change_meta, scan_change_metas, stage_change_meta};
-use wot_vcs::{At, ChangedView, LogEntry, RefTxn, WotVcsEngine, principal_of};
+use wot_vcs::{At, ChangedView, LogEntry, RefTxn, WotVcsEngine, cid_str, principal_of};
 
-use crate::bundle::{create_bundle_from_revset, import_bundle_file};
+use crate::bundle::{
+    create_bundle_from_revset, import_bundle_file_with_opts,
+};
 use crate::daemon::{
-    WorkspaceRegistration, WorkstationDaemon, flatten_tree_entries, read_change_tip,
-    short_k_to_z_prefix, sidecar_rel_path,
+    WorkspaceRegistration, WorkstationDaemon, build_tree_from_flat, flatten_tree_entries,
+    is_conflict_sidecar_path, read_change_tip, read_file_nofollow, short_k_to_z_prefix,
+    sidecar_rel_path,
 };
 use crate::local_ops::{
-    ChangeSnapshotState, LocalRestoreOutcome, WsStateRecord, WsStateSnapshot, apply_redo,
-    apply_restore, apply_undo, list_history, read_ws_state, record_op, write_ws_state,
+    ChangeSnapshotState, LocalRestoreOutcome, UndoRedoDryRunReport, WsStateRecord, WsStateSnapshot,
+    apply_redo_with_live, apply_restore_with_live, apply_undo_with_live,
+    check_restore_constraints, collect_all_local_ops_roots, diff_trees_written_removed,
+    expected_snapshot_at_cursor, find_op_row_by_prefix, list_history, peek_redo_row,
+    peek_undo_row, read_active_op_seq, read_ws_state, record_op, snapshots_differ,
+    write_cursor_snapshot, write_ws_state,
 };
 use crate::{BoxFuture, Result, WorkstationError, now_ns};
 
@@ -1073,6 +1084,12 @@ pub struct OpenWorkspaceReport {
     pub current_change_id: ChangeId,
     pub change_prefix: String,
     pub files_written: usize,
+    #[serde(default)]
+    pub files_skipped: usize,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub fallback_to_plain: bool,
     pub opaque_subtrees: Vec<String>,
     pub refused_paths: Vec<String>,
     pub symlink_fallbacks: Vec<String>,
@@ -1102,6 +1119,8 @@ pub struct WorkstationStatusReport {
     pub symlink_fallbacks: Vec<String>,
     pub radar_warnings: Vec<serde_json::Value>,
     pub connected: bool,
+    #[serde(default)]
+    pub mode: String,
 }
 
 /// Preview report returned by `--dry-run` on `move`, `fold`, `drop`, or `sync` (§8.3).
@@ -1279,6 +1298,8 @@ pub async fn open_workspace(
         main_seq: pull.main_tip_seq,
     })?;
     let _ = daemon.refresh_prompt(&req.ws_id, true)?;
+    let baseline = capture_ws_snapshot(daemon, &req.ws_id)?;
+    write_cursor_snapshot(daemon.local_store().as_ref(), &req.ws_id, &baseline)?;
 
     let prefix = short_k_to_z_prefix(
         daemon.local_store().as_ref(),
@@ -1286,6 +1307,7 @@ pub async fn open_workspace(
         cid,
         daemon.config().ui.short_change_prefix_min,
     );
+    let sparse_mode = matches!(&req.mode, OpenWorkspaceMode::Sparse(_));
     Ok(OpenWorkspaceReport {
         ws_id: req.ws_id,
         repo: req.repo,
@@ -1294,6 +1316,9 @@ pub async fn open_workspace(
         current_change_id: cid,
         change_prefix: prefix,
         files_written: report.written.len(),
+        files_skipped: 0,
+        mode: if sparse_mode { "sparse" } else { "local_full" }.to_owned(),
+        fallback_to_plain: false,
         opaque_subtrees: unmounted.into_iter().collect(),
         refused_paths: report.refused.into_iter().map(|r| r.path).collect(),
         symlink_fallbacks: report.symlink_fallbacks,
@@ -1634,6 +1659,11 @@ pub async fn status_report(
 
     let ws_state = read_ws_state(daemon.local_store().as_ref(), ws_id)?.unwrap_or_default();
     let _ = daemon.refresh_prompt(ws_id, connected);
+    let mode = detect_workspace_mode_str(
+        &info.ws_root,
+        info.sparse_paths.is_some(),
+        daemon.config().workstation.brain_addr.is_none(),
+    );
 
     Ok(WorkstationStatusReport {
         ws_id: ws_id.to_owned(),
@@ -1648,7 +1678,25 @@ pub async fn status_report(
         symlink_fallbacks: info.symlink_fallbacks,
         radar_warnings,
         connected,
+        mode,
     })
+}
+
+fn detect_workspace_mode_str(ws_root: &Path, is_sparse: bool, no_brain: bool) -> String {
+    let marker_path = ws_root.join(wot_model::SENTINEL_WOT_WS).join("workspace.toml");
+    if let Ok(raw) = fs::read_to_string(marker_path)
+        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+        && let Some(m) = val.get("mode").and_then(toml::Value::as_str)
+    {
+        return m.to_owned();
+    }
+    if is_sparse {
+        "sparse".to_owned()
+    } else if no_brain {
+        "plain".to_owned()
+    } else {
+        "local_full".to_owned()
+    }
 }
 
 /// `wot diff [<revset>]`: snapshots `@` and computes unified diffs. Works offline.
@@ -1688,7 +1736,21 @@ pub fn graph_changes(
     let info = daemon.workspace_info(ws_id)?;
     let eng = local_engine(daemon);
     let query = revset.unwrap_or("mine() | main");
-    Ok(eng.log_with_at(&info.repo_id, query, None, Some(snap.change_id), caller)?)
+    let mut entries = eng.log_with_at(&info.repo_id, query, None, Some(snap.change_id), caller)?;
+    let ws_state = read_ws_state(daemon.local_store().as_ref(), ws_id)?.unwrap_or_default();
+    let unsynced_ids: HashSet<String> = ws_state.unsynced_changes.iter().map(cid_str).collect();
+    let cur_id = cid_str(&snap.change_id);
+    for entry in &mut entries {
+        if entry.seq.is_none() {
+            if entry.change_id == cur_id {
+                entry.is_current = true;
+            }
+            if unsynced_ids.contains(&entry.change_id) {
+                entry.unsynced = true;
+            }
+        }
+    }
+    Ok(entries)
 }
 
 /// `wot desc [<revset>] -m <msg>`: snapshots `@` and updates change description. Works offline.
@@ -1727,14 +1789,30 @@ pub fn describe_change(
     Ok(cid)
 }
 
-/// `wot split <paths...> [--dry-run]`: splits selected paths into a new parent change while keeping
-/// the remainder in the original change. Supports `--dry-run` with **0 mutations**.
+/// `wot split <paths...> [-m <first-msg>] [--dry-run]`: splits selected paths into a new
+/// parent change while keeping the remainder in the original change. Supports `--dry-run` with **0 mutations**.
 pub fn split_change(
     daemon: &WorkstationDaemon,
     caller: &SessionContext,
     ws_id: &str,
     revset: Option<&str>,
     selectors: &[String],
+    dry_run: bool,
+) -> Result<(ChangeId, ChangeId, SyncDryRunReport)> {
+    split_change_with_messages(daemon, caller, ws_id, revset, selectors, None, None, dry_run)
+}
+
+/// Like [`split_change`], allowing explicit descriptions for the split-out (`first_desc`, defaulting
+/// to empty instead of duplicating the original description) and remaining (`second_desc`) halves.
+#[allow(clippy::too_many_arguments)]
+pub fn split_change_with_messages(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+    revset: Option<&str>,
+    selectors: &[String],
+    first_desc: Option<&str>,
+    second_desc: Option<&str>,
     dry_run: bool,
 ) -> Result<(ChangeId, ChangeId, SyncDryRunReport)> {
     let lock = daemon.locks().get(ws_id);
@@ -1792,7 +1870,14 @@ pub fn split_change(
     }
 
     let prev = capture_ws_snapshot(daemon, ws_id)?;
-    let val = eng.split_change(caller, &info.repo_id, &cid, selectors)?;
+    let val = eng.split_change_with_messages(
+        caller,
+        &info.repo_id,
+        &cid,
+        selectors,
+        first_desc,
+        second_desc,
+    )?;
     let first_cid: ChangeId = val["first"]["change_id"]
         .as_str()
         .ok_or_else(|| WorkstationError::Model("missing first.change_id".into()))?
@@ -2137,8 +2222,142 @@ pub fn resolve_conflict(
     Ok(cid)
 }
 
-/// `wot undo`: restores previous workspace state (or emits compensating forward revision if
-/// already synced; refuses landed `main@N`), then updates working copy files on disk.
+/// Result item returned by `wot recover --list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverCandidate {
+    pub rev_id: ObjectId,
+    pub short_rev: String,
+    pub change_id: ChangeId,
+    pub change_prefix: String,
+    pub description: String,
+    pub commit_ns: i64,
+    pub changed_files: Vec<String>,
+    pub has_purged_content: bool,
+    pub missing_objects: usize,
+}
+
+/// Summary returned by `wot recover <rev> [--dry-run]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverApplyReport {
+    pub dry_run: bool,
+    pub would_mutate: bool,
+    pub recovered_rev: ObjectId,
+    pub change_id: ChangeId,
+    pub change_prefix: String,
+    pub description: String,
+    pub applied_files: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub summary: String,
+}
+
+/// Capture live workspace state (including un-snapshotted working-copy edits) inside a
+/// non-persisting `ReadOnlyOverlayStore` for zero-mutation `--dry-run` previews.
+fn capture_live_ws_snapshot_readonly<'a>(
+    daemon: &WorkstationDaemon,
+    ro: &'a ReadOnlyOverlayStore<'a>,
+    ws_id: &str,
+) -> Result<WsStateSnapshot> {
+    let info = daemon.workspace_info(ws_id)?;
+    let opts = ScanOptions {
+        scratch_paths: info.scratch_paths.clone(),
+        unmounted_prefixes: info.unmounted_prefixes.clone(),
+        force_rehash: false,
+    };
+    let scan = scan_workspace_changes(&info.ws_root, &info.base_entries, &opts)?;
+    let disk_changes: Vec<_> = scan
+        .changes
+        .into_iter()
+        .filter(|ch| !is_conflict_sidecar_path(&ch.path))
+        .collect();
+    let mut base_snap = capture_ws_snapshot(daemon, ws_id)?;
+    if disk_changes.is_empty() {
+        return Ok(base_snap);
+    }
+    let Some(cid) = base_snap.current_change_id else {
+        return Ok(base_snap);
+    };
+    let mut tree_map = flatten_tree_entries(ro, &base_snap.working_tree, "")?;
+    for ch in &disk_changes {
+        match ch.kind {
+            ChangeKind::Deleted => {
+                if !info.unmounted_prefixes.iter().any(|p| under_prefix(&ch.path, p)) {
+                    tree_map.remove(&ch.path);
+                }
+            }
+            ChangeKind::Added | ChangeKind::Modified | ChangeKind::ModeChanged => {
+                if let Some(target) = &ch.symlink_target {
+                    let (blob_id, size) = wot_merge::write_blob_bytes(ro, target.as_bytes())?;
+                    tree_map.insert(
+                        ch.path.clone(),
+                        TreeEntry {
+                            name: Vec::new(),
+                            kind: EntryKind::Symlink,
+                            id: EntryId::Wot(blob_id),
+                            size,
+                        },
+                    );
+                } else {
+                    let full = info.ws_root.join(&ch.path);
+                    let bytes = read_file_nofollow(&full)?;
+                    let (blob_id, size) = wot_merge::write_blob_bytes(ro, &bytes)?;
+                    let kind = if ch.exec {
+                        EntryKind::Exec
+                    } else {
+                        EntryKind::File
+                    };
+                    tree_map.insert(
+                        ch.path.clone(),
+                        TreeEntry {
+                            name: Vec::new(),
+                            kind,
+                            id: EntryId::Wot(blob_id),
+                            size,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    let new_tree = build_tree_from_flat(ro, &tree_map)?;
+    if new_tree != base_snap.working_tree {
+        base_snap.working_tree = new_tree;
+        if let Some(st) = base_snap.change_heads.get_mut(&cid) {
+            // Reflect amended tree in head comparison.
+            st.head_rev = new_tree;
+        }
+    }
+    Ok(base_snap)
+}
+
+fn format_snapshot_op_label(
+    store: &dyn StoreBackend,
+    cid_opt: Option<ChangeId>,
+    from_tree: ObjectId,
+    to_tree: ObjectId,
+) -> String {
+    let prefix = cid_opt.map_or_else(|| "@".to_owned(), |c| c.to_k_to_z()[..4].to_owned());
+    let Ok((written, removed)) = diff_trees_written_removed(store, from_tree, to_tree) else {
+        return format!("snapshot {prefix}");
+    };
+    let total = written.len() + removed.len();
+    if total == 0 {
+        format!("snapshot {prefix}")
+    } else if total == 1 {
+        if let Some(w) = written.first() {
+            format!("snapshot {prefix} (+{w})")
+        } else if let Some(r) = removed.first() {
+            format!("snapshot {prefix} (-{r})")
+        } else {
+            format!("snapshot {prefix}")
+        }
+    } else {
+        format!("snapshot {prefix} ({total} files)")
+    }
+}
+
+/// `wot undo`: snapshots unrecorded working-copy edits lazily so nothing is ever lost,
+/// restores previous workspace state (or emits compensating forward revision if already synced;
+/// refuses landed `main@N`), then updates working copy files on disk.
 pub fn undo_workspace(
     daemon: &WorkstationDaemon,
     caller: &SessionContext,
@@ -2147,7 +2366,33 @@ pub fn undo_workspace(
     let lock = daemon.locks().get(ws_id);
     let _g = lock.lock();
     let info = daemon.workspace_info(ws_id)?;
-    let outcome = apply_undo(daemon.local_store().as_ref(), ws_id, caller, now_ns())?;
+    let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+
+    let store = daemon.local_store().as_ref();
+    let live = capture_ws_snapshot(daemon, ws_id)?;
+    let expected = expected_snapshot_at_cursor(store, ws_id)?;
+    let mut recorded_snapshot_op = None;
+    if let Some(exp) = expected
+        && snapshots_differ(&live, &exp)
+    {
+        let label = format_snapshot_op_label(
+            store,
+            live.current_change_id,
+            exp.working_tree,
+            live.working_tree,
+        );
+        let row = record_op(store, ws_id, &label, &exp, &live, now_ns())?;
+        recorded_snapshot_op = Some(row.op_seq);
+    }
+
+    let outcome = apply_undo_with_live(
+        store,
+        ws_id,
+        Some(&live),
+        recorded_snapshot_op,
+        caller,
+        now_ns(),
+    )?;
     if let Some(cid) = outcome.restored_change_id {
         sync_working_copy_to_tree(daemon, ws_id, &info.repo_id, cid, &outcome.restored_tree)?;
     }
@@ -2155,7 +2400,96 @@ pub fn undo_workspace(
     Ok(outcome)
 }
 
-/// `wot redo`: re-applies previously undone operation and updates working copy files on disk.
+/// Zero-mutation preview for `wot undo --dry-run`.
+pub fn preview_undo_workspace(
+    daemon: &WorkstationDaemon,
+    _caller: &SessionContext,
+    ws_id: &str,
+) -> Result<UndoRedoDryRunReport> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock();
+    let store = daemon.local_store().as_ref();
+    let ro = ReadOnlyOverlayStore::new(store);
+    let live = capture_live_ws_snapshot_readonly(daemon, &ro, ws_id)?;
+    let active = read_active_op_seq(store, ws_id)?;
+    let expected = expected_snapshot_at_cursor(store, ws_id)?;
+
+    if let Some(exp) = expected
+        && snapshots_differ(&live, &exp)
+    {
+        let post_sync = check_restore_constraints(store, ws_id, &live, &exp)?;
+        let (to_write, to_remove) =
+            diff_trees_written_removed(&ro, live.working_tree, exp.working_tree)?;
+        let target_cmd = format_snapshot_op_label(
+            &ro,
+            live.current_change_id,
+            exp.working_tree,
+            live.working_tree,
+        );
+        let at_from = live.current_change_id.map(|c| c.to_k_to_z()[..4].to_owned());
+        let at_to = exp.current_change_id.map(|c| c.to_k_to_z()[..4].to_owned());
+        let at_will_move = at_from != at_to;
+        return Ok(UndoRedoDryRunReport {
+            action: "undo".to_owned(),
+            would_mutate: false,
+            summary: format!(
+                "would record un-snapshotted working-copy edits as op #{}, then undo back to op #{active}",
+                active + 1
+            ),
+            target_op_seq: active + 1,
+            target_op_id: "pending".to_owned(),
+            target_cmd,
+            cursor_before: active,
+            cursor_after: active,
+            snapshot_op_required: true,
+            at_will_move,
+            at_from_prefix: at_from,
+            at_to_prefix: at_to,
+            files_to_write: to_write,
+            files_to_remove: to_remove,
+            post_sync_compensating: post_sync,
+        });
+    }
+
+    let row = peek_undo_row(store, ws_id)?.ok_or_else(|| {
+        WorkstationError::domain(
+            WireErrorCode::NotFound,
+            "nothing to undo in this workspace (cursor is at op #0); run 'wot history' to inspect recorded operations",
+        )
+    })?;
+    let target = row.prev_snapshot()?;
+    let post_sync = check_restore_constraints(store, ws_id, &live, &target)?;
+    let (to_write, to_remove) =
+        diff_trees_written_removed(&ro, live.working_tree, target.working_tree)?;
+    let at_from = live.current_change_id.map(|c| c.to_k_to_z()[..4].to_owned());
+    let at_to = target.current_change_id.map(|c| c.to_k_to_z()[..4].to_owned());
+    let at_will_move = at_from != at_to;
+    let new_cursor = active.saturating_sub(1);
+
+    Ok(UndoRedoDryRunReport {
+        action: "undo".to_owned(),
+        would_mutate: false,
+        summary: format!(
+            "would undo op #{active} '{}' -> cursor to op #{new_cursor}",
+            row.cmd
+        ),
+        target_op_seq: row.op_seq,
+        target_op_id: row.op_id_hex(),
+        target_cmd: row.cmd,
+        cursor_before: active,
+        cursor_after: new_cursor,
+        snapshot_op_required: false,
+        at_will_move,
+        at_from_prefix: at_from,
+        at_to_prefix: at_to,
+        files_to_write: to_write,
+        files_to_remove: to_remove,
+        post_sync_compensating: post_sync,
+    })
+}
+
+/// `wot redo`: refuses if post-undo working-copy edits exist (keeping redo stack and new edits safe),
+/// otherwise re-applies previously undone operation and updates working copy files on disk.
 pub fn redo_workspace(
     daemon: &WorkstationDaemon,
     caller: &SessionContext,
@@ -2164,7 +2498,24 @@ pub fn redo_workspace(
     let lock = daemon.locks().get(ws_id);
     let _g = lock.lock();
     let info = daemon.workspace_info(ws_id)?;
-    let outcome = apply_redo(daemon.local_store().as_ref(), ws_id, caller, now_ns())?;
+    let store = daemon.local_store().as_ref();
+
+    // Check read-only first so a refused redo never mutates `@` in `local_store`.
+    let ro = ReadOnlyOverlayStore::new(store);
+    let ro_live = capture_live_ws_snapshot_readonly(daemon, &ro, ws_id)?;
+    let expected = expected_snapshot_at_cursor(store, ws_id)?;
+    if let Some(exp) = expected
+        && snapshots_differ(&ro_live, &exp)
+    {
+        return Err(WorkstationError::domain(
+            WireErrorCode::CasMismatch,
+            "cannot redo: working copy has new edits since undo. Revert disk edits or undo/commit them before redoing.",
+        ));
+    }
+
+    let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+    let live = capture_ws_snapshot(daemon, ws_id)?;
+    let outcome = apply_redo_with_live(store, ws_id, Some(&live), caller, now_ns())?;
     if let Some(cid) = outcome.restored_change_id {
         sync_working_copy_to_tree(daemon, ws_id, &info.repo_id, cid, &outcome.restored_tree)?;
     }
@@ -2172,7 +2523,64 @@ pub fn redo_workspace(
     Ok(outcome)
 }
 
-/// `wot history --restore <op_id>`: restores workspace state at `op_id` and syncs files on disk.
+/// Zero-mutation preview for `wot redo --dry-run`.
+pub fn preview_redo_workspace(
+    daemon: &WorkstationDaemon,
+    _caller: &SessionContext,
+    ws_id: &str,
+) -> Result<UndoRedoDryRunReport> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock();
+    let store = daemon.local_store().as_ref();
+    let ro = ReadOnlyOverlayStore::new(store);
+    let live = capture_live_ws_snapshot_readonly(daemon, &ro, ws_id)?;
+    let active = read_active_op_seq(store, ws_id)?;
+    if let Some(exp) = expected_snapshot_at_cursor(store, ws_id)?
+        && snapshots_differ(&live, &exp)
+    {
+        return Err(WorkstationError::domain(
+            WireErrorCode::CasMismatch,
+            "cannot redo: working copy has new edits since undo (saved in @). Undo or commit them before redoing.",
+        ));
+    }
+    let Some((_, row)) = peek_redo_row(store, ws_id)? else {
+        return Err(WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("nothing to redo in this workspace (cursor is at op #{active})"),
+        ));
+    };
+    let target = row.new_snapshot()?;
+    let post_sync = check_restore_constraints(store, ws_id, &live, &target)?;
+    let (to_write, to_remove) =
+        diff_trees_written_removed(&ro, live.working_tree, target.working_tree)?;
+    let at_from = live.current_change_id.map(|c| c.to_k_to_z()[..4].to_owned());
+    let at_to = target.current_change_id.map(|c| c.to_k_to_z()[..4].to_owned());
+    let at_will_move = at_from != at_to;
+
+    Ok(UndoRedoDryRunReport {
+        action: "redo".to_owned(),
+        would_mutate: false,
+        summary: format!(
+            "would redo op #{} '{}' -> cursor to op #{}",
+            row.op_seq, row.cmd, row.op_seq
+        ),
+        target_op_seq: row.op_seq,
+        target_op_id: row.op_id_hex(),
+        target_cmd: row.cmd,
+        cursor_before: active,
+        cursor_after: row.op_seq,
+        snapshot_op_required: false,
+        at_will_move,
+        at_from_prefix: at_from,
+        at_to_prefix: at_to,
+        files_to_write: to_write,
+        files_to_remove: to_remove,
+        post_sync_compensating: post_sync,
+    })
+}
+
+/// `wot history --restore <op_id>`: snapshots unrecorded work first when moving backwards,
+/// restores workspace state at `op_id`, and syncs files on disk.
 pub fn restore_workspace_history(
     daemon: &WorkstationDaemon,
     caller: &SessionContext,
@@ -2182,12 +2590,590 @@ pub fn restore_workspace_history(
     let lock = daemon.locks().get(ws_id);
     let _g = lock.lock();
     let info = daemon.workspace_info(ws_id)?;
-    let outcome = apply_restore(daemon.local_store().as_ref(), ws_id, op_id, caller, now_ns())?;
+    let store = daemon.local_store().as_ref();
+
+    // Resolve target row BEFORE recording any snapshot op so redoable rows remain readable.
+    let (active, _, target_row) = find_op_row_by_prefix(store, ws_id, op_id)?;
+    let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+    let live = capture_ws_snapshot(daemon, ws_id)?;
+    let expected = expected_snapshot_at_cursor(store, ws_id)?;
+    if let Some(exp) = expected
+        && snapshots_differ(&live, &exp)
+    {
+        if target_row.op_seq <= active {
+            let label = format_snapshot_op_label(
+                store,
+                live.current_change_id,
+                exp.working_tree,
+                live.working_tree,
+            );
+            let _ = record_op(store, ws_id, &label, &exp, &live, now_ns())?;
+        } else {
+            return Err(WorkstationError::domain(
+                WireErrorCode::CasMismatch,
+                "cannot restore forward op: working copy has new edits since undo (saved in @)",
+            ));
+        }
+    }
+
+    let outcome = apply_restore_with_live(store, ws_id, op_id, Some(&live), caller, now_ns())?;
     if let Some(cid) = outcome.restored_change_id {
         sync_working_copy_to_tree(daemon, ws_id, &info.repo_id, cid, &outcome.restored_tree)?;
     }
     let _ = daemon.refresh_prompt(ws_id, false);
     Ok(outcome)
+}
+
+// ─────────────────────────────── wot recover (Feature 1) ───────────────────────────────
+
+fn collect_reachable_objects_for_recover(store: &dyn StoreBackend) -> Result<HashSet<ObjectId>> {
+    use wot_model::{CborValue, IntMapReader};
+
+    let mut stack: Vec<ObjectId> = Vec::new();
+    for (_, v) in store.kv_prefix_scan(KvPartition::RefHeads, &[])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+            && let Some(CborValue::Bytes(b)) = r.take_opt(0)
+            && let Ok(id) = ObjectId::from_slice(b)
+            && id != ObjectId::ZERO
+        {
+            stack.push(id);
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::MainSeq, &[])? {
+        if let Ok(entry) = MainSeqEntry::decode(&v) {
+            if entry.revision != ObjectId::ZERO {
+                stack.push(entry.revision);
+            }
+            if entry.tree != ObjectId::ZERO {
+                stack.push(entry.tree);
+            }
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::ChangeMeta, &[])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+            && let Ok(CborValue::Array(revs)) = r.take_req(0)
+        {
+            for item in revs {
+                if let CborValue::Bytes(b) = item
+                    && let Ok(id) = ObjectId::from_slice(b)
+                    && id != ObjectId::ZERO
+                {
+                    stack.push(id);
+                }
+            }
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::Pins, &[])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+            && let Ok(CborValue::Array(items)) = r.take_req(0)
+        {
+            for item in items {
+                if let CborValue::Bytes(b) = item
+                    && let Ok(id) = ObjectId::from_slice(b)
+                    && id != ObjectId::ZERO
+                {
+                    stack.push(id);
+                }
+            }
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::WsRec, &[])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+            && let Some(CborValue::Bytes(b)) = r.take_opt(3)
+            && let Ok(id) = ObjectId::from_slice(b)
+            && id != ObjectId::ZERO
+        {
+            stack.push(id);
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::WsState, &[])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+            && let Some(CborValue::Map(pairs)) = r.take_opt(1)
+        {
+            for (_, val) in pairs {
+                if let CborValue::Bytes(b) = val
+                    && let Ok(id) = ObjectId::from_slice(b)
+                    && id != ObjectId::ZERO
+                {
+                    stack.push(id);
+                }
+            }
+        }
+    }
+    stack.extend(collect_all_local_ops_roots(store)?);
+
+    let mut visited = HashSet::new();
+    while let Some(id) = stack.pop() {
+        if id == ObjectId::ZERO || !visited.insert(id) {
+            continue;
+        }
+        if store.is_purged(&id).unwrap_or(false) {
+            continue;
+        }
+        if let Ok(raw) = store.get_obj(&id)
+            && let Ok(obj) = WotObject::from_cbor_bytes(&raw)
+        {
+            for child in object_children(&obj) {
+                if child != ObjectId::ZERO && !visited.contains(&child) {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    Ok(visited)
+}
+
+fn inspect_tree_purge_and_missing(
+    store: &dyn StoreBackend,
+    root_tree: ObjectId,
+) -> Result<(Option<ObjectId>, usize)> {
+    let mut stack = vec![root_tree];
+    let mut visited = HashSet::new();
+    let mut purged = None;
+    let mut missing = 0usize;
+
+    while let Some(id) = stack.pop() {
+        if id == ObjectId::ZERO || !visited.insert(id) {
+            continue;
+        }
+        if store.is_purged(&id)? {
+            purged.get_or_insert(id);
+            continue;
+        }
+        if !store.has_obj(&id)? {
+            missing += 1;
+            continue;
+        }
+        if let Ok(raw) = store.get_obj(&id)
+            && let Ok(obj) = WotObject::from_cbor_bytes(&raw)
+        {
+            match &obj {
+                WotObject::Tree(t) => {
+                    for e in &t.entries {
+                        if let EntryId::Wot(cid) = e.id {
+                            stack.push(cid);
+                        }
+                    }
+                }
+                WotObject::Blob(wot_model::BlobObject::Chunked { chunks, .. }) => {
+                    for ch in chunks {
+                        stack.push(ch.chunk_id);
+                    }
+                }
+                WotObject::Conflict(c) => {
+                    for s in c.removes.iter().chain(c.adds.iter()) {
+                        if let EntryId::Wot(cid) = s.id {
+                            stack.push(cid);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((purged, missing))
+}
+
+fn rev_belongs_to_repo(store: &dyn StoreBackend, repo_id: &str, rev: &RevisionObject) -> Result<bool> {
+    if let Some(owner_repo) = store.kv_get(
+        KvPartition::ChangeIds,
+        &change_ids_rev_key(&rev.change_id.display_bytes()),
+    )? {
+        return Ok(owner_repo.as_slice() == repo_id.as_bytes());
+    }
+    Ok(true)
+}
+
+/// `wot recover --list`: enumerate unreachable `RevisionObject`s in `local_store` for this repo,
+/// deduplicated by `(change_id, tree)` and sorted newest first.
+pub fn recover_list(
+    daemon: &WorkstationDaemon,
+    _caller: &SessionContext,
+    ws_id: &str,
+) -> Result<Vec<RecoverCandidate>> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock();
+    let info = daemon.workspace_info(ws_id)?;
+    let store = daemon.local_store().as_ref();
+    let reachable = collect_reachable_objects_for_recover(store)?;
+
+    let mut by_key: BTreeMap<(ChangeId, ObjectId), RecoverCandidate> = BTreeMap::new();
+    for id in store.list_ids()? {
+        if reachable.contains(&id) || store.is_purged(&id)? {
+            continue;
+        }
+        let Ok(raw) = store.get_obj(&id) else {
+            continue;
+        };
+        let Ok(WotObject::Revision(rev)) = WotObject::from_cbor_bytes(&raw) else {
+            continue;
+        };
+        if !rev_belongs_to_repo(store, &info.repo_id, &rev)? {
+            continue;
+        }
+        // Skip empty initial genesis revisions without changed files.
+        if rev.changed.is_empty() && rev.description == "genesis" && rev.parents.is_empty() {
+            continue;
+        }
+        let (purged_opt, missing) = inspect_tree_purge_and_missing(store, rev.tree)?;
+        let changed_files: Vec<String> = if !rev.changed.is_empty() {
+            rev.changed
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {}",
+                        wot_vcs::changed_op_str(c.op),
+                        String::from_utf8_lossy(&c.path)
+                    )
+                })
+                .collect()
+        } else {
+            flatten_tree_entries(store, &rev.tree, "")
+                .map(|m| m.keys().map(|p| format!("file {p}")).collect())
+                .unwrap_or_default()
+        };
+        let key = (rev.change_id, rev.tree);
+        let replace = by_key
+            .get(&key)
+            .is_none_or(|existing| rev.timestamps.commit_ns > existing.commit_ns);
+        if replace {
+            let short_rev = id.to_hex()[..12].to_owned();
+            let change_prefix = rev.change_id.to_k_to_z()[..daemon.config().ui.short_change_prefix_min.min(32)].to_owned();
+            by_key.insert(
+                key,
+                RecoverCandidate {
+                    rev_id: id,
+                    short_rev,
+                    change_id: rev.change_id,
+                    change_prefix,
+                    description: rev.description,
+                    commit_ns: rev.timestamps.commit_ns,
+                    changed_files,
+                    has_purged_content: purged_opt.is_some(),
+                    missing_objects: missing,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<RecoverCandidate> = by_key.into_values().collect();
+    out.sort_by(|a, b| {
+        b.commit_ns
+            .cmp(&a.commit_ns)
+            .then_with(|| b.rev_id.to_hex().cmp(&a.rev_id.to_hex()))
+    });
+    Ok(out)
+}
+
+fn resolve_recovery_revision(
+    store: &dyn StoreBackend,
+    repo_id: &str,
+    spec: &str,
+) -> Result<(ObjectId, RevisionObject)> {
+    let trimmed = spec.trim();
+    let hex_needle = trimmed
+        .strip_prefix("rev:")
+        .unwrap_or(trimmed)
+        .strip_prefix("blake3:")
+        .unwrap_or_else(|| trimmed.strip_prefix("rev:").unwrap_or(trimmed))
+        .to_ascii_lowercase();
+    if hex_needle.len() < 4 || !hex_needle.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            format!("invalid revision reference `{spec}`; pass a 'blake3:...' revision ID or >= 4 hex chars from 'wot recover --list'"),
+        ));
+    }
+    if hex_needle.len() == 64 {
+        let oid: ObjectId = format!("blake3:{hex_needle}")
+            .parse()
+            .map_err(|e| WorkstationError::domain(WireErrorCode::PathInvalid, format!("{e}")))?;
+        if store.is_purged(&oid)? {
+            return Err(WorkstationError::domain(
+                WireErrorCode::Purged,
+                format!("revision {oid} has been purged"),
+            ));
+        }
+        let raw = store.get_obj(&oid).map_err(|_| {
+            WorkstationError::domain(
+                WireErrorCode::NotFound,
+                format!("revision `{spec}` not found in local store; run 'wot recover --list'"),
+            )
+        })?;
+        let WotObject::Revision(rev) = WotObject::from_cbor_bytes(&raw)? else {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                format!("object {oid} is not a revision"),
+            ));
+        };
+        if !rev_belongs_to_repo(store, repo_id, &rev)? {
+            return Err(WorkstationError::domain(
+                WireErrorCode::NotFound,
+                format!("revision {oid} belongs to a different repository"),
+            ));
+        }
+        return Ok((oid, rev));
+    }
+
+    let reachable = collect_reachable_objects_for_recover(store)?;
+    let mut unreach_matches = Vec::new();
+    let mut all_matches = Vec::new();
+    for id in store.list_ids()? {
+        if !id.to_hex().starts_with(&hex_needle) || store.is_purged(&id)? {
+            continue;
+        }
+        if let Ok(raw) = store.get_obj(&id)
+            && let Ok(WotObject::Revision(rev)) = WotObject::from_cbor_bytes(&raw)
+            && rev_belongs_to_repo(store, repo_id, &rev)?
+        {
+            if !reachable.contains(&id) {
+                unreach_matches.push((id, rev.clone()));
+            }
+            all_matches.push((id, rev));
+        }
+    }
+    let chosen = if !unreach_matches.is_empty() {
+        unreach_matches
+    } else {
+        all_matches
+    };
+    match chosen.len() {
+        0 => {
+            for (k, _) in store.kv_prefix_scan(KvPartition::PurgeEpochs, &[0x02])? {
+                if k.len() == 33
+                    && let Ok(pid) = ObjectId::from_slice(&k[1..33])
+                    && pid.to_hex().starts_with(&hex_needle)
+                {
+                    return Err(WorkstationError::domain(
+                        WireErrorCode::Purged,
+                        format!("revision {pid} has been purged"),
+                    ));
+                }
+            }
+            Err(WorkstationError::domain(
+                WireErrorCode::NotFound,
+                format!("no revision matched `{spec}` in local store; run 'wot recover --list'"),
+            ))
+        }
+        1 => Ok(chosen.into_iter().next().expect("1")),
+        _ => Err(WorkstationError::domain(
+            WireErrorCode::AmbiguousPrefix,
+            format!("revision prefix `{spec}` matches multiple revisions; provide more hex characters"),
+        )),
+    }
+}
+
+/// `wot recover <rev> [--dry-run]`: recover a revision from `local_store` as a new change
+/// stacked on `@`, refusing purged content and recording `local_ops`.
+pub fn recover_revision(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+    rev_spec: &str,
+    dry_run: bool,
+) -> Result<RecoverApplyReport> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock();
+    let info = daemon.workspace_info(ws_id)?;
+    if !dry_run {
+        let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+    }
+
+    let store = daemon.local_store().as_ref();
+    let (rec_id, rec_rev) = resolve_recovery_revision(store, &info.repo_id, rev_spec)?;
+    if let (Some(purged_oid), _) = inspect_tree_purge_and_missing(store, rec_rev.tree)? {
+        return Err(WorkstationError::domain(
+            WireErrorCode::Purged,
+            format!("cannot recover revision {rec_id}: references purged object {purged_oid}"),
+        ));
+    }
+    let (_, missing) = inspect_tree_purge_and_missing(store, rec_rev.tree)?;
+    if missing > 0 {
+        return Err(WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("cannot recover revision {rec_id}: {missing} object(s) missing from local store"),
+        ));
+    }
+
+    let ro = ReadOnlyOverlayStore::new(store);
+    let work_store: &dyn StoreBackend = if dry_run { &ro } else { store };
+    let live_snap = if dry_run {
+        capture_live_ws_snapshot_readonly(daemon, &ro, ws_id)?
+    } else {
+        capture_ws_snapshot(daemon, ws_id)?
+    };
+    let cur_tip = live_snap
+        .current_change_id
+        .and_then(|cid| live_snap.change_heads.get(&cid).map(|s| s.head_rev));
+
+    let base_spec = match rec_rev.parents.first() {
+        Some(pid)
+            if !store.is_purged(pid)? && store.has_obj(pid)? && load_revision(work_store, pid).is_ok() =>
+        {
+            MergeBaseSpec::Revision(*pid)
+        }
+        _ => {
+            let empty = TreeObject::new(Vec::new(), None)?;
+            MergeBaseSpec::Tree(work_store.put_model_object(&WotObject::Tree(empty))?)
+        }
+    };
+    let onto = match cur_tip {
+        Some(tid) => RevisionOrTree::Revision(tid),
+        None => RevisionOrTree::Tree(live_snap.working_tree),
+    };
+    let merged = three_way_merge_trees(
+        work_store,
+        base_spec,
+        RevisionOrTree::Revision(rec_id),
+        onto,
+        MergeContext::default(),
+    )?;
+
+    let desc = if rec_rev.description.trim().is_empty() {
+        format!("recovered: rev {}", &rec_id.to_hex()[..8])
+    } else {
+        format!(
+            "recovered: {}",
+            rec_rev.description.lines().next().unwrap_or("")
+        )
+    };
+    let applied_files: Vec<String> = merged
+        .changed
+        .iter()
+        .map(|c| {
+            format!(
+                "{} {}",
+                wot_vcs::changed_op_str(c.op),
+                String::from_utf8_lossy(&c.path)
+            )
+        })
+        .collect();
+
+    let conflict_paths: Vec<String> = merged
+        .conflicts
+        .iter()
+        .map(|c| String::from_utf8_lossy(&c.path).into_owned())
+        .collect();
+
+    if dry_run {
+        let cur_prefix = live_snap
+            .current_change_id
+            .map_or_else(|| "@".to_owned(), |c| c.to_k_to_z()[..4].to_owned());
+        return Ok(RecoverApplyReport {
+            dry_run: true,
+            would_mutate: false,
+            recovered_rev: rec_id,
+            change_id: rec_rev.change_id,
+            change_prefix: "<new>".to_owned(),
+            description: desc,
+            applied_files,
+            conflicts: conflict_paths,
+            summary: format!(
+                "would recover revision {} onto a new change stacked on @ ({cur_prefix})",
+                &rec_id.to_hex()[..12]
+            ),
+        });
+    }
+
+    let prev = live_snap;
+    let new_cid = ChangeId::new_v7();
+    let now = now_ns();
+    let new_rev = RevisionObject {
+        tree: merged.root_tree_id,
+        parents: cur_tip.into_iter().collect(),
+        changed: merged.changed,
+        change_id: new_cid,
+        description: desc.clone(),
+        by: caller.to_by_chain(),
+        provenance: Provenance::default(),
+        timestamps: Timestamps {
+            author_ns: now,
+            author_tz_min: 0,
+            commit_ns: now,
+            commit_tz_min: 0,
+        },
+        git_meta_hash: None,
+        co_authors: if rec_rev.by == caller.to_by_chain() {
+            rec_rev.co_authors.clone()
+        } else {
+            let mut ca = rec_rev.co_authors.clone();
+            ca.push(CoAuthor {
+                kind: PrincipalKind::User,
+                id: rec_rev.by.user_id.clone(),
+                role: Some("recovered-from".to_owned()),
+            });
+            ca
+        },
+        predecessors: vec![rec_id],
+        git_author: None,
+    };
+    let new_rev_id = store.put_model_object(&WotObject::Revision(new_rev))?;
+    let meta = ChangeMeta {
+        revisions: vec![new_rev_id],
+        description: desc.clone(),
+        owner_user_id: caller.user_id.clone(),
+        owner_via: caller.via.clone(),
+        approvals: Vec::new(),
+        split_parent: None,
+        status: ChangeStatus::Open,
+        imported_from: None,
+    };
+    let mut txn = RefTxn::new(store);
+    txn.advance(
+        &info.repo_id,
+        &change_ref_name(&new_cid),
+        new_rev_id,
+        &principal_of(caller),
+        now,
+        "recover",
+    )?;
+    stage_change_meta(&mut txn.batch, &info.repo_id, &new_cid, &meta)?;
+    store.kv_write_batch(txn.batch)?;
+
+    update_ws_rec_current_change(store, ws_id, new_cid, cur_tip)?;
+    let mut ws_state = read_ws_state(store, ws_id)?.unwrap_or_else(|| WsStateRecord {
+        repo_id: info.repo_id.clone(),
+        last_synced_heads: BTreeMap::new(),
+        unsynced_changes: Vec::new(),
+    });
+    ws_state.mark_unsynced(new_cid);
+    write_ws_state(store, ws_id, &ws_state)?;
+
+    sync_working_copy_to_tree(daemon, ws_id, &info.repo_id, new_cid, &merged.root_tree_id)?;
+    let next = capture_ws_snapshot(daemon, ws_id)?;
+    record_op(
+        store,
+        ws_id,
+        &format!("recover {}", &rec_id.to_hex()[..8]),
+        &prev,
+        &next,
+        now,
+    )?;
+    let _ = daemon.refresh_prompt(ws_id, false);
+    let prefix = short_k_to_z_prefix(
+        store,
+        &info.repo_id,
+        new_cid,
+        daemon.config().ui.short_change_prefix_min,
+    );
+    Ok(RecoverApplyReport {
+        dry_run: false,
+        would_mutate: true,
+        recovered_rev: rec_id,
+        change_id: new_cid,
+        change_prefix: prefix.clone(),
+        description: desc,
+        applied_files,
+        conflicts: conflict_paths,
+        summary: format!(
+            "recovered {} as new change '{prefix}' stacked on @",
+            &rec_id.to_hex()[..12]
+        ),
+    })
 }
 
 // ─────────────────────────────── sync (§22.2 item 3) ───────────────────────────────
@@ -2619,11 +3605,29 @@ pub async fn handle_ws_cmd(
                 .get("paths")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default();
+            let first_desc = args.get("first_description").and_then(|v| v.as_str());
+            let second_desc = args.get("second_description").and_then(|v| v.as_str());
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (first, rest, preview) = split_change(daemon, caller, ws_id, revset, &paths, dry_run)?;
+            let (first, rest, preview) = split_change_with_messages(
+                daemon,
+                caller,
+                ws_id,
+                revset,
+                &paths,
+                first_desc,
+                second_desc,
+                dry_run,
+            )?;
+            let info = daemon.workspace_info(ws_id)?;
+            let store = daemon.local_store();
+            let first_prefix = short_k_to_z_prefix(store.as_ref(), &info.repo_id, first, 4);
+            let rest_prefix = short_k_to_z_prefix(store.as_ref(), &info.repo_id, rest, 4);
             Ok(json!({
                 "first": first.to_string(),
+                "first_prefix": first_prefix,
+                "first_description": first_desc.unwrap_or(""),
                 "rest": rest.to_string(),
+                "rest_prefix": rest_prefix,
                 "dry_run": preview,
             }))
         }
@@ -2674,20 +3678,46 @@ pub async fn handle_ws_cmd(
             Ok(json!({ "change_id": cid.to_string() }))
         }
         WsCmdAction::Undo => {
-            let out = undo_workspace(daemon, caller, ws_id)?;
-            Ok(serde_json::to_value(out)?)
+            if args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let rep = preview_undo_workspace(daemon, caller, ws_id)?;
+                Ok(serde_json::to_value(rep)?)
+            } else {
+                let out = undo_workspace(daemon, caller, ws_id)?;
+                Ok(serde_json::to_value(out)?)
+            }
         }
         WsCmdAction::Redo => {
-            let out = redo_workspace(daemon, caller, ws_id)?;
-            Ok(serde_json::to_value(out)?)
+            if args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let rep = preview_redo_workspace(daemon, caller, ws_id)?;
+                Ok(serde_json::to_value(rep)?)
+            } else {
+                let out = redo_workspace(daemon, caller, ws_id)?;
+                Ok(serde_json::to_value(out)?)
+            }
         }
         WsCmdAction::History => {
             if let Some(op_id) = args.get("restore").and_then(|v| v.as_str()) {
                 let out = restore_workspace_history(daemon, caller, ws_id, op_id)?;
                 Ok(serde_json::to_value(out)?)
             } else {
+                let cursor_op_seq = read_active_op_seq(daemon.local_store().as_ref(), ws_id)?;
                 let entries = list_history(daemon.local_store().as_ref(), ws_id)?;
-                Ok(json!({ "entries": entries }))
+                let redoable_count = entries.iter().filter(|e| !e.active).count();
+                Ok(json!({
+                    "cursor_op_seq": cursor_op_seq,
+                    "redoable_count": redoable_count,
+                    "entries": entries,
+                }))
+            }
+        }
+        WsCmdAction::Recover => {
+            if let Some(rev) = args.get("rev").and_then(|v| v.as_str()) {
+                let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let rep = recover_revision(daemon, caller, ws_id, rev, dry_run)?;
+                Ok(serde_json::to_value(rep)?)
+            } else {
+                let candidates = recover_list(daemon, caller, ws_id)?;
+                Ok(json!({ "candidates": candidates }))
             }
         }
         WsCmdAction::Sync => {
@@ -2706,7 +3736,17 @@ pub async fn handle_ws_cmd(
                     .get("file")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `file`"))?;
-                let rep = import_bundle_file(&eng, caller, &info.repo_id, Path::new(file))?;
+                let allow_unrelated = args
+                    .get("allow_unrelated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let rep = import_bundle_file_with_opts(
+                    &eng,
+                    caller,
+                    &info.repo_id,
+                    Path::new(file),
+                    allow_unrelated,
+                )?;
                 Ok(serde_json::to_value(rep)?)
             } else {
                 let revset = args.get("revset").and_then(|v| v.as_str()).unwrap_or("@");
@@ -2729,11 +3769,97 @@ pub async fn handle_ws_cmd(
             let target_ws = args
                 .get("target_ws_id")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `target_ws_id`"))?;
-            let b = brain.ok_or_else(|| WorkstationError::brain_unreachable("inspect", "no brain configured"))?;
-            b.workspace_snapshot(token, target_ws).await
+                .unwrap_or(ws_id);
+            inspect_workspace_local_or_brain(daemon, caller, brain, token, target_ws).await
         }
     }
+}
+
+async fn inspect_workspace_local_or_brain(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    brain: Option<&dyn RemoteBrain>,
+    token: &str,
+    target_ws: &str,
+) -> Result<serde_json::Value> {
+    if daemon.workspace_info(target_ws).is_ok() {
+        let st = status_report(daemon, caller, None, None, target_ws).await?;
+        let (_, base_rev) =
+            crate::daemon::read_ws_change_and_base(daemon.local_store().as_ref(), target_ws)?;
+        return Ok(json!({
+            "ws_id": st.ws_id,
+            "repo": st.repo,
+            "current_change_id": st.current_change_id,
+            "current_prefix": st.current_prefix,
+            "description": st.description,
+            "base_rev": base_rev,
+            "main_seq": st.main_seq,
+            "mode": st.mode,
+            "unsynced_count": st.unsynced_count,
+            "files": st.files,
+            "conflicts": st.conflicts,
+            "symlink_fallbacks": st.symlink_fallbacks,
+            "radar_warnings": st.radar_warnings,
+            "connected": brain.is_some(),
+            "local": true,
+        }));
+    }
+
+    let store = daemon.local_store().as_ref();
+    if let Some(raw) = store.kv_get(KvPartition::WsRec, &ws_rec_key(target_ws))? {
+        let val = wot_model::CborValue::decode(&raw)?;
+        let mut r = wot_model::IntMapReader::from_value(&val)
+            .map_err(|e| WorkstationError::Model(e.to_owned()))?;
+        let repo = match r.take_req(0).map_err(WorkstationError::Model)? {
+            wot_model::CborValue::Text(s) => s.clone(),
+            _ => String::new(),
+        };
+        let cid = match r.take_opt(2) {
+            Some(wot_model::CborValue::Bytes(b)) => ChangeId::from_slice(b).ok(),
+            _ => None,
+        };
+        let base_rev = match r.take_opt(3) {
+            Some(wot_model::CborValue::Bytes(b)) => {
+                ObjectId::from_slice(b).unwrap_or(ObjectId::ZERO)
+            }
+            _ => ObjectId::ZERO,
+        };
+        let main_seq = wot_vcs::traits::main_entries_since(store, &repo, 0)?
+            .last()
+            .map(|(s, _)| *s)
+            .unwrap_or(0);
+        let ws_state = read_ws_state(store, target_ws)?;
+        let (prefix, description) = match cid {
+            Some(c) => {
+                let p = short_k_to_z_prefix(store, &repo, c, 4);
+                let d = read_change_meta(store, &repo, &c)?
+                    .map(|m| m.description)
+                    .unwrap_or_default();
+                (Some(p), Some(d))
+            }
+            None => (None, None),
+        };
+        return Ok(json!({
+            "ws_id": target_ws,
+            "repo": repo,
+            "current_change_id": cid.map(|c| c.to_string()),
+            "current_prefix": prefix,
+            "description": description,
+            "base_rev": base_rev,
+            "main_seq": main_seq,
+            "unsynced_count": ws_state.map(|s| s.unsynced_changes.len()).unwrap_or(0),
+            "connected": brain.is_some(),
+            "local": true,
+        }));
+    }
+
+    let b = brain.ok_or_else(|| {
+        WorkstationError::brain_unreachable(
+            "inspect",
+            &format!("workspace `{target_ws}` not found locally and no brain configured"),
+        )
+    })?;
+    b.workspace_snapshot(token, target_ws).await
 }
 
 // ─────────────────────────────── tree/disk/pull helpers ───────────────────────────────

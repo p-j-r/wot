@@ -40,20 +40,22 @@ pub mod ws_sync;
 
 pub use bundle::{
     BundleCreateReport, BundleImportReport, create_bundle_file, create_bundle_from_revset,
-    import_bundle_file,
+    import_bundle_file, import_bundle_file_with_opts,
 };
 pub use daemon::{
-    PROMPT_MAGIC, PromptStatus, WorkspaceRegistration, WorkstationDaemon, read_prompt_status,
-    write_prompt_status,
+    PROMPT_MAGIC, PromptStatus, ShimState, ShimStatusEntry, WorkspaceRegistration,
+    WorkstationDaemon, read_prompt_status, write_prompt_status, write_shim_state,
 };
 pub use ipc::{
     IpcClient, IpcEndpoint, IpcServer, IpcServerHandle, PeerIdentity, generate_and_write_cookie,
     read_cookie_file,
 };
 pub use local_ops::{
-    ChangeSnapshotState, LocalOpEntry, LocalOpRow, LocalRestoreOutcome, WsStateRecord,
-    WsStateSnapshot, apply_redo, apply_restore, apply_undo, list_history, read_active_op_seq,
-    read_ws_state, record_op, write_ws_state,
+    ChangeSnapshotState, LocalOpEntry, LocalOpRow, LocalRestoreOutcome, UndoRedoDryRunReport,
+    WsStateRecord, WsStateSnapshot, apply_redo, apply_redo_with_live, apply_restore,
+    apply_restore_with_live, apply_undo, apply_undo_with_live, collect_all_local_ops_roots,
+    expected_snapshot_at_cursor, list_history, read_active_op_seq, read_cursor_snapshot,
+    read_ws_state, record_op, snapshots_differ, write_cursor_snapshot, write_ws_state,
 };
 pub use scm_server::{
     BlameLineInfo, DiffHunk, HunkDiffReport, RadarWarning, RevertHunkReport, ScmServer,
@@ -62,8 +64,9 @@ pub use scm_server::{
 pub use watcher::{DirtyHintBatch, WorkspaceLockRegistry, WorkspaceWatcher, WsLock, WsLockGuard};
 pub use ws_sync::{
     LoopbackBrainClient, OpenWorkspaceMode, OpenWorkspaceRequest, OpenWorkspaceReport,
-    RemoteBrain, StatusFileEntry, SyncDryRunReport, SyncReport, TlsBrainClient, TlsBrainServer,
-    WorkstationStatusReport,
+    RecoverApplyReport, RecoverCandidate, RemoteBrain, StatusFileEntry, SyncDryRunReport,
+    SyncReport, TlsBrainClient, TlsBrainServer, WorkstationStatusReport,
+    preview_redo_workspace, preview_undo_workspace, recover_list, recover_revision,
 };
 
 /// Boxed `Send` future for async [`RemoteBrain`] trait methods.
@@ -205,8 +208,11 @@ impl From<serde_json::Error> for WorkstationError {
 /// `[user]` section of `~/.config/wot/workstation.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserSection {
+    #[serde(default = "default_user_id")]
     pub user_id: String,
+    #[serde(default = "default_user_name")]
     pub name: String,
+    #[serde(default = "default_user_email")]
     pub email: String,
     #[serde(default = "default_login_key_path")]
     pub login_key_path: String,
@@ -214,6 +220,15 @@ pub struct UserSection {
     pub brain_ed25519_pubkey: String,
 }
 
+fn default_user_id() -> String {
+    "user".to_owned()
+}
+fn default_user_name() -> String {
+    "Wot User".to_owned()
+}
+fn default_user_email() -> String {
+    "user@example.com".to_owned()
+}
 fn default_login_key_path() -> String {
     "~/.ssh/id_ed25519".to_owned()
 }
@@ -221,9 +236,9 @@ fn default_login_key_path() -> String {
 impl Default for UserSection {
     fn default() -> Self {
         Self {
-            user_id: "user".to_owned(),
-            name: "Wot User".to_owned(),
-            email: "user@example.com".to_owned(),
+            user_id: default_user_id(),
+            name: default_user_name(),
+            email: default_user_email(),
             login_key_path: default_login_key_path(),
             brain_ed25519_pubkey: String::new(),
         }

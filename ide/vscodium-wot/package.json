@@ -2,7 +2,7 @@
   "name": "vscodium-wot",
   "displayName": "Wot Source Control",
   "description": "Native Wot version-control, quick-diff hunks, hunk revert, line blame, and wot_radar collision warnings over scm-server (zero .git dependency).",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "wot",
   "license": "MIT OR Apache-2.0",
   "repository": {

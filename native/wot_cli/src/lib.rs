@@ -260,16 +260,12 @@ pub fn suggested_next_command(code: WireErrorCode, msg: &str) -> String {
         return "wot undo".to_owned();
     }
     match code {
-        WireErrorCode::BrainUnreachable | WireErrorCode::FrameTooLarge => {
-            "Retry once connected (e.g. 'wot sync'), or run 'wot _daemon' / 'wot --plain'.".to_owned()
-        }
+        WireErrorCode::BrainUnreachable | WireErrorCode::FrameTooLarge => "wot st".to_owned(),
         WireErrorCode::Unauthenticated => "wot auth login".to_owned(),
         WireErrorCode::HardwareKeyRequired => {
             "wot auth login --ssh-key ~/.ssh/id_ed25519_sk".to_owned()
         }
-        WireErrorCode::UserSessionRequired => {
-            "Run this owner command from your own workstation shell (without EH_TOKEN).".to_owned()
-        }
+        WireErrorCode::UserSessionRequired => "env -u EH_TOKEN wot auth status".to_owned(),
         WireErrorCode::GrantDenied | WireErrorCode::AclDenied | WireErrorCode::CapabilityMissing => {
             "wot auth status".to_owned()
         }
@@ -278,9 +274,15 @@ pub fn suggested_next_command(code: WireErrorCode, msg: &str) -> String {
         WireErrorCode::WaitingOnParent => "wot graph".to_owned(),
         WireErrorCode::CheckFailed => "wot check".to_owned(),
         WireErrorCode::OwnersApprovalMissing => "wot review".to_owned(),
-        WireErrorCode::Enospc => "Free disk space and retry your command.".to_owned(),
+        WireErrorCode::Enospc => "wot verify --local".to_owned(),
         WireErrorCode::NotFound => "wot st".to_owned(),
-        WireErrorCode::Purged | WireErrorCode::PurgedContentPresent => "wot sync".to_owned(),
+        WireErrorCode::Purged | WireErrorCode::PurgedContentPresent => {
+            if msg.contains("recover") {
+                "wot recover --list".to_owned()
+            } else {
+                "wot sync".to_owned()
+            }
+        }
         WireErrorCode::PathInvalid
         | WireErrorCode::CaseCollision
         | WireErrorCode::WindowsUnsafePath
@@ -344,7 +346,228 @@ pub fn load_workstation_config(explicit: Option<&Path>) -> Result<WorkstationCon
     if let Some(uid) = std::env::var_os("WOT_USER_ID").filter(|v| !v.is_empty()) {
         cfg.user.user_id = uid.to_string_lossy().into_owned();
     }
+    if let Some(uname) = std::env::var_os("WOT_USER_NAME").filter(|v| !v.is_empty()) {
+        cfg.user.name = uname.to_string_lossy().into_owned();
+    }
+    if let Some(uemail) = std::env::var_os("WOT_USER_EMAIL").filter(|v| !v.is_empty()) {
+        cfg.user.email = uemail.to_string_lossy().into_owned();
+    }
     Ok(cfg)
+}
+
+#[derive(Debug, Default)]
+struct ExplicitUserFlags {
+    user_id: bool,
+    name: bool,
+    email: bool,
+}
+
+fn detect_explicit_user_flags(explicit: Option<&Path>) -> ExplicitUserFlags {
+    let mut flags = ExplicitUserFlags {
+        user_id: std::env::var_os("WOT_USER_ID").is_some_and(|v| !v.is_empty()),
+        name: std::env::var_os("WOT_USER_NAME").is_some_and(|v| !v.is_empty()),
+        email: std::env::var_os("WOT_USER_EMAIL").is_some_and(|v| !v.is_empty()),
+    };
+    let path = explicit.map(Path::to_path_buf).unwrap_or_else(default_config_path);
+    if path.is_file()
+        && let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+        && let Some(tbl) = val.get("user").and_then(toml::Value::as_table)
+    {
+        if tbl.contains_key("user_id") {
+            flags.user_id = true;
+        }
+        if tbl.contains_key("name") {
+            flags.name = true;
+        }
+        if tbl.contains_key("email") {
+            flags.email = true;
+        }
+    }
+    flags
+}
+
+/// Apply git `[user]` name/email fallback (from `<ws_root>/.git/config` or user `~/.gitconfig`)
+/// strictly for `[user]` fields not explicitly set via `workstation.toml` or `WOT_USER_*` env
+/// vars. Never reads `/etc/gitconfig` and never spawns `git`.
+pub fn apply_git_identity_fallback(
+    cfg: &mut WorkstationConfig,
+    explicit: Option<&Path>,
+    ws_root: Option<&Path>,
+) {
+    let flags = detect_explicit_user_flags(explicit);
+    if flags.user_id && flags.name && flags.email {
+        return;
+    }
+    let (git_name, git_email) = read_git_user_identity(ws_root);
+    if !flags.name
+        && let Some(n) = git_name
+        && !n.is_empty()
+    {
+        cfg.user.name = n;
+    }
+    if !flags.email
+        && let Some(e) = git_email
+        && !e.is_empty()
+    {
+        if !flags.user_id
+            && let Some(local_part) = e.split('@').next()
+        {
+            let sanitized: String = local_part
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+                .collect();
+            if !sanitized.is_empty() {
+                cfg.user.user_id = sanitized;
+            }
+        }
+        cfg.user.email = e;
+    }
+}
+
+fn read_small_file_nofollow(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let mut f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_git_ini_value(raw: &str) -> String {
+    let mut s = String::new();
+    let mut in_quotes = false;
+    let mut escape = false;
+    for ch in raw.chars() {
+        if escape {
+            match ch {
+                'n' => s.push('\n'),
+                't' => s.push('\t'),
+                other => s.push(other),
+            }
+            escape = false;
+            continue;
+        }
+        if ch == '\\' {
+            escape = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if !in_quotes && (ch == '#' || ch == ';') {
+            break;
+        }
+        s.push(ch);
+    }
+    s.trim().to_owned()
+}
+
+fn parse_git_user_from_file(
+    path: &Path,
+    depth: usize,
+    name_out: &mut Option<String>,
+    email_out: &mut Option<String>,
+) {
+    if depth > 3 {
+        return;
+    }
+    let Some(text) = read_small_file_nofollow(path) else {
+        return;
+    };
+    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[')
+            && let Some(end) = trimmed.find(']')
+        {
+            section = trimmed[1..end].trim().to_ascii_lowercase();
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = parse_git_ini_value(v);
+            if val.is_empty() {
+                continue;
+            }
+            if section == "user" {
+                match key.as_str() {
+                    "name" => *name_out = Some(val),
+                    "email" => *email_out = Some(val),
+                    _ => {}
+                }
+            } else if section == "include" && key == "path" {
+                let inc_path = if let Some(rest) = val.strip_prefix("~/") {
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map_or_else(|| PathBuf::from(&val), |h| PathBuf::from(h).join(rest))
+                } else {
+                    let p = PathBuf::from(&val);
+                    if p.is_absolute() {
+                        p
+                    } else {
+                        base_dir.join(p)
+                    }
+                };
+                parse_git_user_from_file(&inc_path, depth + 1, name_out, email_out);
+            }
+        }
+    }
+}
+
+/// Pure-Rust `O_NOFOLLOW` reader for git `[user] name` and `email` from user config
+/// (`$GIT_CONFIG_GLOBAL`, `$XDG_CONFIG_HOME/git/config`, `$HOME/.gitconfig`) and repo
+/// `<ws_root>/.git/config`. Never reads `/etc/gitconfig` and never spawns `git`.
+#[must_use]
+pub fn read_git_user_identity(ws_root: Option<&Path>) -> (Option<String>, Option<String>) {
+    let mut name = None;
+    let mut email = None;
+
+    if let Some(global_cfg) = std::env::var_os("GIT_CONFIG_GLOBAL").filter(|v| !v.is_empty()) {
+        parse_git_user_from_file(Path::new(&global_cfg), 0, &mut name, &mut email);
+    } else {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(xdg).join("git").join("config");
+            parse_git_user_from_file(&p, 0, &mut name, &mut email);
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            if std::env::var_os("XDG_CONFIG_HOME").is_none_or(|v| v.is_empty()) {
+                let xdg_def = PathBuf::from(&home).join(".config").join("git").join("config");
+                parse_git_user_from_file(&xdg_def, 0, &mut name, &mut email);
+            }
+            let dot_cfg = PathBuf::from(home).join(".gitconfig");
+            parse_git_user_from_file(&dot_cfg, 0, &mut name, &mut email);
+        }
+    }
+
+    if let Some(root) = ws_root {
+        let git_dir = root.join(".git");
+        if fs::symlink_metadata(&git_dir).is_ok_and(|m| m.file_type().is_dir()) {
+            parse_git_user_from_file(&git_dir.join("config"), 0, &mut name, &mut email);
+        }
+    }
+
+    (name, email)
 }
 
 /// Walk upward from `start` to locate `<ws_root>/.wot-ws/workspace.toml`.
@@ -370,7 +593,7 @@ pub fn find_workspace_root(start: &Path) -> Option<(PathBuf, WorkspaceMarker)> {
     None
 }
 
-/// Write `<ws_root>/.wot-ws/workspace.toml` atomically.
+/// Write `<ws_root>/.wot-ws/workspace.toml` and `.wot-ws/.gitignore` (`*`) atomically.
 pub fn write_workspace_marker(ws_root: &Path, marker: &WorkspaceMarker) -> Result<(), CliError> {
     let sentinel_dir = ws_root.join(SENTINEL_WOT_WS);
     fs::create_dir_all(&sentinel_dir)?;
@@ -385,6 +608,12 @@ pub fn write_workspace_marker(ws_root: &Path, marker: &WorkspaceMarker) -> Resul
     })?;
     fs::write(&tmp, body)?;
     fs::rename(&tmp, &dst)?;
+
+    // Hide `.wot-ws/` from `git status` when coexisting alongside a Git repo.
+    let gitignore_dst = sentinel_dir.join(".gitignore");
+    let gitignore_tmp = sentinel_dir.join(".gitignore.tmp");
+    fs::write(&gitignore_tmp, "*\n")?;
+    fs::rename(&gitignore_tmp, &gitignore_dst)?;
     Ok(())
 }
 
@@ -463,4 +692,111 @@ pub fn build_caller_session(
 #[must_use]
 pub fn resolve_user_path(raw: &str) -> PathBuf {
     expand_user_path(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+    use std::sync::{Mutex, OnceLock};
+
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn partial_user_config_and_git_identity_fallback() {
+        let _g = env_lock().lock().unwrap();
+        let td = tempfile::tempdir().unwrap();
+        let gitconfig = td.path().join(".gitconfig");
+        fs::write(
+            &gitconfig,
+            "[user]\n\tname = Git Name\n\temail = git@example.com\n",
+        )
+        .unwrap();
+
+        let cfg_file = td.path().join("workstation.toml");
+        fs::write(&cfg_file, "[user]\nname = \"Custom Only\"\n").unwrap();
+        let mut cfg = WorkstationConfig::from_toml_file(&cfg_file).unwrap();
+        assert_eq!(cfg.user.name, "Custom Only");
+        assert_eq!(cfg.user.email, "user@example.com");
+
+        let old_name = env::var_os("WOT_USER_NAME");
+        let old_email = env::var_os("WOT_USER_EMAIL");
+        let old_git_global = env::var_os("GIT_CONFIG_GLOBAL");
+        unsafe {
+            env::remove_var("WOT_USER_NAME");
+            env::remove_var("WOT_USER_EMAIL");
+            env::set_var("GIT_CONFIG_GLOBAL", &gitconfig);
+        }
+        apply_git_identity_fallback(&mut cfg, Some(&cfg_file), None);
+        assert_eq!(cfg.user.name, "Custom Only");
+        assert_eq!(cfg.user.email, "git@example.com");
+
+        unsafe {
+            env::set_var("WOT_USER_NAME", "Env Override");
+            env::set_var("WOT_USER_EMAIL", "env@example.com");
+        }
+        let cfg_env = load_workstation_config(Some(&cfg_file)).unwrap();
+        assert_eq!(cfg_env.user.name, "Env Override");
+        assert_eq!(cfg_env.user.email, "env@example.com");
+
+        unsafe {
+            if let Some(v) = old_name {
+                env::set_var("WOT_USER_NAME", v);
+            } else {
+                env::remove_var("WOT_USER_NAME");
+            }
+            if let Some(v) = old_email {
+                env::set_var("WOT_USER_EMAIL", v);
+            } else {
+                env::remove_var("WOT_USER_EMAIL");
+            }
+            if let Some(v) = old_git_global {
+                env::set_var("GIT_CONFIG_GLOBAL", v);
+            } else {
+                env::remove_var("GIT_CONFIG_GLOBAL");
+            }
+        }
+    }
+
+    #[test]
+    fn suggested_next_command_never_emits_prose_or_alternatives() {
+        let codes = [
+            WireErrorCode::BrainUnreachable,
+            WireErrorCode::FrameTooLarge,
+            WireErrorCode::Unauthenticated,
+            WireErrorCode::HardwareKeyRequired,
+            WireErrorCode::UserSessionRequired,
+            WireErrorCode::GrantDenied,
+            WireErrorCode::AclDenied,
+            WireErrorCode::CapabilityMissing,
+            WireErrorCode::AmbiguousPrefix,
+            WireErrorCode::CasMismatch,
+            WireErrorCode::WaitingOnParent,
+            WireErrorCode::CheckFailed,
+            WireErrorCode::OwnersApprovalMissing,
+            WireErrorCode::Enospc,
+            WireErrorCode::NotFound,
+            WireErrorCode::Purged,
+            WireErrorCode::PurgedContentPresent,
+            WireErrorCode::PathInvalid,
+        ];
+        for code in codes {
+            let cmd = suggested_next_command(code, "generic");
+            assert!(
+                cmd.starts_with("wot ") || cmd.starts_with("env "),
+                "non-command Run hint for {code:?}: {cmd}"
+            );
+            assert!(
+                !cmd.contains("  OR  ") && !cmd.contains("Retry ") && !cmd.contains("Configure "),
+                "prose found in Run hint for {code:?}: {cmd}"
+            );
+        }
+        assert_eq!(
+            suggested_next_command(WireErrorCode::Purged, "recover target purged"),
+            "wot recover --list"
+        );
+    }
 }

@@ -208,7 +208,7 @@ fn run_shell_tool(
         CliError::domain(
             format!("Failed to launch '{bin}': {e}"),
             vec![format!("tool: {cmd_str}")],
-            "Check $EDITOR / $MERGE_TOOL or pass '-m' / '--keep-mine' / '--keep-incoming'.",
+            "wot desc -m \"message\"",
         )
     })
 }

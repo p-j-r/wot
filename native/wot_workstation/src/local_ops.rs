@@ -20,12 +20,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use wot_merge::{compute_changed_entries, load_revision};
 use wot_model::{
-    CborValue, ChangeId, ChangeStatus, IntKeyMap, IntMapReader, Provenance, RevisionObject,
-    SessionContext, Timestamps, WotObject,
+    CborValue, ChangeId, ChangeStatus, ChangedOp, IntKeyMap, IntMapReader,
+    RevisionObject, SessionContext, Timestamps, WotObject,
 };
 use wot_proto::{ObjectId, WireErrorCode};
 use wot_store::fjall_kv::{
-    local_ops_cursor_key, local_ops_row_key, ws_rec_key, ws_state_key,
+    local_ops_cursor_key, local_ops_cursor_snapshot_key, local_ops_row_key, ws_rec_key,
+    ws_state_key,
 };
 use wot_store::{KvPartition, StoreBackend, WriteBatch};
 use wot_vcs::{
@@ -363,12 +364,170 @@ pub struct LocalOpEntry {
 /// Outcome of `undo`, `redo`, or `history --restore`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LocalRestoreOutcome {
+    /// Resulting `active_op_seq` cursor position after the operation.
     pub active_op_seq: u64,
+    /// The `op_seq` of the operation that was undone, redone, or restored.
+    #[serde(default)]
+    pub target_op_seq: u64,
     pub op_id: String,
     pub cmd: String,
+    /// Command description at the new cursor position (`None` at cursor `#0`).
+    #[serde(default)]
+    pub cursor_after_cmd: Option<String>,
+    /// Set to `Some(seq)` if a lazy working-copy snapshot op was recorded before undo.
+    #[serde(default)]
+    pub recorded_snapshot_op: Option<u64>,
     pub restored_change_id: Option<ChangeId>,
     pub restored_tree: ObjectId,
     pub forward_compensating_revs: Vec<(ChangeId, ObjectId)>,
+    #[serde(default)]
+    pub moved_at: Option<(String, String)>,
+    #[serde(default)]
+    pub files_written: Vec<String>,
+    #[serde(default)]
+    pub files_removed: Vec<String>,
+}
+
+/// Zero-mutation preview returned by `wot undo --dry-run` / `wot redo --dry-run`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UndoRedoDryRunReport {
+    pub action: String,
+    pub would_mutate: bool,
+    pub summary: String,
+    pub target_op_seq: u64,
+    pub target_op_id: String,
+    pub target_cmd: String,
+    pub cursor_before: u64,
+    pub cursor_after: u64,
+    pub snapshot_op_required: bool,
+    pub at_will_move: bool,
+    pub at_from_prefix: Option<String>,
+    pub at_to_prefix: Option<String>,
+    pub files_to_write: Vec<String>,
+    pub files_to_remove: Vec<String>,
+    pub post_sync_compensating: bool,
+}
+
+/// Compare two [`WsStateSnapshot`] values across state that affects `@` and tracked changes.
+#[must_use]
+pub fn snapshots_differ(a: &WsStateSnapshot, b: &WsStateSnapshot) -> bool {
+    if a.repo_id != b.repo_id
+        || a.current_change_id != b.current_change_id
+        || a.base_rev != b.base_rev
+        || a.working_tree != b.working_tree
+    {
+        return true;
+    }
+    for (cid, st_a) in &a.change_heads {
+        match b.change_heads.get(cid) {
+            Some(st_b) if st_a == st_b => {}
+            Some(_) => return true,
+            // An undone newly-created change remains in ChangeMeta with status Dropped;
+            // treat Dropped-only-on-one-side as absent so `undo(start)` -> `redo` matches cleanly.
+            None if st_a.status == ChangeStatus::Dropped => {}
+            None => return true,
+        }
+    }
+    for (cid, st_b) in &b.change_heads {
+        if !a.change_heads.contains_key(cid) && st_b.status != ChangeStatus::Dropped {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read the exact expected [`WsStateSnapshot`] for the current cursor (`0x03 | ws_len | ws_id`).
+pub fn read_cursor_snapshot(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+) -> Result<Option<WsStateSnapshot>> {
+    match store.kv_get(KvPartition::LocalOps, &local_ops_cursor_snapshot_key(ws_id))? {
+        Some(bytes) => Ok(Some(WsStateSnapshot::decode(&bytes)?)),
+        None => Ok(None),
+    }
+}
+
+/// Persist the exact [`WsStateSnapshot`] corresponding to the current cursor (`0x03`).
+pub fn write_cursor_snapshot(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    snap: &WsStateSnapshot,
+) -> Result<()> {
+    store.kv_put(
+        KvPartition::LocalOps,
+        &local_ops_cursor_snapshot_key(ws_id),
+        &snap.encode()?,
+    )?;
+    Ok(())
+}
+
+/// Resolve the expected [`WsStateSnapshot`] at the current `local_ops` cursor (`0x03` first, then
+/// `row[active].new_snapshot()` or `row[1].prev_snapshot()` for legacy stores).
+pub fn expected_snapshot_at_cursor(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+) -> Result<Option<WsStateSnapshot>> {
+    if let Some(snap) = read_cursor_snapshot(store, ws_id)? {
+        return Ok(Some(snap));
+    }
+    let active = read_active_op_seq(store, ws_id)?;
+    if active > 0 {
+        if let Some(raw) = store.kv_get(KvPartition::LocalOps, &local_ops_row_key(ws_id, active))? {
+            let row = LocalOpRow::decode(active, &raw)?;
+            return Ok(Some(row.new_snapshot()?));
+        }
+        return Ok(None);
+    }
+    if let Some(raw) = store.kv_get(KvPartition::LocalOps, &local_ops_row_key(ws_id, 1))? {
+        let row = LocalOpRow::decode(1, &raw)?;
+        return Ok(Some(row.prev_snapshot()?));
+    }
+    Ok(None)
+}
+
+/// Collect all object IDs referenced by `local_ops` rows (`0x01`) and cursor snapshot (`0x03`)
+/// across all workspaces in `store`.
+pub fn collect_all_local_ops_roots(store: &dyn StoreBackend) -> Result<Vec<ObjectId>> {
+    let mut roots = BTreeSet::new();
+    for (k, v) in store.kv_prefix_scan(KvPartition::LocalOps, &[0x01])? {
+        if k.len() < 11 {
+            continue;
+        }
+        let seq = u64::from_be_bytes(k[k.len() - 8..].try_into().expect("8"));
+        if let Ok(row) = LocalOpRow::decode(seq, &v) {
+            if let Ok(prev) = row.prev_snapshot() {
+                push_snapshot_roots(&prev, &mut roots);
+            }
+            if let Ok(next) = row.new_snapshot() {
+                push_snapshot_roots(&next, &mut roots);
+            }
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::LocalOps, &[0x03])? {
+        if let Ok(snap) = WsStateSnapshot::decode(&v) {
+            push_snapshot_roots(&snap, &mut roots);
+        }
+    }
+    Ok(roots.into_iter().collect())
+}
+
+fn push_snapshot_roots(snap: &WsStateSnapshot, out: &mut BTreeSet<ObjectId>) {
+    if snap.base_rev != ObjectId::ZERO {
+        out.insert(snap.base_rev);
+    }
+    if snap.working_tree != ObjectId::ZERO {
+        out.insert(snap.working_tree);
+    }
+    for st in snap.change_heads.values() {
+        if st.head_rev != ObjectId::ZERO {
+            out.insert(st.head_rev);
+        }
+        for &r in &st.revisions {
+            if r != ObjectId::ZERO {
+                out.insert(r);
+            }
+        }
+    }
 }
 
 /// Read `active_op_seq_u64` cursor (`0x02 | ws_len_u16 | ws_id`) for `ws_id` (`0` if absent).
@@ -431,18 +590,80 @@ pub fn record_op(
             );
         }
     }
+    let encoded_row = row.encode()?;
+    let next_snapshot_cbor = row.new_ws_state_cbor.clone();
     batch.put(
         KvPartition::LocalOps,
         local_ops_row_key(ws_id, next_seq),
-        row.encode()?,
+        encoded_row,
     );
     batch.put(
         KvPartition::LocalOps,
         local_ops_cursor_key(ws_id),
         next_seq.to_be_bytes().to_vec(),
     );
+    batch.put(
+        KvPartition::LocalOps,
+        local_ops_cursor_snapshot_key(ws_id),
+        next_snapshot_cbor,
+    );
     store.kv_write_batch(batch)?;
     Ok(row)
+}
+
+/// Read the next redoable op row above the active cursor without mutating state.
+pub fn peek_redo_row(store: &dyn StoreBackend, ws_id: &str) -> Result<Option<(u64, LocalOpRow)>> {
+    let active = read_active_op_seq(store, ws_id)?;
+    let next_seq = active + 1;
+    let Some(raw) = store.kv_get(KvPartition::LocalOps, &local_ops_row_key(ws_id, next_seq))? else {
+        return Ok(None);
+    };
+    Ok(Some((active, LocalOpRow::decode(next_seq, &raw)?)))
+}
+
+/// Read the current active op row without mutating state.
+pub fn peek_undo_row(store: &dyn StoreBackend, ws_id: &str) -> Result<Option<LocalOpRow>> {
+    let active = read_active_op_seq(store, ws_id)?;
+    if active == 0 {
+        return Ok(None);
+    }
+    let Some(raw) = store.kv_get(KvPartition::LocalOps, &local_ops_row_key(ws_id, active))? else {
+        return Ok(None);
+    };
+    Ok(Some(LocalOpRow::decode(active, &raw)?))
+}
+
+/// Look up an operation row by ID or unambiguous prefix without mutating state.
+pub fn find_op_row_by_prefix(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    op_id_or_prefix: &str,
+) -> Result<(u64, Vec<LocalOpRow>, LocalOpRow)> {
+    let rows = scan_op_rows(store, ws_id)?;
+    let active = read_active_op_seq(store, ws_id)?;
+    let needle = op_id_or_prefix.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Err(WorkstationError::domain(
+            WireErrorCode::NotFound,
+            "provide an operation id from 'wot history'",
+        ));
+    }
+    let matches: Vec<LocalOpRow> = rows
+        .iter()
+        .filter(|r| r.op_id_hex().starts_with(&needle))
+        .cloned()
+        .collect();
+    match matches.len() {
+        0 => Err(WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("operation `{op_id_or_prefix}` not found; run 'wot history' to list operations"),
+        )),
+        1 => Ok((active, rows, matches.into_iter().next().expect("1"))),
+        _ => Err(WorkstationError::domain(
+            WireErrorCode::AmbiguousPrefix,
+            format!("operation prefix `{op_id_or_prefix}` matches multiple entries; provide more characters"),
+        )),
+    }
 }
 
 /// List recorded `local_ops` history entries for `ws_id`.
@@ -469,11 +690,24 @@ pub fn apply_undo(
     caller: &SessionContext,
     now_ns: i64,
 ) -> Result<LocalRestoreOutcome> {
+    apply_undo_with_live(store, ws_id, None, None, caller, now_ns)
+}
+
+/// Step backwards by one operation using `live_current` when provided so working-copy edits
+/// between ops are cleanly accounted for.
+pub fn apply_undo_with_live(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    live_current: Option<&WsStateSnapshot>,
+    recorded_snapshot_op: Option<u64>,
+    caller: &SessionContext,
+    now_ns: i64,
+) -> Result<LocalRestoreOutcome> {
     let active = read_active_op_seq(store, ws_id)?;
     if active == 0 {
         return Err(WorkstationError::domain(
             WireErrorCode::NotFound,
-            "nothing to undo in this workspace; run 'wot history' to inspect recorded operations",
+            "nothing to undo in this workspace (cursor is at op #0); run 'wot history' to inspect recorded operations",
         ));
     }
     let raw = store
@@ -486,24 +720,43 @@ pub fn apply_undo(
         })?;
     let row = LocalOpRow::decode(active, &raw)?;
     let target = row.prev_snapshot()?;
-    let current = row.new_snapshot()?;
+    let current = match live_current {
+        Some(c) => c.clone(),
+        None => row.new_snapshot()?,
+    };
     let new_cursor = active - 1;
     let (forward_revs, restored_tree) =
         restore_snapshot(store, ws_id, &current, &target, new_cursor, caller, now_ns, "undo")?;
-    Ok(LocalRestoreOutcome {
-        active_op_seq: new_cursor,
-        op_id: row.op_id_hex(),
-        cmd: row.cmd,
-        restored_change_id: target.current_change_id,
+    build_restore_outcome(
+        store,
+        ws_id,
+        new_cursor,
+        active,
+        row.op_id_hex(),
+        row.cmd,
+        recorded_snapshot_op,
+        &current,
+        &target,
         restored_tree,
-        forward_compensating_revs: forward_revs,
-    })
+        forward_revs,
+    )
 }
 
 /// Step forwards by one previously undone operation (`wot redo`).
 pub fn apply_redo(
     store: &dyn StoreBackend,
     ws_id: &str,
+    caller: &SessionContext,
+    now_ns: i64,
+) -> Result<LocalRestoreOutcome> {
+    apply_redo_with_live(store, ws_id, None, caller, now_ns)
+}
+
+/// Step forwards by one previously undone operation using `live_current` when provided.
+pub fn apply_redo_with_live(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    live_current: Option<&WsStateSnapshot>,
     caller: &SessionContext,
     now_ns: i64,
 ) -> Result<LocalRestoreOutcome> {
@@ -514,22 +767,30 @@ pub fn apply_redo(
         .ok_or_else(|| {
             WorkstationError::domain(
                 WireErrorCode::NotFound,
-                "nothing to redo in this workspace",
+                format!("nothing to redo in this workspace (cursor is at op #{active})"),
             )
         })?;
     let row = LocalOpRow::decode(next_seq, &raw)?;
     let target = row.new_snapshot()?;
-    let current = row.prev_snapshot()?;
+    let current = match live_current {
+        Some(c) => c.clone(),
+        None => row.prev_snapshot()?,
+    };
     let (forward_revs, restored_tree) =
         restore_snapshot(store, ws_id, &current, &target, next_seq, caller, now_ns, "redo")?;
-    Ok(LocalRestoreOutcome {
-        active_op_seq: next_seq,
-        op_id: row.op_id_hex(),
-        cmd: row.cmd,
-        restored_change_id: target.current_change_id,
+    build_restore_outcome(
+        store,
+        ws_id,
+        next_seq,
+        next_seq,
+        row.op_id_hex(),
+        row.cmd,
+        None,
+        &current,
+        &target,
         restored_tree,
-        forward_compensating_revs: forward_revs,
-    })
+        forward_revs,
+    )
 }
 
 /// Restore the state immediately after `op_id` (`wot history --restore <op_id>`).
@@ -540,44 +801,34 @@ pub fn apply_restore(
     caller: &SessionContext,
     now_ns: i64,
 ) -> Result<LocalRestoreOutcome> {
-    let rows = scan_op_rows(store, ws_id)?;
-    let active = read_active_op_seq(store, ws_id)?;
-    let needle = op_id_or_prefix.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return Err(WorkstationError::domain(
-            WireErrorCode::NotFound,
-            "provide an operation id from 'wot history'",
-        ));
-    }
-    let matches: Vec<&LocalOpRow> = rows
-        .iter()
-        .filter(|r| r.op_id_hex().starts_with(&needle))
-        .collect();
-    let row = match matches.as_slice() {
-        [] => {
-            return Err(WorkstationError::domain(
-                WireErrorCode::NotFound,
-                format!("operation `{op_id_or_prefix}` not found; run 'wot history' to list operations"),
-            ));
-        }
-        [only] => *only,
-        _ => {
-            return Err(WorkstationError::domain(
-                WireErrorCode::AmbiguousPrefix,
-                format!("operation prefix `{op_id_or_prefix}` matches multiple entries; provide more characters"),
-            ));
-        }
-    };
+    apply_restore_with_live(store, ws_id, op_id_or_prefix, None, caller, now_ns)
+}
 
-    let current = if active > 0 {
+/// Restore the state immediately after `op_id` using `live_current` when provided.
+pub fn apply_restore_with_live(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    op_id_or_prefix: &str,
+    live_current: Option<&WsStateSnapshot>,
+    caller: &SessionContext,
+    now_ns: i64,
+) -> Result<LocalRestoreOutcome> {
+    let (active, rows, row) = find_op_row_by_prefix(store, ws_id, op_id_or_prefix)?;
+
+    let current = if let Some(c) = live_current {
+        c.clone()
+    } else if active > 0 {
         rows.iter()
             .find(|r| r.op_seq == active)
             .map(|r| r.new_snapshot())
             .transpose()?
+            .unwrap_or_else(|| row.prev_snapshot().expect("prev snapshot"))
     } else {
-        rows.first().map(|r| r.prev_snapshot()).transpose()?
-    }
-    .unwrap_or_else(|| row.prev_snapshot().expect("prev snapshot"));
+        rows.first()
+            .map(|r| r.prev_snapshot())
+            .transpose()?
+            .unwrap_or_else(|| row.prev_snapshot().expect("prev snapshot"))
+    };
 
     let target = row.new_snapshot()?;
     let (forward_revs, restored_tree) = restore_snapshot(
@@ -590,14 +841,153 @@ pub fn apply_restore(
         now_ns,
         "history_restore",
     )?;
+    build_restore_outcome(
+        store,
+        ws_id,
+        row.op_seq,
+        row.op_seq,
+        row.op_id_hex(),
+        row.cmd,
+        None,
+        &current,
+        &target,
+        restored_tree,
+        forward_revs,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_restore_outcome(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    new_cursor: u64,
+    target_op_seq: u64,
+    op_id: String,
+    cmd: String,
+    recorded_snapshot_op: Option<u64>,
+    current: &WsStateSnapshot,
+    target: &WsStateSnapshot,
+    restored_tree: ObjectId,
+    forward_compensating_revs: Vec<(ChangeId, ObjectId)>,
+) -> Result<LocalRestoreOutcome> {
+    let cursor_after_cmd = if new_cursor > 0 {
+        store
+            .kv_get(KvPartition::LocalOps, &local_ops_row_key(ws_id, new_cursor))?
+            .and_then(|raw| LocalOpRow::decode(new_cursor, &raw).ok())
+            .map(|r| r.cmd)
+    } else {
+        None
+    };
+    let moved_at = match (current.current_change_id, target.current_change_id) {
+        (Some(from), Some(to)) if from != to => {
+            Some((from.to_k_to_z()[..4].to_owned(), to.to_k_to_z()[..4].to_owned()))
+        }
+        _ => None,
+    };
+    let (files_written, files_removed) =
+        diff_trees_written_removed(store, current.working_tree, restored_tree)?;
+
     Ok(LocalRestoreOutcome {
-        active_op_seq: row.op_seq,
-        op_id: row.op_id_hex(),
-        cmd: row.cmd.clone(),
+        active_op_seq: new_cursor,
+        target_op_seq,
+        op_id,
+        cmd,
+        cursor_after_cmd,
+        recorded_snapshot_op,
         restored_change_id: target.current_change_id,
         restored_tree,
-        forward_compensating_revs: forward_revs,
+        forward_compensating_revs,
+        moved_at,
+        files_written,
+        files_removed,
     })
+}
+
+/// Classify `files_written` and `files_removed` when moving from `from_tree` to `to_tree`.
+pub fn diff_trees_written_removed(
+    store: &dyn StoreBackend,
+    from_tree: ObjectId,
+    to_tree: ObjectId,
+) -> Result<(Vec<String>, Vec<String>)> {
+    if from_tree == to_tree || from_tree == ObjectId::ZERO || to_tree == ObjectId::ZERO {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let changed = compute_changed_entries(store, from_tree, to_tree)?;
+    let mut written = Vec::new();
+    let mut removed = Vec::new();
+    for ch in changed {
+        let p = String::from_utf8_lossy(&ch.path).into_owned();
+        match ch.op {
+            ChangedOp::Del => removed.push(p),
+            ChangedOp::Rename => {
+                if let Some(old_p) = ch.old_path {
+                    removed.push(String::from_utf8_lossy(&old_p).into_owned());
+                }
+                written.push(p);
+            }
+            ChangedOp::Add | ChangedOp::Mod | ChangedOp::Mode => written.push(p),
+        }
+    }
+    Ok((written, removed))
+}
+
+/// Check whether transitioning between `current` and `target` would touch a landed `main@N`
+/// change (refusing silent rollback) or require post-sync compensating forward revisions.
+pub fn check_restore_constraints(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    current: &WsStateSnapshot,
+    target: &WsStateSnapshot,
+) -> Result<bool> {
+    let repo = &target.repo_id;
+    let current_ws = read_ws_state(store, ws_id)?.unwrap_or_else(|| current.ws_state.clone());
+    let main_revs: BTreeMap<ObjectId, u64> = main_entries_since(store, repo, 0)?
+        .into_iter()
+        .map(|(seq, e)| (e.revision, seq))
+        .collect();
+    let mut touched_cids: BTreeSet<ChangeId> = BTreeSet::new();
+    touched_cids.extend(current.change_heads.keys().copied());
+    touched_cids.extend(target.change_heads.keys().copied());
+
+    let mut post_sync = false;
+    for cid in &touched_cids {
+        let live_meta = read_change_meta(store, repo, cid)?;
+        let cur_st = current.change_heads.get(cid);
+        let tgt_st = target.change_heads.get(cid);
+        if cur_st == tgt_st {
+            continue;
+        }
+        if let Some(meta) = &live_meta
+            && meta.status == ChangeStatus::Landed
+        {
+            let landed_seq = meta
+                .tip()
+                .and_then(|t| main_revs.get(&t).copied())
+                .map_or_else(|| "main@?".to_owned(), |s| format!("main@{s}"));
+            return Err(WorkstationError::domain(
+                WireErrorCode::CasMismatch,
+                format!(
+                    "change {} already landed as {landed_seq}; cannot silently roll back landed main history. Start a new change with 'wot start' to revert it.",
+                    &cid.to_k_to_z()[..8]
+                ),
+            ));
+        }
+        if let Some(st) = cur_st
+            && let Some(seq) = main_revs.get(&st.head_rev)
+        {
+            return Err(WorkstationError::domain(
+                WireErrorCode::CasMismatch,
+                format!(
+                    "change {} already landed as main@{seq}; cannot silently roll back landed main history. Start a new change with 'wot start' to revert it.",
+                    &cid.to_k_to_z()[..8]
+                ),
+            ));
+        }
+        if current_ws.last_synced_heads.contains_key(cid) {
+            post_sync = true;
+        }
+    }
+    Ok(post_sync)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -738,7 +1128,7 @@ fn restore_snapshot(
                 change_id: *cid,
                 description: desired_desc.clone(),
                 by: current_tip_rev.by.clone(),
-                provenance: Provenance::default(),
+                provenance: current_tip_rev.provenance.clone(),
                 timestamps: Timestamps {
                     author_ns: current_tip_rev.timestamps.author_ns,
                     author_tz_min: current_tip_rev.timestamps.author_tz_min,
@@ -818,13 +1208,18 @@ fn restore_snapshot(
         target.base_rev,
     )?;
 
-    // Update `ws_state` and `local_ops` cursor atomically in the same batch!
+    // Update `ws_state`, `local_ops` cursor, and `0x03` cursor snapshot atomically in the same batch!
     txn.batch
         .put(KvPartition::WsState, ws_state_key(ws_id), next_ws_state.encode()?);
     txn.batch.put(
         KvPartition::LocalOps,
         local_ops_cursor_key(ws_id),
         new_cursor.to_be_bytes().to_vec(),
+    );
+    txn.batch.put(
+        KvPartition::LocalOps,
+        local_ops_cursor_snapshot_key(ws_id),
+        target.encode()?,
     );
     store.kv_write_batch(txn.batch)?;
 
@@ -949,7 +1344,7 @@ mod tests {
             change_id: cid,
             description: desc.to_owned(),
             by: ByChain::user("alice", "Alice", "alice@example.com"),
-            provenance: Provenance::default(),
+            provenance: wot_model::Provenance::default(),
             timestamps: Timestamps {
                 author_ns: ts,
                 author_tz_min: 0,

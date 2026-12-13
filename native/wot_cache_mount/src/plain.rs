@@ -14,6 +14,7 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use wot_model::{
     MAX_BLOB_BYTES, MAX_TREE_ENTRIES, SENTINEL_WOT_WS, WotObject, is_forbidden_git_component,
     validate_symlink_target,
@@ -21,6 +22,12 @@ use wot_model::{
 use wot_proto::ObjectId;
 
 use crate::{CacheMountError, Result};
+
+/// Built-in OS and editor junk filenames/patterns ignored by default (lowest precedence;
+/// overridable via `!pattern` in `.gitignore` or `.wotignore`).
+pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[".DS_Store", "Thumbs.db", "*.swp", "*.swo"];
+
+const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Copy `src` to a **new** file `dst` (`O_EXCL`), never linking. Returns bytes copied.
 pub fn copy_file_plain(src: &Path, dst: &Path) -> io::Result<u64> {
@@ -123,8 +130,246 @@ pub struct ScanReport {
     pub hashed: usize,
     /// Paths skipped as scratch.
     pub scratch_skipped: usize,
+    /// Paths skipped due to `.gitignore`, `.wotignore`, `.git/info/exclude`, or built-in OS junk.
+    pub ignored_skipped: usize,
     /// Files seen (path -> blob id/size/mtime) that are unchanged: the next base.
     pub unchanged: BTreeMap<String, BaseEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledIgnoreRule {
+    negated: bool,
+    requires_dir: bool,
+}
+
+#[derive(Debug, Clone)]
+struct IgnoreLayer {
+    entries: Vec<(String, CompiledIgnoreRule)>,
+}
+
+struct IgnoreStack {
+    layers: Vec<IgnoreLayer>,
+    set: GlobSet,
+    metas: Vec<CompiledIgnoreRule>,
+}
+
+impl IgnoreStack {
+    fn new(root: &Path) -> Self {
+        let mut layers = Vec::new();
+        // Layer 0: Built-in OS/editor junk defaults.
+        let defaults_text = DEFAULT_IGNORE_PATTERNS.join("\n");
+        layers.push(IgnoreLayer {
+            entries: compile_ignore_entries(&defaults_text, ""),
+        });
+        // Layer 1: `<root>/.git/info/exclude` if present under non-symlink `.git` dirs.
+        let git_dir = root.join(".git");
+        let git_info_dir = git_dir.join("info");
+        if fs::symlink_metadata(&git_dir).is_ok_and(|m| m.file_type().is_dir())
+            && fs::symlink_metadata(&git_info_dir).is_ok_and(|m| m.file_type().is_dir())
+            && let Some(text) = read_ignore_file_safe(&git_info_dir.join("exclude"))
+        {
+            layers.push(IgnoreLayer {
+                entries: compile_ignore_entries(&text, ""),
+            });
+        }
+        let mut stack = Self {
+            layers,
+            set: GlobSet::empty(),
+            metas: Vec::new(),
+        };
+        stack.rebuild();
+        stack
+    }
+
+    fn rebuild(&mut self) {
+        let mut builder = GlobSetBuilder::new();
+        let mut metas = Vec::new();
+        for layer in &self.layers {
+            for (pat, meta) in &layer.entries {
+                if let Ok(glob) = GlobBuilder::new(pat).literal_separator(true).build() {
+                    builder.add(glob);
+                    metas.push(meta.clone());
+                }
+            }
+        }
+        if let Ok(set) = builder.build() {
+            self.set = set;
+            self.metas = metas;
+        }
+    }
+
+    fn push_dir(&mut self, dir: &Path, rel_dir: &str) -> usize {
+        let mut pushed = 0usize;
+        if let Some(text) = read_ignore_file_safe(&dir.join(".gitignore")) {
+            let entries = compile_ignore_entries(&text, rel_dir);
+            if !entries.is_empty() {
+                self.layers.push(IgnoreLayer { entries });
+                pushed += 1;
+            }
+        }
+        if let Some(text) = read_ignore_file_safe(&dir.join(".wotignore")) {
+            let entries = compile_ignore_entries(&text, rel_dir);
+            if !entries.is_empty() {
+                self.layers.push(IgnoreLayer { entries });
+                pushed += 1;
+            }
+        }
+        if pushed > 0 {
+            self.rebuild();
+        }
+        pushed
+    }
+
+    fn pop_layers(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        for _ in 0..count {
+            self.layers.pop();
+        }
+        self.rebuild();
+    }
+
+    fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
+        if self.metas.is_empty() {
+            return false;
+        }
+        let mut matches = Vec::new();
+        self.set.matches_into(rel, &mut matches);
+        if matches.is_empty() {
+            return false;
+        }
+        let mut ignored = false;
+        matches.sort_unstable();
+        for idx in matches {
+            let meta = &self.metas[idx];
+            if meta.requires_dir && !is_dir {
+                continue;
+            }
+            ignored = !meta.negated;
+        }
+        ignored
+    }
+}
+
+fn read_ignore_file_safe(path: &Path) -> Option<String> {
+    let mut f = open_nofollow(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn unescape_trailing_spaces(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b' ' {
+        if end >= 2 && bytes[end - 2] == b'\\' {
+            break;
+        }
+        end -= 1;
+    }
+    let trimmed = &s[..end];
+    trimmed.replace("\\ ", " ")
+}
+
+fn compile_ignore_entries(text: &str, base_dir: &str) -> Vec<(String, CompiledIgnoreRule)> {
+    let mut out = Vec::new();
+    let base_prefix = if base_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{base_dir}/")
+    };
+
+    for raw_line in text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut s = unescape_trailing_spaces(line);
+        if s.is_empty() {
+            continue;
+        }
+        let negated = if let Some(rest) = s.strip_prefix('!') {
+            s = rest.to_owned();
+            true
+        } else {
+            if let Some(rest) = s.strip_prefix("\\#").or_else(|| s.strip_prefix("\\!")) {
+                s = format!("{}{rest}", &s[1..2]);
+            }
+            false
+        };
+        if s.is_empty() {
+            continue;
+        }
+        let dir_only = s.ends_with('/');
+        let s = s.trim_end_matches('/');
+        if s.is_empty() {
+            continue;
+        }
+        let mut anchored = s.starts_with('/') || s.contains('/');
+        let mut pat = s.trim_start_matches('/');
+        while let Some(rest) = pat.strip_prefix("**/") {
+            pat = rest;
+            anchored = false;
+        }
+        if pat.is_empty() {
+            continue;
+        }
+
+        if anchored {
+            let exact = format!("{base_prefix}{pat}");
+            out.push((
+                exact.clone(),
+                CompiledIgnoreRule {
+                    negated,
+                    requires_dir: dir_only,
+                },
+            ));
+            out.push((
+                format!("{exact}/**"),
+                CompiledIgnoreRule {
+                    negated,
+                    requires_dir: false,
+                },
+            ));
+        } else {
+            let direct = format!("{base_prefix}{pat}");
+            let nested = format!("{base_prefix}**/{pat}");
+            out.push((
+                direct.clone(),
+                CompiledIgnoreRule {
+                    negated,
+                    requires_dir: dir_only,
+                },
+            ));
+            out.push((
+                nested.clone(),
+                CompiledIgnoreRule {
+                    negated,
+                    requires_dir: dir_only,
+                },
+            ));
+            out.push((
+                format!("{direct}/**"),
+                CompiledIgnoreRule {
+                    negated,
+                    requires_dir: false,
+                },
+            ));
+            out.push((
+                format!("{nested}/**"),
+                CompiledIgnoreRule {
+                    negated,
+                    requires_dir: false,
+                },
+            ));
+        }
+    }
+    out
 }
 
 /// Blob id of raw file `content` (inline blob object, or FastCDC-chunked above 4 MiB).
@@ -178,6 +423,7 @@ fn under(path: &str, prefix: &str) -> bool {
 struct Scanner<'a> {
     base: &'a BTreeMap<String, BaseEntry>,
     opts: &'a ScanOptions,
+    ignore: IgnoreStack,
     seen: BTreeSet<String>,
     report: ScanReport,
 }
@@ -185,6 +431,11 @@ struct Scanner<'a> {
 impl Scanner<'_> {
     fn is_scratch(&self, rel: &str) -> bool {
         self.opts.scratch_paths.iter().any(|p| under(rel, p))
+    }
+
+    fn has_tracked_prefix(&self, rel_dir: &str) -> bool {
+        let prefix = format!("{rel_dir}/");
+        self.base.range(prefix.clone()..).next().is_some_and(|(k, _)| k.starts_with(&prefix))
     }
 
     fn reject(&mut self, path: &str, reason: &str) {
@@ -195,6 +446,13 @@ impl Scanner<'_> {
     }
 
     fn walk(&mut self, dir: &Path, rel_dir: &str) -> Result<()> {
+        let pushed = self.ignore.push_dir(dir, rel_dir);
+        let res = self.walk_entries(dir, rel_dir);
+        self.ignore.pop_layers(pushed);
+        res
+    }
+
+    fn walk_entries(&mut self, dir: &Path, rel_dir: &str) -> Result<()> {
         let rd = match fs::read_dir(dir) {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -230,7 +488,19 @@ impl Scanner<'_> {
             }
             let Ok(meta) = fs::symlink_metadata(ent.path()) else { continue };
             let ft = meta.file_type();
-            if ft.is_dir() {
+            let is_dir = ft.is_dir();
+            if self.ignore.is_ignored(&rel, is_dir) {
+                let tracked = if is_dir {
+                    self.has_tracked_prefix(&rel)
+                } else {
+                    self.base.contains_key(&rel)
+                };
+                if !tracked {
+                    self.report.ignored_skipped += 1;
+                    continue;
+                }
+            }
+            if is_dir {
                 self.walk(&ent.path(), &rel)?;
             } else if ft.is_symlink() {
                 self.visit_symlink(&ent.path(), &rel);
@@ -383,6 +653,7 @@ pub fn scan_workspace_changes(
     let mut s = Scanner {
         base,
         opts,
+        ignore: IgnoreStack::new(root),
         seen: BTreeSet::new(),
         report: ScanReport::default(),
     };
@@ -407,6 +678,19 @@ pub fn scan_workspace_changes(
     }
     s.report.changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(s.report)
+}
+
+/// List all non-ignored, non-scratch workspace files (used by read-only tools like `wot-git-shim ls-files`).
+pub fn list_unignored_workspace_files(root: &Path, scratch_paths: &[String]) -> Result<Vec<String>> {
+    let opts = ScanOptions {
+        scratch_paths: scratch_paths.to_vec(),
+        unmounted_prefixes: Vec::new(),
+        force_rehash: false,
+    };
+    let report = scan_workspace_changes(root, &BTreeMap::new(), &opts)?;
+    let mut files: Vec<String> = report.changes.into_iter().map(|c| c.path).collect();
+    files.sort();
+    Ok(files)
 }
 
 #[cfg(test)]
@@ -561,5 +845,59 @@ mod tests {
         let rep = scan_workspace_changes(r, &base, &ScanOptions::default()).unwrap();
         assert!(rep.rejected.iter().any(|x| x.path == "swap"));
         assert!(rep.changes.iter().all(|c| c.new_id != Some(content_blob_id(b"top secret").unwrap())));
+    }
+
+    #[test]
+    fn gitignore_wotignore_exclude_and_os_defaults() {
+        let td = tempfile::tempdir().unwrap();
+        let r = td.path();
+        write(r, ".gitignore", b"*.log\nbuild/\nignored_by_git.txt\n");
+        write(r, ".wotignore", b"!keep.log\n*.secret\n");
+        write(r, ".git/info/exclude", b"*.bak\n");
+        write(r, "src/main.rs", b"fn main() {}\n");
+        write(r, "app.log", b"noise\n");
+        write(r, "keep.log", b"overridden by wotignore\n");
+        write(r, "build/out.o", b"obj\n");
+        write(r, "ignored_by_git.txt", b"ignored\n");
+        write(r, "api.secret", b"secret\n");
+        write(r, "notes.bak", b"backup\n");
+        write(r, ".DS_Store", b"finder\n");
+        write(r, "Thumbs.db", b"win\n");
+        write(r, "edit.swp", b"vim\n");
+        write(r, "tracked_ignored.log", b"tracked content\n");
+
+        let mut base = BTreeMap::new();
+        base.insert(
+            "tracked_ignored.log".to_owned(),
+            BaseEntry::File {
+                id: ObjectId::ZERO,
+                size: 5,
+                exec: false,
+                mtime_ns: None,
+            },
+        );
+        let opts = ScanOptions::default();
+        let rep = scan_workspace_changes(r, &base, &opts).unwrap();
+        let paths: BTreeSet<_> = rep.changes.iter().map(|c| c.path.as_str()).collect();
+        assert!(paths.contains("src/main.rs"), "{paths:?}");
+        assert!(paths.contains(".gitignore"), "{paths:?}");
+        assert!(paths.contains(".wotignore"), "{paths:?}");
+        assert!(paths.contains("keep.log"), "{paths:?}");
+        assert!(paths.contains("tracked_ignored.log"), "{paths:?}");
+        assert!(!paths.contains("app.log"), "{paths:?}");
+        assert!(!paths.contains("build/out.o"), "{paths:?}");
+        assert!(!paths.contains("ignored_by_git.txt"), "{paths:?}");
+        assert!(!paths.contains("api.secret"), "{paths:?}");
+        assert!(!paths.contains("notes.bak"), "{paths:?}");
+        assert!(!paths.contains(".DS_Store"), "{paths:?}");
+        assert!(!paths.contains("Thumbs.db"), "{paths:?}");
+        assert!(!paths.contains("edit.swp"), "{paths:?}");
+        assert!(rep.ignored_skipped >= 7);
+
+        let listed = list_unignored_workspace_files(r, &opts.scratch_paths).unwrap();
+        assert!(listed.contains(&"src/main.rs".to_owned()));
+        assert!(listed.contains(&"keep.log".to_owned()));
+        assert!(!listed.contains(&".DS_Store".to_owned()));
+        assert!(!listed.contains(&"app.log".to_owned()));
     }
 }

@@ -291,6 +291,7 @@ pub enum WsCmdAction {
     Undo,
     Redo,
     History,
+    Recover,
     Sync,
     Inspect,
 }

@@ -995,3 +995,79 @@ fn git_shim_tmpdir_real_git_strips_git_env_and_rejects_symlinks_with_nofollow() 
         assert_eq!(dotdot.status.code(), Some(1), "'..' escape outside $TMPDIR must fail");
     }
 }
+
+#[test]
+fn git_shim_live_workspace_reads_shim_state_without_env_and_lists_unignored() {
+    let td = tempfile::tempdir().unwrap();
+    let ws_dir = td.path().join("live_ws");
+    fs::create_dir_all(ws_dir.join(".wot-ws")).unwrap();
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::write(ws_dir.join(".gitignore"), "*.log\n").unwrap();
+    fs::write(ws_dir.join("src/lib.rs"), "pub fn live() {}\n").unwrap();
+    fs::write(ws_dir.join("debug.log"), "ignored log\n").unwrap();
+    fs::write(ws_dir.join(".DS_Store"), "finder noise\n").unwrap();
+
+    let rev_40 = "abcdef1234567890abcdef1234567890abcdef12";
+    let state = serde_json::json!({
+        "v": 1,
+        "rev_id_40": rev_40,
+        "short_rev": "abcdef123456",
+        "change_id": "00000000-0000-7000-8000-000000000001",
+        "change_prefix": "kwst",
+        "description": "live shim feature",
+        "author_name": "Alice Live",
+        "author_email": "alice@live.dev",
+        "commit_ns": 1_700_000_000_000_000_000_i64,
+        "porcelain": [
+            {"path": "src/lib.rs", "op": "modify", "old_path": null, "is_conflict": false}
+        ]
+    });
+    fs::write(
+        ws_dir.join(".wot-ws/shim-state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+
+    let run_live = |args: &[&str]| {
+        Command::new(shim_bin())
+            .current_dir(&ws_dir)
+            .args(args)
+            .env_remove("WOT_REV")
+            .env_remove("WOT_BRANCH")
+            .env_remove("WOT_DESC")
+            .env_remove("WOT_AUTHOR_NAME")
+            .env_remove("WOT_AUTHOR_EMAIL")
+            .output()
+            .unwrap()
+    };
+
+    let head = run_live(&["rev-parse", "HEAD"]);
+    assert_eq!(head.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), rev_40);
+
+    let short = run_live(&["rev-parse", "--short", "HEAD"]);
+    assert_eq!(String::from_utf8_lossy(&short.stdout).trim(), "abcdef123456");
+
+    let desc = run_live(&["describe", "--always"]);
+    assert_eq!(String::from_utf8_lossy(&desc.stdout).trim(), "kwst");
+
+    let desc_dirty = run_live(&["describe", "--always", "--dirty"]);
+    assert_eq!(String::from_utf8_lossy(&desc_dirty.stdout).trim(), "kwst-dirty");
+
+    let st = run_live(&["status", "--porcelain"]);
+    assert_eq!(st.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&st.stdout).contains("M  src/lib.rs"));
+
+    let show = run_live(&["show", "-s", "--format=%H:%h:%an:%ae:%s"]);
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout).trim(),
+        format!("{rev_40}:abcdef123456:Alice Live:alice@live.dev:live shim feature")
+    );
+
+    let ls = run_live(&["ls-files"]);
+    assert_eq!(ls.status.code(), Some(0));
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(ls_out.contains("src/lib.rs"), "{ls_out}");
+    assert!(!ls_out.contains("debug.log"), "{ls_out}");
+    assert!(!ls_out.contains(".DS_Store"), "{ls_out}");
+}

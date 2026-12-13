@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Optional release version override (defaults to tag name or 0.1.0-<sha>)
+        description: Optional release version override (defaults to tag name or 0.1.1-<sha>)
         type: string
         required: false
 
@@ -16,11 +16,23 @@ permissions:
 
 jobs:
   client:
-    name: Client Bundle (${{ matrix.os }})
+    name: Client Bundle (${{ matrix.target }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            cross: false
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            cross: false
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            cross: true
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -28,6 +40,8 @@ jobs:
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -41,19 +55,22 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.1.0-${GITHUB_SHA::7}"
+              raw="0.1.1-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"
           fi
           version="${raw#v}"
-          target="$(rustc -vV | awk '/^host:/ {print $2}')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "target=${target}" >> "$GITHUB_OUTPUT"
+          echo "target=${{ matrix.target }}" >> "$GITHUB_OUTPUT"
 
       - name: Build client binaries (wot_cli)
         working-directory: native
-        run: cargo build --release -p wot_cli
+        run: |
+          cargo build --release -p wot_cli --target "${{ matrix.target }}"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cargo build --release -p wot_cli --bin wot
+          fi
 
       - name: Assemble wot-client archive and checksum
         shell: bash
@@ -64,14 +81,19 @@ jobs:
           stage="stage/${pkg}"
 
           mkdir -p "${stage}/bin" "${stage}/completions" "${stage}/man/man1" "${stage}/config" dist
-          cp native/target/release/wot "${stage}/bin/wot"
-          cp native/target/release/wot-git-shim "${stage}/bin/wot-git-shim"
+          cp "native/target/${target}/release/wot" "${stage}/bin/wot"
+          cp "native/target/${target}/release/wot-git-shim" "${stage}/bin/wot-git-shim"
           chmod +x "${stage}/bin/wot" "${stage}/bin/wot-git-shim"
 
-          "${stage}/bin/wot" completions bash > "${stage}/completions/wot.bash"
-          "${stage}/bin/wot" completions zsh > "${stage}/completions/_wot"
-          "${stage}/bin/wot" completions fish > "${stage}/completions/wot.fish"
-          "${stage}/bin/wot" manpages --out "${stage}/man/man1"
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            host_wot="native/target/release/wot"
+          else
+            host_wot="${stage}/bin/wot"
+          fi
+          "${host_wot}" completions bash > "${stage}/completions/wot.bash"
+          "${host_wot}" completions zsh > "${stage}/completions/_wot"
+          "${host_wot}" completions fish > "${stage}/completions/wot.fish"
+          "${host_wot}" manpages --out "${stage}/man/man1"
 
           cp config/workstation.toml.example "${stage}/config/workstation.toml.example"
           cp README.md "${stage}/README.md"
@@ -91,7 +113,7 @@ jobs:
       - name: Upload client release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: release-client-${{ matrix.os }}
+          name: release-client-${{ matrix.target }}
           retention-days: 1
           path: |
             dist/*.tar.gz
@@ -145,7 +167,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.1.0-${GITHUB_SHA::7}"
+              raw="0.1.1-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"
@@ -229,7 +251,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.1.0-${GITHUB_SHA::7}"
+              raw="0.1.1-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"
@@ -297,7 +319,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.1.0-${GITHUB_SHA::7}"
+              raw="0.1.1-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"

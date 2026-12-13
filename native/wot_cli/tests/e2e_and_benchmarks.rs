@@ -662,7 +662,7 @@ fn e2e_full_cli_daemon_ipc_tls_lifecycle_and_zero_git_vocabulary() {
     daemon_guard.stop();
 
     // 11. `wot submit` over TLS 1.3 -> marks change `landing` on brain; then land stack onto `main`.
-    let (submit_out, _) = run_wot_checked(&cfg_path, &state_dir, &ws_dir, &["submit", "@"]);
+    let (submit_out, _) = run_wot_checked(&cfg_path, &state_dir, &ws_dir, &["--json", "submit", "@"]);
     let submit_val: serde_json::Value = serde_json::from_str(&submit_out).unwrap();
     assert_eq!(submit_val["state"].as_str(), Some("landing"));
 
@@ -797,6 +797,7 @@ fn e2e_bundle_create_and_import_across_airgapped_brains_and_workstations() {
         &state_a,
         &ws_a,
         &[
+            "--json",
             "bundle",
             "create",
             &revset_expr,
@@ -834,7 +835,7 @@ fn e2e_bundle_create_and_import_across_airgapped_brains_and_workstations() {
         &cfg_b,
         &state_b,
         &ws_b,
-        &["bundle", "import", transferred_bundle.to_str().unwrap()],
+        &["--json", "bundle", "import", transferred_bundle.to_str().unwrap()],
     );
     let bimport_json: serde_json::Value = serde_json::from_str(&bimport_out).unwrap();
     assert_eq!(bimport_json["imported"].as_array().unwrap().len(), 2);

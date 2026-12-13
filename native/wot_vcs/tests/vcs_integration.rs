@@ -20,7 +20,8 @@ use wot_vcs::{
     At, CheckExecutor, CheckOutcome, CommitRequest, Content, Edit, KvPrincipalDirectory,
     ManualClock, MemoryAuditSink, PrincipalDirectory, RefCommitter, SessionRecord,
     SyncChangeHeadRef, SyncPushChange, SyncPushRequest, TrustedBrain, UserRecord, VcsClock,
-    VcsConfig, VcsResult, WotVcsEngine, bundle_create, bundle_import_changes, change_ref_name,
+    VcsConfig, VcsResult, WotVcsEngine, bundle_create, bundle_import_changes,
+    bundle_import_changes_with_opts, change_ref_name,
     read_change_meta, read_ref_log, sync_pull, sync_push, verify_ref_chain,
 };
 
@@ -1297,7 +1298,10 @@ write = ["alice"]
     h2_trusted.add_user("alice", "Alice", "alice@ex.com", true);
     let alice2 = h2_trusted.user_session("alice", 0);
     let eng2 = h2_trusted.engine();
-    let imported_ok = bundle_import_changes(&eng2, &alice2, "dst_repo", &signed_bundle).unwrap();
+    let cross_repo_err = bundle_import_changes(&eng2, &alice2, "dst_repo", &signed_bundle).unwrap_err();
+    assert_eq!(cross_repo_err.code, WireErrorCode::CasMismatch);
+    let imported_ok =
+        bundle_import_changes_with_opts(&eng2, &alice2, "dst_repo", &signed_bundle, true).unwrap();
     assert_eq!(imported_ok.len(), 1);
     assert!(imported_ok[0].imported_from.verified);
     assert_eq!(imported_ok[0].imported_from.source_brain_id, "brain-one");
@@ -1308,8 +1312,14 @@ write = ["alice"]
     let h2_untrusted = Harness::new(VcsConfig::default());
     h2_untrusted.add_user("alice", "Alice", "alice@ex.com", true);
     let alice3 = h2_untrusted.user_session("alice", 0);
-    let imported_unv =
-        bundle_import_changes(&h2_untrusted.engine(), &alice3, "dst_repo", &unsigned_bundle).unwrap();
+    let imported_unv = bundle_import_changes_with_opts(
+        &h2_untrusted.engine(),
+        &alice3,
+        "dst_repo",
+        &unsigned_bundle,
+        true,
+    )
+    .unwrap();
     assert!(!imported_unv[0].imported_from.verified);
 }
 
@@ -1823,5 +1833,80 @@ fn sync_push_stack_conflicts_already_landed_and_agent_protected_refusal() {
         .unwrap_err()
         .code,
         WireErrorCode::GrantDenied
+    );
+}
+
+#[test]
+fn v010_bundle_legacy_decode_and_split_description_and_log_entry_fields() {
+    let h = Harness::new(VcsConfig::default());
+    h.add_user("alice", "Alice", "alice@ex.com", true);
+    let alice = h.user_session("alice", 0);
+    let eng = h.engine();
+
+    let c1 = commit_files(
+        &eng,
+        &alice,
+        "repo_a",
+        None,
+        &[("a.txt", b"a1\n"), ("b.txt", b"b1\n")],
+        "initial multi-file",
+    )
+    .unwrap();
+
+    let c1_cid = eng.parse_change("repo_a", &c1.change_id).unwrap();
+
+    // Split without explicit first message leaves first change description empty (no duplication).
+    let split_def = eng
+        .split_change_with_messages(&alice, "repo_a", &c1_cid, &["a.txt".into()], None, None)
+        .unwrap();
+    let first_cid = eng
+        .parse_change("repo_a", split_def["first"]["change_id"].as_str().unwrap())
+        .unwrap();
+    let rest_cid = eng
+        .parse_change("repo_a", split_def["rest"]["change_id"].as_str().unwrap())
+        .unwrap();
+    let meta_first = read_change_meta(&*h.store, "repo_a", &first_cid).unwrap().unwrap();
+    let meta_rest = read_change_meta(&*h.store, "repo_a", &rest_cid).unwrap().unwrap();
+    assert_eq!(meta_first.description, "");
+    assert_eq!(meta_rest.description, "initial multi-file");
+
+    // Graph/LogEntry populates extended metadata fields cleanly.
+    let entries = eng
+        .log_with_at("repo_a", "mine() | main", None, Some(rest_cid), &alice)
+        .unwrap();
+    let rest_entry = entries
+        .iter()
+        .find(|e| e.change_id == wot_vcs::cid_str(&rest_cid))
+        .expect("rest LogEntry");
+    assert!(rest_entry.is_current);
+    assert!(!rest_entry.change_prefix.is_empty());
+    assert_eq!(rest_entry.by_name, "Alice");
+    assert_eq!(rest_entry.by_email, "alice@ex.com");
+    assert_eq!(rest_entry.status, "open");
+    assert!(!rest_entry.parents.is_empty());
+
+    // Bundle created in `repo_a` works in same `repo_a` on another brain, and rejects `repo_b` unless allow_unrelated.
+    let b = bundle_create(&eng, &alice, "repo_a", &[first_cid, rest_cid], None).unwrap();
+    let h_other = Harness::new(VcsConfig::default());
+    h_other.add_user("alice", "Alice", "alice@ex.com", true);
+    let alice_other = h_other.user_session("alice", 0);
+    let eng_other = h_other.engine();
+    assert_eq!(
+        bundle_import_changes(&eng_other, &alice_other, "repo_b", &b)
+            .unwrap_err()
+            .code,
+        WireErrorCode::CasMismatch
+    );
+    assert_eq!(
+        bundle_import_changes(&eng_other, &alice_other, "repo_a", &b)
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        bundle_import_changes_with_opts(&eng_other, &alice_other, "repo_b", &b, true)
+            .unwrap()
+            .len(),
+        2
     );
 }

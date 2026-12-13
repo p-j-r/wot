@@ -11,7 +11,7 @@
 ## Documentation
 
 - [Project Overview & Quickstart](README.md): User-first introduction, end-user installation (zero Erlang/OTP required), 60-second `--plain` quickstart, and audience navigation.
-- [User Guide](docs/user-guide.md): Complete human workflow guide covering installation, `workstation.toml`, `--plain` vs. `--local-full`/`--sparse`, stacks, conflict resolution, `undo`/`redo`, offline `GRVBNDL1` bundles, reviews, `wot-git-shim`, shell prompt, and `wot verify --local`.
+- [User Guide](docs/user-guide.md): Complete human workflow guide covering installation, `workstation.toml` / `WOT_USER_*` identity, `.gitignore` + `.wotignore`, `--plain` vs. `--local-full`/`--sparse`, stacks (`-r`/`--rev`), conflict resolution, `undo`/`redo --dry-run`, `recover`, offline `GRVBNDL1` bundles, reviews, `wot-git-shim`, shell prompt, and `wot verify --local`.
 - [Operator Guide](docs/operator-guide.md): Deploying the Central Brain (`wot-server`: `wotd`, `wot-engine`, `wot-git`) and pairing Build Cluster runners (`wot-node`, `wot-sandbox-exec`), TLS/FIDO2 auth, ACLs, and `wot admin` operations.
 - [VSCodium Extension](ide/vscodium-wot/README.md): Native VSCodium SCM integration over `scm-server` (zero `.git` dependency).
 - [Neovim Plugin](ide/neovim-wot/README.md): Native Neovim gutter hunks, inline blame, and `wot_radar` notifications over `scm.sock`.

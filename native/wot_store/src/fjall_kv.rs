@@ -518,6 +518,14 @@ pub fn local_ops_cursor_key(ws_id: &str) -> Vec<u8> {
     k
 }
 
+/// `local_ops` exact expected cursor snapshot: `0x03 | ws_len_u16 | ws_id` (value: `WsStateSnapshot` CBOR).
+#[must_use]
+pub fn local_ops_cursor_snapshot_key(ws_id: &str) -> Vec<u8> {
+    let mut k = vec![0x03];
+    push_str16(&mut k, ws_id);
+    k
+}
+
 // ─────────────────────────────── engine ────────────────────────────────
 
 fn kv_err(e: &fjall::Error) -> StoreError {

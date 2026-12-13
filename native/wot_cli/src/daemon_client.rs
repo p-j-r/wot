@@ -166,7 +166,7 @@ pub async fn run_daemon_server(cfg: WorkstationConfig) -> Result<(), CliError> {
     register_persisted_workspaces(&daemon, &cfg);
 
     let ws_handle = daemon.start_daemon_ipc(caller.clone(), brain.clone()).await?;
-    let scm_cookie = cfg.state_dir().join("scm.cookie");
+    let scm_cookie = cfg.cookie_path();
     let scm_daemon = Arc::clone(&daemon);
     let scm_caller = caller;
     let scm_brain = brain;
@@ -209,7 +209,7 @@ pub async fn run_daemon_server(cfg: WorkstationConfig) -> Result<(), CliError> {
             }
         })
     });
-    let scm_handle = IpcServer::start(cfg.scm_endpoint(), scm_cookie, scm_handler).await?;
+    let scm_handle = IpcServer::start_reusing_cookie(cfg.scm_endpoint(), scm_cookie, scm_handler).await?;
 
     tokio::signal::ctrl_c().await?;
 

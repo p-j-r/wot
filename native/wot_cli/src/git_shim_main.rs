@@ -16,10 +16,13 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use wot_cache_mount::plain::list_unignored_workspace_files;
 use wot_model::SENTINEL_WOT_WS;
+use wot_workstation::ShimState;
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -252,34 +255,180 @@ fn normalize_lexical(p: &Path) -> PathBuf {
 
 // ─────────────────────────────── Wot Workspace Read-Only Queries ───────────────────────────────
 
+fn read_shim_state_nofollow(ws_root: &Path) -> Option<ShimState> {
+    let sentinel = ws_root.join(SENTINEL_WOT_WS);
+    let sm = fs::symlink_metadata(&sentinel).ok()?;
+    if sm.file_type().is_symlink() || !sm.is_dir() {
+        return None;
+    }
+    let path = sentinel.join("shim-state.json");
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let mut f = opts.open(&path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    f.read_to_end(&mut buf).ok()?;
+    serde_json::from_slice(&buf).ok()
+}
+
+fn find_sibling_wot_bin() -> PathBuf {
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let cand = dir.join(if cfg!(windows) { "wot.exe" } else { "wot" });
+        if cand.is_file() {
+            return cand;
+        }
+    }
+    PathBuf::from("wot")
+}
+
+fn bootstrap_shim_state_if_needed(ws_root: &Path) -> Option<ShimState> {
+    if let Some(st) = read_shim_state_nofollow(ws_root) {
+        return Some(st);
+    }
+    if env::var_os("WOT_SHIM_BOOTSTRAP").is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    if !ws_root.join(SENTINEL_WOT_WS).join("workspace.toml").is_file() {
+        return None;
+    }
+    let _ = Command::new(find_sibling_wot_bin())
+        .arg("--ws")
+        .arg(ws_root)
+        .arg("st")
+        .env("WOT_SHIM_BOOTSTRAP", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    read_shim_state_nofollow(ws_root)
+}
+
+fn format_porcelain_from_shim(state: &ShimState) -> String {
+    let mut out = String::new();
+    for ent in &state.porcelain {
+        let code = if ent.is_conflict {
+            "UU"
+        } else {
+            match ent.op.as_str() {
+                "add" | "added" => "A ",
+                "del" | "delete" | "deleted" => "D ",
+                "rename" | "renamed" => "R ",
+                _ => "M ",
+            }
+        };
+        if let Some(old_p) = &ent.old_path {
+            out.push_str(&format!("{code} {old_p} -> {}\n", ent.path));
+        } else {
+            out.push_str(&format!("{code} {}\n", ent.path));
+        }
+    }
+    out
+}
+
+fn format_unix_secs_utc(commit_ns: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let secs = commit_ns.div_euclid(1_000_000_000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m, d, hour, min, sec)
+}
+
 fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
     let sub = parsed.subcommand.as_deref().unwrap_or("");
-    let rev = env::var("WOT_REV")
-        .ok()
-        .filter(|s| !s.is_empty())
+    let env_rev = env::var("WOT_REV").ok().filter(|s| !s.is_empty());
+    let live_state = if env_rev.is_some() {
+        None
+    } else {
+        bootstrap_shim_state_if_needed(ws_root)
+    };
+
+    let rev = env_rev
+        .or_else(|| live_state.as_ref().map(|s| s.rev_id_40.clone()))
         .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
     let short_rev: String = rev.chars().take(12).collect();
     let branch = env::var("WOT_BRANCH")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| env::var("WOT_CHANGE_PREFIX").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            live_state
+                .as_ref()
+                .map(|s| s.change_prefix.clone())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "main".to_owned());
     let desc = env::var("WOT_DESC")
         .ok()
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            live_state.as_ref().and_then(|s| {
+                if !s.description.is_empty() {
+                    Some(s.description.clone())
+                } else if !s.change_prefix.is_empty() {
+                    Some(format!("wot change {}", s.change_prefix))
+                } else {
+                    None
+                }
+            })
+        })
         .unwrap_or_else(|| "wot workspace change".to_owned());
     let author_name = env::var("WOT_AUTHOR_NAME")
         .ok()
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            live_state
+                .as_ref()
+                .map(|s| s.author_name.clone())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "Wot User".to_owned());
     let author_email = env::var("WOT_AUTHOR_EMAIL")
         .ok()
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            live_state
+                .as_ref()
+                .map(|s| s.author_email.clone())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| "wot@example.com".to_owned());
+    let commit_ns = live_state.as_ref().map_or(0, |s| s.commit_ns);
+    let porcelain_str = env::var("WOT_GIT_STATUS_PORCELAIN")
+        .ok()
+        .or_else(|| live_state.as_ref().map(format_porcelain_from_shim))
+        .unwrap_or_default();
 
     match sub {
         "rev-parse" => {
-            let mut short_mode = false;
+            let mut short_len: Option<usize> = None;
             let mut abbrev_ref = false;
             let mut handled_any = false;
             for arg in &parsed.sub_args {
@@ -303,15 +452,24 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                     "--abbrev-ref" => {
                         abbrev_ref = true;
                     }
-                    s if s == "--short" || s.starts_with("--short=") => {
-                        short_mode = true;
+                    "--short" => {
+                        short_len = Some(12);
+                    }
+                    s if s.starts_with("--short=") => {
+                        let n = s
+                            .trim_start_matches("--short=")
+                            .parse::<usize>()
+                            .unwrap_or(12)
+                            .clamp(4, rev.len().max(4));
+                        short_len = Some(n);
                     }
                     "--verify" | "-q" | "--quiet" => {}
                     "HEAD" | "@" => {
                         if abbrev_ref {
                             println!("{branch}");
-                        } else if short_mode {
-                            println!("{short_rev}");
+                        } else if let Some(n) = short_len {
+                            let s: String = rev.chars().take(n).collect();
+                            println!("{s}");
                         } else {
                             println!("{rev}");
                         }
@@ -330,7 +488,12 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                 }
             }
             if !handled_any {
-                println!("{rev}");
+                if let Some(n) = short_len {
+                    let s: String = rev.chars().take(n).collect();
+                    println!("{s}");
+                } else {
+                    println!("{rev}");
+                }
             }
             Ok(0)
         }
@@ -340,12 +503,9 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                 .iter()
                 .any(|a| a == "--porcelain" || a == "-s" || a == "--short" || a.starts_with("--porcelain="));
             if porcelain {
-                // Clean or env-provided status lines (never mutate).
-                if let Ok(lines) = env::var("WOT_GIT_STATUS_PORCELAIN")
-                    && !lines.is_empty()
-                {
-                    print!("{lines}");
-                    if !lines.ends_with('\n') {
+                if !porcelain_str.is_empty() {
+                    print!("{porcelain_str}");
+                    if !porcelain_str.ends_with('\n') {
                         println!();
                     }
                 }
@@ -363,7 +523,7 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             if let Some(f) = fmt {
                 println!(
                     "{}",
-                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email)
+                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email, commit_ns)
                 );
             } else if parsed.sub_args.iter().any(|a| a == "--oneline") {
                 println!("{short_rev} {desc}");
@@ -376,12 +536,22 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             Ok(0)
         }
         "describe" => {
-            if let Ok(tag) = env::var("WOT_TAG")
+            let want_dirty = parsed.sub_args.iter().any(|a| a == "--dirty" || a.starts_with("--dirty="));
+            let base_desc = if let Ok(tag) = env::var("WOT_TAG")
                 && !tag.is_empty()
             {
-                println!("{tag}");
+                tag
+            } else if let Some(ref st) = live_state
+                && !st.change_prefix.is_empty()
+            {
+                st.change_prefix.clone()
             } else {
-                println!("{short_rev}");
+                short_rev.clone()
+            };
+            if want_dirty && !porcelain_str.trim().is_empty() {
+                println!("{base_desc}-dirty");
+            } else {
+                println!("{base_desc}");
             }
             Ok(0)
         }
@@ -400,7 +570,7 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             if let Some(f) = fmt {
                 println!(
                     "{}",
-                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email)
+                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email, commit_ns)
                 );
             } else {
                 println!("commit {rev}");
@@ -411,7 +581,7 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             Ok(0)
         }
         "ls-files" => handle_ls_files(ws_root, &parsed.sub_args),
-        "diff" => handle_diff(&parsed.sub_args),
+        "diff" => handle_diff(ws_root, &parsed.sub_args, &porcelain_str, live_state.is_some()),
         // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint (§8.2).
         "commit" | "push" | "pull" | "fetch" | "merge" | "rebase" | "checkout" | "switch"
         | "reset" | "revert" | "cherry-pick" | "add" | "rm" | "mv" | "stash" | "tag"
@@ -466,7 +636,14 @@ fn handle_ls_files(ws_root: &Path, sub_args: &[String]) -> Result<u8, String> {
             );
         }
     } else if !only_deleted_or_modified {
-        collect_ws_files(ws_root, ws_root, &mut paths);
+        let scratch = ["target/", "node_modules/", ".venv/", "dist/"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        match list_unignored_workspace_files(ws_root, &scratch) {
+            Ok(files) => paths.extend(files),
+            Err(_) => collect_ws_files(ws_root, ws_root, &mut paths),
+        }
     }
 
     paths.sort();
@@ -523,7 +700,12 @@ fn collect_ws_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn handle_diff(sub_args: &[String]) -> Result<u8, String> {
+fn handle_diff(
+    ws_root: &Path,
+    sub_args: &[String],
+    porcelain: &str,
+    has_live_state: bool,
+) -> Result<u8, String> {
     let mut name_only = false;
     let mut stat = false;
     let mut quiet = false;
@@ -557,7 +739,6 @@ fn handle_diff(sub_args: &[String]) -> Result<u8, String> {
     }
 
     let raw_diff = env::var("WOT_GIT_DIFF").unwrap_or_default();
-    let porcelain = env::var("WOT_GIT_STATUS_PORCELAIN").unwrap_or_default();
     let changed_paths: Vec<String> = porcelain
         .lines()
         .filter_map(|line| {
@@ -600,6 +781,26 @@ fn handle_diff(sub_args: &[String]) -> Result<u8, String> {
         if !raw_diff.ends_with('\n') {
             println!();
         }
+        return Ok(0);
+    }
+    if has_live_state
+        && !changed_paths.is_empty()
+        && env::var_os("WOT_SHIM_BOOTSTRAP").is_none()
+    {
+        let mut cmd = Command::new(find_sibling_wot_bin());
+        cmd.arg("--ws")
+            .arg(ws_root)
+            .arg("diff")
+            .env("WOT_SHIM_BOOTSTRAP", "1");
+        for p in &path_filters {
+            cmd.arg("-p").arg(p);
+        }
+        if let Ok(out) = cmd.output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            print!("{text}");
+        }
     }
     Ok(0)
 }
@@ -611,8 +812,21 @@ fn format_git_placeholders(
     desc: &str,
     author_name: &str,
     author_email: &str,
+    commit_ns: i64,
 ) -> String {
     let subject = desc.lines().next().unwrap_or("");
+    let (ci, c_iso) = if commit_ns > 0 {
+        let (y, m, d, h, min, sec) = format_unix_secs_utc(commit_ns);
+        (
+            format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{sec:02} +0000"),
+            format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}+00:00"),
+        )
+    } else {
+        (
+            "1970-01-01 00:00:00 +0000".to_owned(),
+            "1970-01-01T00:00:00+00:00".to_owned(),
+        )
+    };
     fmt.replace("%H", rev)
         .replace("%h", short_rev)
         .replace("%s", subject)
@@ -621,8 +835,8 @@ fn format_git_placeholders(
         .replace("%cn", author_name)
         .replace("%ae", author_email)
         .replace("%ce", author_email)
-        .replace("%ci", "1970-01-01 00:00:00 +0000")
-        .replace("%cI", "1970-01-01T00:00:00+00:00")
+        .replace("%ci", &ci)
+        .replace("%cI", &c_iso)
 }
 
 // ─────────────────────────────── $TMPDIR Real Git Execution ───────────────────────────────

@@ -12,7 +12,9 @@ use wot_model::{ChangeId, SessionContext};
 use wot_proto::WireErrorCode;
 use wot_revset::{EvalContext, eval_revset};
 use wot_vcs::WotVcsEngine;
-use wot_vcs::sync::{ImportedChangeResult, bundle_create, bundle_import_changes};
+use wot_vcs::sync::{
+    ImportedChangeResult, bundle_create, bundle_import_changes_with_opts,
+};
 
 use crate::{Result, WorkstationError};
 
@@ -102,8 +104,20 @@ pub fn import_bundle_file(
     repo: &str,
     in_path: &Path,
 ) -> Result<BundleImportReport> {
+    import_bundle_file_with_opts(engine, caller, repo, in_path, false)
+}
+
+/// Like [`import_bundle_file`], with `allow_unrelated` controlling whether bundles created from
+/// a different repository are accepted (`false` rejects cross-repo bundles with `CasMismatch`).
+pub fn import_bundle_file_with_opts(
+    engine: &WotVcsEngine<'_>,
+    caller: &SessionContext,
+    repo: &str,
+    in_path: &Path,
+    allow_unrelated: bool,
+) -> Result<BundleImportReport> {
     let bytes = fs::read(in_path)?;
-    let imported = bundle_import_changes(engine, caller, repo, &bytes)?;
+    let imported = bundle_import_changes_with_opts(engine, caller, repo, &bytes, allow_unrelated)?;
     let verified = imported
         .first()
         .is_some_and(|r| r.imported_from.verified);

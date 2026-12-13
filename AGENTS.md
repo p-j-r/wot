@@ -21,7 +21,7 @@ wot guide --topic agent --json
 ### Workspace Detection & Modes
 Wot repositories have **no `.git` directory**. Locate the nearest ancestor containing `.wot-ws/workspace.toml`:
 
-- **`plain`**: Standalone local repository stored in `.wot-ws/local_store`. No brain connection; commands requiring a brain (`sync`, `submit`, `check`, `build`, `review` network actions, `handoff`, `inspect`) fail deterministically with exit `5` (`brain_unreachable`).
+- **`plain`**: Standalone local repository stored in `.wot-ws/local_store`. No brain connection; commands requiring a brain (`sync`, `submit`, `check`, `build`, `review` network actions, `handoff`, and inspecting unknown remote workspaces with `inspect <remote_ws>`) fail deterministically with exit `5` (`brain_unreachable`). Plain and brain workspaces share `.gitignore`, `.wotignore`, `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), with `.wotignore` able to re-include (`!pattern`).
 - **`local_full`**: Brain-connected full tree checkout managed via `wot _daemon`.
 - **`sparse`**: Brain-connected partial tree checkout (`sparse_paths` materialized; unmounted subtrees omitted).
 - **Outside a workspace**: Any workspace command exits `1` (`Not inside a Wot workspace`) with `Run: wot open <repo> [dir] --local-full`.
@@ -43,10 +43,10 @@ Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$E
    wot desc -m "feat: updated summary"
    ```
    Working-copy edits snapshot automatically into `@`—there is no staging step.
-3. **Manipulate stacks non-interactively (preview destructive rewrites with `--dry-run`):**
+3. **Manipulate stacks non-interactively (preview destructive rewrites with `--dry-run`, and pass `-r <revset>` or positional revset consistently):**
    ```bash
    wot --json split --dry-run path/a.rs
-   wot --json split path/a.rs
+   wot --json split path/a.rs -m "feat: extracted part"
    wot --json move <k_to_z> --onto <dest_revset>
    wot --json fold --from <src> --into <dst>
    ```
@@ -65,22 +65,28 @@ Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$E
    ```
 6. **Recover safely:**
    ```bash
+   wot --json undo --dry-run
    wot --json undo
+   wot --json redo --dry-run
    wot --json redo
    wot --json history
    wot --json history --restore <op_id_prefix>
+   wot --json recover --list
+   wot --json recover <rev_prefix> --dry-run
    ```
 7. **Hand off, bundle, or submit:**
    ```bash
+   wot --json inspect                         # Inspect current workspace offline or remote ws via brain
    wot --json handoff <revset> --to <principal> -m "ready for review"
    wot --json submit --stack                  # Brain-connected landing train
    wot --json bundle create @ -o out.wotbundle # Air-gapped / --plain transfer
+   wot --json bundle import out.wotbundle --allow-unrelated
    ```
 
 ### Build-Script Compatibility (`wot-git-shim`)
 - Do **not** run mutating `git` commands (`commit`, `add`, `checkout`, `stash`, `push`, `pull`, `merge`, `rebase`, `reset`, `init`, `clone`, etc.) inside a Wot workspace.
 - `wot` rejects Git verbs with exit `2`, and `wot-git-shim` (installed as `git` in sandboxed `PATH`) refuses all 26 mutating Git verbs with exit `1`.
-- `wot-git-shim` answers read-only metadata queries (`rev-parse`, `status --porcelain`, `log`, `describe`, `show`, `ls-files`, `diff`) inside Wot workspaces and only passes through real `git` for isolated repositories strictly inside `$TMPDIR` (verifying every path component with `O_NOFOLLOW` and stripping all `GIT_*` env vars).
+- `wot-git-shim` answers read-only metadata queries (`rev-parse`, `status --porcelain`, `log`, `describe`, `show`, `ls-files`, `diff`) inside Wot workspaces from env vars (`WOT_REV`) or live `.wot-ws/shim-state.json` without taking any `fjall` lock, and only passes through real `git` for isolated repositories strictly inside `$TMPDIR` (verifying every path component with `O_NOFOLLOW` and stripping all `GIT_*` env vars).
 
 ### Deterministic Exit Codes (`0..=5`) & 3-Part Errors
 Every `wot` failure prints a 3-part plain-English error to `stderr` and exits with an exact `ExitCode`:
@@ -103,7 +109,7 @@ Agent sessions (e.g., `EH_TOKEN` or brain `tokens_file` bearer tokens) are **nev
 | Classification | Commands | Agent Access |
 | :--- | :--- | :--- |
 | **Safe Inspection & Local Ops** | `wot` (overview), `st`, `diff`, `graph`/`log`, `radar`, `inspect`, `schema`, `guide`, `prompt`, `watch --once`, `verify --local` | Allowed (bounded by `eh_grant.vc` `ro`/`rw`/`deny`/`cli_allow` and `acls.toml`) |
-| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `history`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/`rw`/`protected_paths` (`OWNERS`, `.eh/**`, `.wot/**`) |
+| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `recover`, `history`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/`rw`/`protected_paths` (`OWNERS`, `.eh/**`, `.wot/**`) |
 | **User-Session Only (No `EH_TOKEN`)** | `auth login`, `approve`, `token create` | **Forbidden (`exit 3`)** |
 | **Owner / Brain-Admin Only** | `wot admin <machine\|user\|purge\|flaky\|release\|git>` (and top-level aliases `machine`, `user`, `purge`, `flaky`, `release`, `git`), `wot verify --brain` | **Forbidden (`exit 3`)** |
 

@@ -65,7 +65,7 @@ detect_target() {
       printf 'aarch64-unknown-linux-gnu\n'
       ;;
     *)
-      die "Unsupported OS/architecture combination: $os $arch"
+      die "Unsupported OS/architecture for prebuilt binaries: $os $arch (supported: macOS/Linux x86_64 and aarch64). Install from source with: cargo install --git https://github.com/p-j-r/wot wot_cli"
       ;;
   esac
 }
@@ -357,8 +357,8 @@ main() {
     archive_file="$WORK_DIR/$archive_name"
     sha_file="$WORK_DIR/${archive_name}.sha256"
     log "Downloading $archive_url"
-    download_file "$archive_url" "$archive_file"
-    download_file "$sha_url" "$sha_file"
+    download_file "$archive_url" "$archive_file" || die "Prebuilt release archive unavailable at $archive_url (HTTP error or unsupported release target). Install from source instead: cargo install --git https://github.com/${repo} wot_cli"
+    download_file "$sha_url" "$sha_file" || die "Checksum file unavailable at $sha_url."
     verify_sha256 "$archive_file" "$sha_file"
 
     extract_dir="$WORK_DIR/extract"
@@ -375,7 +375,7 @@ main() {
         log "Note: add '$prefix/bin' to your PATH (e.g., export PATH=\"$prefix/bin:\$PATH\")."
         ;;
     esac
-    log "Run 'wot --help' or 'wot open --plain .' to get started."
+    log "Run 'wot --help' or 'cd <your-project> && wot open --plain .' to get started."
   fi
 }
 

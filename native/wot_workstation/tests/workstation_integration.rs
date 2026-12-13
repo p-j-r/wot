@@ -31,7 +31,8 @@ use wot_workstation::scm_server::scm_status;
 use wot_workstation::ws_sync::{
     LoopbackBrainClient, OpenWorkspaceMode, OpenWorkspaceRequest, TlsBrainClient, TlsBrainServer,
     approve_change, comment_change, describe_change, drop_change, fold_change, handoff_change,
-    move_change, open_workspace, redo_workspace, resolve_conflict, split_change, start_change,
+    move_change, open_workspace, preview_redo_workspace, preview_undo_workspace, recover_list,
+    recover_revision, redo_workspace, resolve_conflict, split_change, start_change,
     status_report, submit_change, switch_change, sync_workspace, undo_workspace,
 };
 use wot_workstation::{RemoteBrain, WorkstationConfig};
@@ -965,4 +966,139 @@ async fn acl_opaque_subtrees_and_plain_copy_isolation_and_daemon_ipc() {
     assert_eq!(imp.imported[0].by.user_id, "alice");
 
     ipc_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn bug1_and_features_1_2_undo_snapshot_dry_run_and_recover() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_store = Arc::new(LooseStore::open(td.path().join("brain")).unwrap());
+    let alice = user_session("alice", "Alice");
+    seed_user(brain_store.as_ref(), "alice", "Alice");
+    let brain = Arc::new(LoopbackBrainClient::new(
+        brain_store.clone(),
+        VcsConfig::default(),
+    ));
+    brain.register_session("tok-alice", alice.clone());
+
+    let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+    let seed = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "demo".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "a.txt".into(),
+                    content: Content::Bytes(b"a1\n".to_vec()),
+                    executable: None,
+                }],
+                description: "initial repo".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let seed_cid: ChangeId = seed.change_id.parse().unwrap();
+    eng.land(&alice, "demo", &seed_cid, Some(&seed.rev_id))
+        .unwrap();
+
+    let ws_dir = td.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = WorkstationDaemon::open(cfg).unwrap();
+
+    open_workspace(
+        &daemon,
+        &alice,
+        brain.as_ref(),
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "plain-ws".into(),
+            repo: "demo".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: vec![],
+            scratch_paths: vec!["target/".into()],
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    let c1 = daemon.snapshot_working_copy("plain-ws", &alice).unwrap().change_id;
+
+    // Bug 1 repro: start c2 -> write b.txt -> st -> undo -> redo!
+    let c2 = start_change(&daemon, &alice, "plain-ws", None, "c2").unwrap();
+    fs::write(ws_dir.join("b.txt"), b"b1\n").unwrap();
+    daemon.snapshot_working_copy("plain-ws", &alice).unwrap();
+
+    let dry_u = preview_undo_workspace(&daemon, &alice, "plain-ws").unwrap();
+    assert!(!dry_u.would_mutate);
+    assert!(dry_u.snapshot_op_required);
+    assert!(ws_dir.join("b.txt").exists());
+    assert_eq!(
+        status_report(&daemon, &alice, None, None, "plain-ws")
+            .await
+            .unwrap()
+            .current_change_id,
+        c2
+    );
+
+    let u1 = undo_workspace(&daemon, &alice, "plain-ws").unwrap();
+    assert!(u1.recorded_snapshot_op.is_some());
+    assert!(!ws_dir.join("b.txt").exists(), "undo must remove b.txt from disk");
+
+    let u2 = undo_workspace(&daemon, &alice, "plain-ws").unwrap();
+    assert_eq!(u2.restored_change_id, Some(c1));
+
+    // Edit while undone refuses redo with CasMismatch without wiping redo history.
+    fs::write(ws_dir.join("conflict_edit.txt"), b"edited after undo\n").unwrap();
+    let redo_err = redo_workspace(&daemon, &alice, "plain-ws").unwrap_err();
+    assert_eq!(redo_err.wire_code(), WireErrorCode::CasMismatch);
+    fs::remove_file(ws_dir.join("conflict_edit.txt")).unwrap();
+
+    let dry_r = preview_redo_workspace(&daemon, &alice, "plain-ws").unwrap();
+    assert!(!dry_r.would_mutate);
+    let r1 = redo_workspace(&daemon, &alice, "plain-ws").unwrap();
+    assert_eq!(r1.restored_change_id, Some(c2));
+    let r2 = redo_workspace(&daemon, &alice, "plain-ws").unwrap();
+    assert!(r2.files_written.iter().any(|p| p == "b.txt"));
+    assert_eq!(fs::read(ws_dir.join("b.txt")).unwrap(), b"b1\n");
+
+    // Feature 2: supersede a revision via in-place edit/describe and recover it.
+    fs::write(ws_dir.join("lost.txt"), b"important v1\n").unwrap();
+    let snap_lost = daemon.snapshot_working_copy("plain-ws", &alice).unwrap();
+    fs::write(ws_dir.join("lost.txt"), b"overwritten v2\n").unwrap();
+    describe_change(&daemon, &alice, "plain-ws", None, "v2 overwrote").unwrap();
+
+    let cands = recover_list(&daemon, &alice, "plain-ws").unwrap();
+    assert!(
+        cands.iter().any(|c| c.rev_id == snap_lost.rev_id),
+        "expected superseded rev {} in recover_list: {:?}",
+        snap_lost.rev_id,
+        cands
+    );
+
+    let short_rev = snap_lost.rev_id.to_string()[..15].to_owned();
+    let rec_dry = recover_revision(&daemon, &alice, "plain-ws", &short_rev, true).unwrap();
+    assert!(rec_dry.dry_run && !rec_dry.would_mutate);
+    assert_eq!(fs::read(ws_dir.join("lost.txt")).unwrap(), b"overwritten v2\n");
+
+    let rec_apply = recover_revision(&daemon, &alice, "plain-ws", &short_rev, false).unwrap();
+    assert!(!rec_apply.dry_run);
+    assert!(rec_apply.applied_files.iter().any(|p| p == "lost.txt") || !rec_apply.conflicts.is_empty());
+
+    // Purged target fails with WireErrorCode::Purged.
+    daemon
+        .local_store()
+        .kv_put(
+            KvPartition::PurgeEpochs,
+            &wot_store::purge_tomb_key(&snap_lost.rev_id),
+            &[1],
+        )
+        .unwrap();
+    let purged_err = recover_revision(&daemon, &alice, "plain-ws", &short_rev, false).unwrap_err();
+    assert_eq!(purged_err.wire_code(), WireErrorCode::Purged);
 }

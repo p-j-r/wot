@@ -38,7 +38,7 @@ sparse_paths = []    # populated when mode == "sparse"
 
 | Mode | Behavior |
 | :--- | :--- |
-| **`plain`** | Standalone local repository in `<ws_root>/.wot-ws/local_store`. Local commands work offline; brain-only commands (`sync`, `submit`, `build`, `check`, `handoff`, `inspect`, `review` network actions) return exit `5` (`brain_unreachable`). |
+| **`plain`** | Standalone local repository in `<ws_root>/.wot-ws/local_store`. Local commands (including `wot inspect` on this or another local workspace, and `wot recover`) work offline; brain-only commands (`sync`, `submit`, `build`, `check`, `handoff`, `review` network actions, and remote `inspect <remote_ws>`) return exit `5` (`brain_unreachable`). |
 | **`local_full`** | Full workspace materialized from the central brain (`wotd`) via `wot _daemon`. |
 | **`sparse`** | Partial workspace materializing only `sparse_paths`. |
 | **Not in workspace** | Workspace commands fail with exit `1`, context `cwd: <path>`, and `Run: wot open <repo> [dir] --local-full`. |
@@ -69,7 +69,7 @@ wot --json radar
 wot --json start -m "feat: implement parser"
 wot --json desc -m "feat: implement parser + tests"
 wot --json split --dry-run src/parser.rs
-wot --json split src/parser.rs
+wot --json split src/parser.rs -m "feat: extract parser"
 wot --json move <k_to_z> --onto <dest_revset> --dry-run
 wot --json fold --from @ --into @- --dry-run
 wot --json drop <k_to_z> --dry-run
@@ -84,18 +84,25 @@ wot --json resolve <path> --keep-incoming
 wot --json resolve <path> --keep-base
 wot --json resolve <path> --file <resolved_file>
 
-# Operation journal recovery
+# Operation journal & revision recovery
+wot --json undo --dry-run
 wot --json undo
+wot --json redo --dry-run
 wot --json redo
 wot --json history
 wot --json history --restore <op_id_prefix>
+wot --json recover --list
+wot --json recover <rev_prefix> --dry-run
+wot --json recover <rev_prefix>
 
-# Review summary, comments, handoff, bundles, and landing
+# Review summary, inspect, comments, handoff, bundles, and landing
+wot --json inspect
 wot --json review --summary
 wot --json comment @ -m "Verified edge cases" --path src/parser.rs --line 18
 wot --json handoff @ --to alice -m "Ready for owner review"
 wot --json submit --stack
 wot --json bundle create "stack(@)" -o feature.wotbundle
+wot --json bundle import feature.wotbundle --allow-unrelated
 ```
 
 ### Key JSON Payload Shapes
@@ -136,7 +143,7 @@ Run: <exact next command>
 
 When `wot-git-shim` is installed as `git` in an agent sandbox:
 - **Mutating Git commands fail (`exit 1`):** `commit`, `push`, `pull`, `fetch`, `merge`, `rebase`, `checkout`, `switch`, `reset`, `revert`, `cherry-pick`, `add`, `rm`, `mv`, `stash`, `tag`, `init`, `clone`, `am`, `apply`, `clean`, `gc`, `prune`, `remote`, `config`, `branch`, and `diff --output` are refused inside Wot workspaces with a plain-English `wot` hint.
-- **Read-only metadata queries succeed (`exit 0`):** `rev-parse` (`HEAD`, `@`, `--show-toplevel`, `--is-inside-work-tree`, `--is-bare-repository`, `--git-dir`, `--short`, `--abbrev-ref`), `status` (`--porcelain`), `log`, `describe`, `show`, `ls-files` (`-z`), and `diff` (`--name-only`, `--stat`, `--quiet`).
+- **Read-only metadata queries succeed (`exit 0`):** `rev-parse` (`HEAD`, `@`, `--show-toplevel`, `--is-inside-work-tree`, `--is-bare-repository`, `--git-dir`, `--short`, `--abbrev-ref`), `status` (`--porcelain`), `log`, `describe`, `show`, `ls-files` (`-z`), and `diff` (`--name-only`, `--stat`, `--quiet`), backed by `WOT_REV`..`WOT_AUTHOR_EMAIL` or live `.wot-ws/shim-state.json`.
 - **`$TMPDIR` real-git passthrough:** Invocations targeting genuine Git repositories strictly inside `$TMPDIR` verify every path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` with `O_NOFOLLOW` (no symlinks), strip all `GIT_*` override variables, and execute `real_git_bin` with `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
 
 ### `EH_TOKEN` & Owner-Action Boundaries

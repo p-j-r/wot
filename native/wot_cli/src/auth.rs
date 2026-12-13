@@ -62,8 +62,11 @@ pub fn ensure_not_agent_eh_token(action: &str) -> Result<(), CliError> {
             format!(
                 "Refusing '{action}': EH_TOKEN is set in this environment. Agent sessions cannot open or impersonate a user login session."
             ),
-            vec!["credential: EH_TOKEN (agent session)".to_owned()],
-            format!("Unset EH_TOKEN and run '{action}' from your own workstation shell."),
+            vec![
+                "credential: EH_TOKEN (agent session)".to_owned(),
+                format!("Command `{action}` is restricted when EH_TOKEN is set."),
+            ],
+            format!("env -u EH_TOKEN {action}"),
         ));
     }
     Ok(())
@@ -330,8 +333,12 @@ pub fn sign_login_challenge_with_ssh_keygen(
                 key_path.display(),
                 String::from_utf8_lossy(&output.stderr).trim()
             ),
-            vec![key_path.display().to_string()],
-            "Touch your FIDO2 security key or verify your SSH key passphrase, then retry 'wot auth login'.",
+            vec![
+                key_path.display().to_string(),
+                "Touch your FIDO2 security key or verify your SSH key passphrase before retrying."
+                    .to_owned(),
+            ],
+            "wot auth login",
         ));
     }
 
@@ -383,8 +390,8 @@ pub async fn login(
         CliError::permission(
             WireErrorCode::Unauthenticated,
             format!("Brain Ed25519 public key is missing or invalid in workstation.toml: {e}"),
-            Vec::new(),
-            "Set user.brain_ed25519_pubkey in ~/.config/wot/workstation.toml and retry 'wot auth login'.",
+            vec!["Set user.brain_ed25519_pubkey in ~/.config/wot/workstation.toml.".to_owned()],
+            "wot auth login",
         )
     })?;
     let expected_spki = ed25519_spki_sha256_hex(&pinned_pubkey);
@@ -424,8 +431,11 @@ pub async fn login(
                 "Brain SPKI fingerprint mismatch: expected {expected_spki}, got {}.",
                 chal.brain_spki_sha256
             ),
-            vec![format!("brain: {brain_addr}")],
-            "Verify user.brain_ed25519_pubkey in ~/.config/wot/workstation.toml before retrying 'wot auth login'.",
+            vec![
+                format!("brain: {brain_addr}"),
+                "Verify user.brain_ed25519_pubkey in ~/.config/wot/workstation.toml.".to_owned(),
+            ],
+            "wot auth login",
         ));
     }
 
@@ -542,7 +552,7 @@ pub async fn call_brain_op(
                         sock_path.display()
                     ),
                     vec![format!("brain: {}", sock_path.display())],
-                    format!("Retry 'wot {action_name}' once connected."),
+                    format!("wot {action_name}"),
                 )
             })?;
             stream.write_all(&encoded).await?;
@@ -556,8 +566,8 @@ pub async fn call_brain_op(
             return Err(CliError::from_wire(
                 WireErrorCode::BrainUnreachable,
                 "Unix sockets are unsupported on this platform.".to_owned(),
-                Vec::new(),
-                "Configure TCP brain_addr.",
+                vec!["Set workstation.brain_addr in ~/.config/wot/workstation.toml.".to_owned()],
+                "wot auth status",
             ));
         }
     } else {
@@ -566,7 +576,7 @@ pub async fn call_brain_op(
                 WireErrorCode::BrainUnreachable,
                 format!("Cannot reach Wot brain at '{addr}' for '{action_name}': {e}"),
                 vec![format!("brain: {addr}")],
-                format!("Retry 'wot {action_name}' once connected."),
+                format!("wot {action_name}"),
             )
         })?;
         stream.write_all(&encoded).await?;
@@ -580,7 +590,7 @@ pub async fn call_brain_op(
             WireErrorCode::BrainUnreachable,
             format!("Brain '{addr}' closed connection before replying to '{action_name}'."),
             vec![format!("brain: {addr}")],
-            format!("Retry 'wot {action_name}'."),
+            format!("wot {action_name}"),
         )
     })?;
     let reply: WireReply<serde_json::Value> = resp.header_as().map_err(|e| {

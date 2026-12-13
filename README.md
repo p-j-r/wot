@@ -27,10 +27,10 @@ Verifies the archive SHA-256 checksum and installs `wot`, `wot-git-shim`, bash/z
 ### Option 2: Homebrew
 
 ```bash
-brew install --formula ./packaging/homebrew/wot.rb
+curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
 ```
 
-See [`packaging/homebrew/wot.rb`](packaging/homebrew/wot.rb).
+Or install from crates / source (`cargo install --git https://github.com/p-j-r/wot wot_cli`) or download prebuilt binaries for Linux/macOS (`x86_64` and `arm64`) from [GitHub Releases](https://github.com/p-j-r/wot/releases) (`packaging/homebrew/wot.rb` contains the Homebrew formula).
 
 ### Option 3: Build Just the CLI from Source
 
@@ -93,13 +93,17 @@ wot guide --topic agent --json     # Agent workflow, safety rules, and workspace
 
 See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`llms.txt`](llms.txt) for direct agent onboarding contracts.
 
+### Key Highlights
+- **Ignore & Identity Defaults:** Honors `.gitignore`, `.wotignore` (including `!negation` overrides), `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), with identity falling back from `WOT_USER_NAME`/`WOT_USER_EMAIL` and `~/.config/wot/workstation.toml` to `~/.gitconfig`.
+- **Safe Editing & Recovery:** Consistent `-r`/`--rev` across commands, `wot split -m` without copying descriptions, `wot undo`/`redo --dry-run` (with automatic unsaved working-copy snapshotting), `wot recover --list` / `<rev>` for superseded revisions, `wot inspect` on local workspaces offline, `wot bundle import --allow-unrelated`, and lock-free `wot-git-shim` metadata via `.wot-ws/shim-state.json`.
+
 ---
 
 ## Documentation & Audience Map
 
 | Audience | What You Need | Guide & References |
 | :--- | :--- | :--- |
-| **Human Developers** | Daily stack workflows, conflict resolution (`your change:` / `base:` / `incoming:`), `undo`/`redo`, offline bundles, shell prompt | [`docs/user-guide.md`](docs/user-guide.md) |
+| **Human Developers** | Daily stack workflows, conflict resolution (`your change:` / `base:` / `incoming:`), `undo`/`redo --dry-run`, `recover`, offline bundles, shell prompt | [`docs/user-guide.md`](docs/user-guide.md) |
 | **IDE Users** | Gutter hunks, inline blame, hunk revert, and `wot_radar` collision warnings over `scm-server` | [`ide/vscodium-wot/README.md`](ide/vscodium-wot/README.md), [`ide/neovim-wot/README.md`](ide/neovim-wot/README.md) |
 | **AI Agents & Harness Integrators** | `wot schema`, `--json` loop, exit codes `0..=5`, `EH_TOKEN` boundaries, `wot-git-shim`, `eh` grant/event bridge | [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`llms.txt`](llms.txt) |
 | **Server & Build-Cluster Operators** | Deploying `wot-server` (`wotd` + `wot-engine` + `wot-git`) and pairing `wot-node` + `wot-sandbox-exec` runners | [`docs/operator-guide.md`](docs/operator-guide.md) |

@@ -124,7 +124,7 @@ impl ScmServer {
                 }
             })
         });
-        IpcServer::start(endpoint, cookie_path, handler).await
+        IpcServer::start_reusing_cookie(endpoint, cookie_path, handler).await
     }
 }
 

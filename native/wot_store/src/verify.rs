@@ -1683,5 +1683,63 @@ fn verify_refs_and_collect_roots(
         }
     }
 
+    // 7. LocalOps (`0x01` rows prev/new snapshots & `0x03` cursor snapshot) so active/redoable
+    //    local undo states remain valid reachable roots.
+    let push_ws_snap_roots = |snap_bytes: &[u8], origin: &str, roots: &mut Vec<(ObjectId, String)>| {
+        if let Ok(cv) = CborValue::decode(snap_bytes)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+        {
+            if let Some(CborValue::Bytes(b)) = r.take_opt(2)
+                && let Ok(id) = ObjectId::from_slice(b)
+                && id != ObjectId::ZERO
+            {
+                roots.push((id, format!("{origin}:base_rev")));
+            }
+            if let Some(CborValue::Bytes(b)) = r.take_opt(3)
+                && let Ok(id) = ObjectId::from_slice(b)
+                && id != ObjectId::ZERO
+            {
+                roots.push((id, format!("{origin}:working_tree")));
+            }
+            if let Some(CborValue::Map(heads)) = r.take_opt(4) {
+                for (_, st_val) in heads {
+                    if let Ok(mut cr) = IntMapReader::from_value(st_val) {
+                        if let Some(CborValue::Bytes(b)) = cr.take_opt(0)
+                            && let Ok(id) = ObjectId::from_slice(b)
+                            && id != ObjectId::ZERO
+                        {
+                            roots.push((id, format!("{origin}:head_rev")));
+                        }
+                        if let Some(CborValue::Array(revs)) = cr.take_opt(1) {
+                            for rv in revs {
+                                if let CborValue::Bytes(b) = rv
+                                    && let Ok(id) = ObjectId::from_slice(b)
+                                    && id != ObjectId::ZERO
+                                {
+                                    roots.push((id, format!("{origin}:rev")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    for (_, v) in store.kv_prefix_scan(KvPartition::LocalOps, &[0x01])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+        {
+            if let Some(CborValue::Bytes(prev)) = r.take_opt(2) {
+                push_ws_snap_roots(prev, "local_ops:prev", roots);
+            }
+            if let Some(CborValue::Bytes(next)) = r.take_opt(3) {
+                push_ws_snap_roots(next, "local_ops:next", roots);
+            }
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::LocalOps, &[0x03])? {
+        push_ws_snap_roots(&v, "local_ops:cursor", roots);
+    }
+
     Ok(())
 }

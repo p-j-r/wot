@@ -47,6 +47,46 @@ use crate::watcher::{
 use crate::ws_sync::{RemoteBrain, handle_ws_cmd};
 use crate::{Result, WorkstationConfig, WorkstationError};
 
+/// One changed-path entry recorded in `<ws_root>/.wot-ws/shim-state.json` for `wot-git-shim`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimStatusEntry {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    pub op: String,
+    pub is_conflict: bool,
+}
+
+/// Lock-free workspace snapshot metadata written atomically to `<ws_root>/.wot-ws/shim-state.json`
+/// so build scripts invoking `wot-git-shim` never contend on `fjall`'s single-writer lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShimState {
+    pub v: u8,
+    pub rev_id_40: String,
+    pub short_rev: String,
+    pub change_id: String,
+    pub change_prefix: String,
+    pub description: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub commit_ns: i64,
+    pub porcelain: Vec<ShimStatusEntry>,
+}
+
+/// Write `<ws_root>/.wot-ws/shim-state.json` atomically.
+pub fn write_shim_state(ws_root: &Path, state: &ShimState) -> Result<()> {
+    let sentinel = ws_root.join(wot_model::SENTINEL_WOT_WS);
+    if !sentinel.is_dir() {
+        return Ok(());
+    }
+    let dst = sentinel.join("shim-state.json");
+    let tmp = sentinel.join(format!("shim-state.json.tmp.{}", std::process::id()));
+    let encoded = serde_json::to_vec(state)?;
+    fs::write(&tmp, encoded)?;
+    fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
 /// Magic prefix of `prompts/<ws_id>.bin` (`WOTP` + version 1).
 pub const PROMPT_MAGIC: &[u8; 4] = b"WOTP";
 const PROMPT_VERSION: u8 = 1;
@@ -234,6 +274,7 @@ pub struct SnapshotOutcome {
     pub tree_id: ObjectId,
     pub amended: bool,
     pub changed_files: Vec<String>,
+    pub files_skipped: usize,
     pub open_conflicts: Vec<String>,
     pub symlink_fallbacks: Vec<String>,
 }
@@ -502,7 +543,24 @@ impl WorkstationDaemon {
             )
         })?;
         let meta = read_change_meta(self.local_store.as_ref(), &info.repo_id, &cid)?;
-        let (description, conflict_count, dirty_count) = if let Some(ref m) = meta
+        let ws_state = read_ws_state(self.local_store.as_ref(), ws_id)?.unwrap_or_default();
+        let prefix = short_k_to_z_prefix(
+            self.local_store.as_ref(),
+            &info.repo_id,
+            cid,
+            self.config.ui.short_change_prefix_min,
+        );
+
+        let (
+            description,
+            conflict_count,
+            dirty_count,
+            rev_id_40,
+            author_name,
+            author_email,
+            commit_ns,
+            porcelain,
+        ) = if let Some(ref m) = meta
             && let Some(tip) = m.tip()
         {
             let rev = wot_merge::load_revision(self.local_store.as_ref(), &tip)?;
@@ -512,18 +570,48 @@ impl WorkstationDaemon {
                 .filter(|c| c.new_kind == Some(EntryKind::Conflict))
                 .count() as u32;
             let dirty = rev.changed.len() as u32;
-            (m.description.clone(), conflicts, dirty)
+            let rev_40 = tip.to_hex()[..40].to_owned();
+            let por = rev
+                .changed
+                .iter()
+                .map(|c| ShimStatusEntry {
+                    path: String::from_utf8_lossy(&c.path).into_owned(),
+                    old_path: c
+                        .old_path
+                        .as_ref()
+                        .map(|op| String::from_utf8_lossy(op).into_owned()),
+                    op: wot_vcs::changed_op_str(c.op).to_owned(),
+                    is_conflict: c.new_kind == Some(EntryKind::Conflict),
+                })
+                .collect();
+            (
+                m.description.clone(),
+                conflicts,
+                dirty,
+                rev_40,
+                rev.by.name,
+                rev.by.email,
+                rev.timestamps.commit_ns,
+                por,
+            )
         } else {
-            (String::new(), 0, 0)
+            (
+                String::new(),
+                0,
+                0,
+                "0000000000000000000000000000000000000000".to_owned(),
+                self.config.user.name.clone(),
+                self.config.user.email.clone(),
+                0,
+                Vec::new(),
+            )
         };
-        let ws_state = read_ws_state(self.local_store.as_ref(), ws_id)?.unwrap_or_default();
-        let prefix = short_k_to_z_prefix(self.local_store.as_ref(), &info.repo_id, cid, self.config.ui.short_change_prefix_min);
         let status = PromptStatus {
             ws_id: ws_id.to_owned(),
             repo_id: info.repo_id,
             change_id: cid,
-            change_prefix: prefix,
-            description,
+            change_prefix: prefix.clone(),
+            description: description.clone(),
             dirty_count,
             conflict_count,
             unsynced_count: ws_state.unsynced_changes.len() as u32,
@@ -532,6 +620,19 @@ impl WorkstationDaemon {
             updated_ns: now_ns(),
         };
         write_prompt_status(&self.prompts_dir, &status)?;
+        let shim_state = ShimState {
+            v: 1,
+            short_rev: rev_id_40[..12].to_owned(),
+            rev_id_40,
+            change_id: cid.to_string(),
+            change_prefix: prefix,
+            description,
+            author_name,
+            author_email,
+            commit_ns,
+            porcelain,
+        };
+        let _ = write_shim_state(&info.ws_root, &shim_state);
         Ok(status)
     }
 
@@ -611,6 +712,8 @@ impl WorkstationDaemon {
             disk_changes.push(ch.clone());
         }
 
+        let files_skipped = scan.scratch_skipped + scan.ignored_skipped;
+
         if disk_changes.is_empty() && existing_conflicts.is_empty() {
             return Ok(SnapshotOutcome {
                 change_id: cid,
@@ -618,6 +721,7 @@ impl WorkstationDaemon {
                 tree_id: tip_rev.tree,
                 amended: false,
                 changed_files: Vec::new(),
+                files_skipped,
                 open_conflicts: Vec::new(),
                 symlink_fallbacks,
             });
@@ -735,6 +839,7 @@ impl WorkstationDaemon {
                 tree_id: tip_rev.tree,
                 amended: false,
                 changed_files,
+                files_skipped,
                 open_conflicts,
                 symlink_fallbacks,
             });
@@ -749,6 +854,7 @@ impl WorkstationDaemon {
                 tree_id: tip_rev.tree,
                 amended: false,
                 changed_files: Vec::new(),
+                files_skipped,
                 open_conflicts,
                 symlink_fallbacks,
             });
@@ -850,6 +956,7 @@ impl WorkstationDaemon {
             tree_id: new_tree,
             amended: true,
             changed_files,
+            files_skipped,
             open_conflicts,
             symlink_fallbacks,
         })
@@ -1006,7 +1113,7 @@ fn is_under_any(path: &str, prefixes: &[String]) -> bool {
     })
 }
 
-fn read_file_nofollow(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_file_nofollow(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);

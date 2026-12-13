@@ -238,6 +238,21 @@ impl IpcServer {
         Self::start_with_policy(endpoint, cookie_path, PeerPolicy::CurrentUser, handler).await
     }
 
+    /// Bind and serve `endpoint`, reusing an existing valid cookie at `cookie_path` if present
+    /// (for secondary endpoints like `scm.sock` sharing `daemon.cookie`), or generating one if absent.
+    pub async fn start_reusing_cookie(
+        endpoint: IpcEndpoint,
+        cookie_path: PathBuf,
+        handler: IpcHandler,
+    ) -> Result<IpcServerHandle> {
+        let cookie = match read_cookie_file(&cookie_path) {
+            Ok(existing) => existing,
+            Err(_) => generate_and_write_cookie(&cookie_path)?,
+        };
+        Self::start_with_cookie_value(endpoint, cookie_path, cookie, PeerPolicy::CurrentUser, handler)
+            .await
+    }
+
     /// Bind and serve `endpoint` with an explicit [`PeerPolicy`].
     pub async fn start_with_policy(
         endpoint: IpcEndpoint,
@@ -246,6 +261,16 @@ impl IpcServer {
         handler: IpcHandler,
     ) -> Result<IpcServerHandle> {
         let cookie = generate_and_write_cookie(&cookie_path)?;
+        Self::start_with_cookie_value(endpoint, cookie_path, cookie, policy, handler).await
+    }
+
+    async fn start_with_cookie_value(
+        endpoint: IpcEndpoint,
+        cookie_path: PathBuf,
+        cookie: String,
+        policy: PeerPolicy,
+        handler: IpcHandler,
+    ) -> Result<IpcServerHandle> {
         let (tx, rx) = oneshot::channel();
         let join = match &endpoint {
             IpcEndpoint::UnixSocket(path) => {

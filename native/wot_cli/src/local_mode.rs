@@ -20,9 +20,9 @@ use wot_store::{KvPartition, StoreBackend, shard_for_ref};
 use wot_vcs::{ChangeMeta, RefTxn, change_ref_name, principal_of, read_change_meta, stage_change_meta};
 use wot_workstation::ws_sync::handle_ws_cmd;
 use wot_workstation::{
-    OpenWorkspaceReport, WorkstationConfig, WorkstationDaemon, WorkspaceRegistration,
-    now_ns, read_ws_state, write_ws_state,
-    local_ops::WsStateRecord,
+    ChangeSnapshotState, OpenWorkspaceReport, WorkstationConfig, WorkstationDaemon,
+    WorkspaceRegistration, WsStateSnapshot, now_ns, read_ws_state, write_cursor_snapshot,
+    write_ws_state, local_ops::WsStateRecord,
 };
 
 use crate::{
@@ -199,6 +199,31 @@ pub fn init_plain_workspace(
 
     register_plain_workspace(&daemon, &ws_root_abs, &marker)?;
     let snap = daemon.snapshot_working_copy(ws_id, caller)?;
+    let mut change_heads = BTreeMap::new();
+    if let Ok(Some(tip_meta)) = read_change_meta(daemon.local_store().as_ref(), repo_id, &cid)
+        && let Some(tip) = tip_meta.tip()
+    {
+        change_heads.insert(
+            cid,
+            ChangeSnapshotState {
+                head_rev: tip,
+                revisions: tip_meta.revisions,
+                description: tip_meta.description,
+                status: tip_meta.status,
+                owner_user_id: tip_meta.owner_user_id,
+                split_parent: tip_meta.split_parent,
+            },
+        );
+    }
+    let baseline = WsStateSnapshot {
+        repo_id: repo_id.to_owned(),
+        current_change_id: Some(cid),
+        base_rev: main_rev_id,
+        working_tree: snap.tree_id,
+        change_heads,
+        ws_state,
+    };
+    write_cursor_snapshot(daemon.local_store().as_ref(), ws_id, &baseline)?;
     let _ = daemon.refresh_prompt(ws_id, false);
     let prefix = cid.to_k_to_z()[..cfg.ui.short_change_prefix_min.min(32)].to_owned();
 
@@ -210,6 +235,9 @@ pub fn init_plain_workspace(
         current_change_id: cid,
         change_prefix: prefix,
         files_written: snap.changed_files.len(),
+        files_skipped: snap.files_skipped,
+        mode: "plain".to_owned(),
+        fallback_to_plain: false,
         opaque_subtrees: Vec::new(),
         refused_paths: Vec::new(),
         symlink_fallbacks: snap.symlink_fallbacks,
@@ -352,12 +380,21 @@ fn collect_base_from_tree(
 /// Refuse brain-only commands in standalone plain mode with `BrainUnreachable` (exit 5).
 #[must_use]
 pub fn plain_brain_unreachable_err(action: &str) -> CliError {
+    let next_cmd = match action {
+        "sync" | "submit" | "handoff" => "wot bundle create @ -o changes.wotbundle",
+        _ => "wot verify --local",
+    };
     CliError::from_wire(
         WireErrorCode::BrainUnreachable,
         format!(
             "Cannot run 'wot {action}' in standalone plain mode because no Wot brain is connected."
         ),
-        Vec::new(),
-        "Configure workstation.brain_addr in ~/.config/wot/workstation.toml and retry, or use 'wot bundle create'.",
+        vec![
+            "Configure workstation.brain_addr in ~/.config/wot/workstation.toml to connect to a brain."
+                .to_owned(),
+            "For offline sharing in plain mode, export changes with 'wot bundle create'."
+                .to_owned(),
+        ],
+        next_cmd,
     )
 }

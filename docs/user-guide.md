@@ -11,10 +11,11 @@ For editor extensions, see [`ide/vscodium-wot/README.md`](../ide/vscodium-wot/RE
 End users only need the client artifacts—zero Erlang/OTP, server binaries, or build-cluster daemons are required:
 
 - **Linux / macOS installer script:** Run [`../install.sh`](../install.sh) to download, SHA-256 verify, and install `wot`, `wot-git-shim`, shell completions, and manpages from the `wot-client` release archive (supports `--prefix <dir>`, `--version <tag>`, `--from-archive <path>`, `--no-completions`, `--no-manpages`, and `--dry-run`).
-- **Homebrew:** Install via [`../packaging/homebrew/wot.rb`](../packaging/homebrew/wot.rb):
+- **Installer script:** Install prebuilt binaries (`x86_64`/`aarch64` Linux & macOS) or build automatically from source:
   ```bash
-  brew install --formula ./packaging/homebrew/wot.rb
+  curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
   ```
+- **From source with Cargo:** `cargo install --git https://github.com/p-j-r/wot wot_cli` (Homebrew formula source lives in [`../packaging/homebrew/wot.rb`](../packaging/homebrew/wot.rb)).
 - **Build just the CLI from source (Rust stable):**
   ```bash
   make install-cli               # Installs binaries, completions, and manpages to ~/.local
@@ -73,7 +74,7 @@ color = "auto"
   - `session.json` (`0600`) — active user session token
   - `ws_daemon.sock`, `scm.sock`, and `daemon.cookie` (`0600`) — local IPC endpoints
 - **Per-repository files:**
-  - `.wotignore` and default scratch exclusions (`target/`, `node_modules/`, `.venv/`, `dist/`) prevent build artifacts from polluting working-copy snapshots.
+  - `.gitignore`, `.wotignore`, `.git/info/exclude`, OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), and `scratch_paths` (`target/`, `node_modules/`, `.venv/`, `dist/`) prevent build/editor artifacts from polluting snapshots; `.wotignore` can override `.gitignore` with `!pattern`, and identity defaults from `WOT_USER_NAME`/`WOT_USER_EMAIL`, `[user]` in `workstation.toml`, or `~/.gitconfig`.
   - `.wot/config.toml` (and `.eh/project.toml`) configure repository-level `[workspace]` (`scratch_paths`, `protected_paths`), `[access]` (`auto_approve_if`), and `[verify]` check overrides.
   - `OWNERS` files control directory-level approval policies.
 
@@ -115,13 +116,13 @@ Wot has no staging index (`add`), no `checkout`, and no `stash` (those Git verbs
 | `wot` | Overview: `@`, touched files, compact stack & `main@N` graph, checks, and `wot_radar` |
 | `wot open <repo> [dir]` | Open a `--plain`, `--local-full`, or `--sparse` workspace |
 | `wot st` | Snapshot working copy into `@` and show changed files, conflicts, and radar warnings |
-| `wot start [revset] [-m "<msg>"]` | Start a new change stacked on `@` (or on `main@N` / any revset) |
-| `wot switch <revset>` | Move `@` to another change (`k..z` prefix, UUID, or revset) |
-| `wot desc [revset] [-m "<msg>"]` | Set description inline or open `$EDITOR` / `WOT_EDITOR` prefilled with changed files (`#` lines ignored) |
+| `wot start [-r <revset>] [-m "<msg>"]` | Start a new change stacked on `@` (or on `main@N` / any revset) |
+| `wot switch <revset>` | Move `@` to another change (`-r <revset>` also accepted) |
+| `wot desc [revset] [-m "<msg>"]` | Set description inline (`-r <revset>` also accepted) or open `$EDITOR` / `WOT_EDITOR` |
 | `wot diff [revset] [-p <path>...]` | Histogram unified diff (handles multi-hunk text, binary blobs, and executable mode changes) |
-| `wot graph [-r <revset>]` | Show stack & `main@N` graph (alias: `wot log`; defaults to `mine() \| main`) |
+| `wot graph [-r <revset>]` | Show Unicode DAG stack & `main@N` graph (`@`, `○`, `◆`, `×`, `↑`, `!`; alias: `wot log`) |
 | `wot radar [paths...]` | Show nearby active edits by peers or agents from `wot_radar` |
-| `wot inspect <ws_id>` | Inspect another workspace's snapshot read-only via the brain |
+| `wot inspect [ws_id]` | Inspect the current/local workspace offline or a remote workspace via the brain |
 
 ### Reorganizing Stacked Changes
 
@@ -131,7 +132,7 @@ Every stack rewrite supports `--dry-run` (and `--json`) to preview what would ch
 # Split `@` interactively (TUI picker) or by moving specific paths into a parent change
 wot split -i
 wot split src/part_a.rs --dry-run
-wot split src/part_a.rs
+wot split src/part_a.rs -m "feat: extracted part"
 
 # Fold `@` into its parent `@-` (or specify --from / --into)
 wot fold --from @ --into @-
@@ -202,15 +203,20 @@ wot resolve src/lib.rs --file ./manually_merged.rs
 
 ---
 
-## 6. Undo, Redo & Operation History
+## 6. Undo, Redo, Operation History & Recovery
 
-Every mutating workspace command (`start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `sync`, `scm_revert_hunk`) records a before/after snapshot in the `local_ops` journal:
+Every mutating workspace command (`start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `recover`, `sync`, `scm_revert_hunk`) records a before/after snapshot in the `local_ops` journal, and `wot undo` automatically snapshots any unsaved working-copy edits so `wot redo` never loses work:
 
 ```bash
+wot undo --dry-run              # Preview the undo target and file changes without mutating
 wot undo                        # Revert the previous workspace operation
+wot redo --dry-run              # Preview redo without mutating state
 wot redo                        # Re-apply an undone operation
 wot history                     # List op_seq, short op_id, and command (* marks current)
 wot history --restore <op_id>   # Jump directly to any prior operation ID or prefix
+wot recover --list              # List superseded or orphaned local revisions not reachable from main/@
+wot recover <rev> --dry-run     # Preview three-way merge recovery onto `@`
+wot recover <rev>               # Recover a superseded revision via three-way merge onto `@`
 ```
 
 - **Pre-sync changes:** `undo`/`redo`/`history --restore` restore exact working trees, `@`, and stack metadata locally.
@@ -241,9 +247,10 @@ Share stacks across air-gapped machines or `--plain` workspaces using BLAKE3-ver
 ```bash
 wot bundle create "stack(@)" -o feature.wotbundle
 wot bundle import feature.wotbundle
+wot bundle import foreign.wotbundle --allow-unrelated
 ```
 
-`wot bundle import` verifies the bundle checksum, preserves original `by` authorship chains, and imports changes cleanly without mutating `main`.
+`wot bundle import` verifies the bundle checksum, checks that the bundle came from the same repository (unless `--allow-unrelated` is passed), preserves original `by` authorship chains, and imports changes cleanly without mutating `main`.
 
 ### Builds, Checks, Reviews, Handoffs & Submit
 
@@ -257,7 +264,9 @@ wot review --summary            # Print non-interactive review summary
 wot comment kmqw -m "Consider splitting this helper" --path src/lib.rs --line 42
 wot comment kmqw -m "Fixed in latest rev" --thread <thread-uuid>
 
-wot approve kmqw --rev blake3:... --verdict approve   # Also: reject | request_changes
+wot approve kmqw --verdict approve                    # Single target: approve | reject | request_changes
+wot approve blake3:... --verdict approve              # Or target a specific revision ID directly
+wot approve kmqw --expected-rev blake3:... --verdict approve
 wot handoff kmqw --to bob -m "Please take over benchmarks"
 
 wot submit                      # Submit `@` to the Mode A/B landing train
@@ -272,7 +281,7 @@ wot submit --stack              # Submit `@` and its open ancestors together
 
 Some build tools (such as Cargo `build.rs` scripts using `vergen` or `git describe`) expect a `git` binary on `PATH`. Install or symlink `wot-git-shim` as `git` in build/sandbox environments:
 
-- Inside a Wot workspace (detected via `.wot-ws`, `WOT_WORKSPACE`, or `WOT_REV`), `wot-git-shim` answers read-only queries (`rev-parse`, `status --porcelain`, `log`, `describe --always`, `show`, `ls-files`, `diff`) using `WOT_REV`, `WOT_BRANCH`, `WOT_DESC`, `WOT_TAG`, `WOT_AUTHOR_NAME`, and `WOT_AUTHOR_EMAIL`.
+- Inside a Wot workspace (detected via `.wot-ws`, `WOT_WORKSPACE`, or `WOT_REV`), `wot-git-shim` answers read-only queries (`rev-parse`, `status --porcelain`, `log`, `describe --always`, `show`, `ls-files`, `diff`) using `WOT_REV`..`WOT_AUTHOR_EMAIL` or live `.wot-ws/shim-state.json` (written atomically by `wot` without taking any `fjall` lock).
 - All 26 mutating Git subcommands (plus `diff --output`) exit `1` with a plain-English `wot` instruction.
 - For temporary Git repositories strictly under `$TMPDIR` (such as Cargo dependency checkouts), `wot-git-shim` verifies every path component with `O_NOFOLLOW`, strips all `GIT_*` override variables, and invokes `real_git_bin` with hardened flags (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`).
 

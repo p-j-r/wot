@@ -24,9 +24,10 @@ wot schema --json
 wot guide --topic agent --json
 ```
 Check `.wot-ws/workspace.toml` (or run `wot --json st`):
-- If `mode = "plain"`: offline standalone repo (no brain; use `wot bundle create` instead of `sync`/`submit`).
+- If `mode = "plain"`: offline standalone repo (no brain; use `wot bundle create` instead of `sync`/`submit`; local `wot inspect` works offline).
 - If `mode = "local_full"` or `"sparse"`: brain-connected workspace via `wot _daemon`.
-- If not inside a workspace (`exit 1` with `Run: wot open ...`): open a plain local workspace with `wot open --plain <repo> [dir]` or a brain workspace with `wot open <repo> [dir] --local-full`.
+- If not inside a workspace (`exit 1` with `Run: wot open ...`): open a plain local workspace with `wot open --plain <repo> [dir]` or a brain workspace with `wot open <repo> [dir] --local-full`. Identity uses `WOT_USER_NAME`/`WOT_USER_EMAIL`, `workstation.toml` `[user]`, or fallback from `~/.gitconfig`.
+- Ignore rules: `.gitignore`, `.wotignore` (can `!` override `.gitignore`), `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`).
 
 ### Step 2: Inspect Changes & Stack Graph
 ```bash
@@ -48,7 +49,7 @@ wot --json switch <k_to_z_prefix>                    # Switch `@` to another cha
 Refactor stacks safely (preview with `--dry-run` before mutating):
 ```bash
 wot --json split --dry-run src/part1.rs
-wot --json split src/part1.rs                        # Moves paths to parent change, leaves rest in child
+wot --json split src/part1.rs -m "feat: extracted helper" # Moves paths to parent change, leaves rest in child
 wot --json fold --from @ --into @-                   # Fold `@` into parent
 wot --json move <k_to_z> --onto <dest_revset>        # Rebase change + descendants onto target
 wot --json drop <k_to_z>                             # Drop an unsynced local change
@@ -72,12 +73,17 @@ If `wot --json st` reports non-empty `conflicts` or `.wot-conflict.<name>` sidec
    ```
 3. Confirm `conflicts` is empty in `wot --json st`.
 
-### Step 6: Recover from Mistakes (`undo` / `redo` / `history`)
+### Step 6: Recover from Mistakes (`undo` / `redo` / `history` / `recover`)
 ```bash
-wot --json undo                    # Undo previous workspace operation
+wot --json undo --dry-run          # Preview undo without mutating state
+wot --json undo                    # Undo previous workspace operation (auto-snapshots unsaved edits)
+wot --json redo --dry-run          # Preview redo without mutating state
 wot --json redo                    # Redo undone operation
-wot --json history                 # List operation journal (`op_seq`, `op_id`, `cmd`)
+wot --json history                 # List operation journal (`op_seq`, `op_id`, `cmd`, `*` current)
 wot --json history --restore <op_id>
+wot --json recover --list          # List superseded/orphaned local revisions
+wot --json recover <rev> --dry-run # Preview three-way merge recovery
+wot --json recover <rev>           # Recover a superseded revision onto `@`
 ```
 
 ### Step 7: Sync, Hand Off, Bundle, or Land
@@ -91,6 +97,7 @@ wot --json history --restore <op_id>
 - **Offline / `--plain` workspace:**
   ```bash
   wot --json bundle create "stack(@)" -o changes.wotbundle
+  wot --json bundle import changes.wotbundle --allow-unrelated # Bypass cross-repo guard when intentional
   ```
 
 ---

@@ -1142,6 +1142,7 @@ struct BundleManifest {
     main_range: (u64, u64),
     changes: Vec<BundleChangeEntry>,
     pack_blake3: ObjectId,
+    repo_id: Option<String>,
 }
 
 impl BundleManifest {
@@ -1184,6 +1185,9 @@ impl BundleManifest {
             ),
         );
         m.insert(4, CborValue::bytes(self.pack_blake3.as_bytes().to_vec()));
+        if let Some(repo_id) = &self.repo_id {
+            m.insert(5, CborValue::text(repo_id.as_str()));
+        }
         Ok(m.encode()?)
     }
 
@@ -1230,12 +1234,14 @@ impl BundleManifest {
             _ => return Err(VcsError::invalid("bundle changes must be array")),
         };
         let pack_blake3 = c_oid(req(&mut r, 4)?)?;
+        let repo_id = r.take_opt(5).map(text).transpose()?;
         Ok(Self {
             source_brain_id,
             created_ns,
             main_range,
             changes,
             pack_blake3,
+            repo_id,
         })
     }
 }
@@ -1294,6 +1300,7 @@ pub fn bundle_create(
         main_range: (min_seq, max_seq),
         changes: entries,
         pack_blake3: ObjectId::hash_bytes(&pack),
+        repo_id: Some(repo.to_owned()),
     };
     let manifest_bytes = manifest.encode()?;
 
@@ -1331,6 +1338,18 @@ pub fn bundle_import_changes(
     repo: &str,
     bundle_bytes: &[u8],
 ) -> VcsResult<Vec<ImportedChangeResult>> {
+    bundle_import_changes_with_opts(engine, caller, repo, bundle_bytes, false)
+}
+
+/// Like [`bundle_import_changes`], with `allow_unrelated` controlling whether bundles created from
+/// a different repository are accepted (`false` rejects cross-repo bundles with `CasMismatch`).
+pub fn bundle_import_changes_with_opts(
+    engine: &WotVcsEngine<'_>,
+    caller: &wot_model::SessionContext,
+    repo: &str,
+    bundle_bytes: &[u8],
+    allow_unrelated: bool,
+) -> VcsResult<Vec<ImportedChangeResult>> {
     engine.check_repo(caller, repo)?;
     if caller.grant.rw_prefixes.is_empty() {
         return Err(VcsError::new(
@@ -1357,6 +1376,17 @@ pub fn bundle_import_changes(
     let manifest_bytes = &body[off..off + mlen];
     off += mlen;
     let manifest = BundleManifest::decode(manifest_bytes)?;
+    if !allow_unrelated
+        && let Some(src_repo) = &manifest.repo_id
+        && src_repo != repo
+    {
+        return Err(VcsError::new(
+            WireErrorCode::CasMismatch,
+            format!(
+                "bundle was created from repository `{src_repo}`, but this workspace belongs to `{repo}`; pass `--allow-unrelated` to import anyway"
+            ),
+        ));
+    }
 
     let slen = u16::from_be_bytes(body[off..off + 2].try_into().expect("2")) as usize;
     off += 2;

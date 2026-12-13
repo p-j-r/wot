@@ -30,10 +30,11 @@ use wot_tui::{
     SplitState,
 };
 use wot_vcs::{read_change_meta, scan_change_metas};
-use wot_workstation::local_ops::LocalRestoreOutcome;
+use wot_workstation::local_ops::{LocalRestoreOutcome, UndoRedoDryRunReport};
 use wot_workstation::ws_sync::open_workspace;
 use wot_workstation::{
-    OpenWorkspaceMode, OpenWorkspaceRequest, RemoteBrain, SyncDryRunReport, SyncReport,
+    BundleCreateReport, BundleImportReport, OpenWorkspaceMode, OpenWorkspaceRequest,
+    RecoverApplyReport, RecoverCandidate, RemoteBrain, SyncDryRunReport, SyncReport,
     TlsBrainClient, WorkstationConfig, WorkstationDaemon, WorkstationStatusReport,
 };
 use wot_cache_mount::cow::{ClonePolicy, SymlinkMode};
@@ -49,13 +50,14 @@ use crate::local_mode::{
     run_plain_ws_cmd,
 };
 use crate::manpages::generate_manpages;
-use crate::overview::{GraphEntryView, format_overview};
+use crate::overview::{GraphEntryView, format_graph_dag, format_mode_badge, format_overview};
 use crate::prompt::run_prompt;
 use crate::schema::{CommandAudience, GuideTopic, SchemaCategory, build_grouped_help_template, build_schema_json, render_guide};
 use crate::{
     CliError, PersistedWorkspaceEntry, WorkspaceMarker, WorkspaceMarkerMode,
-    build_caller_session, find_workspace_root, load_workstation_config,
-    upsert_workspace_registry, write_workspace_marker,
+    apply_git_identity_fallback, build_caller_session, find_workspace_root,
+    load_workspace_registry, load_workstation_config, upsert_workspace_registry,
+    write_workspace_marker,
 };
 
 /// Wot — Distributed, content-addressed, local-first version control (§21.3).
@@ -135,10 +137,13 @@ pub enum Commands {
     Resolve(ResolveArgs),
 
     /// Undo the previous workspace operation.
-    Undo,
+    Undo(UndoArgs),
 
     /// Redo the previously undone workspace operation.
-    Redo,
+    Redo(RedoArgs),
+
+    /// List or restore superseded or orphaned local change revisions.
+    Recover(RecoverArgs),
 
     /// Show workspace operation history or restore a past state.
     History(HistoryArgs),
@@ -285,6 +290,9 @@ pub struct OpenArgs {
 pub struct StartArgs {
     /// Optional base revset (defaults to `@`).
     pub revset: Option<String>,
+    /// Optional base revset flag alias (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Initial change description.
     #[arg(short = 'm', long = "message", value_name = "MSG")]
     pub message: Option<String>,
@@ -293,13 +301,20 @@ pub struct StartArgs {
 #[derive(Debug, Args)]
 pub struct SwitchArgs {
     /// Target change (`k..z` prefix, UUID, or revset).
-    pub revset: String,
+    #[arg(value_name = "REVSET", required_unless_present = "rev")]
+    pub revset: Option<String>,
+    /// Target change flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct DiffArgs {
     /// Target change or revset (defaults to `@`).
     pub revset: Option<String>,
+    /// Target change or revset flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Filter diff to specific paths.
     #[arg(short = 'p', long = "path", value_name = "PATH")]
     pub paths: Vec<String>,
@@ -307,8 +322,10 @@ pub struct DiffArgs {
 
 #[derive(Debug, Args)]
 pub struct GraphArgs {
+    /// Optional positional revset filter (defaults to `mine() | main`).
+    pub pos_revset: Option<String>,
     /// Revset filter (defaults to `mine() | main`).
-    #[arg(short = 'r', long = "revset", value_name = "REVSET")]
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "pos_revset")]
     pub revset: Option<String>,
 }
 
@@ -316,6 +333,9 @@ pub struct GraphArgs {
 pub struct DescArgs {
     /// Target change or revset (defaults to `@`).
     pub revset: Option<String>,
+    /// Target change or revset flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// New description message (opens `$EDITOR` when omitted).
     #[arg(short = 'm', long = "message", value_name = "MSG")]
     pub message: Option<String>,
@@ -333,8 +353,14 @@ pub struct SplitArgs {
     #[arg(long)]
     pub dry_run: bool,
     /// Target change revset (defaults to `@`).
-    #[arg(short = 'r', long = "rev", value_name = "REVSET")]
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET")]
     pub revset: Option<String>,
+    /// Description for the split-out (first) change (defaults to empty instead of copying).
+    #[arg(short = 'm', long = "first-message", value_name = "MSG")]
+    pub first_message: Option<String>,
+    /// Description for the remaining (second) change (keeps original description when omitted).
+    #[arg(long = "second-message", value_name = "MSG")]
+    pub second_message: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -353,7 +379,11 @@ pub struct FoldArgs {
 #[derive(Debug, Args)]
 pub struct MoveArgs {
     /// Change to move.
-    pub revset: String,
+    #[arg(value_name = "REVSET", required_unless_present = "rev")]
+    pub revset: Option<String>,
+    /// Change to move flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Destination parent revision (`--onto`).
     #[arg(long, value_name = "REVSET")]
     pub onto: String,
@@ -365,8 +395,42 @@ pub struct MoveArgs {
 #[derive(Debug, Args)]
 pub struct DropArgs {
     /// Change to drop.
-    pub revset: String,
+    #[arg(value_name = "REVSET", required_unless_present = "rev")]
+    pub revset: Option<String>,
+    /// Change to drop flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Preview dropping without mutating any state.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UndoArgs {
+    /// Preview the undo operation without mutating any state.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RedoArgs {
+    /// Preview the redo operation without mutating any state.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct RecoverArgs {
+    /// List superseded or unreachable local revisions available for recovery.
+    #[arg(long)]
+    pub list: bool,
+    /// Target revision (`blake3:...` or hex prefix) or `k..z` change prefix to recover.
+    #[arg(value_name = "REV")]
+    pub rev: Option<String>,
+    /// Target revision flag (`-r`/`--rev`).
+    #[arg(short = 'r', long = "rev", value_name = "REV", conflicts_with = "rev")]
+    pub rev_flag: Option<String>,
+    /// Preview recovery without mutating any state.
     #[arg(long)]
     pub dry_run: bool,
 }
@@ -408,8 +472,10 @@ pub struct SyncArgs {
 
 #[derive(Debug, Args)]
 pub struct BuildArgs {
+    /// Optional positional revision or revset (defaults to `@`).
+    pub pos_revset: Option<String>,
     /// Target revision or revset (defaults to `@`).
-    #[arg(long = "rev", value_name = "REVSET")]
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "pos_revset")]
     pub rev: Option<String>,
 }
 
@@ -417,6 +483,9 @@ pub struct BuildArgs {
 pub struct CheckArgs {
     /// Target change or revset (defaults to `@`).
     pub revset: Option<String>,
+    /// Target change or revset flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Run only checks affected by the change's modified inputs.
     #[arg(long)]
     pub affected: bool,
@@ -426,6 +495,9 @@ pub struct CheckArgs {
 pub struct SubmitArgs {
     /// Target change or revset (defaults to `@`).
     pub revset: Option<String>,
+    /// Target change or revset flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Submit the entire open ancestor stack together.
     #[arg(long)]
     pub stack: bool,
@@ -435,6 +507,9 @@ pub struct SubmitArgs {
 pub struct ReviewArgs {
     /// Change or revset to review (defaults to `@`).
     pub revset: Option<String>,
+    /// Target change or revset flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Print non-interactive summary instead of opening the TUI.
     #[arg(long)]
     pub summary: bool,
@@ -443,7 +518,11 @@ pub struct ReviewArgs {
 #[derive(Debug, Args)]
 pub struct CommentArgs {
     /// Target change or revset.
-    pub revset: String,
+    #[arg(value_name = "REVSET", required_unless_present = "rev")]
+    pub revset: Option<String>,
+    /// Target change or revset flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Comment body.
     #[arg(short = 'm', long = "message", value_name = "MSG")]
     pub message: String,
@@ -469,7 +548,7 @@ pub enum ExportNameSub {
     /// Bind an export name to a change.
     Set {
         name: String,
-        #[arg(short = 'r', long = "rev", value_name = "REVSET")]
+        #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET")]
         revset: Option<String>,
     },
     /// List export names for the current repository.
@@ -481,7 +560,11 @@ pub enum ExportNameSub {
 #[derive(Debug, Args)]
 pub struct HandoffArgs {
     /// Change to hand off.
-    pub revset: String,
+    #[arg(value_name = "REVSET", required_unless_present = "rev")]
+    pub revset: Option<String>,
+    /// Change to hand off flag (`-r`/`--rev`/`--revset`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+    pub rev: Option<String>,
     /// Target user or agent principal.
     #[arg(long, value_name = "PRINCIPAL")]
     pub to: String,
@@ -492,8 +575,8 @@ pub struct HandoffArgs {
 
 #[derive(Debug, Args)]
 pub struct InspectArgs {
-    /// Workspace ID to inspect read-only.
-    pub ws_id: String,
+    /// Workspace ID to inspect read-only (defaults to current workspace).
+    pub ws_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -506,19 +589,29 @@ pub struct BundleCmd {
 pub enum BundleSub {
     /// Export a revset into a `GRVBNDL1` bundle file.
     Create {
-        revset: String,
+        /// Change or revset to export (defaults to `@` if `-r` is also omitted).
+        #[arg(value_name = "REVSET")]
+        revset: Option<String>,
+        /// Target revset flag (`-r`/`--rev`/`--revset`).
+        #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
+        rev: Option<String>,
         #[arg(short = 'o', long = "out", value_name = "FILE")]
         out: PathBuf,
     },
     /// Import a `GRVBNDL1` bundle file into the workspace store.
-    Import { file: PathBuf },
+    Import {
+        file: PathBuf,
+        /// Allow importing a bundle created from a different repository.
+        #[arg(long)]
+        allow_unrelated: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum VerdictArg {
     Approve,
     Reject,
-    #[value(name = "request_changes")]
+    #[value(name = "request_changes", alias = "request-changes")]
     RequestChanges,
 }
 
@@ -534,11 +627,15 @@ impl From<VerdictArg> for WireVerdict {
 
 #[derive(Debug, Args)]
 pub struct ApproveArgs {
-    /// Target change or revset.
-    pub revset: String,
-    /// Exact revision ID (`blake3:...`) being approved.
-    #[arg(long, value_name = "REV")]
-    pub rev: String,
+    /// Target change, revset, or `blake3:...` revision ID.
+    #[arg(value_name = "TARGET", required_unless_present_any = ["rev", "expected_rev"])]
+    pub revset: Option<String>,
+    /// Target change/revset or exact revision ID (`blake3:...`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "TARGET")]
+    pub rev: Option<String>,
+    /// Optional expected tip revision ID (`blake3:...`) when approving by change/revset.
+    #[arg(long = "expected-rev", value_name = "REV")]
+    pub expected_rev: Option<String>,
     /// Review verdict.
     #[arg(long, value_enum)]
     pub verdict: VerdictArg,
@@ -860,12 +957,16 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     rt.block_on(dispatch_async(cli, cfg))
 }
 
-async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError> {
+async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliError> {
     let json_out = cli.json;
     let plain_flag = cli.plain;
     let config_path = cli.config.clone();
     let ws_override = cli.ws.clone();
     let repo_override = cli.repo.clone();
+    let cwd_ws = env::current_dir()
+        .ok()
+        .and_then(|c| find_workspace_root(&c).map(|(r, _)| r));
+    apply_git_identity_fallback(&mut cfg, config_path.as_deref(), cwd_ws.as_deref());
 
     match cli.command {
         None => {
@@ -895,7 +996,7 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         }
         Some(Commands::Auth(cmd)) => handle_auth(&cfg, cmd, json_out).await,
         Some(Commands::Open(args)) => {
-            handle_open(&cfg, args, plain_flag, json_out).await
+            handle_open(&mut cfg, config_path.as_deref(), args, plain_flag, json_out).await
         }
         Some(Commands::Start(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -905,7 +1006,7 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                 &ctx,
                 WsCmdAction::Start,
                 serde_json::json!({
-                    "revset": args.revset,
+                    "revset": args.revset.or(args.rev),
                     "description": args.message.unwrap_or_default(),
                 }),
             )
@@ -917,12 +1018,15 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         }
         Some(Commands::Switch(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let target = args.revset.or(args.rev).ok_or_else(|| {
+                CliError::syntax("Specify a target change for 'wot switch'.", "wot switch <revset>")
+            })?;
             let val = exec_ws_cmd(
                 &cfg,
                 config_path.as_deref(),
                 &ctx,
                 WsCmdAction::Switch,
-                serde_json::json!({ "revset": args.revset }),
+                serde_json::json!({ "revset": target }),
             )
             .await?;
             print_value_or_msg(&val, json_out, |v| {
@@ -952,7 +1056,7 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                 &ctx,
                 WsCmdAction::Diff,
                 serde_json::json!({
-                    "revset": args.revset,
+                    "revset": args.revset.or(args.rev),
                     "paths": paths_opt,
                 }),
             )
@@ -976,7 +1080,7 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                 config_path.as_deref(),
                 &ctx,
                 WsCmdAction::Graph,
-                serde_json::json!({ "revset": args.revset }),
+                serde_json::json!({ "revset": args.pos_revset.or(args.revset) }),
             )
             .await?;
             if json_out {
@@ -992,6 +1096,7 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         }
         Some(Commands::Desc(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let target_rev = args.revset.or(args.rev);
             let text = match args.message {
                 Some(m) => m,
                 None => {
@@ -1016,7 +1121,7 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                 &ctx,
                 WsCmdAction::Desc,
                 serde_json::json!({
-                    "revset": args.revset,
+                    "revset": target_rev,
                     "text": text,
                 }),
             )
@@ -1054,6 +1159,8 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                 serde_json::json!({
                     "revset": args.revset,
                     "paths": paths,
+                    "first_description": args.first_message,
+                    "second_description": args.second_message,
                     "dry_run": args.dry_run,
                 }),
             )
@@ -1066,11 +1173,20 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                 })?;
                 print_dry_run(&rep);
             } else {
-                println!(
-                    "Split change into {} (parent) and {}",
-                    val["first"].as_str().unwrap_or(""),
-                    val["rest"].as_str().unwrap_or("")
-                );
+                let first_id = val["first"].as_str().unwrap_or("");
+                let rest_id = val["rest"].as_str().unwrap_or("");
+                let first_p = val["first_prefix"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(first_id);
+                let rest_p = val["rest_prefix"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(rest_id);
+                println!("Split change into {first_p} (parent, {first_id}) and {rest_p} (remainder, {rest_id})");
+                if val["first_description"].as_str().unwrap_or("").is_empty() {
+                    println!("Run: wot desc {first_p} -m \"...\"");
+                }
             }
             Ok(())
         }
@@ -1104,13 +1220,16 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         }
         Some(Commands::Move(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let target = args.revset.or(args.rev).ok_or_else(|| {
+                CliError::syntax("Specify a change to move.", "wot move <revset> --onto main")
+            })?;
             let val = exec_ws_cmd(
                 &cfg,
                 config_path.as_deref(),
                 &ctx,
                 WsCmdAction::Move,
                 serde_json::json!({
-                    "revset": args.revset,
+                    "revset": target,
                     "onto": args.onto,
                     "dry_run": args.dry_run,
                 }),
@@ -1135,13 +1254,16 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         }
         Some(Commands::Drop(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let target = args.revset.or(args.rev).ok_or_else(|| {
+                CliError::syntax("Specify a change to drop.", "wot drop <revset>")
+            })?;
             let val = exec_ws_cmd(
                 &cfg,
                 config_path.as_deref(),
                 &ctx,
                 WsCmdAction::Drop,
                 serde_json::json!({
-                    "revset": args.revset,
+                    "revset": target,
                     "dry_run": args.dry_run,
                 }),
             )
@@ -1162,15 +1284,55 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             handle_resolve(&cfg, config_path.as_deref(), &ctx, args, json_out).await
         }
-        Some(Commands::Undo) => {
+        Some(Commands::Undo(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::Undo, serde_json::json!({})).await?;
-            print_restore_outcome(&val, "Undid", json_out)
+            let val = exec_ws_cmd(
+                &cfg,
+                config_path.as_deref(),
+                &ctx,
+                WsCmdAction::Undo,
+                serde_json::json!({ "dry_run": args.dry_run }),
+            )
+            .await?;
+            if args.dry_run {
+                print_undo_redo_dry_run(&val, json_out)
+            } else {
+                print_restore_outcome(&val, "Undid", json_out)
+            }
         }
-        Some(Commands::Redo) => {
+        Some(Commands::Redo(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::Redo, serde_json::json!({})).await?;
-            print_restore_outcome(&val, "Redid", json_out)
+            let val = exec_ws_cmd(
+                &cfg,
+                config_path.as_deref(),
+                &ctx,
+                WsCmdAction::Redo,
+                serde_json::json!({ "dry_run": args.dry_run }),
+            )
+            .await?;
+            if args.dry_run {
+                print_undo_redo_dry_run(&val, json_out)
+            } else {
+                print_restore_outcome(&val, "Redid", json_out)
+            }
+        }
+        Some(Commands::Recover(args)) => {
+            let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let target = args.rev.or(args.rev_flag);
+            let list_only = args.list || target.is_none();
+            let val = exec_ws_cmd(
+                &cfg,
+                config_path.as_deref(),
+                &ctx,
+                WsCmdAction::Recover,
+                serde_json::json!({
+                    "list": list_only,
+                    "rev": if list_only { None::<String> } else { target },
+                    "dry_run": args.dry_run,
+                }),
+            )
+            .await?;
+            print_recover_result(&val, list_only, json_out)
         }
         Some(Commands::History(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1197,8 +1359,12 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                         let id = e.get("op_id").and_then(|v| v.as_str()).unwrap_or("");
                         let short_id = &id[..id.len().min(10)];
                         let cmd = e.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
-                        let active = e.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
-                        let mark = if active { "*" } else { " " };
+                        let is_current = e
+                            .get("is_current")
+                            .and_then(|v| v.as_bool())
+                            .or_else(|| e.get("active").and_then(|v| v.as_bool()))
+                            .unwrap_or(false);
+                        let mark = if is_current { "*" } else { " " };
                         println!("{mark} {seq:>3}  {short_id}  {cmd}");
                     }
                 }
@@ -1255,7 +1421,7 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                     caller_principal: format!("user:{}", ctx.user_id),
                     args: serde_json::json!({
                         "repo": ctx.repo_id,
-                        "rev": args.rev.unwrap_or_else(|| "@".to_owned()),
+                        "rev": args.pos_revset.or(args.rev).unwrap_or_else(|| "@".to_owned()),
                     }),
                 },
                 Vec::new(),
@@ -1267,7 +1433,8 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         Some(Commands::Check(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, _pk, tok) = require_brain_and_token(&cfg, &ctx, "check")?;
-            let cid = resolve_change_uuid(&cfg, &ctx, args.revset.as_deref())?;
+            let target = args.revset.or(args.rev);
+            let cid = resolve_change_uuid(&cfg, &ctx, target.as_deref())?;
             let (data, _) = call_brain_op(
                 &addr,
                 Some(&tok),
@@ -1286,7 +1453,8 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         Some(Commands::Submit(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "submit")?;
-            let (cid, tip) = resolve_change_and_tip(&cfg, &ctx, args.revset.as_deref())?;
+            let target = args.revset.or(args.rev);
+            let (cid, tip) = resolve_change_and_tip(&cfg, &ctx, target.as_deref())?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain.submit(&tok, &ctx.repo_id, cid, tip, args.stack).await?;
             print_json_or_pretty(&data, json_out);
@@ -1294,12 +1462,20 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         }
         Some(Commands::Review(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_review(&cfg, &ctx, args, json_out).await
+            let norm = ReviewArgs {
+                revset: args.revset.or(args.rev),
+                rev: None,
+                summary: args.summary,
+            };
+            handle_review(&cfg, &ctx, norm, json_out).await
         }
         Some(Commands::Comment(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "comment")?;
-            let (cid, tip) = resolve_change_and_tip(&cfg, &ctx, Some(&args.revset))?;
+            let target = args.revset.or(args.rev).ok_or_else(|| {
+                CliError::syntax("Specify a change to comment on.", "wot comment <revset> -m \"...\"")
+            })?;
+            let (cid, tip) = resolve_change_and_tip(&cfg, &ctx, Some(&target))?;
             let thread_id = args
                 .thread
                 .as_deref()
@@ -1352,7 +1528,10 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         Some(Commands::Handoff(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "handoff")?;
-            let cid = resolve_change_uuid(&cfg, &ctx, Some(&args.revset))?;
+            let target = args.revset.or(args.rev).ok_or_else(|| {
+                CliError::syntax("Specify a change to hand off.", "wot handoff <revset> --to <principal>")
+            })?;
+            let cid = resolve_change_uuid(&cfg, &ctx, Some(&target))?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain
                 .handoff(&tok, &ctx.repo_id, cid, &args.to, args.note.as_deref())
@@ -1362,8 +1541,15 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
         }
         Some(Commands::Inspect(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let target_ws = args.ws_id.clone().unwrap_or_else(|| ctx.ws_id.clone());
             if ctx.is_plain() {
-                return Err(plain_brain_unreachable_err("inspect"));
+                let is_known_local = target_ws == ctx.ws_id
+                    || load_workspace_registry(&cfg)
+                        .iter()
+                        .any(|w| w.ws_id == target_ws);
+                if !is_known_local {
+                    return Err(plain_brain_unreachable_err("inspect"));
+                }
             }
             let val = exec_ws_cmd(
                 &cfg,
@@ -1371,51 +1557,56 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
                 &ctx,
                 WsCmdAction::Inspect,
                 serde_json::json!({
-                    "target_ws_id": args.ws_id,
+                    "target_ws_id": target_ws,
                     "token": ctx.token,
                 }),
             )
             .await?;
-            print_json_or_pretty(&val, json_out);
+            print_inspect_report(&val, json_out);
             Ok(())
         }
         Some(Commands::Bundle(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let args = match cmd.sub {
-                BundleSub::Create { revset, out } => {
-                    let resolved_revset = if revset.trim() == "@" {
+            let (is_import, args) = match cmd.sub {
+                BundleSub::Create { revset, rev, out } => {
+                    let raw_target = revset.or(rev).unwrap_or_else(|| "@".to_owned());
+                    let resolved_revset = if raw_target.trim() == "@" {
                         resolve_change_uuid(&cfg, &ctx, Some("@"))?.to_k_to_z()
                     } else {
-                        revset
+                        raw_target
                     };
-                    serde_json::json!({
-                        "subaction": "create",
-                        "revset": resolved_revset,
-                        "file": out.to_string_lossy(),
-                    })
+                    (
+                        false,
+                        serde_json::json!({
+                            "subaction": "create",
+                            "revset": resolved_revset,
+                            "file": out.to_string_lossy(),
+                        }),
+                    )
                 }
-                BundleSub::Import { file } => serde_json::json!({
-                    "subaction": "import",
-                    "file": file.to_string_lossy(),
-                }),
+                BundleSub::Import { file, allow_unrelated } => (
+                    true,
+                    serde_json::json!({
+                        "subaction": "import",
+                        "file": file.to_string_lossy(),
+                        "allow_unrelated": allow_unrelated,
+                    }),
+                ),
             };
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::Bundle, args).await?;
-            print_json_or_pretty(&val, json_out);
+            print_bundle_report(&val, is_import, json_out);
             Ok(())
         }
         Some(Commands::Approve(args)) => {
             ensure_not_agent_eh_token("wot approve")?;
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "approve")?;
-            let cid = resolve_change_uuid(&cfg, &ctx, Some(&args.revset))?;
-            let rev_id: ObjectId = args.rev.parse().map_err(|e| {
-                CliError::syntax(format!("Invalid revision ID '{}': {e}", args.rev), "wot approve <revset> --rev blake3:... --verdict approve")
-            })?;
+            let (cid, rev_id) = resolve_approve_target(&cfg, &ctx, &addr, pk, &tok, &args).await?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain
                 .approve(&tok, &ctx.repo_id, cid, rev_id, args.verdict.into())
                 .await?;
-            print_json_or_pretty(&data, json_out);
+            print_approve_report(&data, &cid, &rev_id, json_out);
             Ok(())
         }
         Some(Commands::Admin(cmd)) => match cmd.sub {
@@ -1797,10 +1988,15 @@ fn resolve_workspace_context(
                 .map(str::to_owned)
                 .or_else(|| env::var("WOT_WS_ID").ok().filter(|s| !s.is_empty()))
                 .ok_or_else(|| {
+                    let hint = if cfg.workstation.brain_addr.is_none() {
+                        "wot open --plain <repo> [dir]"
+                    } else {
+                        "wot open <repo> [dir] --local-full"
+                    };
                     CliError::domain(
                         "Not inside a Wot workspace (no .wot-ws/workspace.toml found).",
                         vec![format!("cwd: {}", cwd.display())],
-                        "wot open <repo> [dir] --local-full",
+                        hint,
                     )
                 })?;
             let repo_id = repo_override
@@ -1898,8 +2094,8 @@ fn require_brain_and_token(
             CliError::from_wire(
                 WireErrorCode::BrainUnreachable,
                 format!("No Wot brain address configured for 'wot {action}'."),
-                Vec::new(),
-                "Set workstation.brain_addr in ~/.config/wot/workstation.toml and retry.",
+                vec!["Set workstation.brain_addr in ~/.config/wot/workstation.toml.".to_owned()],
+                "wot auth status",
             )
         })?;
     let pk = cfg.pinned_brain_pubkey().map_err(|e| {
@@ -1931,8 +2127,8 @@ fn require_brain_only(
         CliError::from_wire(
             WireErrorCode::BrainUnreachable,
             format!("No Wot brain address configured for 'wot {action}'."),
-            Vec::new(),
-            "Set workstation.brain_addr in ~/.config/wot/workstation.toml and retry.",
+            vec!["Set workstation.brain_addr in ~/.config/wot/workstation.toml.".to_owned()],
+            "wot auth status",
         )
     })?;
     let pk = cfg.pinned_brain_pubkey().map_err(|e| {
@@ -2031,30 +2227,134 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
     }
 }
 
+fn resolve_open_repo_and_dir(
+    raw_repo: &str,
+    raw_dir: Option<PathBuf>,
+) -> Result<(String, PathBuf), CliError> {
+    let cwd = env::current_dir()?;
+    let looks_like_path = raw_repo == "."
+        || raw_repo == ".."
+        || raw_repo.starts_with("./")
+        || raw_repo.starts_with("../")
+        || raw_repo.starts_with('/')
+        || raw_repo.ends_with('/')
+        || raw_repo.ends_with('\\');
+
+    let dir = match raw_dir {
+        Some(d) => d,
+        None if looks_like_path => PathBuf::from(raw_repo),
+        None => PathBuf::from(raw_repo),
+    };
+
+    let abs_dir = if dir.is_absolute() {
+        dir.clone()
+    } else {
+        fs::canonicalize(&dir).unwrap_or_else(|_| normalize_open_lexical(&cwd.join(&dir)))
+    };
+
+    let repo_id = if looks_like_path || raw_repo == "." {
+        abs_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                CliError::syntax(
+                    format!("Cannot derive a repository ID from path '{}'.", abs_dir.display()),
+                    "wot open --plain <repo> [dir]",
+                )
+            })?
+    } else {
+        raw_repo.to_owned()
+    };
+
+    Ok((repo_id, dir))
+}
+
+fn normalize_open_lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 async fn handle_open(
-    cfg: &WorkstationConfig,
+    cfg: &mut WorkstationConfig,
+    config_path: Option<&Path>,
     args: OpenArgs,
     plain_flag: bool,
     json_out: bool,
 ) -> Result<(), CliError> {
-    let dir = args.dir.unwrap_or_else(|| PathBuf::from(&args.repo));
+    if plain_flag && (args.local_full || args.sparse) {
+        return Err(CliError::syntax(
+            "Cannot combine '--plain' with '--local-full' or '--sparse'.",
+            "wot open --plain <repo> [dir]",
+        ));
+    }
+
+    let (repo_id, dir) = resolve_open_repo_and_dir(&args.repo, args.dir)?;
+    let existing_marker = dir.join(wot_model::SENTINEL_WOT_WS).join("workspace.toml");
+    if existing_marker.exists() {
+        return Err(CliError::domain(
+            format!("A Wot workspace already exists at '{}'.", dir.display()),
+            vec![format!("marker: {}", existing_marker.display())],
+            "wot st",
+        ));
+    }
+
+    let ws_root_hint = if dir.exists() { Some(dir.as_path()) } else { None };
+    apply_git_identity_fallback(cfg, config_path, ws_root_hint);
+
+    if (args.local_full || args.sparse) && cfg.workstation.brain_addr.is_none() {
+        let mode_flag = if args.sparse { "--sparse" } else { "--local-full" };
+        return Err(CliError::from_wire(
+            WireErrorCode::BrainUnreachable,
+            format!(
+                "Cannot open a '{mode_flag}' workspace for '{repo_id}' because no Wot brain is configured."
+            ),
+            vec!["brain_addr: not set in ~/.config/wot/workstation.toml".to_owned()],
+            format!("wot open --plain {repo_id}"),
+        ));
+    }
+
     let ws_id = format!("ws-{}", ChangeId::new_v7().to_k_to_z()[..8].to_owned());
     let stored = load_stored_session(cfg).ok().flatten();
     let caller = build_caller_session(cfg, stored.as_ref());
 
+    let fallback_to_plain = !plain_flag && cfg.workstation.brain_addr.is_none();
     let use_plain = plain_flag || cfg.workstation.brain_addr.is_none();
     if use_plain {
-        let rep = init_plain_workspace(cfg, &dir, &args.repo, &ws_id, &caller)?;
+        if fallback_to_plain {
+            eprintln!(
+                "No Wot brain configured (workstation.brain_addr is unset); falling back to standalone plain mode ('wot sync' and 'wot submit' require a brain)."
+            );
+        }
+        let mut rep = init_plain_workspace(cfg, &dir, &repo_id, &ws_id, &caller)?;
+        rep.fallback_to_plain = fallback_to_plain;
         if json_out {
             println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
         } else {
             println!(
-                "Opened plain local workspace '{}' for repo '{}' at {} (@ = {}).",
+                "Opened plain local workspace '{}' for repo '{}' at {} (@ = {}, mode: plain).",
                 rep.ws_id,
                 rep.repo,
                 rep.dir.display(),
                 rep.change_prefix
             );
+            println!(
+                "  files: {} recorded, {} skipped",
+                rep.files_written, rep.files_skipped
+            );
+            if fallback_to_plain {
+                println!("  note: 'wot sync' and 'wot submit' require a brain; use 'wot bundle create' offline.");
+            }
         }
         return Ok(());
     }
@@ -2085,7 +2385,7 @@ async fn handle_open(
     };
     let req = OpenWorkspaceRequest {
         ws_id: ws_id.clone(),
-        repo: args.repo.clone(),
+        repo: repo_id.clone(),
         dir: dir.clone(),
         mode,
         acl_deny_prefixes: Vec::new(),
@@ -2124,13 +2424,19 @@ async fn handle_open(
     if json_out {
         println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
     } else {
+        let mode_label = if args.sparse { "sparse" } else { "local_full" };
         println!(
-            "Opened workspace '{}' for repo '{}' at {} (main@{}, @ = {}).",
+            "Opened workspace '{}' for repo '{}' at {} (main@{}, @ = {}, mode: {}).",
             rep.ws_id,
             rep.repo,
             rep.dir.display(),
             rep.main_seq,
-            rep.change_prefix
+            rep.change_prefix,
+            mode_label
+        );
+        println!(
+            "  files: {} materialized, {} skipped",
+            rep.files_written, rep.files_skipped
         );
     }
     Ok(())
@@ -2592,6 +2898,132 @@ fn resolve_change_and_tip(
     Ok((cid, tip))
 }
 
+fn parse_rev_object_id(raw: &str) -> Result<ObjectId, CliError> {
+    raw.parse().map_err(|e| {
+        CliError::syntax(
+            format!("Invalid revision ID '{raw}': {e}"),
+            "wot approve <revset> --verdict approve",
+        )
+    })
+}
+
+async fn resolve_change_for_revision(
+    cfg: &WorkstationConfig,
+    ctx: &WorkspaceContext,
+    addr: &str,
+    tok: &str,
+    rev_id: &ObjectId,
+) -> Result<ChangeId, CliError> {
+    let store_cfg = if ctx.is_plain() {
+        plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
+    } else {
+        cfg.clone()
+    };
+    if let Ok(daemon) = WorkstationDaemon::open(store_cfg)
+        && let Ok(rev) = load_revision(daemon.local_store().as_ref(), rev_id)
+    {
+        return Ok(rev.change_id);
+    }
+    if let Ok((data, _)) = call_brain_op(
+        addr,
+        Some(tok),
+        "log",
+        WireOp::ApiCall {
+            method: "log".to_owned(),
+            caller_principal: format!("user:{}", ctx.user_id),
+            args: serde_json::json!({
+                "repo": ctx.repo_id,
+                "revset_or_path": format!("rev:{rev_id}"),
+            }),
+        },
+        Vec::new(),
+    )
+    .await
+        && let Some(arr) = data.as_array()
+    {
+        let rev_str = rev_id.to_string();
+        for item in arr {
+            if item.get("rev").and_then(|v| v.as_str()) == Some(rev_str.as_str())
+                && let Some(cid_s) = item.get("change_id").and_then(|v| v.as_str())
+                && let Ok(cid) = cid_s.parse::<ChangeId>()
+            {
+                return Ok(cid);
+            }
+        }
+    }
+    Err(CliError::from_wire(
+        WireErrorCode::NotFound,
+        format!("Revision '{rev_id}' not found in local store or brain."),
+        Vec::new(),
+        "wot sync",
+    ))
+}
+
+async fn resolve_approve_target(
+    cfg: &WorkstationConfig,
+    ctx: &WorkspaceContext,
+    addr: &str,
+    _pk: [u8; 32],
+    tok: &str,
+    args: &ApproveArgs,
+) -> Result<(ChangeId, ObjectId), CliError> {
+    let is_rev_literal = |s: &str| s.starts_with("blake3:");
+    match (
+        args.revset.as_deref(),
+        args.rev.as_deref(),
+        args.expected_rev.as_deref(),
+    ) {
+        (Some(pos), Some(r), None) => {
+            if is_rev_literal(r) && !is_rev_literal(pos) {
+                let cid = resolve_change_uuid(cfg, ctx, Some(pos))?;
+                let rev_id = parse_rev_object_id(r)?;
+                Ok((cid, rev_id))
+            } else if is_rev_literal(pos) && !is_rev_literal(r) {
+                let cid = resolve_change_uuid(cfg, ctx, Some(r))?;
+                let rev_id = parse_rev_object_id(pos)?;
+                Ok((cid, rev_id))
+            } else {
+                Err(CliError::syntax(
+                    "Specify a single target change or revision for 'wot approve'.",
+                    "wot approve <revset> --verdict approve",
+                ))
+            }
+        }
+        (pos, r, Some(exp)) => {
+            let exp_rev = parse_rev_object_id(exp)?;
+            let target = match (pos, r) {
+                (Some(_), Some(_)) => {
+                    return Err(CliError::syntax(
+                        "Specify a single target change or revision with --expected-rev.",
+                        "wot approve <revset> --expected-rev blake3:... --verdict approve",
+                    ));
+                }
+                (Some(t), None) | (None, Some(t)) => Some(t),
+                (None, None) => None,
+            };
+            let cid = match target {
+                Some(t) if is_rev_literal(t) => {
+                    let rev_id = parse_rev_object_id(t)?;
+                    resolve_change_for_revision(cfg, ctx, addr, tok, &rev_id).await?
+                }
+                Some(t) => resolve_change_uuid(cfg, ctx, Some(t))?,
+                None => resolve_change_for_revision(cfg, ctx, addr, tok, &exp_rev).await?,
+            };
+            Ok((cid, exp_rev))
+        }
+        (Some(t), None, None) | (None, Some(t), None) => {
+            if is_rev_literal(t) {
+                let rev_id = parse_rev_object_id(t)?;
+                let cid = resolve_change_for_revision(cfg, ctx, addr, tok, &rev_id).await?;
+                Ok((cid, rev_id))
+            } else {
+                resolve_change_and_tip(cfg, ctx, Some(t))
+            }
+        }
+        (None, None, None) => resolve_change_and_tip(cfg, ctx, None),
+    }
+}
+
 fn load_key_material(path_or_key: &str) -> Result<String, CliError> {
     let p = Path::new(path_or_key);
     if p.exists() {
@@ -2611,8 +3043,8 @@ async fn handle_verify(
 ) -> Result<(), CliError> {
     if args.brain && (args.local || args.store.is_some()) {
         return Err(CliError::syntax(
-            "Cannot combine --brain with --local or --store.",
-            "wot verify --brain  OR  wot verify --local",
+            "Cannot combine --brain with --local or --store (pick one verification target).",
+            "wot verify --local",
         ));
     }
 
@@ -2701,8 +3133,11 @@ async fn handle_verify(
             if msg.contains("Locked") || msg.contains("locked") {
                 CliError::domain(
                     format!("Local object store at {} is currently locked by 'wot _daemon'.", store_path.display()),
-                    vec![format!("store: {}", store_path.display())],
-                    "Stop the running daemon or inspect the central brain with 'wot verify --brain'.",
+                    vec![
+                        format!("store: {}", store_path.display()),
+                        "Stop the running daemon or inspect the central brain instead.".to_owned(),
+                    ],
+                    "wot verify --brain",
                 )
             } else {
                 CliError::domain(
@@ -2748,25 +3183,29 @@ async fn handle_verify(
                 .map_or_else(String::new, |l| format!(" ({l})"));
             println!("  [{}] {}{}{}: {}", f.severity, f.check, obj, loc, f.message);
         }
+        if !report.unreachable_objects.is_empty() {
+            println!("Run: wot recover --list");
+        }
     }
 
     if report.ok {
         Ok(())
     } else {
-        let context: Vec<String> = report
+        let mut context: Vec<String> = report
             .findings
             .iter()
             .filter(|f| f.severity == wot_store::CheckSeverity::Error)
             .take(5)
             .map(|f| format!("{}: {}", f.check, f.message))
             .collect();
+        context.push("Inspect '--json' details or re-sync missing objects from a healthy replica.".to_owned());
         Err(CliError::domain(
             format!(
                 "Verification failed with {} error(s) and {} warning(s).",
                 report.error_count, report.warning_count
             ),
             context,
-            "Re-sync or restore corrupted objects from a healthy replica, or inspect '--json' output.",
+            "wot verify --local --json",
         ))
     }
 }
@@ -2841,8 +3280,285 @@ fn run_review_tui(mut state: ReviewState) -> Result<Vec<ReviewAction>, CliError>
 
 // ─────────────────────────────── Output Formatters ───────────────────────────────
 
-fn print_json_or_pretty(val: &serde_json::Value, _json_out: bool) {
-    println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+fn print_json_or_pretty(val: &serde_json::Value, json_out: bool) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    } else {
+        let mut out = String::new();
+        format_pretty_json_value(val, 0, &mut out);
+        print!("{out}");
+    }
+}
+
+fn format_pretty_json_value(val: &serde_json::Value, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match val {
+        serde_json::Value::Null => {
+            out.push_str(&pad);
+            out.push_str("(none)\n");
+        }
+        serde_json::Value::Bool(b) => {
+            out.push_str(&format!("{pad}{b}\n"));
+        }
+        serde_json::Value::Number(n) => {
+            out.push_str(&format!("{pad}{n}\n"));
+        }
+        serde_json::Value::String(s) => {
+            out.push_str(&format!("{pad}{s}\n"));
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str(&format!("{pad}(empty)\n"));
+                return;
+            }
+            for item in arr {
+                match item {
+                    serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                        out.push_str(&format!("{pad}-\n"));
+                        format_pretty_json_value(item, indent + 2, out);
+                    }
+                    _ => {
+                        out.push_str(&format!("{pad}- "));
+                        format_pretty_json_value(item, 0, out);
+                    }
+                }
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str(&format!("{pad}(none)\n"));
+                return;
+            }
+            for (k, v) in map {
+                match v {
+                    serde_json::Value::Object(m) if !m.is_empty() => {
+                        out.push_str(&format!("{pad}{k}:\n"));
+                        format_pretty_json_value(v, indent + 2, out);
+                    }
+                    serde_json::Value::Array(a) if !a.is_empty() => {
+                        out.push_str(&format!("{pad}{k}:\n"));
+                        format_pretty_json_value(v, indent + 2, out);
+                    }
+                    serde_json::Value::Null => {}
+                    serde_json::Value::String(s) => out.push_str(&format!("{pad}{k}: {s}\n")),
+                    serde_json::Value::Bool(b) => out.push_str(&format!("{pad}{k}: {b}\n")),
+                    serde_json::Value::Number(n) => out.push_str(&format!("{pad}{k}: {n}\n")),
+                    _ => out.push_str(&format!("{pad}{k}: (none)\n")),
+                }
+            }
+        }
+    }
+}
+
+fn print_inspect_report(val: &serde_json::Value, json_out: bool) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        return;
+    }
+    let ws = val.get("ws_id").and_then(|v| v.as_str()).unwrap_or("(unknown)");
+    let repo = val.get("repo").and_then(|v| v.as_str()).unwrap_or("-");
+    let mode = val.get("mode").and_then(|v| v.as_str()).unwrap_or("remote");
+    let local = val.get("local").and_then(|v| v.as_bool()).unwrap_or(false);
+    let connected = val.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+    let main_seq = val.get("main_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let prefix = val
+        .get("current_prefix")
+        .and_then(|v| v.as_str())
+        .or_else(|| val.get("current_change_id").and_then(|v| v.as_str()))
+        .unwrap_or("(none)");
+    let desc = val
+        .get("description")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(no description)");
+    let base_rev = val.get("base_rev").and_then(|v| v.as_str()).unwrap_or("-");
+    let unsynced = val.get("unsynced_count").and_then(|v| v.as_u64()).unwrap_or(0);
+    let scope = if local {
+        format_mode_badge(mode, connected)
+    } else {
+        "remote brain"
+    };
+    println!("Workspace {ws} ({scope})");
+    println!("  repo: {repo}  main@{main_seq}  unsynced: {unsynced}");
+    println!("  @ {prefix}  {desc}");
+    println!("  base_rev: {base_rev}");
+    if let Some(files) = val.get("files").and_then(|v| v.as_array())
+        && !files.is_empty()
+    {
+        println!("  modified ({}):", files.len());
+        for f in files {
+            let op = f.get("op").and_then(|v| v.as_str()).unwrap_or("changed");
+            let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            println!("    {:>8}  {path}", op);
+        }
+    }
+}
+
+fn print_bundle_report(val: &serde_json::Value, is_import: bool, json_out: bool) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        return;
+    }
+    if is_import {
+        if let Ok(rep) = serde_json::from_value::<BundleImportReport>(val.clone()) {
+            let src = rep.source_brain_id.as_deref().unwrap_or("local");
+            println!(
+                "Imported {} change(s) from {} (source: {src}, verified: {})",
+                rep.imported.len(),
+                rep.path.display(),
+                rep.verified
+            );
+            for ch in &rep.imported {
+                println!(
+                    "  {}  rev {}  (by {})",
+                    ch.change_id.to_k_to_z(),
+                    ch.rev_id,
+                    ch.by.to_principal_string()
+                );
+            }
+            return;
+        }
+    } else if let Ok(rep) = serde_json::from_value::<BundleCreateReport>(val.clone()) {
+        println!(
+            "Created bundle {} ({} byte(s), {} change(s), signed: {})",
+            rep.path.display(),
+            rep.bytes_written,
+            rep.change_ids.len(),
+            rep.signed
+        );
+        return;
+    }
+    print_json_or_pretty(val, false);
+}
+
+fn print_approve_report(
+    val: &serde_json::Value,
+    cid: &ChangeId,
+    rev_id: &ObjectId,
+    json_out: bool,
+) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        return;
+    }
+    let verdict = val
+        .get("verdict")
+        .and_then(|v| v.as_str())
+        .unwrap_or("recorded");
+    let count = val
+        .get("approvals")
+        .and_then(|v| v.as_array())
+        .map(Vec::len);
+    match count {
+        Some(n) => println!(
+            "Recorded {verdict} on {} ({rev_id}, total approvals: {n})",
+            &cid.to_k_to_z()[..8]
+        ),
+        None => println!(
+            "Recorded {verdict} on {} ({rev_id})",
+            &cid.to_k_to_z()[..8]
+        ),
+    }
+}
+
+fn print_undo_redo_dry_run(val: &serde_json::Value, json_out: bool) -> Result<(), CliError> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        return Ok(());
+    }
+    let rep: UndoRedoDryRunReport = serde_json::from_value(val.clone()).map_err(|e| {
+        CliError::domain(format!("Invalid undo/redo dry-run payload: {e}"), Vec::new(), "wot history")
+    })?;
+    println!("[dry-run] {}", rep.summary);
+    println!("  would_mutate: {}", rep.would_mutate);
+    println!(
+        "  target: op #{} '{}' (cursor {} -> {})",
+        rep.target_op_seq, rep.target_cmd, rep.cursor_before, rep.cursor_after
+    );
+    if rep.snapshot_op_required {
+        println!("  note: unsaved working-copy edits will first be snapshotted before undo");
+    }
+    if rep.at_will_move {
+        println!(
+            "  @ move: {} -> {}",
+            rep.at_from_prefix.as_deref().unwrap_or("?"),
+            rep.at_to_prefix.as_deref().unwrap_or("?")
+        );
+    }
+    if !rep.files_to_write.is_empty() {
+        println!("  files to write ({}): {}", rep.files_to_write.len(), rep.files_to_write.join(", "));
+    }
+    if !rep.files_to_remove.is_empty() {
+        println!("  files to remove ({}): {}", rep.files_to_remove.len(), rep.files_to_remove.join(", "));
+    }
+    Ok(())
+}
+
+fn print_recover_result(
+    val: &serde_json::Value,
+    list_only: bool,
+    json_out: bool,
+) -> Result<(), CliError> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        return Ok(());
+    }
+    if list_only {
+        let candidates: Vec<RecoverCandidate> = val
+            .get("candidates")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if candidates.is_empty() {
+            println!("No recoverable superseded or orphaned local revisions found.");
+            return Ok(());
+        }
+        println!("Recoverable local revisions ({}):", candidates.len());
+        for c in &candidates {
+            let desc = if c.description.trim().is_empty() {
+                "(no description)"
+            } else {
+                c.description.lines().next().unwrap_or("")
+            };
+            let note = if c.has_purged_content {
+                " [purged]"
+            } else if c.missing_objects > 0 {
+                " [missing-objects]"
+            } else {
+                ""
+            };
+            println!(
+                "  {}  change: {}  files: {}{}  {}",
+                c.short_rev,
+                c.change_prefix,
+                c.changed_files.len(),
+                note,
+                desc
+            );
+        }
+        println!("Run: wot recover {}", candidates[0].short_rev);
+        return Ok(());
+    }
+    let rep: RecoverApplyReport = serde_json::from_value(val.clone()).map_err(|e| {
+        CliError::domain(format!("Invalid recover payload: {e}"), Vec::new(), "wot recover --list")
+    })?;
+    if rep.dry_run {
+        println!("[dry-run] {}", rep.summary);
+        println!("  would_mutate: {}", rep.would_mutate);
+    } else {
+        println!("{}", rep.summary);
+    }
+    println!(
+        "  target: {} -> change {} ({})",
+        rep.recovered_rev, rep.change_prefix, rep.description
+    );
+    if !rep.applied_files.is_empty() {
+        println!("  files ({}): {}", rep.applied_files.len(), rep.applied_files.join(", "));
+    }
+    if !rep.conflicts.is_empty() {
+        println!("  conflicts ({}): {}", rep.conflicts.len(), rep.conflicts.join(", "));
+        println!("Run: wot resolve {}", rep.conflicts[0]);
+    }
+    Ok(())
 }
 
 fn print_value_or_msg<F>(val: &serde_json::Value, json_out: bool, msg_fn: F)
@@ -2857,8 +3573,9 @@ where
 }
 
 fn print_status_report(st: &WorkstationStatusReport) {
+    let mode_badge = format_mode_badge(&st.mode, st.connected);
     println!(
-        "@ {}  {}  (repo: {}, main@{}, ws: {})",
+        "@ {}  {}  (repo: {}, main@{}, ws: {}, {})",
         st.current_prefix,
         if st.description.is_empty() {
             "(no description)"
@@ -2867,7 +3584,8 @@ fn print_status_report(st: &WorkstationStatusReport) {
         },
         st.repo,
         st.main_seq,
-        st.ws_id
+        st.ws_id,
+        mode_badge
     );
     if st.files.is_empty() {
         println!("Working copy is clean.");
@@ -2911,21 +3629,7 @@ fn print_graph_entries(entries: &[GraphEntryView]) {
         println!("(no changes)");
         return;
     }
-    for e in entries {
-        let short = e
-            .change_id
-            .parse::<ChangeId>()
-            .map(|c| c.to_k_to_z())
-            .unwrap_or_else(|_| e.change_id.clone());
-        let short_prefix: String = short.chars().take(6).collect();
-        let desc = if e.desc.trim().is_empty() {
-            "(no description)"
-        } else {
-            e.desc.lines().next().unwrap_or("")
-        };
-        let seq_tag = e.seq.map(|s| format!("main@{s} ")).unwrap_or_default();
-        println!("○ {short_prefix}  {seq_tag}{desc}  [{}]", e.by);
-    }
+    print!("{}", format_graph_dag(entries, None, None, ""));
 }
 
 fn print_dry_run(rep: &SyncDryRunReport) {
@@ -2957,15 +3661,78 @@ fn print_restore_outcome(
     let out: LocalRestoreOutcome = serde_json::from_value(val.clone()).map_err(|e| {
         CliError::domain(format!("Invalid restore payload: {e}"), Vec::new(), "wot history")
     })?;
+    let op_seq = if out.target_op_seq > 0 {
+        out.target_op_seq
+    } else {
+        out.active_op_seq
+    };
     println!(
-        "{verb} '{}' (op_seq={}, op_id={})",
+        "{verb} op #{op_seq} '{}' (op_id={}, cursor #{})",
         out.cmd,
+        &out.op_id[..out.op_id.len().min(10)],
         out.active_op_seq,
-        &out.op_id[..out.op_id.len().min(10)]
     );
+    if let Some((from_p, to_p)) = &out.moved_at {
+        println!("  @ moved: {from_p} -> {to_p}");
+    }
+    if !out.files_written.is_empty() || !out.files_removed.is_empty() {
+        println!(
+            "  working copy: {} written, {} removed",
+            out.files_written.len(),
+            out.files_removed.len()
+        );
+    }
     Ok(())
 }
 
 /// Silence unused import warnings when compiling on targets without every variant path exercised.
 #[allow(dead_code)]
 fn _unused_types(_: BTreeMap<String, String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_single_target_approve_recover_dry_run_and_consistent_r_flags() {
+        assert!(Cli::try_parse_from(["wot", "approve", "kmqw", "--verdict", "approve"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "approve", "-r", "kmqw", "--verdict", "request-changes"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "approve", "blake3:0123", "--verdict", "reject"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "wot", "approve", "kmqw", "--expected-rev", "blake3:0123", "--verdict", "approve"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "wot", "approve", "kmqw", "--rev", "blake3:0123", "--verdict", "approve"
+        ])
+        .is_ok());
+
+        assert!(Cli::try_parse_from(["wot", "undo", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "redo", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "recover", "--list"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "recover", "abcd1234", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "recover", "-r", "abcd1234"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "inspect"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "inspect", "ws-1"]).is_ok());
+
+        assert!(Cli::try_parse_from(["wot", "start", "-r", "main@1", "-m", "msg"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "switch", "-r", "kmqw"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "diff", "-r", "kmqw"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "graph", "-r", "main"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "graph", "--rev", "main"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "desc", "-r", "kmqw", "-m", "hi"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "split", "a.txt", "-m", "first part"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "move", "-r", "kmqw", "--onto", "main"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "drop", "-r", "kmqw", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "build", "-r", "@"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "build", "@"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "check", "-r", "kmqw"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "submit", "-r", "kmqw"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "review", "-r", "kmqw", "--summary"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "comment", "-r", "kmqw", "-m", "note"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "handoff", "-r", "kmqw", "--to", "bob"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "bundle", "create", "-r", "kmqw", "-o", "b.wotbundle"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "bundle", "create", "-o", "b.wotbundle"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "bundle", "import", "b.wotbundle", "--allow-unrelated"]).is_ok());
+    }
+}

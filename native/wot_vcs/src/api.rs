@@ -223,9 +223,18 @@ pub struct LogEntry {
     pub seq: Option<u64>,
     pub rev: ObjectId,
     pub change_id: String,
+    pub change_prefix: String,
+    pub parents: Vec<ObjectId>,
+    pub parent_change_ids: Vec<String>,
+    pub is_current: bool,
+    pub has_conflicts: bool,
+    pub unsynced: bool,
     pub by: String,
+    pub by_name: String,
+    pub by_email: String,
     pub desc: String,
     pub ts: i64,
+    pub status: String,
 }
 
 /// One file edit of an atomic `commit` (§7).
@@ -403,6 +412,16 @@ fn status_str(s: ChangeStatus) -> &'static str {
         ChangeStatus::Dropped => "dropped",
         ChangeStatus::WaitingOnParent => "waiting_on_parent",
     }
+}
+
+fn rev_has_conflicts(store: &dyn StoreBackend, rev: &RevisionObject) -> bool {
+    if !conflict_paths(&rev.changed).is_empty() {
+        return true;
+    }
+    matches!(
+        walk_leaves(store, &rev.tree, "", &mut |_, e| Ok(e.kind != EntryKind::Conflict)),
+        Ok(false)
+    )
 }
 
 fn prune_revisions(meta: &mut ChangeMeta, cap: usize) {
@@ -1452,16 +1471,50 @@ impl WotVcsEngine<'_> {
         })
     }
 
-    fn log_entry(&self, rev_id: ObjectId, seq: Option<u64>) -> VcsResult<(LogEntry, RevisionObject)> {
+    fn log_entry(
+        &self,
+        repo: &str,
+        rev_id: ObjectId,
+        seq: Option<u64>,
+        at_change: Option<ChangeId>,
+    ) -> VcsResult<(LogEntry, RevisionObject)> {
         let rev = self.rev(&rev_id)?;
+        let change_prefix = self.prefix_of(repo, &rev.change_id);
+        let meta = read_change_meta(self.store, repo, &rev.change_id)?;
+        let status = meta
+            .as_ref()
+            .map(|m| status_str(m.status).to_owned())
+            .unwrap_or_else(|| {
+                if seq.is_some() {
+                    "landed".to_owned()
+                } else {
+                    "open".to_owned()
+                }
+            });
+        let parent_change_ids = rev
+            .parents
+            .iter()
+            .filter_map(|p| self.rev(p).ok().map(|pr| cid_str(&pr.change_id)))
+            .collect();
+        let is_current = seq.is_none() && at_change == Some(rev.change_id);
+        let has_conflicts = rev_has_conflicts(self.store, &rev);
         Ok((
             LogEntry {
                 seq,
                 rev: rev_id,
                 change_id: cid_str(&rev.change_id),
+                change_prefix,
+                parents: rev.parents.clone(),
+                parent_change_ids,
+                is_current,
+                has_conflicts,
+                unsynced: false,
                 by: rev.by.to_principal_string(),
+                by_name: rev.by.name.clone(),
+                by_email: rev.by.email.clone(),
                 desc: rev.description.clone(),
                 ts: rev.timestamps.commit_ns,
+                status,
             },
             rev,
         ))
@@ -1496,7 +1549,7 @@ impl WotVcsEngine<'_> {
         match wot_revset::eval_revset(self.store, &ctx, revset_or_path) {
             Ok(revs) => {
                 for id in revs {
-                    let (entry, rev) = self.log_entry(id, rev_seq.get(&id).copied())?;
+                    let (entry, rev) = self.log_entry(repo, id, rev_seq.get(&id).copied(), current_change)?;
                     let paths = changed_paths(&rev.changed);
                     if !paths.is_empty() && !paths.iter().any(|p| self.can_read(c, repo, p)) {
                         continue;
@@ -1512,7 +1565,7 @@ impl WotVcsEngine<'_> {
                 seqs.sort_unstable_by(|a, b| b.cmp(a));
                 for s in seqs {
                     if let Some(e) = main_entry(self.store, repo, s)? {
-                        out.push(self.log_entry(e.revision, Some(s))?.0);
+                        out.push(self.log_entry(repo, e.revision, Some(s), current_change)?.0);
                     }
                 }
             }
@@ -2399,6 +2452,20 @@ impl WotVcsEngine<'_> {
     /// `split_change(repo, change_id, paths[])`: the selected paths move into a new change based on
     /// the original parent; the original change keeps the rest, stacked on top (tree unchanged).
     pub fn split_change(&self, c: &SessionContext, repo: &str, cid: &ChangeId, selectors: &[String]) -> VcsResult<Value> {
+        self.split_change_with_messages(c, repo, cid, selectors, None, None)
+    }
+
+    /// Like [`Self::split_change`], allowing explicit descriptions for the split-out (`first_desc`,
+    /// defaulting to empty instead of duplicating the original) and remaining (`second_desc`) halves.
+    pub fn split_change_with_messages(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        cid: &ChangeId,
+        selectors: &[String],
+        first_desc: Option<&str>,
+        second_desc: Option<&str>,
+    ) -> VcsResult<Value> {
         self.check_repo(c, repo)?;
         let _g = self.lock();
         let tc = self.tip_config(repo)?;
@@ -2426,11 +2493,15 @@ impl WotVcsEngine<'_> {
         }
         let first_tree = self.apply_changes(&parent_tree, &selected, &tip_rev.tree)?;
         let new_cid = ChangeId::new_v7();
+        let first_desc_str = first_desc.unwrap_or("").to_owned();
+        let second_desc_str = second_desc
+            .map(str::to_owned)
+            .unwrap_or_else(|| tip_rev.description.clone());
         let rev1 = self.build_rev(
             first_tree,
             tip_rev.parents.clone(),
             new_cid,
-            tip_rev.description.clone(),
+            first_desc_str.clone(),
             tip_rev.by.clone(),
             tip_rev.provenance.clone(),
             vec![tip],
@@ -2439,13 +2510,14 @@ impl WotVcsEngine<'_> {
         )?;
         let who = principal_of(c);
         let mut txn = RefTxn::new(self.store);
-        let mut meta1 = Self::new_meta_like(&meta, meta.description.clone(), None);
+        let mut meta1 = Self::new_meta_like(&meta, first_desc_str, None);
         let rev1_id = self.stage_change_rev(&mut txn, repo, &new_cid, &mut meta1, None, &rev1, &who, "split")?;
+        meta.description = second_desc_str.clone();
         let rev2 = self.build_rev(
             tip_rev.tree,
             vec![rev1_id],
             *cid,
-            tip_rev.description.clone(),
+            second_desc_str,
             tip_rev.by.clone(),
             tip_rev.provenance.clone(),
             vec![tip],
@@ -3811,7 +3883,16 @@ impl WotVcsEngine<'_> {
                         return Err(VcsError::invalid("split selector must be a path string"));
                     }
                 }
-                Ok(ApiReply::json(self.split_change(c, repo, &cid, &paths)?))
+                let first_desc = args.get("first_description").and_then(Value::as_str);
+                let second_desc = args.get("second_description").and_then(Value::as_str);
+                Ok(ApiReply::json(self.split_change_with_messages(
+                    c,
+                    repo,
+                    &cid,
+                    &paths,
+                    first_desc,
+                    second_desc,
+                )?))
             }
             "split_by_owner" => {
                 let repo = req_str(&args, "repo")?;
@@ -3995,7 +4076,17 @@ impl WotVcsEngine<'_> {
             }
             "bundle_import" => {
                 let repo = req_str(&args, "repo")?;
-                let res = crate::sync::bundle_import_changes(self, c, repo, payload)?;
+                let allow_unrelated = args
+                    .get("allow_unrelated")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let res = crate::sync::bundle_import_changes_with_opts(
+                    self,
+                    c,
+                    repo,
+                    payload,
+                    allow_unrelated,
+                )?;
                 Ok(ApiReply::json(json!({"changes": res})))
             }
             other => Err(VcsError::not_found(format!("unknown server API method `{other}`"))),
