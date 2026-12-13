@@ -1,6 +1,6 @@
 # Wot — Local-First, Content-Addressed Version Control
 
-Wot is a local-first, content-addressed version control system built for both humans and AI agents. It replaces Git for daily development with zero colocated `.git` directory, zero staging ceremony, stable `k..z` change IDs, effortless change stacking, instant local `undo`/`redo`, and optional team-wide speculative landing trains and remote build caching.
+Wot is a local-first, content-addressed version control system built for both users and AI agents. It is designed to replace Git for daily development, with zero colocated `.git` directory, zero staging ceremony, stable `k..z` change IDs, effortless change stacking, instant local `undo`/`redo`, and optional team-wide speculative landing trains and remote build caching.
 
 - **Zero `.git` & zero mutating Git verbs:** Wot workspaces are marked by `.wot-ws/workspace.toml` and snapshot your working tree automatically—no `clone`, `add`, `checkout`, or `stash` steps.
 - **Stable `k..z` change IDs & stacks:** Every change has a random-first UUID displayed as an unambiguous `k..z` prefix (such as `kmqw`) that stays constant as you describe, split, fold, or move stacked changes.
@@ -14,33 +14,31 @@ Wot is a local-first, content-addressed version control system built for both hu
 
 The `wot` client binary bundles the CLI, terminal UI (`ratatui`), `--plain` local mode, and auto-started local daemon (`wot _daemon`) with no runtime dependency on Erlang/OTP, `wotd`, `wot-engine`, `wot-git`, or `wot-node`.
 
-### Option 1: Prebuilt `wot-client` Archive (`install.sh`, Linux & macOS)
+Prebuilt clients are published for **macOS on Apple silicon** (`aarch64-apple-darwin`) and **Linux x86_64** (`x86_64-unknown-linux-gnu`). On other platforms, use Option 2.
+
+### Option 1: Prebuilt `wot-client` Archive (`install.sh`)
 
 ```bash
-./install.sh
-# Or install from a downloaded archive / custom prefix:
-./install.sh --from-archive wot-client-*.tar.gz --prefix ~/.local
+curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
+# From a clone, or with a custom prefix / downloaded archive:
+./install.sh --prefix ~/.local
+./install.sh --from-archive wot-client-*.tar.gz
 ```
 
 Verifies the archive SHA-256 checksum and installs `wot`, `wot-git-shim`, bash/zsh/fish shell completions, and roff manpages. See [`install.sh`](install.sh) for all flags (`--version`, `--no-completions`, `--no-manpages`, `--dry-run`).
 
-### Option 2: Homebrew
-
-```bash
-brew install --formula ./packaging/homebrew/wot.rb
-```
-
-See [`packaging/homebrew/wot.rb`](packaging/homebrew/wot.rb).
-
-### Option 3: Build Just the CLI from Source
+### Option 2: Build Just the CLI from Source
 
 Requires only a stable Rust toolchain (`rustc`/`cargo`); does not compile `wot-engine`, `wot-git`, `wot-node`, `wot-sandbox-exec`, or Erlang/OTP:
 
 ```bash
+cargo install --git https://github.com/p-j-r/wot wot_cli   # No clone needed; installs wot and wot-git-shim
+# Or, from a clone:
 make install-cli                # Installs wot, wot-git-shim, completions, and manpages to ~/.local
-# Or install binaries only via Cargo:
 cargo install --path native/wot_cli
 ```
+
+> **Homebrew:** [`packaging/homebrew/wot.rb`](packaging/homebrew/wot.rb) is ready, but current Homebrew only installs formulae from a tap, not from a file path. Use Option 1 until a tap is published.
 
 ---
 
@@ -68,10 +66,13 @@ printf '#[test] fn works() {}\n' > lib_test.rs
 wot diff
 wot graph
 
-# 6. Undo / redo workspace operations safely
-wot undo
+# 6. Undo / redo the last operation (here, a description change)
+wot desc -m "test: greeting helper works"
+wot undo    # back to "test: cover greeting helper"
 wot redo
 ```
+
+> **Known issue in 0.1.0:** `wot undo` of a `start` or `switch` removes files you created in `@` after that operation, and `wot redo` does not restore them. Until this is fixed, step back with `wot switch @-` instead: your files stay in the change and come back when you switch to it again.
 
 When working against a team brain (`wotd`), authenticate once with `wot auth login`, open a workspace with `wot open <repo> [--local-full | --sparse --paths <dir>]`, sync with `wot sync`, and land your change or stack with:
 
@@ -99,7 +100,7 @@ See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`llms.txt`](llms.txt)
 
 | Audience | What You Need | Guide & References |
 | :--- | :--- | :--- |
-| **Human Developers** | Daily stack workflows, conflict resolution (`your change:` / `base:` / `incoming:`), `undo`/`redo`, offline bundles, shell prompt | [`docs/user-guide.md`](docs/user-guide.md) |
+| **Developers** | Daily stack workflows, conflict resolution (`your change:` / `base:` / `incoming:`), `undo`/`redo`, offline bundles, shell prompt | [`docs/user-guide.md`](docs/user-guide.md) |
 | **IDE Users** | Gutter hunks, inline blame, hunk revert, and `wot_radar` collision warnings over `scm-server` | [`ide/vscodium-wot/README.md`](ide/vscodium-wot/README.md), [`ide/neovim-wot/README.md`](ide/neovim-wot/README.md) |
 | **AI Agents & Harness Integrators** | `wot schema`, `--json` loop, exit codes `0..=5`, `EH_TOKEN` boundaries, `wot-git-shim`, `eh` grant/event bridge | [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`llms.txt`](llms.txt) |
 | **Server & Build-Cluster Operators** | Deploying `wot-server` (`wotd` + `wot-engine` + `wot-git`) and pairing `wot-node` + `wot-sandbox-exec` runners | [`docs/operator-guide.md`](docs/operator-guide.md) |
