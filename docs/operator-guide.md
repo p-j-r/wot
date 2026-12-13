@@ -12,8 +12,8 @@ This guide covers deploying, configuring, securing, and administering Project Wo
 ### Prebuilt Release Artifacts ([`.github/workflows/release.yml`](../.github/workflows/release.yml))
 
 Download only the archive matching the host's role:
-- **Central Brain:** `wot-server-<version>-<target>.tar.gz` (`wotd` portable ERTS release, `wot-engine`, `wot-git`, and sample `wotd.toml`, `acls.toml`, `sys.config`).
-- **Build Runner:** `wot-node-<version>-<target>.tar.gz` (`wot-node`, `wot-sandbox-exec`, and sample `node.toml`).
+- **Central Brain:** `wot-server-<version>-<target>.tar.gz` (or `.zip` on Windows: `wotd` portable ERTS release, `wot-engine`/`wot-engine.exe`, `wot-git`/`wot-git.exe`, and sample `wotd.toml`, `acls.toml`, `sys.config`). On Windows, `wotd` serves TLS 1.3 (`:9443`) with Unix domain sockets automatically disabled.
+- **Build Runner:** `wot-node-<version>-<target>.tar.gz` (or `.zip` on Windows: `wot-node`/`wot-node.exe`, `wot-sandbox-exec`/`wot-sandbox-exec.exe`, and sample `node.toml`).
 
 ### Building from Source
 
@@ -31,7 +31,7 @@ rebar3 as prod release
 cd native && cargo build --release -p wot_node
 ```
 
-`wotd` invokes `wot-engine --store <data_dir>` and `wot-git serve --store <data_dir>/git_store` as Erlang ports speaking `eh` §2.2 8-byte binary-framed JSON+payload (`4 MiB` control cap, `1 MiB` stream chunk cap, fail-closed on Erlang External Term Format byte `131`).
+`wotd` invokes `wot-engine --store <data_dir>` and `wot-git serve --store <data_dir>/git_store` as Erlang ports speaking §2.2 8-byte binary-framed JSON+payload (`4 MiB` control cap, `1 MiB` stream chunk cap, fail-closed on Erlang External Term Format byte `131`).
 
 ---
 
@@ -61,7 +61,7 @@ cd native && cargo build --release -p wot_node
 
 - **TLS 1.3 & SPKI Pinning:** `wotd` listens on `listen_tls_addr` (`:9443`, ALPN `wot-v1`) using `brain_ed25519_key_path`. Distribute the 32-byte Ed25519 public key (64 hex chars or base64) to workstations (`[user].brain_ed25519_pubkey`) and build nodes (`[node].brain_ed25519_pubkey`).
 - **User SSH / FIDO2 Auth:** Users sign a `brain_spki_sha256`-bound challenge via `ssh-keygen -Y sign -n wot-login-v1`. Enable `hardware_key_for_owner_actions = true` in production to enforce recent FIDO2 `sk-` user presence on owner operations.
-- **Local `tokens_file` (Service / Harness Tokens):** Each line in `tokens_file` has format `<token_id>:<sha256_hex>:<user_id>`. Calls authenticated via `tokens_file` or `EH_TOKEN` are treated as agent sessions and are unconditionally blocked from owner actions (`user_session_required`, exit `3`).
+- **Local `tokens_file` (Service & Agent Tokens):** Each line in `tokens_file` has format `<token_id>:<sha256_hex>:<user_id>`. Calls authenticated via `tokens_file` or `WOT_AGENT_TOKEN` are treated as agent sessions and are unconditionally blocked from owner actions (`user_session_required`, exit `3`).
 - **Multi-Node Replication (Optional):** `wot_ra_machine` (`ra`) replicates `wot_shard_00..63` and `shard_global` across brain cluster peers for failover with linearizable reads.
 
 ---
@@ -92,7 +92,7 @@ real_git_bin = "/usr/bin/git"
 
 Security requirements on `wot-node` hosts:
 - `device_key_path` and `exec_signing_key_path` must be mode `0600` (group/world-accessible keys are rejected at startup).
-- `wot-sandbox-exec` must be installed on `PATH` (or alongside `wot-node`). It enforces OS isolation (`seatbelt` on macOS, `bwrap` or `landlock` + seccomp on Linux), blocks access to `exec_signing_key_path` and host credentials via `fs.deny`, scrubs `GIT_*`/`LD_*`/`DYLD_*`, sets `RLIMIT_CORE=0`, and exits `125` if sandbox setup fails.
+- `wot-sandbox-exec` must be installed on `PATH` (or alongside `wot-node`). On macOS (`seatbelt`) and Linux (`bwrap` or `landlock` + seccomp), it enforces kernel `fs.deny` blocking access to `exec_signing_key_path` and host credentials, scrubs `GIT_*`/`LD_*`/`DYLD_*`, sets `RLIMIT_CORE=0`, and exits `125` if sandbox setup fails. On Windows hosts without an ephemeral Linux/Hyper-V VM guest, host `LocalSandbox` only isolates `USERPROFILE`/`TEMP`/`TMP` and refuses `require_enforcement = true` (`exec_run` signing fails closed unless delegated to an ephemeral VM).
 - `wot-node` only signs `ActionResultObject` (`wot-action-result-v1`) when all three conditions hold: `sign_results` capability is currently granted, the run executed in a single-use sandbox/ephemeral VM (`SandboxReceipt`), and `fs.deny` was enforced.
 
 ### Pairing, Checking & Revoking Compute Nodes
@@ -118,7 +118,7 @@ Security requirements on `wot-node` hosts:
 
 ## 4. Owner Administration (`wot admin ...`)
 
-Owner operations live under `wot admin <subcommand>` (and retain top-level aliases `wot user`, `wot machine`, `wot purge`, `wot flaky`, `wot release`, `wot git`). Every owner command requires a direct user session (`EH_TOKEN` unset, not a `tokens_file` token) and respects `hardware_key_for_owner_actions`:
+Owner operations live under `wot admin <subcommand>` (and retain top-level aliases `wot user`, `wot machine`, `wot purge`, `wot flaky`, `wot release`, `wot git`). Every owner command requires a direct user session (`WOT_AGENT_TOKEN` unset, not a `tokens_file` token) and respects `hardware_key_for_owner_actions`:
 
 | Task | Command | Notes |
 | :--- | :--- | :--- |
@@ -151,6 +151,6 @@ Fatal integrity checks (`bad_pack_header`, `bad_pack_footer`, `bad_record_crc`, 
 
 ### Telemetry & Disk Health
 
-- Erlang emits `:telemetry` events (`[wot, port, call]` and `[wot, eh, event]`).
+- Erlang emits `:telemetry` events (`[wot, port, call]` and `[wot, event]`).
 - Watch `disk.low_watermark_pct` (`15%`), `disk.critical_watermark_pct` (`5%`), and `audit_dir` free space continuously—if `audit_dir` fills up, mutations stop fail-closed until space is freed.
 - Back up `data_dir`, `audit_dir`, `wotd.toml`, `acls.toml`, `sys.config`, and `brain.key` consistently; verify restored snapshots offline with `wot verify --store <data_dir> --strict --full`.

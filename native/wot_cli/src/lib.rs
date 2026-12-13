@@ -265,7 +265,7 @@ pub fn suggested_next_command(code: WireErrorCode, msg: &str) -> String {
         WireErrorCode::HardwareKeyRequired => {
             "wot auth login --ssh-key ~/.ssh/id_ed25519_sk".to_owned()
         }
-        WireErrorCode::UserSessionRequired => "env -u EH_TOKEN wot auth status".to_owned(),
+        WireErrorCode::UserSessionRequired => "env -u WOT_AGENT_TOKEN wot auth status".to_owned(),
         WireErrorCode::GrantDenied | WireErrorCode::AclDenied | WireErrorCode::CapabilityMissing => {
             "wot auth status".to_owned()
         }
@@ -291,12 +291,33 @@ pub fn suggested_next_command(code: WireErrorCode, msg: &str) -> String {
     }
 }
 
-/// Default config path (`~/.config/wot/workstation.toml` or `WOT_CONFIG`).
+/// Default config path (`~/.config/wot/workstation.toml`, `%APPDATA%\wot\workstation.toml` on
+/// Windows if no `~/.config/wot/workstation.toml` exists, or `WOT_CONFIG`).
 #[must_use]
 pub fn default_config_path() -> PathBuf {
     if let Some(p) = std::env::var_os("WOT_CONFIG").filter(|v| !v.is_empty()) {
         return PathBuf::from(p);
     }
+    #[cfg(windows)]
+    {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            let dot_cfg = PathBuf::from(home)
+                .join(".config")
+                .join("wot")
+                .join("workstation.toml");
+            if dot_cfg.exists() {
+                return dot_cfg;
+            }
+            if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+                return PathBuf::from(appdata).join("wot").join("workstation.toml");
+            }
+            return dot_cfg;
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(appdata).join("wot").join("workstation.toml");
+        }
+    }
+    #[cfg(not(windows))]
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         return PathBuf::from(home)
             .join(".config")

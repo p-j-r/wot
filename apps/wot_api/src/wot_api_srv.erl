@@ -1,7 +1,7 @@
 %%%-------------------------------------------------------------------
 %%% @doc §7 and §14.1 request dispatcher, fail-closed audit gate,
-%%% `wot_eh_grant` & protected-path enforcement, multi-frame `bao_chunk`
-%%% streaming bridge, and `wot_eh_events` emitter (`wot_api_srv`,
+%%% `wot_grant` & protected-path enforcement, multi-frame `bao_chunk`
+%%% streaming bridge, and `wot_events` emitter (`wot_api_srv`,
 %%% §§5.1, 7, 9.1–9.2, 14.1, 15, 21.1–21.2).
 %%% @end
 %%%-------------------------------------------------------------------
@@ -80,8 +80,8 @@ stop() ->
 
 %% @doc Dispatch an API operation (`Method`) with `Args` and optional binary `Payload`.
 %% Enforces fail-closed `wot_audit:check_writable/0` on all mutations,
-%% `wot_eh_grant:check_call/3` and protected-path write blocks on agent sessions,
-%% and routes cleanly to `wot_core`, `wot_auth`, and `wot_eh_events`.
+%% `wot_grant:check_call/3` and protected-path write blocks on agent sessions,
+%% and routes cleanly to `wot_core`, `wot_auth`, and `wot_events`.
 -spec dispatch(term(), atom() | binary() | string(), map(), binary()) ->
     {ok, term()} | {ok, term(), binary() | [{map(), binary()}]} | {error, term()}.
 dispatch(CallerCtx, Method, Args, Payload) when is_map(Args), is_binary(Payload) ->
@@ -299,13 +299,13 @@ verify_live_ctx(Ctx) ->
     end.
 
 dispatch_authenticated(CallerCtx, Method, Args, Payload, ExtraInFrames) ->
-    Mutating = wot_eh_grant:is_mutating_method(Method),
+    Mutating = wot_grant:is_mutating_method(Method),
     %% 1. Fail-closed audit check BEFORE any mutating operation (§15).
     case (not Mutating) orelse (wot_audit:check_writable() =:= ok) of
         false ->
             {error, audit_failed};
         true ->
-            %% 2. Enforce agent-session `eh_grant.vc` and protected-path write blocks (§4.3, §9.2, §14.2).
+            %% 2. Enforce agent-session delegation grants and protected-path write blocks (§4.3, §9.2, §14.2).
             case check_caller_authorization(CallerCtx, Method, Args, Mutating) of
                 {error, _} = AuthzErr ->
                     AuthzErr;
@@ -327,8 +327,8 @@ check_caller_authorization(CallerCtx, Method, Args, Mutating) ->
                 true ->
                     {error, user_session_required};
                 false ->
-                    Grant = maps:get(grant, CallerCtx, (wot_eh_grant:full_user_grant())#{allow_owners_approval => false}),
-                    case wot_eh_grant:check_call(Grant, Method, Args) of
+                    Grant = maps:get(grant, CallerCtx, (wot_grant:full_user_grant())#{allow_owners_approval => false}),
+                    case wot_grant:check_call(Grant, Method, Args) of
                         {error, _} = Err ->
                             Err;
                         ok ->
@@ -435,7 +435,7 @@ check_machine_capability_for_op(MachineCtx, Method) ->
 touches_any_protected_path(Method, Args) ->
     ExtraProtected = [to_bin(P) || P <- to_list_safe(maps:get(<<"protected_paths">>, Args, []))],
     Paths = extract_touched_paths(Method, Args),
-    lists:any(fun(P) -> wot_eh_grant:is_protected_path(P, ExtraProtected) end, Paths).
+    lists:any(fun(P) -> wot_grant:is_protected_path(P, ExtraProtected) end, Paths).
 
 extract_touched_paths(<<"commit">>, Args) ->
     Edits = to_list_safe(maps:get(<<"edits">>, Args, [])),
@@ -676,7 +676,7 @@ route_operation(CallerCtx, <<"comment">>, Args, _Payload, _Extra) ->
     Res = wot_change:comment(Repo, ChangeId, Args, prepare_core_caller(CallerCtx)),
     case Res of
         {ok, Data} when is_map(Data) ->
-            _ = wot_eh_events:emit(review_commented, #{
+            _ = wot_events:emit(review_commented, #{
                 repo => Repo,
                 change_id => ChangeId,
                 thread_id => maps:get(<<"thread_id">>, Data, maps:get(<<"thread_id">>, Args, undefined))
@@ -703,7 +703,7 @@ route_operation(CallerCtx, <<"handoff">>, Args, _Payload, _Extra) ->
             Res = wot_change:handoff(Repo, ChangeId, Target, Note, prepare_core_caller(CallerCtx)),
             case Res of
                 {ok, _} ->
-                    _ = wot_eh_events:emit(handoff_requested, #{
+                    _ = wot_events:emit(handoff_requested, #{
                         repo => Repo,
                         change_id => ChangeId,
                         from_principal => wot_auth:principal_string(CallerCtx),
@@ -782,7 +782,7 @@ route_operation(_CallerCtx, <<"ws_close">>, Args, _Payload, _Extra) ->
 
 route_operation(_CallerCtx, <<"disk_stat">>, Args, _Payload, _Extra) ->
     Mid = maps:get(<<"machine">>, Args, maps:get(<<"machine_id">>, Args, <<>>)),
-    case wot_eh_events:space_disk_stat(Mid) of
+    case wot_events:space_disk_stat(Mid) of
         {ok, BytesFree, CacheBytes} ->
             {ok, #{
                 <<"machine">> => Mid,
@@ -796,7 +796,7 @@ route_operation(_CallerCtx, <<"disk_stat">>, Args, _Payload, _Extra) ->
 route_operation(_CallerCtx, <<"evict_cache">>, Args, _Payload, _Extra) ->
     Mid = maps:get(<<"machine">>, Args, maps:get(<<"machine_id">>, Args, <<>>)),
     TargetBytes = maps:get(<<"target_bytes">>, Args, 0),
-    case wot_eh_events:space_evict_cache(Mid, TargetBytes) of
+    case wot_events:space_evict_cache(Mid, TargetBytes) of
         {ok, Freed} ->
             {ok, #{
                 <<"machine">> => Mid,
@@ -811,7 +811,7 @@ route_operation(_CallerCtx, <<"exec_run">>, Args, _Payload, _Extra) ->
     InputRoot = maps:get(<<"input_root">>, Args, <<>>),
     TimeoutS = maps:get(<<"timeout_s">>, Args, 300),
     ActionBytes = try base64:decode(ActionB64) catch _:_ -> ActionB64 end,
-    case wot_eh_events:exec_action(ActionBytes, to_bin(InputRoot), TimeoutS) of
+    case wot_events:exec_action(ActionBytes, to_bin(InputRoot), TimeoutS) of
         {ok, SignedResCbor} ->
             {ok, #{<<"signed_action_result_cbor_b64">> => base64:encode(SignedResCbor)}};
         Err ->
@@ -1145,7 +1145,7 @@ handle_ws_open(_CallerCtx, Args) ->
     Paths = maps:get(<<"paths">>, Args, undefined),
     Grant = maps:get(<<"grant">>, Args, #{}),
     WsId = <<"ws_", (string:lowercase(binary:encode_hex(crypto:strong_rand_bytes(8))))/binary>>,
-    MountPath = <<"/var/lib/eh-hand/workspaces/", WsId/binary>>,
+    MountPath = <<"/var/lib/wot-node/workspaces/", WsId/binary>>,
     Rec = #{
         <<"ws_id">> => WsId,
         <<"repo">> => Repo,
@@ -1325,7 +1325,7 @@ narrow_grant_by_acl_rules(CallerCtx, Repo, UserId, Rules) ->
         not wot_auth:check_acl_read(Repo, UserId, P),
         not lists:any(fun(RP) -> acl_subpath(P, RP) end, Readable)
     ],
-    Grant0 = maps:get(grant, CallerCtx, wot_eh_grant:full_user_grant()),
+    Grant0 = maps:get(grant, CallerCtx, wot_grant:full_user_grant()),
     Deny0 = maps:get(deny, Grant0, []),
     Grant1 = Grant0#{deny => lists:usort(Deny0 ++ Denied)},
     UnlistedAllowed = wot_auth:check_acl_read(Repo, UserId, <<"__acl_unlisted_probe__">>),
@@ -1571,7 +1571,7 @@ maybe_derive_fence(Args) ->
 maybe_emit_submit_event(Repo, ChangeId, ExpRev, {ok, Data}) when is_map(Data) ->
     case maps:get(<<"main_seq">>, Data, maps:get(main_seq, Data, undefined)) of
         Seq when is_integer(Seq), Seq > 0 ->
-            _ = wot_eh_events:emit(change_landed, #{
+            _ = wot_events:emit(change_landed, #{
                 repo => Repo,
                 change_id => ChangeId,
                 revision_id => maps:get(<<"rev_id">>, Data, ExpRev),
@@ -1585,10 +1585,10 @@ maybe_emit_submit_event(Repo, ChangeId, ExpRev, {error, Err}) ->
     {Code, _Msg} = error_to_wire(Err),
     case Code of
         <<"check_failed">> ->
-            _ = wot_eh_events:emit(change_failed_check, #{repo => Repo, change_id => ChangeId, revision_id => ExpRev}),
+            _ = wot_events:emit(change_failed_check, #{repo => Repo, change_id => ChangeId, revision_id => ExpRev}),
             ok;
         <<"owners_approval_missing">> ->
-            _ = wot_eh_events:emit(approval_requested, #{repo => Repo, change_id => ChangeId}),
+            _ = wot_events:emit(approval_requested, #{repo => Repo, change_id => ChangeId}),
             ok;
         _ ->
             ok
@@ -1599,7 +1599,7 @@ maybe_emit_submit_event(_, _, _, _) ->
 maybe_emit_commit_conflict_event(Args, Data) ->
     case maps:get(<<"conflicts">>, Data, []) of
         [_ | _] = Paths ->
-            _ = wot_eh_events:emit(change_conflicted, #{
+            _ = wot_events:emit(change_conflicted, #{
                 repo => maps:get(<<"repo">>, Args, <<>>),
                 change_id => maps:get(<<"change_id">>, Data, <<>>),
                 revision_id => maps:get(<<"rev_id">>, Data, <<>>),
@@ -1751,7 +1751,7 @@ default_error_msg(<<"user_session_required">>) ->
 default_error_msg(<<"hardware_key_required">>) ->
     <<"owner action requires a fresh FIDO2 hardware security key sign-in (`wot auth login`)">>;
 default_error_msg(<<"grant_denied">>) ->
-    <<"operation denied by session delegation grant (`eh_grant.vc`)">>;
+    <<"operation denied by session delegation grant">>;
 default_error_msg(<<"acl_denied">>) ->
     <<"operation denied by repository access lists or OWNERS policy">>;
 default_error_msg(<<"unauthenticated">>) ->

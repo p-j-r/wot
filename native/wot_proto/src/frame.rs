@@ -1,4 +1,4 @@
-//! `eh` §2.2 binary-framed JSON+payload codec.
+//! §2.2 binary-framed JSON+payload codec.
 //!
 //! Wire layout:
 //! `<<FrameLen:32/big, JsonLen:32/big, JsonHeader:JsonLen/binary, RawPayload/binary>>`

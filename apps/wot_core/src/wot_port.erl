@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% @doc Port manager speaking `eh` §2.2 binary-framed JSON+payload protocol
+%%% @doc Port manager speaking §2.2 binary-framed JSON+payload protocol
 %%% to `wot-engine` and `wot-git`.
 %%%
 %%% Wire layout:
@@ -615,11 +615,25 @@ open_child_port(Cmd, Args) ->
     end.
 
 resolve_executable(Cmd) ->
-    case filelib:is_file(Cmd) of
+    Cand = case os:type() of
+        {win32, nt} ->
+            case filelib:is_file(Cmd) of
+                true -> Cmd;
+                false ->
+                    CmdExe = platform_bin_name(Cmd),
+                    case filelib:is_file(CmdExe) of
+                        true -> CmdExe;
+                        false -> Cmd
+                    end
+            end;
+        _ ->
+            Cmd
+    end,
+    case filelib:is_file(Cand) of
         true ->
-            {ok, filename:absname(Cmd)};
+            {ok, filename:absname(Cand)};
         false ->
-            case os:find_executable(Cmd) of
+            case os:find_executable(Cand) of
                 false -> {error, {enoent, Cmd}};
                 Path -> {ok, Path}
             end
@@ -711,7 +725,19 @@ to_string(V) when is_list(V) -> V;
 to_string(V) when is_binary(V) -> unicode:characters_to_list(V);
 to_string(V) when is_atom(V) -> atom_to_list(V).
 
-find_priv_bin(EnvKey, BinName) ->
+platform_bin_name(BinName) ->
+    case os:type() of
+        {win32, nt} ->
+            case lists:suffix(".exe", BinName) of
+                true -> BinName;
+                false -> BinName ++ ".exe"
+            end;
+        _ ->
+            BinName
+    end.
+
+find_priv_bin(EnvKey, BinName0) ->
+    BinName = platform_bin_name(BinName0),
     case application:get_env(wot_core, EnvKey) of
         {ok, Path} when Path =/= undefined ->
             to_string(Path);

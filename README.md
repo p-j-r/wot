@@ -14,15 +14,23 @@ Wot is a local-first, content-addressed version control system built for both hu
 
 The `wot` client binary bundles the CLI, terminal UI (`ratatui`), `--plain` local mode, and auto-started local daemon (`wot _daemon`) with no runtime dependency on Erlang/OTP, `wotd`, `wot-engine`, `wot-git`, or `wot-node`.
 
-### Option 1: Prebuilt `wot-client` Archive (`install.sh`, Linux & macOS)
+### Option 1: Prebuilt `wot-client` Archive (`install.sh` on Linux/macOS, `install.ps1` on Windows)
 
 ```bash
+# Linux / macOS:
 ./install.sh
 # Or install from a downloaded archive / custom prefix:
 ./install.sh --from-archive wot-client-*.tar.gz --prefix ~/.local
 ```
 
-Verifies the archive SHA-256 checksum and installs `wot`, `wot-git-shim`, bash/zsh/fish shell completions, and roff manpages. See [`install.sh`](install.sh) for all flags (`--version`, `--no-completions`, `--no-manpages`, `--dry-run`).
+```powershell
+# Windows (PowerShell):
+irm https://raw.githubusercontent.com/p-j-r/wot/main/install.ps1 | iex
+# Or install from a downloaded .zip archive / custom prefix:
+.\install.ps1 -FromArchive wot-client-*.zip -Prefix "$env:LOCALAPPDATA\wot"
+```
+
+Verifies the archive SHA-256 checksum and installs `wot` (`wot.exe`), `wot-git-shim` (`wot-git-shim.exe`), shell completions (`bash`, `zsh`, `fish`, `powershell`), and roff manpages. See [`install.sh`](install.sh) and [`install.ps1`](install.ps1) for all flags (`--version`/`-Version`, `--no-completions`/`-NoCompletions`, `--dry-run`/`-DryRun`).
 
 ### Option 2: Homebrew
 
@@ -30,7 +38,7 @@ Verifies the archive SHA-256 checksum and installs `wot`, `wot-git-shim`, bash/z
 curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
 ```
 
-Or install from crates / source (`cargo install --git https://github.com/p-j-r/wot wot_cli`) or download prebuilt binaries for Linux/macOS (`x86_64` and `arm64`) from [GitHub Releases](https://github.com/p-j-r/wot/releases) (`packaging/homebrew/wot.rb` contains the Homebrew formula).
+Or install from crates / source (`cargo install --git https://github.com/p-j-r/wot wot_cli`) or download prebuilt archives for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/p-j-r/wot/releases) (`packaging/homebrew/wot.rb` contains the Homebrew formula).
 
 ### Option 3: Build Just the CLI from Source
 
@@ -105,6 +113,6 @@ See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`llms.txt`](llms.txt)
 | :--- | :--- | :--- |
 | **Human Developers** | Daily stack workflows, conflict resolution (`your change:` / `base:` / `incoming:`), `undo`/`redo --dry-run`, `recover`, offline bundles, shell prompt | [`docs/user-guide.md`](docs/user-guide.md) |
 | **IDE Users** | Gutter hunks, inline blame, hunk revert, and `wot_radar` collision warnings over `scm-server` | [`ide/vscodium-wot/README.md`](ide/vscodium-wot/README.md), [`ide/neovim-wot/README.md`](ide/neovim-wot/README.md) |
-| **AI Agents & Harness Integrators** | `wot schema`, `--json` loop, exit codes `0..=5`, `EH_TOKEN` boundaries, `wot-git-shim`, `eh` grant/event bridge | [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`llms.txt`](llms.txt) |
+| **AI Agents & Automation** | `wot schema`, `--json` loop, exit codes `0..=5`, `WOT_AGENT_TOKEN` boundaries, `wot-git-shim`, grant/event bridge | [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`llms.txt`](llms.txt) |
 | **Server & Build-Cluster Operators** | Deploying `wot-server` (`wotd` + `wot-engine` + `wot-git`) and pairing `wot-node` + `wot-sandbox-exec` runners | [`docs/operator-guide.md`](docs/operator-guide.md) |
 | **Contributors & Monorepo Devs** | Rust + Erlang architecture, `Makefile` test/lint/perf suites, Git corpus coverage, design decisions | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`DECISIONS.md`](DECISIONS.md), [`FEATURES.md`](FEATURES.md) |

@@ -378,7 +378,6 @@ impl Drop for PollerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::File;
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -440,6 +439,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn real_17gib_sparse_workspace_kills_agent_process_group_but_not_user() {
+        use std::fs::File;
         use std::os::unix::process::CommandExt;
         use std::process::Command;
         let td = tempfile::tempdir().unwrap();

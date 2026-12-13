@@ -60,7 +60,7 @@ pub trait SearchPrincipal {
     /// Root user ID for `acls.toml` user & group evaluation.
     fn user_id(&self) -> &str;
 
-    /// Additional session delegation grant check (`eh_grant.vc`), if the caller is a delegated session.
+    /// Additional session delegation grant check, if the caller is a delegated session.
     fn grant_allows_read(&self, _repo: &str, _path: &str) -> bool {
         true
     }

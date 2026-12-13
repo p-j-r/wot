@@ -4378,6 +4378,7 @@ fn set_exec_mode(path: &Path, exec: bool) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
 fn set_exec_mode(path: &Path, _exec: bool) -> std::io::Result<()> {
     let mut p = fs::metadata(path)?.permissions();
     p.set_readonly(false);
@@ -4391,7 +4392,15 @@ fn create_native_symlink(target: &str, dst: &Path) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_file(target, dst)
+        let is_dir = dst
+            .parent()
+            .map(|p| p.join(target))
+            .is_some_and(|t| t.is_dir());
+        if is_dir {
+            std::os::windows::fs::symlink_dir(target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {

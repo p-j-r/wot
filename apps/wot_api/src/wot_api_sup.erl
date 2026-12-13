@@ -2,7 +2,7 @@
 %%% @doc Application callback, top-level supervisor, single TLS 1.3
 %%% listener (`listen_tls_addr`, default `:9443`, supporting port `0`),
 %%% local Unix-socket listener (`api_socket_path`), Ed25519 brain
-%%% certificate / SPKI fingerprint manager, and `eh` §2.2 framed
+%%% certificate / SPKI fingerprint manager, and §2.2 framed
 %%% connection handler for `wot_api` (§9.1, §13, §18.1, §21.1, §22.1).
 %%%
 %%% Implements BOTH `application` (`start/2`, `stop/1`) and `supervisor`
@@ -169,7 +169,8 @@ init(Opts) ->
                 modules => [?MODULE]
             }]
     end,
-    UnixChildren = case maps:get(enable_unix, Opts, application:get_env(wot_api, enable_unix, true)) of
+    DefaultEnableUnix = os:type() =/= {win32, nt},
+    UnixChildren = case maps:get(enable_unix, Opts, application:get_env(wot_api, enable_unix, DefaultEnableUnix)) of
         false ->
             persistent_term:put(?PT_UNIX_PATH, <<>>),
             [];
@@ -453,11 +454,7 @@ try_listen_unix(Path) ->
     end.
 
 fallback_unix_socket_path() ->
-    TmpBase = case os:getenv("TMPDIR") of
-        false -> "/tmp";
-        "" -> "/tmp";
-        T -> T
-    end,
+    TmpBase = first_nonempty_env(["TMPDIR", "TEMP", "TMP"], "/tmp"),
     %% Unix domain socket sun_path max length is 104 bytes on macOS; keep path short!
     ShortTmp = case length(TmpBase) > 48 of
         true -> "/tmp";
@@ -465,6 +462,15 @@ fallback_unix_socket_path() ->
     end,
     U = integer_to_list(erlang:unique_integer([positive])),
     filename:join(ShortTmp, "wotd_" ++ os:getpid() ++ "_" ++ U ++ ".sock").
+
+first_nonempty_env([], Default) ->
+    Default;
+first_nonempty_env([Var | Rest], Default) ->
+    case os:getenv(Var) of
+        false -> first_nonempty_env(Rest, Default);
+        "" -> first_nonempty_env(Rest, Default);
+        Val -> Val
+    end.
 
 unix_owner_loop(Parent, ListenSock, BoundPath, Acceptor) ->
     receive
@@ -517,7 +523,7 @@ cleanup_unix_socket() ->
     end.
 
 %%--------------------------------------------------------------------
-%% `eh` §2.2 Framed Connection Loop (TLS 1.3 & Unix Domain Socket)
+%% §2.2 Framed Connection Loop (TLS 1.3 & Unix Domain Socket)
 %%--------------------------------------------------------------------
 
 conn_frame_loop(Sock, Transport, ConnCaller, Buf0) ->
@@ -623,7 +629,7 @@ sock_close({ssl, S}) -> _ = ssl:close(S), ok;
 sock_close({tcp, S}) -> _ = gen_tcp:close(S), ok.
 
 %%--------------------------------------------------------------------
-%% `eh` §2.2 Frame Encoder & Zero-Alloc-Before-Validation Decoder
+%% §2.2 Frame Encoder & Zero-Alloc-Before-Validation Decoder
 %%--------------------------------------------------------------------
 
 %% @doc Encode `{JsonHeaderMap, RawPayload}` as:

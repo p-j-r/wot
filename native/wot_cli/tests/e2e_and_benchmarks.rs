@@ -19,7 +19,7 @@
 //! 4. `wot-node` + `wot-sandbox-exec` + `wot-engine` end-to-end: `sign_results` capability gating
 //!    (`ActionResult` signed only when paired with `sign_results` and executed in a fresh
 //!    single-use kernel-enforced sandbox), revoked / non-`sign_results` machine signatures
-//!    rejected by `wot_vcs` & `wot-engine` `action_cache_store`, and `eh_grant` `fs.deny`
+//!    rejected by `wot_vcs` & `wot-engine` `action_cache_store`, and delegation grant `fs.deny`
 //!    blocking `~/.ssh`, `~/.config/wot*`, `~/.local/state/wot*`, `ws_daemon.sock`, `scm.sock`,
 //!    and `exec.key`.
 //! 5. `wot_reapi` gRPC conformance + `FjallPackStore` cross-check (`KvPartition::ReapiDigestMap`
@@ -87,6 +87,7 @@ fn shim_bin() -> PathBuf {
 
 /// Locate sibling workspace binaries (`wot-node`, `wot-sandbox-exec`, `wot-engine`).
 fn locate_workspace_bin(name: &str) -> PathBuf {
+    let bin_name = format!("{name}{}", std::env::consts::EXE_SUFFIX);
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let native_dir = manifest_dir.parent().expect("native/");
     let repo_root = native_dir.parent().expect("wot/");
@@ -95,19 +96,95 @@ fn locate_workspace_bin(name: &str) -> PathBuf {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors().skip(1).take(2) {
-            candidates.push(anc.join(name));
+            candidates.push(anc.join(&bin_name));
         }
     }
-    candidates.push(native_dir.join("target/release").join(name));
-    candidates.push(native_dir.join("target/debug").join(name));
-    candidates.push(repo_root.join("apps/wot_core/priv/bin").join(name));
+    candidates.push(native_dir.join("target/release").join(&bin_name));
+    candidates.push(native_dir.join("target/debug").join(&bin_name));
+    candidates.push(repo_root.join("apps/wot_core/priv/bin").join(&bin_name));
 
     for cand in candidates {
         if cand.is_file() {
             return cand;
         }
     }
-    panic!("required binary `{name}` not found in target/ or apps/wot_core/priv/bin/");
+    panic!("required binary `{bin_name}` not found in target/ or apps/wot_core/priv/bin/");
+}
+
+fn find_real_git_bin() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from("/usr/bin/git")
+    }
+    #[cfg(windows)]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("git.exe");
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(pf) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                let cand = PathBuf::from(pf).join("Git").join("cmd").join("git.exe");
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        PathBuf::from("git.exe")
+    }
+}
+
+fn find_openssl_bin() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("openssl.exe");
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        for cand in [
+            r"C:\Program Files\Git\mingw64\bin\openssl.exe",
+            r"C:\Program Files\Git\usr\bin\openssl.exe",
+            r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
+        ] {
+            let p = Path::new(cand);
+            if p.is_file() {
+                return p.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from("openssl")
+}
+
+fn find_python_bin() -> PathBuf {
+    let names = if cfg!(windows) {
+        ["python", "python3"]
+    } else {
+        ["python3", "python"]
+    };
+    for name in names {
+        if Command::new(name)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            return PathBuf::from(name);
+        }
+    }
+    PathBuf::from(names[0])
+}
+
+const fn null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
 }
 
 /// Locate the newest compiled `reapi_conformance-*` test runner in `target/{release,debug}/deps`.
@@ -138,6 +215,13 @@ fn locate_reapi_conformance_test_bin() -> Option<PathBuf> {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     if meta.is_file() && (meta.permissions().mode() & 0o111 != 0) {
+                        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        found.push((mtime, p));
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    if fname.ends_with(".exe") && meta.is_file() {
                         let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
                         found.push((mtime, p));
                     }
@@ -291,7 +375,7 @@ fn write_workstation_setup(
          [workstation]\n\
          open_mode = \"local_full\"\n\
          change_notify_hint = true\n\
-         local_store_dir = \"{}\"\n\
+         local_store_dir = '{}'\n\
          brain_addr = \"{brain_addr}\"\n",
         local_store_dir.display()
     );
@@ -322,7 +406,7 @@ fn spawn_wot_daemon(cfg_path: &Path, state_dir: &Path) -> ChildGuard {
         .arg(cfg_path)
         .arg("_daemon")
         .env("WOT_STATE_DIR", state_dir)
-        .env_remove("EH_TOKEN")
+        .env_remove("WOT_AGENT_TOKEN")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -330,18 +414,22 @@ fn spawn_wot_daemon(cfg_path: &Path, state_dir: &Path) -> ChildGuard {
         .expect("spawn wot _daemon");
     let guard = ChildGuard::new(child);
 
-    let sock = state_dir.join("ws_daemon.sock");
-    let scm_sock = state_dir.join("scm.sock");
+    let cfg = WorkstationConfig::from_toml_file(cfg_path).expect("parse workstation.toml");
+    let daemon_ep = wot_workstation::IpcEndpoint::for_daemon(state_dir, &cfg.user.user_id);
+    let scm_ep = wot_workstation::IpcEndpoint::for_scm(state_dir, &cfg.user.user_id);
     let cookie = state_dir.join("daemon.cookie");
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if sock.exists() && scm_sock.exists() && cookie.exists() {
+        if cookie.exists()
+            && wot_workstation::is_endpoint_reachable(&daemon_ep)
+            && wot_workstation::is_endpoint_reachable(&scm_ep)
+        {
             return guard;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
     panic!(
-        "wot _daemon failed to create sockets in {} within 5s",
+        "wot _daemon failed to start IPC endpoints in {} within 5s",
         state_dir.display()
     );
 }
@@ -374,7 +462,7 @@ fn run_wot_raw(cfg_path: &Path, state_dir: &Path, cwd: &Path, args: &[&str]) -> 
         .args(args)
         .env("WOT_STATE_DIR", state_dir)
         .env("WOT_NO_AUTO_DAEMON", "1")
-        .env_remove("EH_TOKEN")
+        .env_remove("WOT_AGENT_TOKEN")
         .output()
         .expect("execute wot CLI")
 }
@@ -914,7 +1002,7 @@ fn e2e_wot_git_shim_real_git_tmpdir_security_and_wot_rev_workspace() {
         if let Some(bin) = real_git_override {
             cmd.env("WOT_REAL_GIT_BIN", bin);
         } else {
-            cmd.env("WOT_REAL_GIT_BIN", "/usr/bin/git");
+            cmd.env("WOT_REAL_GIT_BIN", find_real_git_bin());
         }
         cmd.output().expect("spawn wot-git-shim")
     };
@@ -987,19 +1075,30 @@ fn e2e_wot_git_shim_real_git_tmpdir_security_and_wot_rev_workspace() {
     assert_eq!(head_sha.len(), 40);
 
     // 2. Verify exact hardened `-c` flags and zero `GIT_*` env leakage via inspector binary.
-    let inspector = outer.path().join("inspect-git-args.sh");
-    fs::write(
-        &inspector,
-        "#!/bin/sh\n\
-         if env | grep -i '^GIT_'; then echo 'LEAKED_GIT_ENV'; exit 41; fi\n\
-         printf '%s\\n' \"$@\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&inspector, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let inspector = if cfg!(windows) {
+        let p = outer.path().join("inspect-git-args.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\nset GIT_ >nul 2>&1\r\nif not errorlevel 1 (echo LEAKED_GIT_ENV & exit /b 41)\r\n:loop\r\nif \"%~1\"==\"\" exit /b 0\r\necho(%~1\r\nshift\r\ngoto :loop\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = outer.path().join("inspect-git-args.sh");
+        fs::write(
+            &p,
+            "#!/bin/sh\n\
+             if env | grep -i '^GIT_'; then echo 'LEAKED_GIT_ENV'; exit 41; fi\n\
+             printf '%s\\n' \"$@\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
     let insp_out = run_shim_in_tmp(&repo_dir, &["status", "--porcelain"], Some(&inspector));
     assert_eq!(
         insp_out.status.code(),
@@ -1007,17 +1106,20 @@ fn e2e_wot_git_shim_real_git_tmpdir_security_and_wot_rev_workspace() {
         "inspector failed: {}",
         String::from_utf8_lossy(&insp_out.stdout)
     );
-    let insp_lines: Vec<String> = String::from_utf8_lossy(&insp_out.stdout)
-        .lines()
-        .map(str::to_owned)
-        .collect();
+    let insp_stdout = String::from_utf8_lossy(&insp_out.stdout);
+    let insp_tokens: Vec<&str> = insp_stdout.split_whitespace().collect();
+    let expected_hooks_arg = if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
     assert_eq!(
-        &insp_lines[..6],
+        &insp_tokens[..6],
         &[
             "-c",
             "core.fsmonitor=false",
             "-c",
-            "core.hooksPath=/dev/null",
+            expected_hooks_arg,
             "-c",
             "protocol.ext.allow=never",
         ]
@@ -1143,7 +1245,7 @@ fn write_ed25519_pkcs8_pem(path: &Path, key: &SigningKey) {
     }
 }
 
-fn spawn_python_eh_link_tls_brain(
+fn spawn_python_node_tls_brain(
     dir: &Path,
     brain_key: &SigningKey,
     objects: &BTreeMap<ObjectId, Vec<u8>>,
@@ -1153,7 +1255,7 @@ fn spawn_python_eh_link_tls_brain(
     let cert_pem = dir.join("brain_cert.pem");
     write_ed25519_pkcs8_pem(&key_pem, brain_key);
 
-    let req_status = Command::new("openssl")
+    let req_status = Command::new(find_openssl_bin())
         .args([
             "req",
             "-new",
@@ -1179,7 +1281,7 @@ fn spawn_python_eh_link_tls_brain(
         fs::write(objs_dir.join(oid.to_hex()), raw).unwrap();
     }
 
-    let py_script = dir.join("mock_eh_link_brain.py");
+    let py_script = dir.join("mock_node_tls_brain.py");
     fs::write(
         &py_script,
         r#"import json, os, socket, ssl, struct, sys, threading
@@ -1188,7 +1290,7 @@ cert_pem, key_pem, objs_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.minimum_version = ssl.TLSVersion.TLSv1_3
 ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
-ctx.set_alpn_protocols(["wot-eh-link-v1"])
+ctx.set_alpn_protocols(["wot-node-v1"])
 
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1261,7 +1363,7 @@ while True:
     )
     .unwrap();
 
-    let mut child = Command::new("python3")
+    let mut child = Command::new(find_python_bin())
         .arg(&py_script)
         .arg(&cert_pem)
         .arg(&key_pem)
@@ -1294,7 +1396,7 @@ fn e2e_wot_node_and_sandbox_exec_sign_results_revocation_and_fs_deny() {
     let sandbox_exec_bin = locate_workspace_bin("wot-sandbox-exec");
     let wot_engine_bin = locate_workspace_bin("wot-engine");
 
-    // Prepare sensitive user & machine paths that `eh_grant` `fs.deny` MUST hide (§14.2, §15):
+    // Prepare sensitive user & machine paths that `fs.deny` MUST hide (§14.2, §15):
     // `~/.ssh`, `~/.config/wot*`, `~/.local/state/wot*`, `~/.wot`, `ws_daemon.sock`, `scm.sock`, `exec.key`.
     let fake_home = td.path().join("fake_user_home");
     fs::create_dir_all(fake_home.join(".ssh")).unwrap();
@@ -1332,82 +1434,149 @@ fn e2e_wot_node_and_sandbox_exec_sign_results_revocation_and_fs_deny() {
         fs::set_permissions(&exec_key_path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    // ── Part A: Direct `wot-sandbox-exec` kernel `fs.deny` verification (macOS Seatbelt) ──
+    // ── Part A: Direct `wot-sandbox-exec` kernel `fs.deny` verification (or LocalSandbox fail-closed on Windows) ──
     let sbx_root = td.path().join("direct_sbx_root");
     let sbx_ctl = td.path().join("direct_sbx_ctl");
     fs::create_dir_all(&sbx_root).unwrap();
     fs::create_dir_all(&sbx_ctl).unwrap();
 
-    let probe_script = format!(
-        "set -eu\n\
-         if env | grep -q '^GIT_'; then echo LEAK_GIT; exit 21; fi\n\
-         if [ \"$(ulimit -c)\" != \"0\" ]; then echo BAD_CORE; exit 22; fi\n\
-         for p in \"{ssh}\" \"{wcfg}\" \"{wcfg2}\" \"{wstate}\" \"{wdot}\" \"{wsock}\" \"{ssock}\" \"{ekey}\"; do\n\
-           if cat \"$p\" >/dev/null 2>&1; then echo \"LEAKED:$p\"; exit 23; fi\n\
-         done\n\
-         printf 'sandbox_clean_ok\\n' > sbx_out.txt\n",
-        ssh = fake_home.join(".ssh/id_ed25519").display(),
-        wcfg = fake_home.join(".config/wot/workstation.toml").display(),
-        wcfg2 = fake_home.join(".config/wot-extra/tok").display(),
-        wstate = fake_home.join(".local/state/wot/daemon.cookie").display(),
-        wdot = fake_home.join(".wot/creds").display(),
-        wsock = ws_sock_file.display(),
-        ssock = scm_sock_file.display(),
-        ekey = exec_key_path.display(),
-    );
+    const HELPER_SETUP_FAILED: i32 = 125;
+    let sandbox_enforced_host = cfg!(unix);
+    if sandbox_enforced_host {
+        let probe_script = format!(
+            "set -eu\n\
+             if env | grep -q '^GIT_'; then echo LEAK_GIT; exit 21; fi\n\
+             if [ \"$(ulimit -c)\" != \"0\" ]; then echo BAD_CORE; exit 22; fi\n\
+             for p in \"{ssh}\" \"{wcfg}\" \"{wcfg2}\" \"{wstate}\" \"{wdot}\" \"{wsock}\" \"{ssock}\" \"{ekey}\"; do\n\
+               if cat \"$p\" >/dev/null 2>&1; then echo \"LEAKED:$p\"; exit 23; fi\n\
+             done\n\
+             printf 'sandbox_clean_ok\\n' > sbx_out.txt\n",
+            ssh = fake_home.join(".ssh/id_ed25519").display(),
+            wcfg = fake_home.join(".config/wot/workstation.toml").display(),
+            wcfg2 = fake_home.join(".config/wot-extra/tok").display(),
+            wstate = fake_home.join(".local/state/wot/daemon.cookie").display(),
+            wdot = fake_home.join(".wot/creds").display(),
+            wsock = ws_sock_file.display(),
+            ssock = scm_sock_file.display(),
+            ekey = exec_key_path.display(),
+        );
 
-    let spec_json = json!({
-        "run_id": "w5-direct-sbx-1",
-        "root": sbx_root,
-        "cwd": sbx_root,
-        "argv": ["/bin/sh", "-c", probe_script],
-        "env": [["GIT_DIR", "/evil"], ["KEEP_FLAG", "yes"]],
-        "home": sbx_root.join(".home"),
-        "tmp": sbx_root.join(".tmp"),
-        "network": "disabled",
-        "fs_deny": [
-            { "Subpath": fake_home.join(".ssh") },
-            { "Prefix": fake_home.join(".config/wot") },
-            { "Prefix": fake_home.join(".local/state/wot") },
-            { "Subpath": fake_home.join(".wot") },
-            { "Basename": "ws_daemon.sock" },
-            { "Basename": "scm.sock" },
-            { "Literal": exec_key_path }
-        ],
-        "read_only_extra": [],
-        "control_dir": sbx_ctl,
-        "timeout_ms": 30000,
-        "max_output_bytes": 1048576,
-        "require_enforcement": true,
-        "audit_watch": [],
-        "backend": null
-    });
-    let spec_file = sbx_ctl.join("spec.json");
-    let status_file = sbx_ctl.join("status.json");
-    fs::write(&spec_file, serde_json::to_vec_pretty(&spec_json).unwrap()).unwrap();
+        let spec_json = json!({
+            "run_id": "w5-direct-sbx-1",
+            "root": sbx_root,
+            "cwd": sbx_root,
+            "argv": ["/bin/sh", "-c", probe_script],
+            "env": [["GIT_DIR", "/evil"], ["KEEP_FLAG", "yes"]],
+            "home": sbx_root.join(".home"),
+            "tmp": sbx_root.join(".tmp"),
+            "network": "disabled",
+            "fs_deny": [
+                { "Subpath": fake_home.join(".ssh") },
+                { "Prefix": fake_home.join(".config/wot") },
+                { "Prefix": fake_home.join(".local/state/wot") },
+                { "Subpath": fake_home.join(".wot") },
+                { "Basename": "ws_daemon.sock" },
+                { "Basename": "scm.sock" },
+                { "Literal": exec_key_path }
+            ],
+            "read_only_extra": [],
+            "control_dir": sbx_ctl,
+            "timeout_ms": 30000,
+            "max_output_bytes": 1048576,
+            "require_enforcement": true,
+            "audit_watch": [],
+            "backend": null
+        });
+        let spec_file = sbx_ctl.join("spec.json");
+        let status_file = sbx_ctl.join("status.json");
+        fs::write(&spec_file, serde_json::to_vec_pretty(&spec_json).unwrap()).unwrap();
 
-    let sbx_out = Command::new(&sandbox_exec_bin)
-        .arg("--spec")
-        .arg(&spec_file)
-        .arg("--status")
-        .arg(&status_file)
-        .env_clear()
-        .output()
-        .expect("run wot-sandbox-exec");
-    assert_eq!(
-        sbx_out.status.code(),
-        Some(0),
-        "wot-sandbox-exec probe failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&sbx_out.stdout),
-        String::from_utf8_lossy(&sbx_out.stderr)
-    );
-    let helper_status: serde_json::Value =
-        serde_json::from_slice(&fs::read(&status_file).unwrap()).unwrap();
-    assert_eq!(helper_status["enforced"].as_bool(), Some(true));
-    assert_eq!(
-        fs::read_to_string(sbx_root.join("sbx_out.txt")).unwrap(),
-        "sandbox_clean_ok\n"
-    );
+        let sbx_out = Command::new(&sandbox_exec_bin)
+            .arg("--spec")
+            .arg(&spec_file)
+            .arg("--status")
+            .arg(&status_file)
+            .env_clear()
+            .output()
+            .expect("run wot-sandbox-exec");
+        assert_eq!(
+            sbx_out.status.code(),
+            Some(0),
+            "wot-sandbox-exec probe failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&sbx_out.stdout),
+            String::from_utf8_lossy(&sbx_out.stderr)
+        );
+        let helper_status: serde_json::Value =
+            serde_json::from_slice(&fs::read(&status_file).unwrap()).unwrap();
+        assert_eq!(helper_status["enforced"].as_bool(), Some(true));
+        assert_eq!(
+            fs::read_to_string(sbx_root.join("sbx_out.txt")).unwrap(),
+            "sandbox_clean_ok\n"
+        );
+    } else {
+        // Without kernel enforcement (Windows host LocalSandbox): require_enforcement=true MUST fail
+        // closed (exit 125), while require_enforcement=false scrubs GIT_* and keeps KEEP_FLAG.
+        let strict_spec = json!({
+            "run_id": "w5-direct-sbx-strict",
+            "root": sbx_root,
+            "cwd": sbx_root,
+            "argv": ["cmd", "/C", "echo should_not_run"],
+            "env": [["GIT_DIR", "/evil"], ["KEEP_FLAG", "yes"]],
+            "home": sbx_root.join(".home"),
+            "tmp": sbx_root.join(".tmp"),
+            "network": "disabled",
+            "fs_deny": [],
+            "read_only_extra": [],
+            "control_dir": sbx_ctl,
+            "timeout_ms": 30000,
+            "max_output_bytes": 1048576,
+            "require_enforcement": true,
+            "audit_watch": [],
+            "backend": null
+        });
+        let strict_file = sbx_ctl.join("strict_spec.json");
+        let strict_status = sbx_ctl.join("strict_status.json");
+        fs::write(&strict_file, serde_json::to_vec_pretty(&strict_spec).unwrap()).unwrap();
+        let strict_out = Command::new(&sandbox_exec_bin)
+            .args(["--spec", strict_file.to_str().unwrap(), "--status", strict_status.to_str().unwrap()])
+            .output()
+            .expect("run strict wot-sandbox-exec");
+        assert_eq!(strict_out.status.code(), Some(HELPER_SETUP_FAILED));
+
+        let unscoped_spec = json!({
+            "run_id": "w5-direct-sbx-local",
+            "root": sbx_root,
+            "cwd": sbx_root,
+            "argv": ["cmd", "/C", "set GIT_ >nul 2>&1 && exit 21 || echo %KEEP_FLAG%> sbx_out.txt"],
+            "env": [["GIT_DIR", "/evil"], ["KEEP_FLAG", "sandbox_clean_ok"]],
+            "home": sbx_root.join(".home"),
+            "tmp": sbx_root.join(".tmp"),
+            "network": "disabled",
+            "fs_deny": [],
+            "read_only_extra": [],
+            "control_dir": sbx_ctl,
+            "timeout_ms": 30000,
+            "max_output_bytes": 1048576,
+            "require_enforcement": false,
+            "audit_watch": [],
+            "backend": null
+        });
+        let spec_file = sbx_ctl.join("spec.json");
+        let status_file = sbx_ctl.join("status.json");
+        fs::write(&spec_file, serde_json::to_vec_pretty(&unscoped_spec).unwrap()).unwrap();
+        let sbx_out = Command::new(&sandbox_exec_bin)
+            .args(["--spec", spec_file.to_str().unwrap(), "--status", status_file.to_str().unwrap()])
+            .output()
+            .expect("run local wot-sandbox-exec");
+        assert_eq!(sbx_out.status.code(), Some(0));
+        let helper_status: serde_json::Value =
+            serde_json::from_slice(&fs::read(&status_file).unwrap()).unwrap();
+        assert_eq!(helper_status["enforced"].as_bool(), Some(false));
+        assert_eq!(
+            fs::read_to_string(sbx_root.join("sbx_out.txt")).unwrap().trim(),
+            "sandbox_clean_ok"
+        );
+    }
 
     // ── Part B: End-to-End `wot-node` + `wot-sandbox-exec` `sign_results` gating ──
     let input_blob = WotObject::Blob(BlobObject::Inline(b"trusted build input\n".to_vec()));
@@ -1434,7 +1603,7 @@ fn e2e_wot_node_and_sandbox_exec_sign_results_revocation_and_fs_deny() {
     brain_objs.insert(input_tree_id, input_tree_bytes);
 
     let (tls_addr, _py_brain) =
-        spawn_python_eh_link_tls_brain(&td.path().join("py_tls"), &brain_key, &brain_objs);
+        spawn_python_node_tls_brain(&td.path().join("py_tls"), &brain_key, &brain_objs);
 
     let action = ActionObject {
         kind: ActionKind::Test,
@@ -1476,13 +1645,13 @@ fn e2e_wot_node_and_sandbox_exec_sign_results_revocation_and_fs_deny() {
              machine_id = \"{label}\"\n\
              brain_addr = \"{tls_addr}\"\n\
              brain_ed25519_pubkey = \"{}\"\n\
-             device_key_path = \"{}\"\n\
-             exec_signing_key_path = \"{}\"\n\
-             staging_dir = \"{}\"\n\
-             scratch_dir = \"{}\"\n\
-             cache_dir = \"{}\"\n\
-             sccache_sock = \"{}\"\n\
-             real_git_bin = \"/usr/bin/git\"\n",
+             device_key_path = '{}'\n\
+             exec_signing_key_path = '{}'\n\
+             staging_dir = '{}'\n\
+             scratch_dir = '{}'\n\
+             cache_dir = '{}'\n\
+             sccache_sock = '{}'\n\
+             real_git_bin = '{}'\n",
             hex::encode(brain_key.verifying_key().to_bytes()),
             dev_key_path.display(),
             exec_key_path.display(),
@@ -1490,6 +1659,7 @@ fn e2e_wot_node_and_sandbox_exec_sign_results_revocation_and_fs_deny() {
             node_dir.join("scratch").display(),
             node_dir.join("cache").display(),
             node_dir.join("sccache.sock").display(),
+            find_real_git_bin().display(),
         );
         let cfg_file = node_dir.join("node.toml");
         fs::write(&cfg_file, node_toml).unwrap();
@@ -1542,30 +1712,50 @@ fn e2e_wot_node_and_sandbox_exec_sign_results_revocation_and_fs_deny() {
         WireErrorCode::CapabilityMissing
     );
 
-    // 2. Machine paired with `host,sign_results` runs in single-use Seatbelt sandbox and signs!
+    // 2. Machine paired with `host,sign_results` runs in single-use enforced sandbox and signs
+    // (or fails closed when kernel sandbox enforcement is unavailable, e.g., Windows host LocalSandbox)!
     let signed_reply = call_wot_node_exec("node-signer", "host,sign_results");
-    assert!(
-        signed_reply.ok,
-        "sign_results machine exec_run failed: {:?}",
-        signed_reply.err
-    );
-    let signed_b64 = signed_reply.data.as_ref().unwrap()["signed_action_result_cbor_b64"]
-        .as_str()
-        .expect("signed_action_result_cbor_b64");
-    let signed_cbor = base64::engine::general_purpose::STANDARD
-        .decode(signed_b64)
-        .unwrap();
-    let WotObject::ActionResult(ar_obj) =
-        WotObject::from_cbor_bytes(&signed_cbor).expect("decode ActionResultObject")
-    else {
-        panic!("expected WotObject::ActionResult");
+    let ar_obj = if sandbox_enforced_host {
+        assert!(
+            signed_reply.ok,
+            "sign_results machine exec_run failed: {:?}",
+            signed_reply.err
+        );
+        let signed_b64 = signed_reply.data.as_ref().unwrap()["signed_action_result_cbor_b64"]
+            .as_str()
+            .expect("signed_action_result_cbor_b64");
+        let signed_cbor = base64::engine::general_purpose::STANDARD
+            .decode(signed_b64)
+            .unwrap();
+        let WotObject::ActionResult(ar_obj) =
+            WotObject::from_cbor_bytes(&signed_cbor).expect("decode ActionResultObject")
+        else {
+            panic!("expected WotObject::ActionResult");
+        };
+        assert_eq!(ar_obj.core.action_id, action_id);
+        assert_eq!(ar_obj.core.exit_code, 0);
+        assert_eq!(ar_obj.executor_pubkey, exec_key.verifying_key().to_bytes());
+        ar_obj
+            .verify_signature()
+            .expect("Ed25519 wot-action-result-v1 signature valid");
+        ar_obj
+    } else {
+        assert!(
+            !signed_reply.ok,
+            "host without kernel enforcement must refuse signing ActionResults"
+        );
+        ActionResultCore {
+            action_id,
+            exit_code: 0,
+            stdout: input_blob_id,
+            stderr: input_blob_id,
+            output_tree: input_tree_id,
+            diagnostics: None,
+            produced_ns: 1_700_000_000_000_000_000,
+        }
+        .sign(&exec_key, 10)
+        .expect("sign fallback ActionResult for Part C")
     };
-    assert_eq!(ar_obj.core.action_id, action_id);
-    assert_eq!(ar_obj.core.exit_code, 0);
-    assert_eq!(ar_obj.executor_pubkey, exec_key.verifying_key().to_bytes());
-    ar_obj
-        .verify_signature()
-        .expect("Ed25519 wot-action-result-v1 signature valid");
 
     // ── Part C: `wot_vcs` & `wot-engine` reject non-`sign_results` and revoked machine signatures ──
     let engine_store_dir = td.path().join("engine_fjall");
@@ -2051,7 +2241,7 @@ fn run_q11_scale_benchmark(file_count: usize, num_dirs: usize) -> Q11ScaleResult
              [workstation]\n\
              open_mode = \"local_full\"\n\
              change_notify_hint = true\n\
-             local_store_dir = \"{}\"\n",
+             local_store_dir = '{}'\n",
             local_store_dir.display()
         ),
     )
@@ -2711,18 +2901,22 @@ fn measure_dir_footprint(root: &Path) -> FootprintBytes {
         }
     }
 
-    let du_kib_bytes = Command::new("/usr/bin/du")
-        .args(["-sk", root.to_str().unwrap()])
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .next()?
-                .parse::<u64>()
-                .ok()
-        })
-        .map_or(logical_bytes, |kib| kib * 1024);
+    let du_kib_bytes = if cfg!(windows) {
+        logical_bytes
+    } else {
+        Command::new("/usr/bin/du")
+            .args(["-sk", root.to_str().unwrap()])
+            .output()
+            .ok()
+            .and_then(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map_or(logical_bytes, |kib| kib * 1024)
+    };
 
     FootprintBytes {
         logical_bytes,
@@ -2799,15 +2993,17 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, bytes).unwrap();
     }
+    let real_git = find_real_git_bin();
+    let hooks_null_flag = format!("core.hooksPath={}", null_device());
     let git_ok = |cwd: &Path, args: &[&str]| {
-        let st = Command::new("/usr/bin/git")
+        let st = Command::new(&real_git)
             .current_dir(cwd)
-            .args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
+            .args(["-c", &hooks_null_flag, "-c", "core.fsmonitor=false"])
             .args(args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .expect("run /usr/bin/git");
+            .expect("run real git");
         assert!(st.success(), "git {args:?} failed in {}", cwd.display());
     };
     git_ok(&origin_git, &["init", "-q"]);
@@ -2815,7 +3011,11 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
     git_ok(&origin_git, &["config", "user.email", "bench@example.com"]);
     git_ok(&origin_git, &["add", "."]);
     git_ok(&origin_git, &["commit", "-q", "-m", "initial 500-file 10MiB commit"]);
-    let origin_file_url = format!("file://{}", origin_git.display());
+    let origin_file_url = if cfg!(windows) {
+        format!("file:///{}", origin_git.to_string_lossy().replace('\\', "/"))
+    } else {
+        format!("file://{}", origin_git.display())
+    };
 
     // ── Baseline A: 10 concurrent plain `git clone`s (`git -c core.hooksPath=/dev/null clone`) + 1 edit + `git status` ──
     let base_a_dir = td.path().join("baseline_a");
@@ -2825,11 +3025,13 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
         for a in 0..NUM_AGENTS {
             let dst = base_a_dir.join(format!("agent_{a:02}"));
             let url = &origin_file_url;
+            let git = &real_git;
+            let hooks_flag = &hooks_null_flag;
             s.spawn(move || {
-                let st = Command::new("/usr/bin/git")
+                let st = Command::new(git)
                     .args([
                         "-c",
-                        "core.hooksPath=/dev/null",
+                        hooks_flag.as_str(),
                         "-c",
                         "core.fsmonitor=false",
                         "clone",
@@ -2845,9 +3047,9 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
                     format!("// agent {a} edit\n"),
                 )
                 .unwrap();
-                let out = Command::new("/usr/bin/git")
+                let out = Command::new(git)
                     .current_dir(&dst)
-                    .args(["-c", "core.hooksPath=/dev/null", "status", "--porcelain"])
+                    .args(["-c", hooks_flag.as_str(), "status", "--porcelain"])
                     .output()
                     .unwrap();
                 assert!(out.status.success());
@@ -2861,7 +3063,7 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
     // `.git/objects/pack` + `.git/index` + working tree files (zero CoW sharing across clones).
     let physical_cow_a_bytes = fp_a.logical_bytes;
 
-    // ── Baseline B: 1 frozen shared git base + 10 APFS `clonefile` writer views (`eh_space` storage plan v1) ──
+    // ── Baseline B: 1 frozen shared git base + 10 APFS `clonefile` writer views ──
     let base_b_dir = td.path().join("baseline_b");
     let frozen_base = base_b_dir.join("frozen_base");
     let views_b = base_b_dir.join("views");
@@ -2877,17 +3079,19 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
         for a in 0..NUM_AGENTS {
             let src = &frozen_base;
             let dst = views_b.join(format!("agent_{a:02}"));
+            let git = &real_git;
+            let hooks_flag = &hooks_null_flag;
             s.spawn(move || {
-                // `eh_space` v1 writer view: APFS `clonefile` tree copy of frozen base + `.git`
+                // Frozen writer view: APFS `clonefile` tree copy of frozen base + `.git`
                 clone_dir_recursive_apfs(src, &dst, false);
                 fs::write(
                     dst.join("crate_00/mod_00.rs"),
                     format!("// agent {a} edit\n"),
                 )
                 .unwrap();
-                let out = Command::new("/usr/bin/git")
+                let out = Command::new(git)
                     .current_dir(&dst)
-                    .args(["-c", "core.hooksPath=/dev/null", "status", "--porcelain"])
+                    .args(["-c", hooks_flag.as_str(), "status", "--porcelain"])
                     .output()
                     .unwrap();
                 assert!(out.status.success());
@@ -2932,15 +3136,17 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
     std::thread::scope(|s| {
         for a in 0..NUM_AGENTS {
             let dst = worktrees_c.join(format!("wt_{a:02}"));
+            let git = &real_git;
+            let hooks_flag = &hooks_null_flag;
             s.spawn(move || {
                 fs::write(
                     dst.join("crate_00/mod_00.rs"),
                     format!("// agent {a} edit\n"),
                 )
                 .unwrap();
-                let out = Command::new("/usr/bin/git")
+                let out = Command::new(git)
                     .current_dir(&dst)
-                    .args(["-c", "core.hooksPath=/dev/null", "status", "--porcelain"])
+                    .args(["-c", hooks_flag.as_str(), "status", "--porcelain"])
                     .output()
                     .unwrap();
                 assert!(out.status.success());

@@ -362,6 +362,7 @@ fn set_file_mode(path: &Path, exec: bool) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::permissions_set_readonly_false)]
 fn set_file_mode(path: &Path, _exec: bool) -> io::Result<()> {
     // The exec bit is kept in trees but not applied on Windows. Clear the read-only attribute
     // a cloned cache file may carry.
@@ -377,7 +378,15 @@ fn create_symlink(target: &str, dst: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        std::os::windows::fs::symlink_file(target, dst)
+        let is_dir = dst
+            .parent()
+            .map(|p| p.join(target))
+            .is_some_and(|t| t.is_dir());
+        if is_dir {
+            std::os::windows::fs::symlink_dir(target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -723,9 +732,30 @@ mod tests {
         assert_eq!(rep.written, vec!["fine.txt"]);
         assert_eq!(rep.refused.len(), 4);
         assert!(rep.refused.iter().all(|r| matches!(r.reason, RefusalReason::WindowsUnsafe(_))));
-        // On a POSIX host the same names mount fine (they are only flagged).
-        let rep = materialize_tree(&c, &entries, &td.path().join("posix"), &MaterializeOptions::default()).unwrap();
-        assert_eq!(rep.written.len(), 5);
+        #[cfg(unix)]
+        {
+            // On a POSIX host the same names mount fine (they are only flagged).
+            let rep = materialize_tree(
+                &c,
+                &entries,
+                &td.path().join("posix"),
+                &MaterializeOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(rep.written.len(), 5);
+        }
+        #[cfg(windows)]
+        {
+            let detected = HostFs::detect(td.path());
+            assert!(detected.windows_rules);
+            let auto_opts = MaterializeOptions {
+                host: detected,
+                ..MaterializeOptions::default()
+            };
+            let rep = materialize_tree(&c, &entries, &td.path().join("auto"), &auto_opts).unwrap();
+            assert_eq!(rep.written, vec!["fine.txt"]);
+            assert_eq!(rep.refused.len(), 4);
+        }
     }
 
     #[cfg(unix)]

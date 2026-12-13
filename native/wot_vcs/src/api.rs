@@ -5,7 +5,7 @@
 //!   walking trees; agents can never fetch an object by `blake3:` ID (no such method exists, and
 //!   object IDs are stripped from replies to agent sessions);
 //! - every write handler refuses agent-session writes to protected paths (`(^|.*/)OWNERS$`,
-//!   `.eh/**`, `.wot/**`, `protected_paths` at `main@tip`) with `grant_denied`;
+//!   `.wot/**`, `protected_paths` at `main@tip`) with `grant_denied`;
 //! - new revisions get `by` stamped from the session; rewrites (move, fold, split, resolve, …)
 //!   keep a predecessor's `by` (`verify_attribution`);
 //! - owner actions (`approve` where an owner is needed, `release_cherry_pick`, …) need a user's own
@@ -883,7 +883,7 @@ impl<'s> WotVcsEngine<'s> {
             return Err(VcsError::new(
                 WireErrorCode::GrantDenied,
                 format!(
-                    "agent sessions can only read protected file `{path}` (OWNERS, .eh/, .wot/, protected_paths); ask a user to make this edit"
+                    "agent sessions can only read protected file `{path}` (OWNERS, .wot/, protected_paths); ask a user to make this edit"
                 ),
             ));
         }

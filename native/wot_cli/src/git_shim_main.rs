@@ -860,8 +860,42 @@ fn strip_trailing_sep(p: &Path) -> PathBuf {
     let trimmed = s.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() {
         PathBuf::from("/")
+    } else if trimmed.ends_with(':') {
+        PathBuf::from(format!("{trimmed}\\"))
     } else {
         PathBuf::from(trimmed)
+    }
+}
+
+fn find_default_real_git_bin() -> OsString {
+    #[cfg(unix)]
+    {
+        OsString::from("/usr/bin/git")
+    }
+    #[cfg(windows)]
+    {
+        let self_canon = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
+        if let Some(path_var) = env::var_os("PATH") {
+            for dir in env::split_paths(&path_var) {
+                let cand = dir.join("git.exe");
+                if cand.is_file() {
+                    let cand_canon = fs::canonicalize(&cand).ok();
+                    if self_canon.as_ref().is_some_and(|s| cand_canon.as_ref() == Some(s)) {
+                        continue;
+                    }
+                    return cand.into_os_string();
+                }
+            }
+        }
+        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(pf) = env::var_os(env_key).filter(|v| !v.is_empty()) {
+                let cand = PathBuf::from(pf).join("Git").join("cmd").join("git.exe");
+                if cand.is_file() {
+                    return cand.into_os_string();
+                }
+            }
+        }
+        OsString::from("git.exe")
     }
 }
 
@@ -947,7 +981,7 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
 
     let real_git_bin = env::var_os("WOT_REAL_GIT_BIN")
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| OsString::from("/usr/bin/git"));
+        .unwrap_or_else(find_default_real_git_bin);
 
     let mut cmd = Command::new(&real_git_bin);
     cmd.current_dir(&active_dir);
@@ -960,10 +994,15 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
     }
 
     // Hardened git configuration flags (§8.2).
+    let hooks_null = if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
     cmd.arg("-c")
         .arg("core.fsmonitor=false")
         .arg("-c")
-        .arg("core.hooksPath=/dev/null")
+        .arg(hooks_null)
         .arg("-c")
         .arg("protocol.ext.allow=never");
 
@@ -992,6 +1031,37 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
     Ok(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
 }
 
+#[cfg(windows)]
+fn strip_verbatim(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+#[cfg(windows)]
+fn strip_prefix_ci<'a>(path: &'a Path, prefix: &Path) -> Option<Vec<Component<'a>>> {
+    let p_comps: Vec<Component<'a>> = path.components().collect();
+    let pre_comps: Vec<Component<'_>> = prefix.components().collect();
+    if p_comps.len() < pre_comps.len() {
+        return None;
+    }
+    for (pc, bc) in p_comps.iter().zip(pre_comps.iter()) {
+        if !pc
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&bc.as_os_str().to_string_lossy())
+        {
+            return None;
+        }
+    }
+    Some(p_comps[pre_comps.len()..].to_vec())
+}
+
 /// Verify every component of `input` (relative to `base_dir`) lies strictly under `$TMPDIR`
 /// without following ANY symlinks (`O_NOFOLLOW` on Unix).
 fn verify_path_under_tmpdir_nofollow(
@@ -1009,7 +1079,38 @@ fn verify_path_under_tmpdir_nofollow(
     };
 
     // Match initial prefix against `canon_tmp` or `raw_tmp` (allowing macOS `/var -> /private/var`
-    // for $TMPDIR itself, while verifying every single component INSIDE $TMPDIR with O_NOFOLLOW).
+    // and Windows verbatim `\\?\` / 8.3 short paths for $TMPDIR itself, while verifying every
+    // component INSIDE $TMPDIR with O_NOFOLLOW / reparse-point checks).
+    #[cfg(unix)]
+    let rel_after_tmp: Vec<Component<'_>> = if let Ok(rel) = joined.strip_prefix(canon_tmp) {
+        rel.components().collect()
+    } else if let Ok(rel) = joined.strip_prefix(raw_tmp) {
+        rel.components().collect()
+    } else {
+        return Err(format!(
+            "refusing git path '{}' outside $TMPDIR ('{}')",
+            joined.display(),
+            canon_tmp.display()
+        ));
+    };
+
+    #[cfg(windows)]
+    let joined_clean = strip_verbatim(&joined);
+    #[cfg(windows)]
+    let canon_clean = strip_verbatim(canon_tmp);
+    #[cfg(windows)]
+    let raw_clean = strip_verbatim(raw_tmp);
+    #[cfg(windows)]
+    let rel_after_tmp: Vec<Component<'_>> = strip_prefix_ci(&joined_clean, &canon_clean)
+        .or_else(|| strip_prefix_ci(&joined_clean, &raw_clean))
+        .ok_or_else(|| {
+            format!(
+                "refusing git path '{}' outside $TMPDIR ('{}')",
+                joined.display(),
+                canon_clean.display()
+            )
+        })?;
+    #[cfg(not(any(unix, windows)))]
     let rel_after_tmp: Vec<Component<'_>> = if let Ok(rel) = joined.strip_prefix(canon_tmp) {
         rel.components().collect()
     } else if let Ok(rel) = joined.strip_prefix(raw_tmp) {
@@ -1116,14 +1217,19 @@ fn verify_path_under_tmpdir_nofollow(
 
     #[cfg(not(unix))]
     {
-        let mut cur_path = canon_tmp.to_path_buf();
+        #[cfg(windows)]
+        let root_base = canon_clean.clone();
+        #[cfg(not(windows))]
+        let root_base = canon_tmp.to_path_buf();
+
+        let mut cur_path = root_base.clone();
         let total = rel_after_tmp.len();
         for (idx, comp) in rel_after_tmp.into_iter().enumerate() {
             let is_last = idx + 1 == total;
             match comp {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if cur_path == canon_tmp {
+                    if cur_path == root_base {
                         return Err("path escapes $TMPDIR".to_owned());
                     }
                     cur_path.pop();
@@ -1137,6 +1243,17 @@ fn verify_path_under_tmpdir_nofollow(
                                     "refusing symlink component '{}'",
                                     cur_path.display()
                                 ));
+                            }
+                            #[cfg(windows)]
+                            {
+                                use std::os::windows::fs::MetadataExt;
+                                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                                    return Err(format!(
+                                        "refusing symlink component '{}' (reparse point)",
+                                        cur_path.display()
+                                    ));
+                                }
                             }
                             if (!is_last || require_dir) && !meta.is_dir() {
                                 return Err(format!(

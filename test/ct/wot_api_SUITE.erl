@@ -2,7 +2,7 @@
 %%% @doc Wave 5 Common Test suite: End-to-end Server API over TLS 1.3 `:0`
 %%% and short Unix domain socket backed by real `wot-engine`:
 %%% streaming `commit`/`read`, `search`, `blame`, `log`, `derived_seq`
-%%% 250ms fence, ACL pre-truncation filtering, `wot_eh_grant` mandatory
+%%% 250ms fence, ACL pre-truncation filtering, `wot_grant` mandatory
 %%% `fs.deny`, `wot_radar` collision warnings, `handoff` ACL enforcement,
 %%% and `comment` threads surviving `move_change`.
 %%% @end
@@ -25,7 +25,7 @@
     t_tls13_and_unix_streaming_commit_read_blame_log_search/1,
     t_derived_seq_250ms_fence/1,
     t_acl_pre_truncation_filtering/1,
-    t_eh_grant_mandatory_fs_deny/1,
+    t_grant_mandatory_fs_deny/1,
     t_radar_collision_handoff_acl_and_comment_move/1
 ]).
 
@@ -37,7 +37,7 @@ all() ->
         t_tls13_and_unix_streaming_commit_read_blame_log_search,
         t_derived_seq_250ms_fence,
         t_acl_pre_truncation_filtering,
-        t_eh_grant_mandatory_fs_deny,
+        t_grant_mandatory_fs_deny,
         t_radar_collision_handoff_acl_and_comment_move
     ].
 
@@ -85,7 +85,10 @@ t_tls13_and_unix_streaming_commit_read_blame_log_search(Config) ->
 
     Repo = <<"api_main_repo">>,
     {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
-    {ok, UnixSock} = wot_ct_helpers:unix_connect(SockPath),
+    {ok, UnixSock} = case os:type() of
+        {win32, nt} -> wot_ct_helpers:tls_connect(TlsPort);
+        _ -> wot_ct_helpers:unix_connect(SockPath)
+    end,
     try
         %% Over Unix socket: authenticate `bob` via §7 `auth_challenge` + `auth_verify` wire ops!
         [{#{<<"ok">> := true, <<"data">> := #{<<"challenge_id">> := Cid}}, <<>>}] =
@@ -366,7 +369,10 @@ t_acl_pre_truncation_filtering(Config) ->
     }, <<>>),
 
     {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
-    {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
+    {ok, UnixSock} = case os:type() of
+        {win32, nt} -> wot_ct_helpers:tls_connect(TlsPort);
+        _ -> wot_ct_helpers:unix_connect(UnixPath)
+    end,
     try
         %% Alice sees all 6 hits
         [{#{<<"ok">> := true, <<"data">> := #{<<"hits">> := AliceHits}}, <<>>}] =
@@ -423,11 +429,11 @@ t_acl_pre_truncation_filtering(Config) ->
     ok.
 
 %%--------------------------------------------------------------------
-%% 4. `wot_eh_grant` `fs.deny` mandatory paths
+%% 4. `wot_grant` `fs.deny` mandatory paths
 %%--------------------------------------------------------------------
 
-t_eh_grant_mandatory_fs_deny(_Config) ->
-    Mandatory = wot_eh_grant:mandatory_local_fs_deny(),
+t_grant_mandatory_fs_deny(_Config) ->
+    Mandatory = wot_grant:mandatory_local_fs_deny(),
     lists:foreach(
         fun(Required) ->
             ?assert(lists:any(fun(M) -> wot_ref:to_bin(M) =:= Required end, Mandatory))
@@ -436,13 +442,13 @@ t_eh_grant_mandatory_fs_deny(_Config) ->
     ),
 
     %% `validate_and_clamp` & `ensure_local_fs_deny` enforce all mandatory paths even if omitted
-    {ok, Parsed} = wot_eh_grant:parse(#{
+    {ok, Parsed} = wot_grant:parse(#{
         <<"repos">> => [<<"r1">>],
         <<"ops">> => [<<"read">>, <<"search">>],
         <<"fs">> => #{<<"deny">> => [<<"/tmp/extra">>]}
     }),
-    Parent = wot_eh_grant:ensure_local_fs_deny(Parsed),
-    {ok, Clamped} = wot_eh_grant:validate_and_clamp(Parent, #{
+    Parent = wot_grant:ensure_local_fs_deny(Parsed),
+    {ok, Clamped} = wot_grant:validate_and_clamp(Parent, #{
         <<"repos">> => [<<"r1">>],
         <<"ops">> => [<<"read">>],
         <<"fs">> => #{<<"deny">> => []}
@@ -456,7 +462,7 @@ t_eh_grant_mandatory_fs_deny(_Config) ->
     ),
 
     %% Child omitting/narrowing mandatory local fs.deny STILL gets mandatory paths forced on `ensure_local_fs_deny`
-    Ensured = wot_eh_grant:ensure_local_fs_deny(#{fs => #{deny => []}}),
+    Ensured = wot_grant:ensure_local_fs_deny(#{fs => #{deny => []}}),
     EnsuredDeny = maps:get(deny, maps:get(fs, Ensured, #{}), []),
     lists:foreach(
         fun(Required) ->
@@ -467,7 +473,7 @@ t_eh_grant_mandatory_fs_deny(_Config) ->
 
     %% Direct child subset check rejects widening `ro`, `repos`, or `allow_owners_approval`
     BadChild = Parent#{ro => [<<>>], repos => [<<"r1">>, <<"other_repo">>], allow_owners_approval => true},
-    ?assertEqual({error, grant_denied}, wot_eh_grant:verify_subset(Parent, BadChild)),
+    ?assertEqual({error, grant_denied}, wot_grant:verify_subset(Parent, BadChild)),
     ok.
 
 %%--------------------------------------------------------------------
@@ -515,7 +521,10 @@ t_radar_collision_handoff_acl_and_comment_move(Config) ->
     ok = wot_radar:update_workspace(<<"ws-bob">>, Repo, [<<"other/util.rs">>]),
 
     {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
-    {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
+    {ok, UnixSock} = case os:type() of
+        {win32, nt} -> wot_ct_helpers:tls_connect(TlsPort);
+        _ -> wot_ct_helpers:unix_connect(UnixPath)
+    end,
     try
         %% 1. Radar collision warning on `src/engine.rs` hits ONLY `ws-alice`
         [{#{<<"ok">> := true, <<"data">> := #{<<"active">> := ActiveHits}}, <<>>}] =
@@ -537,7 +546,7 @@ t_radar_collision_handoff_acl_and_comment_move(Config) ->
             }, <<>>),
 
         %% Public change handoff to `bob` succeeds and emits `handoff_requested`
-        {ok, SubRef} = wot_eh_events:subscribe(),
+        {ok, SubRef} = wot_events:subscribe(),
         {ok, #{<<"change_id">> := PubCid, <<"rev_id">> := PubRev1}} =
             wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"pub/feat.txt">>, <<"feat v1\n">>, <<"public feat">>),
         [{#{<<"ok">> := true}, <<>>}] =
@@ -546,11 +555,11 @@ t_radar_collision_handoff_acl_and_comment_move(Config) ->
                 <<"args">> => #{<<"repo">> => Repo, <<"change_id">> => PubCid, <<"target">> => <<"bob">>, <<"note">> => <<"please review">>}
             }, <<>>),
         receive
-            {wot_eh_event, handoff_requested, #{change_id := PubCid}} -> ok
+            {wot_event, handoff_requested, #{change_id := PubCid}} -> ok
         after 2000 ->
             ct:fail(missing_handoff_event)
         end,
-        ok = wot_eh_events:unsubscribe(SubRef),
+        ok = wot_events:unsubscribe(SubRef),
 
         %% 3. Comment thread & reply survive `move_change` onto newer `main@tip`
         [{#{<<"ok">> := true, <<"data">> := Cmt1}, <<>>}] =

@@ -48,7 +48,7 @@ pub use daemon::{
 };
 pub use ipc::{
     IpcClient, IpcEndpoint, IpcServer, IpcServerHandle, PeerIdentity, generate_and_write_cookie,
-    read_cookie_file,
+    is_endpoint_reachable, read_cookie_file,
 };
 pub use local_ops::{
     ChangeSnapshotState, LocalOpEntry, LocalOpRow, LocalRestoreOutcome, UndoRedoDryRunReport,
@@ -428,21 +428,32 @@ impl WorkstationConfig {
     }
 }
 
-/// Expand leading `~/` or `%LOCALAPPDATA%` / `%APPDATA%` in a config path.
+/// Expand leading `~/`/`~\` or `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%` in a config path.
 #[must_use]
 pub fn expand_user_path(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
         && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
     {
         return PathBuf::from(home).join(rest);
     }
-    if let Some(rest) = raw.strip_prefix("%LOCALAPPDATA%\\")
+    if let Some(rest) = raw
+        .strip_prefix("%LOCALAPPDATA%\\")
+        .or_else(|| raw.strip_prefix("%LOCALAPPDATA%/"))
         && let Some(dir) = std::env::var_os("LOCALAPPDATA")
     {
         return PathBuf::from(dir).join(rest);
     }
-    if let Some(rest) = raw.strip_prefix("%APPDATA%\\")
+    if let Some(rest) = raw
+        .strip_prefix("%APPDATA%\\")
+        .or_else(|| raw.strip_prefix("%APPDATA%/"))
         && let Some(dir) = std::env::var_os("APPDATA")
+    {
+        return PathBuf::from(dir).join(rest);
+    }
+    if let Some(rest) = raw
+        .strip_prefix("%USERPROFILE%\\")
+        .or_else(|| raw.strip_prefix("%USERPROFILE%/"))
+        && let Some(dir) = std::env::var_os("USERPROFILE")
     {
         return PathBuf::from(dir).join(rest);
     }

@@ -201,7 +201,7 @@ pub enum RepoScope {
     Allow(BTreeSet<String>),
 }
 
-/// Narrowable delegation grant (`eh_grant.vc` / `session_delegate`, §14.2, §22.2 item 5).
+/// Narrowable delegation grant (`session_delegate`, §14.2, §22.2 item 5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationGrant {
     /// Allowed repositories.

@@ -76,10 +76,7 @@ impl DaemonClient {
         if !cfg.cookie_path().exists() {
             return false;
         }
-        match &self.endpoint {
-            IpcEndpoint::UnixSocket(p) => p.exists(),
-            IpcEndpoint::WindowsNamedPipe(_) => true,
-        }
+        wot_workstation::is_endpoint_reachable(&self.endpoint)
     }
 
     /// Invoke `WireOp::WsCmd { action, args }` on `wot _daemon`.
@@ -131,6 +128,12 @@ fn spawn_background_daemon(
         .stderr(Stdio::null());
     if let Some(ref addr) = cfg.workstation.brain_addr {
         cmd.env("WOT_BRAIN_ADDR", addr);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW (0x0800_0000) | DETACHED_PROCESS (0x0000_0008)
+        cmd.creation_flags(0x0800_0000 | 0x0000_0008);
     }
     cmd.spawn().map_err(|e| {
         CliError::from_wire(

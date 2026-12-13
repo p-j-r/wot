@@ -4,7 +4,7 @@
 %%% - Pure-Erlang BLAKE3 + Bao (`chunk_log = 6`, 64 KiB) encoder & verifier
 %%% - RFC 8949 deterministic CBOR builders (`Blob`, `Chunk`, `Tree`, `Revision`)
 %%% - Ed25519 + `sk-ssh-ed25519@openssh.com` SSHSIG (`wot-login-v1`) fixtures
-%%% - TLS 1.3 and Unix domain socket `eh` §2.2 framed clients
+%%% - TLS 1.3 and Unix domain socket §2.2 framed clients
 %%% @end
 %%%-------------------------------------------------------------------
 -module(wot_ct_helpers).
@@ -120,7 +120,7 @@ start_isolated_env(PrivDir, Opts) when is_map(Opts) ->
                 true -> ok;
                 false ->
                     DefaultToml = io_lib:format(
-                        "[server]\ndata_dir = \"~s\"\naudit_dir = \"~s\"\ntokens_file = \"~s\"\n",
+                        "[server]\ndata_dir = '~s'\naudit_dir = '~s'\ntokens_file = '~s'\n",
                         [DataDir, AuditDir, TokensPath]
                     ),
                     ok = file:write_file(WotdPath, iolist_to_binary(DefaultToml))
@@ -159,7 +159,7 @@ start_isolated_env(PrivDir, Opts) when is_map(Opts) ->
         {api_socket_path, SockPath},
         {tls_port, maps:get(tls_port, Opts, 0)},
         {enable_tls, maps:get(enable_tls, Opts, true)},
-        {enable_unix, maps:get(enable_unix, Opts, true)},
+        {enable_unix, maps:get(enable_unix, Opts, os:type() =/= {win32, nt})},
         {brain_ed25519_key_path, BrainKeyPath},
         {force_new_cert, true},
         {hardware_key_for_owner_actions, maps:get(hardware_key_for_owner_actions, Opts, false)},
@@ -209,7 +209,7 @@ stop_lingering_apps() ->
     _ = application:stop(wot_api),
     _ = application:stop(wot_cli_bridge),
     _ = application:stop(wot_core),
-    _ = call_stop(wot_eh_events),
+    _ = call_stop(wot_events),
     _ = call_stop(wot_api_srv),
     _ = call_stop(wot_auth),
     _ = call_stop(wot_audit),
@@ -233,7 +233,32 @@ clear_app_env(App) ->
 
 short_unix_socket_path(Prefix) ->
     U = integer_to_list(erlang:unique_integer([positive])),
-    "/tmp/" ++ Prefix ++ "_" ++ os:getpid() ++ "_" ++ U ++ ".sock".
+    Base = case os:type() of
+        {win32, nt} ->
+            Tmp = lists:foldl(
+                fun(Var, Acc) ->
+                    case Acc of
+                        undefined ->
+                            case os:getenv(Var) of
+                                false -> undefined;
+                                "" -> undefined;
+                                T -> T
+                            end;
+                        _ ->
+                            Acc
+                    end
+                end,
+                undefined,
+                ["TMPDIR", "TEMP", "TMP"]
+            ),
+            case Tmp of
+                undefined -> ".";
+                V -> V
+            end;
+        _ ->
+            "/tmp"
+    end,
+    filename:join(Base, Prefix ++ "_" ++ os:getpid() ++ "_" ++ U ++ ".sock").
 
 ensure_dir(Dir) ->
     filelib:ensure_dir(filename:join(Dir, ".keep")).

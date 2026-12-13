@@ -86,6 +86,38 @@ pub fn tree_entries(src: &GitSource, commit: &GitOid) -> Vec<wot_git::meta::RawT
     parse_tree_with(&t, pc.tree.kind()).unwrap()
 }
 
-pub fn git_bin() -> Option<&'static str> {
-    Path::new("/usr/bin/git").exists().then_some("/usr/bin/git")
+pub fn git_bin() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let p = Path::new("/usr/bin/git");
+        p.exists().then(|| p.to_path_buf())
+    }
+    #[cfg(windows)]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join("git.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+            if let Some(pf) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                let cand = PathBuf::from(pf).join("Git").join("cmd").join("git.exe");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+pub const fn git_null_device() -> &'static str {
+    if cfg!(windows) { "NUL" } else { "/dev/null" }
 }

@@ -1,5 +1,5 @@
 //! User authentication (`wot auth login|status|logout`), `sk-` FIDO2 hardware keys via
-//! `ssh-keygen -Y sign -n wot-login-v1`, `brain_spki_sha256` binding, and `EH_TOKEN` refusal
+//! `ssh-keygen -Y sign -n wot-login-v1`, `brain_spki_sha256` binding, and `WOT_AGENT_TOKEN` refusal
 //! (§9.1, §21.1, §21.2, §21.3, §24.2).
 
 use std::env;
@@ -52,21 +52,21 @@ impl StoredSession {
     }
 }
 
-/// Refuse agent session credentials (`EH_TOKEN`) on user-only auth / owner commands (§9.1, §24.2).
-pub fn ensure_not_agent_eh_token(action: &str) -> Result<(), CliError> {
-    if let Some(val) = env::var_os("EH_TOKEN")
+/// Refuse agent session credentials (`WOT_AGENT_TOKEN`) on user-only auth / owner commands (§9.1, §24.2).
+pub fn ensure_not_agent_token(action: &str) -> Result<(), CliError> {
+    if let Some(val) = env::var_os("WOT_AGENT_TOKEN")
         && !val.is_empty()
     {
         return Err(CliError::permission(
             WireErrorCode::UserSessionRequired,
             format!(
-                "Refusing '{action}': EH_TOKEN is set in this environment. Agent sessions cannot open or impersonate a user login session."
+                "Refusing '{action}': WOT_AGENT_TOKEN is set in this environment. Agent sessions cannot open or impersonate a user login session."
             ),
             vec![
-                "credential: EH_TOKEN (agent session)".to_owned(),
-                format!("Command `{action}` is restricted when EH_TOKEN is set."),
+                "credential: WOT_AGENT_TOKEN (agent session)".to_owned(),
+                format!("Command `{action}` is restricted when WOT_AGENT_TOKEN is set."),
             ],
-            format!("env -u EH_TOKEN {action}"),
+            format!("env -u WOT_AGENT_TOKEN {action}"),
         ));
     }
     Ok(())
@@ -366,8 +366,8 @@ pub async fn login(
     user_override: Option<&str>,
     brain_override: Option<&str>,
 ) -> Result<StoredSession, CliError> {
-    // §9.1 / §24.2: Never allow EH_TOKEN agent sessions to run `wot auth login` (exit 3).
-    ensure_not_agent_eh_token("wot auth login")?;
+    // §9.1 / §24.2: Never allow WOT_AGENT_TOKEN agent sessions to run `wot auth login` (exit 3).
+    ensure_not_agent_token("wot auth login")?;
 
     let user_id = user_override
         .filter(|s| !s.is_empty())

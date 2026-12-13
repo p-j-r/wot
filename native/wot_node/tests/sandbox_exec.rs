@@ -14,9 +14,7 @@ use wot_model::{
     ActionEnvVar, ActionKind, ActionObject, EntryId, EntryKind, Platform, TreeEntry, TreeObject,
     WotObject,
 };
-use wot_node::sandbox::{
-    ReadAudit, SandboxBackend, SandboxError, SandboxSpec, SingleUseSandbox, default_fs_deny,
-};
+use wot_node::sandbox::{SandboxBackend, SandboxError, SandboxSpec, SingleUseSandbox};
 use wot_node::{InProcessBrainClient, LoopbackBrain, NodeConfig, WotNode};
 use wot_proto::{MachineCapability, ObjectId};
 
@@ -24,8 +22,11 @@ fn sandbox_helper() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_wot-sandbox-exec"))
 }
 
+#[cfg(unix)]
 #[test]
 fn wot_sandbox_exec_strips_git_env_sets_rlimit_core_and_hides_secrets() {
+    use wot_node::sandbox::{ReadAudit, default_fs_deny};
+
     let td = tempfile::tempdir().unwrap();
     let fake_home = td.path().join("user_home");
     fs::create_dir_all(fake_home.join(".ssh")).unwrap();
@@ -152,6 +153,64 @@ echo "KEEP_OK=$KEEP_VAR"
     assert!(matches!(reuse, Err(SandboxError::AlreadyUsed(_))));
 }
 
+#[cfg(windows)]
+#[test]
+fn wot_sandbox_exec_windows_scrubs_env_isolates_home_and_refuses_enforced_local_sandbox() {
+    use wot_node::sandbox::enforce_dep_fetch_args;
+
+    let td = tempfile::tempdir().unwrap();
+    let sbx_root = td.path().join("sbx_work");
+    let ctl_dir = td.path().join("sbx_ctl");
+
+    let mut strict_spec = SandboxSpec::new(
+        "win-strict-1",
+        &sbx_root,
+        &ctl_dir,
+        vec!["cmd".into(), "/C".into(), "echo ok".into()],
+    );
+    strict_spec.require_enforcement = true;
+    assert!(matches!(
+        SingleUseSandbox::new(strict_spec),
+        Err(SandboxError::EnforcementUnavailable(SandboxBackend::LocalSandbox))
+    ));
+
+    let mut spec = SandboxSpec::new(
+        "win-local-1",
+        &sbx_root,
+        &ctl_dir,
+        vec![
+            "cmd".into(),
+            "/C".into(),
+            "set GIT_ >nul 2>&1 && exit 10 || set LD_ >nul 2>&1 && exit 11 || (echo %KEEP_VAR%> out.txt & echo %USERPROFILE%> home_dir.txt)".into(),
+        ],
+    );
+    spec.require_enforcement = false;
+    spec.env = vec![
+        ("GIT_DIR".into(), "/evil/.git".into()),
+        ("LD_PRELOAD".into(), "/evil.so".into()),
+        ("KEEP_VAR".into(), "42".into()),
+    ];
+
+    let outcome = SingleUseSandbox::new(spec)
+        .unwrap()
+        .with_helper(sandbox_helper())
+        .run()
+        .unwrap();
+    assert_eq!(
+        outcome.exit_code,
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&outcome.stdout),
+        String::from_utf8_lossy(&outcome.stderr)
+    );
+    assert_eq!(fs::read_to_string(outcome.root.path().join("out.txt")).unwrap().trim(), "42");
+    let iso_home = fs::read_to_string(outcome.root.path().join("home_dir.txt")).unwrap();
+    assert!(iso_home.trim().ends_with(".home"), "expected isolated USERPROFILE, got {iso_home}");
+
+    assert!(enforce_dep_fetch_args(&["cmd.exe".into(), "/C".into(), "dir".into()]).is_err());
+    assert!(enforce_dep_fetch_args(&["powershell.exe".into(), "-Command".into(), "1".into()]).is_err());
+}
+
 #[tokio::test]
 async fn exec_run_signs_action_result_only_with_sign_results_and_enforced_sandbox() {
     let td = tempfile::tempdir().unwrap();
@@ -199,7 +258,7 @@ async fn exec_run_signs_action_result_only_with_sign_results_and_enforced_sandbo
         workspace_soft_bytes: 4 << 30,
         workspace_hard_bytes: 16 << 30,
         quota_poll_ms: 1000,
-        real_git_bin: PathBuf::from("/usr/bin/git"),
+        real_git_bin: PathBuf::from(if cfg!(windows) { "git.exe" } else { "/usr/bin/git" }),
         workspaces_dir: Some(td.path().join("workspaces")),
     };
 

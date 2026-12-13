@@ -390,8 +390,7 @@ fn protected_paths_always_refused_for_agents_and_owner_actions_gated() {
         Some(ObjectId::ZERO),
         &[
             ("OWNERS", b"owners = [\"alice\"]\n"),
-            (".wot/config.toml", b"[workspace]\nprotected_paths = [\"deploy/*.yaml\"]\n"),
-            (".eh/project.toml", b"protected_paths = [\"deploy/**\", \"infra/lock\"]\n"),
+            (".wot/config.toml", b"[workspace]\nprotected_paths = [\"deploy/**\", \"infra/lock\"]\n"),
             ("src/main.rs", b"fn main() {}\n"),
             ("deploy/prod.yaml", b"replicas: 3\n"),
             ("infra/lock", b"v1\n"),
@@ -406,7 +405,7 @@ fn protected_paths_always_refused_for_agents_and_owner_actions_gated() {
     for protected_path in [
         "OWNERS",
         "sub/OWNERS",
-        ".eh/project.toml",
+        ".wot/config.toml",
         ".wot/checks/c.toml",
         "deploy/prod.yaml",
         "infra/lock",

@@ -351,6 +351,7 @@ fn fixed_width_kv_values_are_exact_and_all_28_partitions_work() {
     let marker = rand_bytes(77, 4096);
     store.put_obj(&marker).unwrap();
     store.flush_objects().unwrap();
+    drop(store);
     let mut fj = Vec::new();
     walk(&dir.path().join("fjall"), &mut fj);
     for f in fj {

@@ -1837,9 +1837,9 @@ is_port_registered_alive(Name) when is_atom(Name) ->
 
 emit_land_event(EventName, Payload) ->
     try
-        case whereis(wot_eh_events) of
+        case whereis(wot_events) of
             undefined -> ok;
-            _Pid -> wot_eh_events:emit(EventName, Payload)
+            _Pid -> wot_events:emit(EventName, Payload)
         end
     catch
         _:_ -> ok

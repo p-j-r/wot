@@ -20,16 +20,19 @@ test_expect_success 'wot --version and -V report binary version and exit 0' '
   test_grep "^wot " ver.out
 '
 
-test_expect_success 'wot completions generate bash, zsh, and fish scripts' '
+test_expect_success 'wot completions generate bash, zsh, fish, and powershell scripts' '
   wot completions bash >comp.bash &&
   wot completions zsh >comp.zsh &&
   wot completions fish >comp.fish &&
+  wot completions powershell >comp.ps1 &&
   test -s comp.bash &&
   test -s comp.zsh &&
   test -s comp.fish &&
+  test -s comp.ps1 &&
   test_grep "wot" comp.bash &&
   test_grep "wot" comp.zsh &&
   test_grep "wot" comp.fish &&
+  test_grep "wot" comp.ps1 &&
   test_expect_code 2 wot completions tcsh 2>comp.err
 '
 
@@ -101,9 +104,9 @@ test_expect_success 'domain error (exit 1) emits Run: fix message and zero ours/
   )
 '
 
-test_expect_success 'EH_TOKEN causes exit 3 refusal on wot auth login' '
-  test_expect_code 3 env EH_TOKEN=agent-session-tok wot auth login >auth.out 2>auth.err &&
-  test_grep "EH_TOKEN" auth.err &&
+test_expect_success 'WOT_AGENT_TOKEN causes exit 3 refusal on wot auth login' '
+  test_expect_code 3 env WOT_AGENT_TOKEN=agent-session-tok wot auth login >auth.out 2>auth.err &&
+  test_grep "WOT_AGENT_TOKEN" auth.err &&
   test_grep "^Run: " auth.err &&
   test_assert_clean_wot_language auth.err
 '

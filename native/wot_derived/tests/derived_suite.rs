@@ -5,7 +5,7 @@
 //!    (including `allow_direct_push` `[external_H, prev_main]` parent order!).
 //! 3. Blame (`kind = 2`): lazy `--first-parent` line attribution (multi-author, agent `ByChain` `via`,
 //!    renames, merge landings), caching in `Derived`, and `purge_blame_cache`.
-//! 4. `OWNERS` (`kind = 5`) + `.eh/project.toml` over `.wot/config.toml` key-by-key precedence +
+//! 4. `OWNERS` (`kind = 5`) + `.wot/config.toml` key-by-key layering +
 //!    `config/acls.toml` longest-prefix, default-deny, and `acl_domain_hash`.
 //! 5. Package graph (`kind = 4`): G3 root manifests (`Cargo.toml`, `pnpm-workspace.yaml`, `package.json`,
 //!    `go.work`, `pyproject.toml`) + G5 lockfiles (`Cargo.lock`, `pnpm-lock.yaml`, `package-lock.json`,
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 use wot_derived::{
     AclConfig, AutoApprovePolicy, DERIVE_FENCE_TIMEOUT_MS, DERIVED_KIND_TRIGRAM, DeriveFenceStatus,
-    OwnersMap, PackageAdapter, PackageGraph, ScipRevIndex, SymbolKind, SymbolRecord, SymbolRole,
+    OwnersMap, PackageAdapter, PackageGraph, RepoConfig, ScipRevIndex, SymbolKind, SymbolRecord, SymbolRole,
     blame_at_main_seq, blame_cache_key, compute_affected_checks, compute_minimal_input_root,
     derive_step, derived_key, encode_scip_protobuf_bytes, get_derived_seq, get_path_history,
     index_revision_ancestry, ingest_scip_binary_for_rev, is_ancestor, merge_base, merge_bases,
@@ -489,14 +489,11 @@ fn path_history_two_parent_merges_and_blame_first_parent_attribution() {
     );
 }
 
-// ── 4. `OWNERS`, `.eh/project.toml` Key-by-Key Precedence, and `acls.toml` ──
+// ── 4. `OWNERS`, `.wot/config.toml` Config, and `acls.toml` ─────────────────
 
 #[test]
-fn owners_prefix_tree_eh_project_precedence_and_acl_domain_hash() {
-    let mut files: BTreeMap<String, String> = BTreeMap::new();
-    files.insert(
-        ".wot/config.toml".into(),
-        r#"
+fn owners_prefix_tree_wot_config_and_acl_domain_hash() {
+    let base_toml = r#"
 [workspace]
 scratch_paths = ["target/", "node_modules/"]
 keep_ignored = [".env.example"]
@@ -511,22 +508,44 @@ hardware_key_for_owner_actions = false
 [checks]
 landing_mode = "train"
 registry_allowlist = ["https://crates.io"]
-"#
-        .into(),
-    );
-
-    // `.eh/project.toml` overrides ONLY `warm_seed` (at root level), `protected_paths`, and `[access].self_approve`,
-    // while `.wot/config.toml`'s `scratch_paths`, `keep_ignored`, `auto_approve_if = "checks_pass"`,
-    // and `[checks]` MUST remain intact (key-by-key precedence)!
-    files.insert(
-        ".eh/project.toml".into(),
-        r#"
+"#;
+    let override_toml = r#"
 warm_seed = "cargo build --locked"
 protected_paths = ["certs/*.pem"]
 disk_budget = "16GiB"
 
 [access]
 self_approve = false
+"#;
+    let layered = RepoConfig::from_toml_layers(Some(base_toml), Some(override_toml)).unwrap();
+    assert_eq!(layered.workspace.scratch_paths, vec!["target/", "node_modules/"]);
+    assert_eq!(layered.workspace.keep_ignored, vec![".env.example"]);
+    assert_eq!(layered.workspace.warm_seed.as_deref(), Some("cargo build --locked"));
+    assert_eq!(layered.workspace.protected_paths, vec!["certs/*.pem"]);
+    assert_eq!(layered.workspace.disk_budget.as_deref(), Some("16GiB"));
+    assert_eq!(layered.access.auto_approve_if, AutoApprovePolicy::ChecksPass);
+    assert!(!layered.access.self_approve);
+
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    files.insert(
+        ".wot/config.toml".into(),
+        r#"
+warm_seed = "cargo build --locked"
+protected_paths = ["certs/*.pem"]
+disk_budget = "16GiB"
+
+[workspace]
+scratch_paths = ["target/", "node_modules/"]
+keep_ignored = [".env.example"]
+
+[access]
+auto_approve_if = "checks_pass"
+self_approve = false
+hardware_key_for_owner_actions = false
+
+[checks]
+landing_mode = "train"
+registry_allowlist = ["https://crates.io"]
 "#
         .into(),
     );

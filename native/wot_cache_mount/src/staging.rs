@@ -61,6 +61,18 @@ pub(crate) fn flush_file(file: &File, mode: FsyncMode) -> io::Result<()> {
     }
 }
 
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_if_exists(path: &Path) {
+    if let Ok(meta) = fs::metadata(path) {
+        let mut p = meta.permissions();
+        if p.readonly() {
+            p.set_readonly(false);
+            let _ = fs::set_permissions(path, p);
+        }
+    }
+}
+
 /// `fsync` a directory so a rename or unlink inside it is durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     sync_dir_mode(dir, FsyncMode::Durable)
@@ -225,6 +237,8 @@ impl StagedFile {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
+        #[cfg(windows)]
+        clear_readonly_if_exists(dst);
         fs::rename(&self.path, dst)?;
         if let Some(parent) = dst.parent() {
             sync_dir_mode(parent, self.mode)?;

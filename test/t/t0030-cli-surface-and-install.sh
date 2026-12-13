@@ -81,7 +81,7 @@ test_expect_success PYTHON3 'wot schema and wot guide inside a --plain workspace
   )
 '
 
-test_expect_success 'wot admin subcommands expose help and enforce EH_TOKEN exit 3 identically to aliases' '
+test_expect_success 'wot admin subcommands expose help and enforce WOT_AGENT_TOKEN exit 3 identically to aliases' '
   wot admin --help >admin_help.out &&
   test_grep "machine" admin_help.out &&
   test_grep "user" admin_help.out &&
@@ -93,14 +93,14 @@ test_expect_success 'wot admin subcommands expose help and enforce EH_TOKEN exit
   test_grep "pair" machine_help.out &&
 
   ZERO_OID="blake3:0000000000000000000000000000000000000000000000000000000000000000" &&
-  test_expect_code 3 env EH_TOKEN=agent-session-tok wot admin purge demo "$ZERO_OID" 2>admin_eh.err &&
-  test_grep "EH_TOKEN" admin_eh.err &&
-  test_grep "^Run: " admin_eh.err &&
-  test_assert_clean_wot_language admin_eh.err &&
+  test_expect_code 3 env WOT_AGENT_TOKEN=agent-session-tok wot admin purge demo "$ZERO_OID" 2>admin_agt.err &&
+  test_grep "WOT_AGENT_TOKEN" admin_agt.err &&
+  test_grep "^Run: " admin_agt.err &&
+  test_assert_clean_wot_language admin_agt.err &&
 
-  test_expect_code 3 env EH_TOKEN=agent-session-tok wot purge demo "$ZERO_OID" 2>alias_eh.err &&
-  test_grep "EH_TOKEN" alias_eh.err &&
-  test_grep "^Run: " alias_eh.err
+  test_expect_code 3 env WOT_AGENT_TOKEN=agent-session-tok wot purge demo "$ZERO_OID" 2>alias_agt.err &&
+  test_grep "WOT_AGENT_TOKEN" alias_agt.err &&
+  test_grep "^Run: " alias_agt.err
 '
 
 test_expect_success 'install.sh --from-archive installs client binaries, completions, and manpages with sha256 verification' '

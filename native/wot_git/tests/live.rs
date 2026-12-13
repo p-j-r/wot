@@ -29,10 +29,12 @@ fn candidates() -> Vec<PathBuf> {
     if let Ok(d) = std::env::var("WOT_GIT_LIVE_DIR") {
         roots.push(d.into());
     }
-    if let Ok(h) = std::env::var("HOME") {
+    if let Ok(h) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
         roots.push(PathBuf::from(h).join("src"));
     }
-    roots.push(PathBuf::from("/tmp"));
+    if cfg!(unix) {
+        roots.push(PathBuf::from("/tmp"));
+    }
     let mut out = Vec::new();
     for r in roots {
         for n in ["git", "ripgrep", "tokio", "linux"] {

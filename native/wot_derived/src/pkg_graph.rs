@@ -2293,9 +2293,7 @@ pub fn compute_affected_checks(
     }
 
     // Repository-wide config changes conservatively run ALL checks (0 false negatives).
-    let global_config_changed = norm_changed
-        .iter()
-        .any(|p| p == ".wot/config.toml" || p == ".eh/project.toml");
+    let global_config_changed = norm_changed.iter().any(|p| p == ".wot/config.toml");
 
     let mut direct_pkgs: BTreeSet<String> = BTreeSet::new();
     let mut narrowed_lockfiles: BTreeSet<String> = BTreeSet::new();

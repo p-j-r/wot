@@ -1,11 +1,11 @@
 %%%-------------------------------------------------------------------
-%%% @doc `eh_grant.vc` parser, subset checker, clamping/attenuation,
+%%% @doc Delegation grant parser, subset checker, clamping/attenuation,
 %%% mandatory local sandbox `fs.deny` enforcement, protected-path
 %%% write blocking, and RFC 8949 deterministic CBOR `grant_cbor` codec
 %%% (§4.3, §9.1–9.2, §14.2, §15, §20.1, §22.2 item 5).
 %%% @end
 %%%-------------------------------------------------------------------
--module(wot_eh_grant).
+-module(wot_grant).
 
 -export([
     full_user_grant/0,
@@ -93,7 +93,7 @@ ensure_local_fs_deny(Map) when is_map(Map) ->
     Fs1 = FsMap#{deny => Deny1},
     Map#{fs => Fs1}.
 
-%% @doc Parse a grant from an Erlang map (`eh_grant` or `eh_grant.vc`), raw CBOR
+%% @doc Parse a grant from an Erlang map (`grant` map), raw CBOR
 %% bytes (`grant_cbor`), or base64-encoded `grant_cbor`.
 -spec parse(term()) -> {ok, grant()} | {error, term()}.
 parse(Bin) when is_binary(Bin) ->
@@ -191,10 +191,10 @@ attenuate(GrantTerm, ChildMap) when is_map(ChildMap) ->
     Child = normalize(ChildMap),
     clamp_grants(G, Child).
 
-%% @doc Enforce `eh_grant.vc` on an agent session API/CLI call:
+%% @doc Enforce delegation grant on an agent session API/CLI call:
 %% checks `cli_allow`, `read_only` profile, `repos`, `ro`/`rw` path prefixes,
 %% `deny` prefixes, §4.3 path rules, and blocks writes to protected files
-%% (`OWNERS`, `.eh/**`, `.wot/**`, and `protected_paths`).
+%% (`OWNERS`, `.wot/**`, and `protected_paths`).
 -spec check_call(term(), atom() | binary() | string(), term()) ->
     ok | {error, grant_denied | path_invalid}.
 check_call(GrantTerm, Method0, Target) ->
@@ -206,7 +206,7 @@ check_call(GrantTerm, Method0, Target) ->
 check_call(GrantTerm, RepoOpt, Method0, Paths) ->
     check_call_impl(GrantTerm, RepoOpt, Method0, Paths, []).
 
-%% @doc Check if a repository-relative path is protected (`OWNERS`, `.eh/**`, `.wot/**`,
+%% @doc Check if a repository-relative path is protected (`OWNERS`, `.wot/**`,
 %% or matching any glob in `ExtraProtected`).
 -spec is_protected_path(binary() | string()) -> boolean().
 is_protected_path(Path) ->
@@ -967,8 +967,6 @@ intersect_prefixes(ListA, ListB) ->
     dedup_preserve([P || {true, P} <- Pairs]).
 
 is_builtin_protected(<<"OWNERS">>) -> true;
-is_builtin_protected(<<".eh">>) -> true;
-is_builtin_protected(<<".eh/", _/binary>>) -> true;
 is_builtin_protected(<<".wot">>) -> true;
 is_builtin_protected(<<".wot/", _/binary>>) -> true;
 is_builtin_protected(Path) ->

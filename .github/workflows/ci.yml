@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -32,6 +32,15 @@ jobs:
       - name: Install protobuf compiler (macOS)
         if: runner.os == 'macOS'
         run: brew install protobuf
+
+      - name: Install protobuf compiler (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            choco install protoc -y --no-progress
+          }
+          protoc --version
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -53,9 +62,10 @@ jobs:
 
       - name: Run Rust workspace tests
         working-directory: native
-        run: cargo test --workspace --release
+        run: cargo test --workspace --release --no-fail-fast
 
-      - name: Upload release binaries
+      - name: Upload release binaries (Unix)
+        if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: wot-native-bins-${{ matrix.os }}
@@ -68,13 +78,27 @@ jobs:
             native/target/release/wot-node
             native/target/release/wot-sandbox-exec
 
+      - name: Upload release binaries (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wot-native-bins-${{ matrix.os }}
+          retention-days: 1
+          path: |
+            native/target/release/wot.exe
+            native/target/release/wot-engine.exe
+            native/target/release/wot-git.exe
+            native/target/release/wot-git-shim.exe
+            native/target/release/wot-node.exe
+            native/target/release/wot-sandbox-exec.exe
+
   erlang:
     name: Erlang/OTP (${{ matrix.os }})
     needs: rust
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -87,6 +111,7 @@ jobs:
           path: apps/wot_core/priv/bin
 
       - name: Mark native binaries executable
+        if: runner.os != 'Windows'
         run: chmod +x apps/wot_core/priv/bin/wot apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git apps/wot_core/priv/bin/wot-git-shim apps/wot_core/priv/bin/wot-node apps/wot_core/priv/bin/wot-sandbox-exec
 
       - name: Setup Erlang/OTP and rebar3
@@ -100,6 +125,7 @@ jobs:
         with:
           path: |
             ~/.cache/rebar3
+            ~/AppData/Local/rebar3
             _build/default/rebar3_*_plt
           key: ${{ runner.os }}-beam-27-${{ hashFiles('rebar.lock', 'rebar.config') }}
           restore-keys: |
@@ -146,6 +172,24 @@ jobs:
 
       - name: Run performance smoke suite
         run: ./test/perf/run.sh --quick --vs-git --out /tmp/wot-perf-smoke
+
+  windows-smoke:
+    name: Windows CLI & Installer Smoke (windows-latest)
+    needs: rust
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download staged native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: wot-native-bins-windows-latest
+          path: apps/wot_core/priv/bin
+
+      - name: Run Windows CLI & install.ps1 smoke suite
+        shell: pwsh
+        run: pwsh -NoProfile -File test/windows/smoke.ps1
 
   ide:
     name: IDE extensions

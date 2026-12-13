@@ -147,11 +147,11 @@ fn git_fsck_accepts_exported_basic_history() {
     let (dir, _store, rep) = assert_byte_identical_roundtrip("basic_history.bundle");
     let target = dir.path().join("exported.git");
     let run = |args: &[&str]| {
-        std::process::Command::new(git)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        std::process::Command::new(&git)
+            .env("GIT_CONFIG_GLOBAL", git_null_device())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("-c")
-            .arg("core.hooksPath=/dev/null")
+            .arg(format!("core.hooksPath={}", git_null_device()))
             .arg("--git-dir")
             .arg(&target)
             .args(args)
@@ -393,9 +393,9 @@ fn import_never_executes_hooks_filters_or_fsmonitor() {
     let tmp = tempfile::tempdir().unwrap();
     let work = tmp.path().join("work");
     let clone = std::process::Command::new(git)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", git_null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["-c", "core.hooksPath=/dev/null", "clone", "-q"])
+        .args(["-c", &format!("core.hooksPath={}", git_null_device()), "clone", "-q"])
         .arg(fixture("basic_history.bundle"))
         .arg(&work)
         .status()
@@ -440,8 +440,8 @@ fn import_never_executes_hooks_filters_or_fsmonitor() {
          [include]\n\tpath = {s}\n\
          [protocol \"ext\"]\n\tallow = always\n\
          [gc]\n\tauto = 1\n",
-        s = script.display(),
-        h = hooks.display()
+        s = script.to_string_lossy().replace('\\', "/"),
+        h = hooks.to_string_lossy().replace('\\', "/")
     ));
     std::fs::write(&cfg, c).unwrap();
     std::fs::create_dir_all(work.join(".git/info")).unwrap();
@@ -879,10 +879,10 @@ fn git_map_rows_follow_the_section_20_1_layout() {
 }
 
 fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
-    let git = git_bin().expect("/usr/bin/git must exist");
+    let git = git_bin().expect("git binary must exist");
     let out = std::process::Command::new(git)
         .current_dir(dir)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", git_null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "Alice Test")
         .env("GIT_AUTHOR_EMAIL", "alice@test.example")
@@ -890,7 +890,12 @@ fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_NAME", "Alice Test")
         .env("GIT_COMMITTER_EMAIL", "alice@test.example")
         .env("GIT_COMMITTER_DATE", "1700000000 +0000")
-        .args(["-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main"])
+        .args([
+            "-c",
+            &format!("core.hooksPath={}", git_null_device()),
+            "-c",
+            "init.defaultBranch=main",
+        ])
         .args(args)
         .output()
         .unwrap();
@@ -919,6 +924,15 @@ fn overwrite_loose_object(git_dir: &std::path::Path, target_hex: &str, replaceme
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    #[cfg(not(unix))]
+    #[allow(clippy::permissions_set_readonly_false)]
+    if let Ok(meta) = std::fs::metadata(&dst) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            std::fs::set_permissions(&dst, perms).unwrap();
+        }
     }
     std::fs::write(&dst, bytes).unwrap();
 }

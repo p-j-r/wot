@@ -515,7 +515,9 @@ fn purge_keeps_shared_chunks_removes_unshared_and_returns_purged() {
     assert!(a_bytes.len() > 40);
     // ... and never inside fjall
     store.flush_objects().unwrap();
+    drop(store);
     assert!(!files_contain(&dir.path().join("fjall"), &win(1)));
+    let store = open(dir.path());
 
     // tombs
     let tombs = store.tombs_since_epoch(0).unwrap();

@@ -11,20 +11,23 @@ For editor extensions, see [`ide/vscodium-wot/README.md`](../ide/vscodium-wot/RE
 End users only need the client artifacts—zero Erlang/OTP, server binaries, or build-cluster daemons are required:
 
 - **Linux / macOS installer script:** Run [`../install.sh`](../install.sh) to download, SHA-256 verify, and install `wot`, `wot-git-shim`, shell completions, and manpages from the `wot-client` release archive (supports `--prefix <dir>`, `--version <tag>`, `--from-archive <path>`, `--no-completions`, `--no-manpages`, and `--dry-run`).
-- **Installer script:** Install prebuilt binaries (`x86_64`/`aarch64` Linux & macOS) or build automatically from source:
   ```bash
   curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
   ```
-- **From source with Cargo:** `cargo install --git https://github.com/p-j-r/wot wot_cli` (Homebrew formula source lives in [`../packaging/homebrew/wot.rb`](../packaging/homebrew/wot.rb)).
+- **Windows installer script (PowerShell):** Run [`../install.ps1`](../install.ps1) to download, SHA-256 verify, and install `wot.exe`, `wot-git-shim.exe`, and PowerShell completions to `%LOCALAPPDATA%\wot\bin` (automatically added to User `PATH` unless `-NoPath` is passed; supports `-Version`, `-Prefix`, `-FromArchive`, `-NoCompletions`, and `-DryRun`):
+  ```powershell
+  irm https://raw.githubusercontent.com/p-j-r/wot/main/install.ps1 | iex
+  ```
+- **From source with Cargo (Linux / macOS / Windows):** `cargo install --git https://github.com/p-j-r/wot wot_cli` (Homebrew formula source lives in [`../packaging/homebrew/wot.rb`](../packaging/homebrew/wot.rb)).
 - **Build just the CLI from source (Rust stable):**
   ```bash
   make install-cli               # Installs binaries, completions, and manpages to ~/.local
-  # or binaries only: cargo install --path native/wot_cli
+  # or binaries only (works on Windows too): cargo install --path native/wot_cli
   ```
 
 ### Shell Completions & Manpages
 
-Generate completions for `bash`, `zsh`, or `fish`, and roff manpages (`wot.1` and `wot-<subcmd>.1`):
+Generate completions for `bash`, `zsh`, `fish`, or `powershell`, and roff manpages (`wot.1` and `wot-<subcmd>.1`):
 
 ```bash
 wot completions zsh > "${ZDOTDIR:-$HOME}/.zfunc/_wot"
@@ -34,11 +37,17 @@ wot completions fish > ~/.config/fish/completions/wot.fish
 wot manpages --out ~/.local/share/man/man1
 ```
 
+```powershell
+# PowerShell (load in $PROFILE):
+wot completions powershell | Out-File -Encoding utf8 "$env:LOCALAPPDATA\wot\completions\wot.ps1"
+. "$env:LOCALAPPDATA\wot\completions\wot.ps1"
+```
+
 ---
 
 ## 2. Configuration (`workstation.toml` & Repository Settings)
 
-Wot reads its workstation configuration from `~/.config/wot/workstation.toml`, or from `--config <PATH>` / `WOT_CONFIG`. Start from the example template in [`../config/workstation.toml.example`](../config/workstation.toml.example):
+Wot reads its workstation configuration from `~/.config/wot/workstation.toml` (on Windows, `~/.config/wot/workstation.toml` if present, otherwise `%APPDATA%\wot\workstation.toml`), or from `--config <PATH>` / `WOT_CONFIG`. Start from the example template in [`../config/workstation.toml.example`](../config/workstation.toml.example):
 
 ```toml
 [user]
@@ -72,10 +81,10 @@ color = "auto"
   - `prompts/<ws_id>.bin` — binary prompt status read in `<= 5 ms` by `wot prompt`
   - `workspaces.json` — registered checkouts across `wot _daemon` restarts
   - `session.json` (`0600`) — active user session token
-  - `ws_daemon.sock`, `scm.sock`, and `daemon.cookie` (`0600`) — local IPC endpoints
+  - `ws_daemon.sock`, `scm.sock`, and `daemon.cookie` (`0600`) on Unix; per-user named pipes (`\\.\pipe\wot-<user>` / `\\.\pipe\wot-scm-<user>`) verified by process/object SID + `daemon.cookie` on Windows — local IPC endpoints
 - **Per-repository files:**
   - `.gitignore`, `.wotignore`, `.git/info/exclude`, OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), and `scratch_paths` (`target/`, `node_modules/`, `.venv/`, `dist/`) prevent build/editor artifacts from polluting snapshots; `.wotignore` can override `.gitignore` with `!pattern`, and identity defaults from `WOT_USER_NAME`/`WOT_USER_EMAIL`, `[user]` in `workstation.toml`, or `~/.gitconfig`.
-  - `.wot/config.toml` (and `.eh/project.toml`) configure repository-level `[workspace]` (`scratch_paths`, `protected_paths`), `[access]` (`auto_approve_if`), and `[verify]` check overrides.
+  - `.wot/config.toml` configures repository-level `[workspace]` (`scratch_paths`, `protected_paths`), `[access]` (`auto_approve_if`), and `[verify]` check overrides.
   - `OWNERS` files control directory-level approval policies.
 
 ---

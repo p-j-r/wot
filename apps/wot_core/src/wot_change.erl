@@ -394,13 +394,9 @@ load_tip_repo_config(RepoBin, Caller) ->
         {ok, M1} -> M1;
         error -> #{}
     end,
-    EhToml = case read_tip_toml(RepoBin, <<".eh/project.toml">>, Caller) of
-        {ok, M2} -> M2;
-        error -> #{}
-    end,
-    Access = maps:merge(maps:get(<<"access">>, WotToml, #{}), maps:get(<<"access">>, EhToml, #{})),
-    Ws = maps:merge(maps:get(<<"workspace">>, WotToml, #{}), maps:get(<<"workspace">>, EhToml, #{})),
-    TopProt = maps:get(<<"protected_paths">>, EhToml, maps:get(<<"protected_paths">>, Ws, [])),
+    Access = maps:get(<<"access">>, WotToml, #{}),
+    Ws = maps:get(<<"workspace">>, WotToml, #{}),
+    TopProt = maps:get(<<"protected_paths">>, WotToml, maps:get(<<"protected_paths">>, Ws, [])),
     #{
         auto_approve_if => maps:get(<<"auto_approve_if">>, Access, <<"none">>),
         self_approve => maps:get(<<"self_approve">>, Access, true),
@@ -514,8 +510,6 @@ explicit_brain_owner_flag(_, Default) ->
 %%--------------------------------------------------------------------
 
 is_builtin_protected(<<"OWNERS">>) -> true;
-is_builtin_protected(<<".eh">>) -> true;
-is_builtin_protected(<<".eh/", _/binary>>) -> true;
 is_builtin_protected(<<".wot">>) -> true;
 is_builtin_protected(<<".wot/", _/binary>>) -> true;
 is_builtin_protected(Path) ->

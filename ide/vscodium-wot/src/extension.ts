@@ -317,7 +317,7 @@ export function tryDecodeScmMessage(buf: Buffer): DecodedWireMessage | undefined
     };
   }
 
-  // `eh` §2.2 binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
+  // §2.2 binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
   if (buf.length < 4) {
     return undefined;
   }

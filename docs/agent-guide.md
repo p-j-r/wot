@@ -1,6 +1,6 @@
-# Wot Agent & Harness Integrator Guide
+# Wot Agent & Automation Guide
 
-This guide defines the complete CLI, JSON, exit-code, sandbox, and Erlang `eh` harness bridge contract for autonomous coding agents and harness integrators.
+This guide defines the complete CLI, JSON, exit-code, sandbox, and `apps/wot_cli_bridge` delegation contract for autonomous coding agents.
 
 For the concise root entrypoint, see [`../AGENTS.md`](../AGENTS.md) and [`../SKILL.md`](../SKILL.md).
 
@@ -131,7 +131,7 @@ Run: <exact next command>
 | **`0`** | `Ok` | Success (including `--help`, `--version`, and clean `wot verify`) |
 | **`1`** | `DomainError` | `not_found`, `cas_mismatch`, `missing_object`, `purged`, `lease_rejected`, `purged_content_present`, `path_invalid`, `case_collision`, `size_limit_exceeded`, `exact_match_ambiguous`, `exact_match_missing`, `ambiguous_prefix`, `waiting_on_parent`, `check_failed`, `owners_approval_missing`, `windows_unsafe_path`, failing `wot verify`, outside workspace |
 | **`2`** | `CliSyntax` | Invalid flags/subcommands (including Git verbs `clone`/`add`/`checkout`/`stash`), missing `--config` path, conflicting flags (`--brain --local`), fatal check downgrade (`--check bad_blake3=warn`) |
-| **`3`** | `PermissionDenied` | `grant_denied`, `acl_denied`, `unauthenticated`, `user_session_required` (e.g., `EH_TOKEN` on user/owner ops), `hardware_key_required`, `capability_missing`, `attribution_mismatch` |
+| **`3`** | `PermissionDenied` | `grant_denied`, `acl_denied`, `unauthenticated`, `user_session_required` (e.g., `WOT_AGENT_TOKEN` on user/owner ops), `hardware_key_required`, `capability_missing`, `attribution_mismatch` |
 | **`4`** | `BudgetOrQuota` | `enospc` (storage full, quota exceeded, or fail-closed `audit_dir` failure) |
 | **`5`** | `TimeoutOrTransport` | `brain_unreachable` (including brain commands in `--plain` mode), `frame_too_large` (`> 4 MiB` control or `> 1 MiB` stream) |
 
@@ -146,16 +146,16 @@ When `wot-git-shim` is installed as `git` in an agent sandbox:
 - **Read-only metadata queries succeed (`exit 0`):** `rev-parse` (`HEAD`, `@`, `--show-toplevel`, `--is-inside-work-tree`, `--is-bare-repository`, `--git-dir`, `--short`, `--abbrev-ref`), `status` (`--porcelain`), `log`, `describe`, `show`, `ls-files` (`-z`), and `diff` (`--name-only`, `--stat`, `--quiet`), backed by `WOT_REV`..`WOT_AUTHOR_EMAIL` or live `.wot-ws/shim-state.json`.
 - **`$TMPDIR` real-git passthrough:** Invocations targeting genuine Git repositories strictly inside `$TMPDIR` verify every path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` with `O_NOFOLLOW` (no symlinks), strip all `GIT_*` override variables, and execute `real_git_bin` with `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
 
-### `EH_TOKEN` & Owner-Action Boundaries
+### `WOT_AGENT_TOKEN` & Owner-Action Boundaries
 
-When `EH_TOKEN` is set in the environment (or a request authenticates via brain `tokens_file`):
+When `WOT_AGENT_TOKEN` is set in the environment (or a request authenticates via brain `tokens_file`):
 - `wot` **refuses** `wot auth login`, `wot approve`, `wot token create`, `wot verify --brain`, and all `wot admin <machine|user|purge|flaky|release|git>` commands (and their top-level aliases) with exit `3` (`user_session_required`).
 - Server-side `wot_api_srv` independently enforces `is_owner_action_op/1` and `wot_auth:check_owner_action/4`, rejecting agent sessions even if a client bypasses CLI guards.
-- Agent sessions cannot fetch raw objects by hash (`fetch_obj`, `get_obj_*`), self-approve (`allow_owners_approval` is always forced `false` on delegated/clamped grants), or write protected files (`OWNERS`, `.eh/**`, `.wot/**`, or repo `protected_paths`).
+- Agent sessions cannot fetch raw objects by hash (`fetch_obj`, `get_obj_*`), self-approve (`allow_owners_approval` is always forced `false` on delegated/clamped grants), or write protected files (`OWNERS`, `.wot/**`, or repo `protected_paths`).
 
 ### Minting Narrowed Agent Tokens (`wot token create`)
 
-A human user (without `EH_TOKEN`) mints a time-bounded, attenuated delegation token from a grant file:
+A human user (without `WOT_AGENT_TOKEN`) mints a time-bounded, attenuated delegation token from a grant file:
 
 ```bash
 wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
@@ -163,11 +163,11 @@ wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
 
 ---
 
-## 6. `apps/wot_cli_bridge` Integration (`eh` Harness)
+## 6. `apps/wot_cli_bridge` Delegation & Event Bus
 
-### Grant Enforcement ([`../apps/wot_cli_bridge/src/wot_eh_grant.erl`](../apps/wot_cli_bridge/src/wot_eh_grant.erl))
+### Grant Enforcement ([`../apps/wot_cli_bridge/src/wot_grant.erl`](../apps/wot_cli_bridge/src/wot_grant.erl))
 
-`wot_eh_grant` implements `eh_grant.vc` parsing, subset verification, monotonic clamping, and local sandbox `fs.deny` protection:
+`wot_grant` implements delegation grant parsing, subset verification, monotonic clamping, and local sandbox `fs.deny` protection:
 
 - **Grant dimensions:** `repos` (`all` or list), `ro` prefixes, `rw` prefixes, `deny` prefixes, `cli_allow` (`all` or method list), `profile` (`default` | `read_only`), `allow_owners_approval` (boolean; stripped to `false` on `validate_and_clamp/2` / `read_only`), and `fs` (`deny`, `ro`).
 - **Mandatory local `fs.deny` (`mandatory_local_fs_deny/0`):** Automatically appended to every clamped sandbox grant so agents running on a workstation can never read user credentials or IPC sockets:
@@ -177,16 +177,16 @@ wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
 - **Deterministic CBOR (`encode_cbor/1`):** Encodes `{0?: repos, 1: ro, 2: rw, 3: deny, 4?: cli_allow, 5: allow_owners_approval}` matching Rust `wot_vcs::traits::encode_grant_cbor`.
 - **Subset checks (`verify_subset/2`) & attenuation (`attenuate/2`):** Sub-agents can only narrow (`{repo, R}`, `{subdir, P}`, `read_only`, or a stricter child map), never widen `repos`, `ro`, `rw`, `deny`, `cli_allow`, `profile`, or `allow_owners_approval`.
 
-### Event Bus & Execution Pool Adapters ([`../apps/wot_cli_bridge/src/wot_eh_events.erl`](../apps/wot_cli_bridge/src/wot_eh_events.erl))
+### Event Bus & Execution Pool Adapters ([`../apps/wot_cli_bridge/src/wot_events.erl`](../apps/wot_cli_bridge/src/wot_events.erl))
 
 - **7 Canonical §14.1 Events (`supported_events/0`):**
   `change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, and `handoff_requested`.
-  Subscribers receive `{wot_eh_event, Event, Payload}` (or invoke `fun(Event, Payload)`), and events emit `[wot, eh, event]` telemetry.
+  Subscribers receive `{wot_event, Event, Payload}` (or invoke `fun(Event, Payload)`), and events emit `[wot, event]` telemetry.
 - **Sandboxed Execution & Host Space Adapters:**
-  - `exec_action(ActionCbor, InputRoot, TimeoutS)` / `wot_exec_action/3`: Routes to `eh_exec_pool` when present or falls back to `wot_place`, requiring a paired machine holding `sign_results`.
-  - `space_disk_stat(MachineId)` and `space_evict_cache(MachineId, TargetBytes)`: Route to `eh_space` or `wot_place` for build-node disk telemetry and cache eviction.
+  - `exec_action(ActionCbor, InputRoot, TimeoutS)` / `wot_exec_action/3`: Routes to `wot_place`, requiring a paired machine holding `sign_results`.
+  - `space_disk_stat(MachineId)` and `space_evict_cache(MachineId, TargetBytes)`: Route to `wot_place` for build-node disk telemetry and cache eviction.
 
-### `eh` §2.2 Wire Framing Summary
+### §2.2 Wire Framing Summary
 
 All port and socket RPCs between `wotd`, `wot-engine`, `wot-git`, `wot-node`, and `wot` clients share the 8-byte binary-framed envelope:
 

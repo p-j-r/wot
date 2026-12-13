@@ -4,7 +4,7 @@
 //! - `kind = 2` (`blame`): Lazy on-first-request `--first-parent` line blame cached at `path_id(8)|seq(8)`
 //! - `kind = 3` (trigram search sync): Byte-identical `wot_search` `0x00`/`0x01`/`0x02`/`0x03` checkpoints & deltas
 //! - `kind = 4` (`pkg_graph`): G3 root manifests + G5 lockfiles (`--affected` with 0 false negatives & minimal `input_root`)
-//! - `kind = 5` (`owners`): `OWNERS` prefix tree, `.eh/project.toml` over `.wot/config.toml` key-by-key precedence, `acls.toml`
+//! - `kind = 5` (`owners`): `OWNERS` prefix tree, `.wot/config.toml` settings, `acls.toml`
 //! - `kind = 6` (`scip`): Structured G8 SCIP symbol index (Rust & TypeScript extractor + `.scip` binary protobuf ingestion)
 //! - `kind = 255` (`"seq"`): Atomic `derived_seq_u64` watermark & `derive_fence_timeout_ms = 250` fence helpers
 

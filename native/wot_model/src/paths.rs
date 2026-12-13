@@ -343,7 +343,7 @@ where
 }
 
 /// Protected-path matcher (§4.3, §9.2):
-/// Matches `(^|.*/)OWNERS$`, `.eh/**`, `.wot/**`, plus configurable `protected_paths` globs.
+/// Matches `(^|.*/)OWNERS$`, `.wot/**`, plus configurable `protected_paths` globs.
 #[derive(Debug, Clone)]
 pub struct ProtectedPathMatcher {
     extra_globs: GlobSet,
@@ -389,14 +389,11 @@ impl ProtectedPathMatcher {
     }
 }
 
-/// Check built-in protected path rules: `(^|.*/)OWNERS$`, `.eh/**`, `.wot/**`.
+/// Check built-in protected path rules: `(^|.*/)OWNERS$`, `.wot/**`.
 #[must_use]
 pub fn is_builtin_protected_path(path: &str) -> bool {
     let trimmed = path.trim_start_matches('/');
     if trimmed == "OWNERS" || trimmed.ends_with("/OWNERS") {
-        return true;
-    }
-    if trimmed == ".eh" || trimmed.starts_with(".eh/") {
         return true;
     }
     if trimmed == ".wot" || trimmed.starts_with(".wot/") {
@@ -496,7 +493,7 @@ mod tests {
         assert!(matcher.is_protected("OWNERS"));
         assert!(matcher.is_protected("apps/wot_core/OWNERS"));
         assert!(!matcher.is_protected("apps/OWNERS_GUIDE.md"));
-        assert!(matcher.is_protected(".eh/project.toml"));
+        assert!(matcher.is_protected(".wot/config.toml"));
         assert!(matcher.is_protected(".wot/checks/cargo-test.toml"));
         assert!(matcher.is_protected("infra/prod/main.tf"));
         assert!(matcher.is_protected("certs/key.pem"));

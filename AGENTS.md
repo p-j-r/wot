@@ -86,7 +86,8 @@ Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$E
 ### Build-Script Compatibility (`wot-git-shim`)
 - Do **not** run mutating `git` commands (`commit`, `add`, `checkout`, `stash`, `push`, `pull`, `merge`, `rebase`, `reset`, `init`, `clone`, etc.) inside a Wot workspace.
 - `wot` rejects Git verbs with exit `2`, and `wot-git-shim` (installed as `git` in sandboxed `PATH`) refuses all 26 mutating Git verbs with exit `1`.
-- `wot-git-shim` answers read-only metadata queries (`rev-parse`, `status --porcelain`, `log`, `describe`, `show`, `ls-files`, `diff`) inside Wot workspaces from env vars (`WOT_REV`) or live `.wot-ws/shim-state.json` without taking any `fjall` lock, and only passes through real `git` for isolated repositories strictly inside `$TMPDIR` (verifying every path component with `O_NOFOLLOW` and stripping all `GIT_*` env vars).
+- `wot-git-shim` answers read-only metadata queries (`rev-parse`, `status --porcelain`, `log`, `describe`, `show`, `ls-files`, `diff`) inside Wot workspaces from env vars (`WOT_REV`) or live `.wot-ws/shim-state.json` without taking any `fjall` lock, and only passes through real `git` for isolated repositories strictly inside `$TMPDIR`/`%TEMP%` (verifying every path component with `O_NOFOLLOW` on Unix or `FILE_ATTRIBUTE_REPARSE_POINT` on Windows and stripping all `GIT_*` env vars).
+- CLI repo-relative path flags (`diff`, `split`, `resolve`, `comment`, `radar`, `open --sparse --paths`) accept forward or Windows backslashes (`\` -> `/` normalized automatically); Windows workstations communicate with `wot _daemon` / `scm-server` over per-user SID-checked named pipes (`\\.\pipe\wot-<user>`, `\\.\pipe\wot-scm-<user>`), with `install.ps1` and `wot completions powershell` supported natively.
 
 ### Deterministic Exit Codes (`0..=5`) & 3-Part Errors
 Every `wot` failure prints a 3-part plain-English error to `stderr` and exits with an exact `ExitCode`:
@@ -99,18 +100,18 @@ Every `wot` failure prints a 3-part plain-English error to `stderr` and exits wi
 | `0` | Success | Command completed cleanly |
 | `1` | Domain error | Conflict, missing change/path, `cas_mismatch`, `check_failed`, `owners_approval_missing`, `ambiguous_prefix`, `wot verify` failure |
 | `2` | CLI syntax error | Unknown subcommand (including Git verbs), invalid flag combination, missing config file, fatal `--check` downgrade attempt |
-| `3` | Permission / auth / grant denied | Unauthenticated, `EH_TOKEN` attempting user/owner command (`user_session_required`), `grant_denied`, `acl_denied`, `hardware_key_required`, `capability_missing` |
+| `3` | Permission / auth / grant denied | Unauthenticated, `WOT_AGENT_TOKEN` attempting user/owner command (`user_session_required`), `grant_denied`, `acl_denied`, `hardware_key_required`, `capability_missing` |
 | `4` | Budget or quota exceeded | `enospc` (disk full, storage quota, fail-closed `audit.log` write failure) |
 | `5` | Timeout or transport error | `brain_unreachable` (including brain commands run in `--plain` mode), `frame_too_large` |
 
 ### Safe vs. Admin / Owner Command Boundaries
-Agent sessions (e.g., `EH_TOKEN` or brain `tokens_file` bearer tokens) are **never** allowed to impersonate a user or run owner/admin commands. Attempting any restricted command exits `3` (`user_session_required`):
+Agent sessions (e.g., `WOT_AGENT_TOKEN` or brain `tokens_file` bearer tokens) are **never** allowed to impersonate a user or run owner/admin commands. Attempting any restricted command exits `3` (`user_session_required`):
 
 | Classification | Commands | Agent Access |
 | :--- | :--- | :--- |
-| **Safe Inspection & Local Ops** | `wot` (overview), `st`, `diff`, `graph`/`log`, `radar`, `inspect`, `schema`, `guide`, `prompt`, `watch --once`, `verify --local` | Allowed (bounded by `eh_grant.vc` `ro`/`rw`/`deny`/`cli_allow` and `acls.toml`) |
-| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `recover`, `history`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/`rw`/`protected_paths` (`OWNERS`, `.eh/**`, `.wot/**`) |
-| **User-Session Only (No `EH_TOKEN`)** | `auth login`, `approve`, `token create` | **Forbidden (`exit 3`)** |
+| **Safe Inspection & Local Ops** | `wot` (overview), `st`, `diff`, `graph`/`log`, `radar`, `inspect`, `schema`, `guide`, `prompt`, `watch --once`, `verify --local` | Allowed (bounded by delegation grant `ro`/`rw`/`deny`/`cli_allow` and `acls.toml`) |
+| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `recover`, `history`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/`rw`/`protected_paths` (`OWNERS`, `.wot/**`) |
+| **User-Session Only (No `WOT_AGENT_TOKEN`)** | `auth login`, `approve`, `token create` | **Forbidden (`exit 3`)** |
 | **Owner / Brain-Admin Only** | `wot admin <machine\|user\|purge\|flaky\|release\|git>` (and top-level aliases `machine`, `user`, `purge`, `flaky`, `release`, `git`), `wot verify --brain` | **Forbidden (`exit 3`)** |
 
 ---
@@ -137,7 +138,7 @@ When modifying Wot itself (`/Volumes/exMAC/Documents/wot` or a clone):
   2. Never add Git mutating CLI verbs (`clone`, `add`, `checkout`, `stash`) to `wot`.
   3. Never colocate `.git` inside Wot workspaces or create hardlinks in `wot_cache_mount` (use CoW reflink/clonefile or plain copy).
   4. Keep `shard_for_ref(repo_id, ref_name)` identical across Rust and Erlang (`sha256(<<(len):16/big, repo_id, ref_name>>)[0] & 63`).
-  5. Keep `eh` §2.2 binary framing fail-closed (`4 MiB` control, `1 MiB` stream, reject ETF byte `131`).
+  5. Keep §2.2 binary framing fail-closed (`4 MiB` control, `1 MiB` stream, reject ETF byte `131`).
   6. Record architectural deviations or measurements in [`DECISIONS.md`](DECISIONS.md) and separation/exposure updates in [`FEATURES.md`](FEATURES.md).
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for toolchain versions and additional targets.

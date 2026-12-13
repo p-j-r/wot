@@ -11,7 +11,7 @@ Use this skill whenever working inside a Wot-managed repository (identified by `
 1. **Never run mutating `git` commands** (`commit`, `add`, `checkout`, `stash`, `push`, `pull`, `rebase`, `merge`, `reset`, `init`, `clone`) inside a Wot workspace. `wot` rejects Git verbs (exit `2`) and `wot-git-shim` blocks mutating Git commands (exit `1`).
 2. **Never expect `.git` or `ours`/`theirs` labels.** Wot uses `.wot-ws/workspace.toml` and viewpoint-neutral conflict origin labels: `your change:`, `base:`, and `incoming:`.
 3. **Always run non-interactively with `--json` when automating.** Pass `-m "..."` to `desc`/`start`/`comment`/`handoff`, explicit paths to `split`, `--keep-mine|--keep-incoming|--keep-base|--file` to `resolve`, and `--summary` to `review`. Never trigger a TUI or `$EDITOR` in an automated loop.
-4. **Respect `EH_TOKEN` / admin boundaries.** Do not invoke `wot auth login`, `wot approve`, `wot token create`, `wot verify --brain`, or `wot admin <machine|user|purge|flaky|release|git>` from an agent session (they exit `3`).
+4. **Respect `WOT_AGENT_TOKEN` / admin boundaries.** Do not invoke `wot auth login`, `wot approve`, `wot token create`, `wot verify --brain`, or `wot admin <machine|user|purge|flaky|release|git>` from an agent session (they exit `3`).
 
 ---
 
@@ -26,8 +26,8 @@ wot guide --topic agent --json
 Check `.wot-ws/workspace.toml` (or run `wot --json st`):
 - If `mode = "plain"`: offline standalone repo (no brain; use `wot bundle create` instead of `sync`/`submit`; local `wot inspect` works offline).
 - If `mode = "local_full"` or `"sparse"`: brain-connected workspace via `wot _daemon`.
-- If not inside a workspace (`exit 1` with `Run: wot open ...`): open a plain local workspace with `wot open --plain <repo> [dir]` or a brain workspace with `wot open <repo> [dir] --local-full`. Identity uses `WOT_USER_NAME`/`WOT_USER_EMAIL`, `workstation.toml` `[user]`, or fallback from `~/.gitconfig`.
-- Ignore rules: `.gitignore`, `.wotignore` (can `!` override `.gitignore`), `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`).
+- If not inside a workspace (`exit 1` with `Run: wot open ...`): open a plain local workspace with `wot open --plain <repo> [dir]` or a brain workspace with `wot open <repo> [dir] --local-full`. Identity uses `WOT_USER_NAME`/`WOT_USER_EMAIL`, `workstation.toml` `[user]`, or fallback from `~/.gitconfig` (on Windows: `~/.config/wot/workstation.toml` or `%APPDATA%\wot\workstation.toml`, state in `%LOCALAPPDATA%\wot`).
+- Ignore & paths: `.gitignore`, `.wotignore` (can `!` override `.gitignore`), `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`); CLI path filters (`diff`, `split`, `resolve`, `comment`, `radar`, `open --sparse`) normalize Windows `\` separators to `/`.
 
 ### Step 2: Inspect Changes & Stack Graph
 ```bash

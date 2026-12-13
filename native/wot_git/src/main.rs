@@ -1,4 +1,4 @@
-//! `wot-git`: runs either as an `eh` §2.2 framed worker (`serve`, stdin/stdout) or as a set of
+//! `wot-git`: runs either as a §2.2 framed worker (`serve`, stdin/stdout) or as a set of
 //! inspection / test CLI subcommands.
 
 use std::io::{self, Write};
@@ -31,7 +31,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run as an `eh` §2.2 framed worker on stdin/stdout.
+    /// Run as a §2.2 framed worker on stdin/stdout.
     Serve {
         /// Wot object store (`LooseStore`) directory.
         #[arg(long)]

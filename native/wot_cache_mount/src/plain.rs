@@ -392,7 +392,7 @@ fn is_exec(meta: &fs::Metadata) -> bool {
     meta.permissions().mode() & 0o111 != 0
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 fn is_exec(_meta: &fs::Metadata) -> bool {
     false
 }
@@ -546,7 +546,13 @@ impl Scanner<'_> {
 
     fn visit_file(&mut self, path: &Path, rel: &str, meta: &fs::Metadata) -> Result<()> {
         self.seen.insert(rel.to_owned());
+        #[cfg(unix)]
         let exec = is_exec(meta);
+        #[cfg(not(unix))]
+        let exec = match self.base.get(rel) {
+            Some(BaseEntry::File { exec, .. }) => *exec,
+            _ => false,
+        };
         let size = meta.len();
         let mtime = mtime_ns_of(meta);
         if size > MAX_BLOB_BYTES as u64 {

@@ -752,7 +752,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         requires_owner_session: false,
         supports_json: false,
         supports_dry_run: false,
-        summary: "Generate shell completions (bash, zsh, fish)",
+        summary: "Generate shell completions (bash, zsh, fish, powershell)",
     },
     CommandMeta {
         name: "manpages",
@@ -841,13 +841,14 @@ pub struct WorkspaceDiscovery {
     pub ws_id: Option<String>,
     pub repo_id: Option<String>,
     pub mode: &'static str,
-    pub eh_token_present: bool,
+    pub agent_token_present: bool,
 }
 
 /// Detect the active Wot workspace and credential mode without failing outside a workspace.
 #[must_use]
 pub fn detect_workspace_info(ws_override: Option<&str>, plain_flag: bool) -> WorkspaceDiscovery {
-    let eh_token_present = std::env::var_os("EH_TOKEN").is_some_and(|v| !v.is_empty());
+    let agent_token_present =
+        std::env::var_os("WOT_AGENT_TOKEN").is_some_and(|v| !v.is_empty());
     let cwd = std::env::current_dir().ok();
 
     let found = if let Some(ws) = ws_override {
@@ -881,7 +882,7 @@ pub fn detect_workspace_info(ws_override: Option<&str>, plain_flag: bool) -> Wor
                 ws_id: Some(marker.ws_id),
                 repo_id: Some(marker.repo_id),
                 mode,
-                eh_token_present,
+                agent_token_present,
             }
         }
         None => WorkspaceDiscovery {
@@ -890,7 +891,7 @@ pub fn detect_workspace_info(ws_override: Option<&str>, plain_flag: bool) -> Wor
             ws_id: None,
             repo_id: None,
             mode: "none",
-            eh_token_present,
+            agent_token_present,
         },
     }
 }
@@ -931,7 +932,7 @@ fn exit_code_entries() -> [ExitCodeSchema; 6] {
         ExitCodeSchema {
             code: ExitCode::PermissionDenied.as_u8(),
             name: "permission_denied",
-            description: "Permission, grant, ACL, or user-session requirement denied (including EH_TOKEN on owner actions)",
+            description: "Permission, grant, ACL, or user-session requirement denied (including WOT_AGENT_TOKEN on owner actions)",
         },
         ExitCodeSchema {
             code: ExitCode::BudgetOrQuota.as_u8(),
@@ -1058,7 +1059,7 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
                 "Recommended loop: `wot schema` -> `wot --json st` -> `wot start -m \"<summary>\"` -> `wot --json diff` -> `wot --json check` -> `wot submit` -> `wot undo`.",
                 "Exit codes: 0=ok, 1=domain_error, 2=cli_syntax, 3=permission_denied, 4=budget_or_quota, 5=timeout_or_transport.",
                 "Errors always use 3 parts: plain-English reason, indented context lines, and `Run: <exact next command>`.",
-                "Session credentials: `wot auth status` works for agents; `wot auth login`, `wot approve`, `wot token`, and `wot admin ...` refuse `EH_TOKEN` (exit 3).",
+                "Session credentials: `wot auth status` works for agents; `wot auth login`, `wot approve`, `wot token`, and `wot admin ...` refuse `WOT_AGENT_TOKEN` (exit 3).",
                 "wot-git-shim: inside a Wot workspace, read-only git queries (`rev-parse`, `status --porcelain`, `log -n 1`, `describe --always`, `show`, `ls-files`, `diff`) succeed while mutating git commands fail (exit 1); real git only runs under verified `$TMPDIR` paths with `GIT_*` stripped.",
             ],
         },
@@ -1088,7 +1089,7 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
             lines: vec![
                 "Canonical namespace: `wot admin <subcommand>` (top-level `machine`, `user`, `purge`, `flaky`, `release`, `git` remain supported aliases).",
                 "Subcommands: `wot admin machine`, `wot admin user`, `wot admin purge`, `wot admin flaky`, `wot admin release`, `wot admin git`.",
-                "Owner commands (plus `wot token create` and `wot verify --brain`) require a human user session without `EH_TOKEN`.",
+                "Owner commands (plus `wot token create` and `wot verify --brain`) require a human user session without `WOT_AGENT_TOKEN`.",
                 "Safe diagnostic alternative for agents and developers: `wot verify --local` (or `--store <PATH>`).",
             ],
         },
@@ -1160,18 +1161,18 @@ pub fn render_guide(
     if workspace.detected {
         let _ = writeln!(
             out,
-            "Workspace: detected (repo={}, ws={}, mode={}, root={}, eh_token={})",
+            "Workspace: detected (repo={}, ws={}, mode={}, root={}, agent_token={})",
             workspace.repo_id.as_deref().unwrap_or("unknown"),
             workspace.ws_id.as_deref().unwrap_or("unknown"),
             workspace.mode,
             workspace.root.as_deref().unwrap_or(""),
-            workspace.eh_token_present
+            workspace.agent_token_present
         );
     } else {
         let _ = writeln!(
             out,
-            "Workspace: none detected in current directory (mode=none, eh_token={})",
-            workspace.eh_token_present
+            "Workspace: none detected in current directory (mode=none, agent_token={})",
+            workspace.agent_token_present
         );
     }
 

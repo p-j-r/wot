@@ -220,7 +220,7 @@ local function relative_posix_path(ws_root, abs_file)
   return rel
 end
 
--- ── `eh` §2.2 Binary Framing + JSON-Line Wire Codec (Lua 5.1 / LuaJIT Safe) ─
+-- ── §2.2 Binary Framing + JSON-Line Wire Codec (Lua 5.1 / LuaJIT Safe) ─────
 
 local function encode_u32_be(n)
   local b1 = math.floor(n / 16777216) % 256
@@ -277,7 +277,7 @@ function M.try_decode_wire_reply(buf)
     return decoded, rest
   end
 
-  -- `eh` §2.2 binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
+  -- §2.2 binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
   if #buf < 4 then
     return nil, buf
   end

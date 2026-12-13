@@ -384,12 +384,27 @@ resolve_audit_dir_from_config() ->
                         ok ->
                             DefaultDir;
                         error ->
-                            TmpBase = case os:getenv("TMPDIR") of
-                                false -> "/tmp";
-                                "" -> "/tmp";
-                                T -> T
+                            TmpBase = lists:foldl(
+                                fun(Var, Acc) ->
+                                    case Acc of
+                                        undefined ->
+                                            case os:getenv(Var) of
+                                                false -> undefined;
+                                                "" -> undefined;
+                                                T -> T
+                                            end;
+                                        _ ->
+                                            Acc
+                                    end
+                                end,
+                                undefined,
+                                ["TMPDIR", "TEMP", "TMP"]
+                            ),
+                            EffTmp = case TmpBase of
+                                undefined -> "/tmp";
+                                V -> V
                             end,
-                            filename:join(TmpBase, "wotd_audit_" ++ os:getpid())
+                            filename:join(EffTmp, "wotd_audit_" ++ os:getpid())
                     end
             end
     end.

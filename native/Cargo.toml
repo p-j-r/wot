@@ -98,7 +98,14 @@ nix = { version = "0.32.0", features = ["fs", "process", "socket", "user"] }
 landlock = "0.4.8"
 seccompiler = "0.5.0"
 libc = "0.2"
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_Security"] }
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+] }
 
 # Testing
 proptest = "1.12.0"

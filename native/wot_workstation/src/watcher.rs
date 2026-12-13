@@ -356,10 +356,29 @@ pub fn path_has_unresolved_conflict_markers(ws_root: &Path, rel_path: &str) -> b
     }
 }
 
+fn strip_verbatim_prefix(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
 fn to_rel_path(root: &Path, canonical_root: &Path, path: &Path) -> Option<String> {
+    let stripped_path = strip_verbatim_prefix(path);
+    let stripped_root = strip_verbatim_prefix(root);
+    let stripped_canon = strip_verbatim_prefix(canonical_root);
     let rel = path
         .strip_prefix(root)
         .or_else(|_| path.strip_prefix(canonical_root))
+        .or_else(|_| stripped_path.strip_prefix(&stripped_root))
+        .or_else(|_| stripped_path.strip_prefix(&stripped_canon))
         .ok()?;
     let mut parts = Vec::new();
     for comp in rel.components() {

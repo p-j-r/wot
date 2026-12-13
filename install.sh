@@ -64,6 +64,9 @@ detect_target() {
     Linux:aarch64 | Linux:arm64)
       printf 'aarch64-unknown-linux-gnu\n'
       ;;
+    MINGW*:* | MSYS*:* | CYGWIN*:*)
+      die "Detected Windows shell ($os $arch). Run the PowerShell installer instead: irm https://raw.githubusercontent.com/p-j-r/wot/main/install.ps1 | iex"
+      ;;
     *)
       die "Unsupported OS/architecture for prebuilt binaries: $os $arch (supported: macOS/Linux x86_64 and aarch64). Install from source with: cargo install --git https://github.com/p-j-r/wot wot_cli"
       ;;

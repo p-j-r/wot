@@ -264,13 +264,21 @@ pub struct ObjectCache {
     staging: StagingArea,
 }
 
-fn remove_cached(path: &Path) -> std::io::Result<bool> {
-    #[cfg(windows)]
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_if_exists(path: &Path) {
     if let Ok(meta) = fs::metadata(path) {
         let mut p = meta.permissions();
-        p.set_readonly(false);
-        let _ = fs::set_permissions(path, p);
+        if p.readonly() {
+            p.set_readonly(false);
+            let _ = fs::set_permissions(path, p);
+        }
     }
+}
+
+fn remove_cached(path: &Path) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    clear_readonly_if_exists(path);
     match fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -326,6 +334,8 @@ impl State {
         let tmp = dst.with_extension("json.tmp");
         let bytes = serde_json::to_vec(ws).map_err(|e| CacheMountError::State(e.to_string()))?;
         fs::write(&tmp, bytes)?;
+        #[cfg(windows)]
+        clear_readonly_if_exists(&dst);
         fs::rename(&tmp, &dst)?;
         Ok(())
     }
@@ -358,6 +368,8 @@ impl State {
             f.write_all(&bytes)?;
             f.sync_all()?;
         }
+        #[cfg(windows)]
+        clear_readonly_if_exists(&dst);
         fs::rename(&tmp, &dst)?;
         sync_dir(&self.cfg.root)?;
         Ok(())
@@ -516,6 +528,8 @@ impl State {
 }
 
 fn move_file(src: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    clear_readonly_if_exists(dst);
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
@@ -813,7 +827,7 @@ impl ObjectCache {
     }
 
     /// Free at least `bytes_to_free` bytes (cold tier first, LRU order); returns bytes freed.
-    /// Backs the `evict_cache {machine, target_bytes}` call from `eh_space`.
+    /// Backs `evict_cache {machine, target_bytes}` during build-node cache management.
     pub fn evict_bytes(&self, bytes_to_free: u64) -> Result<u64> {
         let mut g = self.lock();
         let mut freed = 0u64;
@@ -1131,11 +1145,7 @@ fn stub_file(root: &Path, rel: &str) -> Result<bool> {
     }
     let _ = fs::set_permissions(&tmp, meta.permissions());
     #[cfg(windows)]
-    {
-        let mut p = meta.permissions();
-        p.set_readonly(false);
-        let _ = fs::set_permissions(&path, p);
-    }
+    clear_readonly_if_exists(&path);
     fs::rename(&tmp, &path)?;
     Ok(true)
 }

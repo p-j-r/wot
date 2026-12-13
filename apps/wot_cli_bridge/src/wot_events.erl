@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% @doc Event bus and `eh` harness adapters (`wot_exec_action` / `exec_action`,
+%%% @doc Event bus and execution/storage adapters (`wot_exec_action`,
 %%% `space_disk_stat`, `space_evict_cache`) for `wot_cli_bridge` (§14.1, §18.1).
 %%%
 %%% Forwards all 7 §14.1 events:
@@ -12,7 +12,7 @@
 %%%   - `handoff_requested`
 %%% @end
 %%%-------------------------------------------------------------------
--module(wot_eh_events).
+-module(wot_events).
 -behaviour(gen_server).
 
 -export([
@@ -105,7 +105,7 @@ stop() ->
             end
     end.
 
-%% @doc All canonical §14.1 harness events.
+%% @doc All canonical §14.1 workflow events.
 -spec supported_events() -> [event_name()].
 supported_events() ->
     [
@@ -169,7 +169,7 @@ unsubscribe(Target) ->
         Srv -> gen_server:call(Srv, {unsubscribe, Target})
     end.
 
-%% @doc Emit a §14.1 event to all matching subscribers (`{wot_eh_event, Event, Payload}`).
+%% @doc Emit a §14.1 event to all matching subscribers (`{wot_event, Event, Payload}`).
 -spec emit(atom() | binary() | string(), map()) -> ok | {error, term()}.
 emit(Event0, Payload) when is_map(Payload) ->
     case normalize_event(Event0) of
@@ -203,8 +203,8 @@ clear_events() ->
         Srv -> gen_server:call(Srv, clear_events)
     end.
 
-%% @doc Execute a build/check action via `eh_exec_pool` (post-integration) or
-%% `wot_place` on a paired machine holding `sign_results` (§10, §14.1).
+%% @doc Execute a build/check action via `wot_place` on a paired machine holding
+%% `sign_results` (§10, §14.1).
 -spec exec_action(binary(), binary(), non_neg_integer()) ->
     {ok, binary()} | {error, term()}.
 exec_action(ActionCbor, InputRoot, TimeoutS)
@@ -222,7 +222,7 @@ exec_action(ActionCbor, InputRoot, TimeoutS)
 wot_exec_action(ActionCbor, InputRoot, TimeoutS) ->
     exec_action(ActionCbor, InputRoot, TimeoutS).
 
-%% @doc Query `eh_space` / `wot_place` disk statistics for a compute host:
+%% @doc Query `wot_place` disk statistics for a compute host:
 %% `(MachineId) -> {ok, BytesFree, CacheBytes} | {error, Reason}` (§14.1).
 -spec space_disk_stat(binary() | string()) ->
     {ok, non_neg_integer(), non_neg_integer()} | {error, term()}.
@@ -232,18 +232,13 @@ space_disk_stat(MachineId0) ->
         Fun when is_function(Fun, 1) ->
             normalize_disk_stat_reply(Fun(MachineId));
         undefined ->
-            case call_optional(eh_space, disk_stat, [MachineId]) of
-                {handled, Res} ->
-                    normalize_disk_stat_reply(Res);
-                not_exported ->
-                    case call_optional(wot_place, disk_stat, [MachineId]) of
-                        {handled, Res} -> normalize_disk_stat_reply(Res);
-                        not_exported -> {error, brain_unreachable}
-                    end
+            case call_optional(wot_place, disk_stat, [MachineId]) of
+                {handled, Res} -> normalize_disk_stat_reply(Res);
+                not_exported -> {error, brain_unreachable}
             end
     end.
 
-%% @doc Trigger cache eviction on a compute host (`eh_space` → `wot-node`):
+%% @doc Trigger cache eviction on a compute host (`wot_place` → `wot-node`):
 %% `(MachineId, TargetBytes) -> {ok, FreedBytes} | {error, Reason}` (§14.1).
 -spec space_evict_cache(binary() | string(), non_neg_integer()) ->
     {ok, non_neg_integer()} | {error, term()}.
@@ -254,14 +249,9 @@ space_evict_cache(MachineId0, TargetBytes)
         Fun when is_function(Fun, 2) ->
             normalize_evict_reply(Fun(MachineId, TargetBytes));
         undefined ->
-            case call_optional(eh_space, evict_cache, [MachineId, TargetBytes]) of
-                {handled, Res} ->
-                    normalize_evict_reply(Res);
-                not_exported ->
-                    case call_optional(wot_place, evict_cache, [MachineId, TargetBytes]) of
-                        {handled, Res} -> normalize_evict_reply(Res);
-                        not_exported -> {error, brain_unreachable}
-                    end
+            case call_optional(wot_place, evict_cache, [MachineId, TargetBytes]) of
+                {handled, Res} -> normalize_evict_reply(Res);
+                not_exported -> {error, brain_unreachable}
             end
     end.
 
@@ -271,7 +261,7 @@ set_exec_handler(Handler) when is_function(Handler, 3); Handler =:= undefined ->
     {ok, Srv} = ensure_started(),
     gen_server:call(Srv, {set_exec_handler, Handler}).
 
-%% @doc Configure custom `eh_space` handler map (`#{disk_stat => Fun1, evict_cache => Fun2}` or `undefined`).
+%% @doc Configure custom space handler map (`#{disk_stat => Fun1, evict_cache => Fun2}` or `undefined`).
 -spec set_space_handler(map() | undefined) -> ok.
 set_space_handler(Handler) when is_map(Handler); Handler =:= undefined ->
     {ok, Srv} = ensure_started(),
@@ -391,17 +381,7 @@ get_space_cb(Key) ->
     end.
 
 dispatch_exec_action(ActionCbor, InputRoot, TimeoutS) ->
-    case call_optional(eh_exec_pool, wot_exec_action, [ActionCbor, InputRoot, TimeoutS]) of
-        {handled, Res} ->
-            Res;
-        not_exported ->
-            case call_optional(eh_exec_pool, exec_action, [ActionCbor, InputRoot, TimeoutS]) of
-                {handled, Res} ->
-                    Res;
-                not_exported ->
-                    dispatch_via_wot_place(ActionCbor, InputRoot, TimeoutS)
-            end
-    end.
+    dispatch_via_wot_place(ActionCbor, InputRoot, TimeoutS).
 
 dispatch_via_wot_place(ActionCbor, InputRoot, TimeoutS) ->
     Meta = #{
@@ -509,7 +489,7 @@ filter_matches(List, Event) when is_list(List) ->
     lists:member(Event, List).
 
 deliver_event({pid, Pid}, Event, Payload) ->
-    Pid ! {wot_eh_event, Event, Payload},
+    Pid ! {wot_event, Event, Payload},
     ok;
 deliver_event({fun_cb, Fun}, Event, Payload) ->
     try
@@ -584,7 +564,7 @@ demonitor_safe(MonRef) ->
 emit_telemetry(Event, Payload) ->
     try
         telemetry:execute(
-            [wot, eh, event],
+            [wot, event],
             #{count => 1},
             #{event => Event, payload => Payload}
         )

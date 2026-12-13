@@ -6,7 +6,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// CLI and protocol exit codes aligned with `eh` §7.2 and Wot §21.3.
+/// CLI and protocol exit codes (§7.2, §21.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ExitCode {
@@ -53,7 +53,7 @@ pub enum WireErrorCode {
     CasMismatch,
     /// Referenced content-addressed object is missing.
     MissingObject,
-    /// Caller's `eh_grant` / delegation grant denies the operation.
+    /// Caller's delegation grant denies the operation.
     GrantDenied,
     /// Repository access list denies the operation.
     AclDenied,

@@ -9,7 +9,7 @@
 //! * exports Wot revisions (imported or native) back to git with `Co-authored-by:` and
 //!   `Wot-Session:` trailers on native revisions, `--force-with-lease`-style ref safety and the
 //!   `allow_direct_push` forward reconciliation helper (`export`),
-//! * and speaks the `eh` §2.2 framed protocol on stdin/stdout (`worker`).
+//! * and speaks the §2.2 framed protocol on stdin/stdout (`worker`).
 
 pub mod changes;
 pub mod export;

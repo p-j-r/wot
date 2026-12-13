@@ -1,4 +1,4 @@
-//! `eh` §2.2 frame loop: `wot-git serve` dispatches `git_import`, `git_export`, `git_read_map`,
+//! §2.2 frame loop: `wot-git serve` dispatches `git_import`, `git_export`, `git_read_map`,
 //! `git_write_map`, `git_obj_stream` (+ `git_check_push`), and resets safely on malformed frames.
 
 mod common;

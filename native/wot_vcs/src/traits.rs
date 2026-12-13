@@ -277,7 +277,7 @@ pub struct CheckOutcome {
     pub cached: bool,
 }
 
-/// Executes ratified checks (`wot_exec_action` / `eh_exec_pool` after integration, §10, §14.1).
+/// Executes ratified checks (`wot_exec_action`, §10, §14.1).
 pub trait CheckExecutor: Send + Sync {
     fn run_check(
         &self,
@@ -366,8 +366,7 @@ pub struct RepoRecord {
     pub acl_epoch: u64,
 }
 
-/// Directory of users, sessions, machines and repositories (§9.1). After `eh` integration this is
-/// backed by `eh` identities; before that by the brain's KV partitions ([`KvPrincipalDirectory`]).
+/// Directory of users, sessions, machines and repositories (§9.1), backed by the brain's KV partitions ([`KvPrincipalDirectory`]).
 pub trait PrincipalDirectory {
     fn user(&self, user_id: &str) -> VcsResult<Option<UserRecord>>;
     fn session(&self, token_sha256: &[u8; 32]) -> VcsResult<Option<SessionRecord>>;

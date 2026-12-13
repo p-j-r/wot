@@ -32,8 +32,8 @@ impl IpcEndpoint {
         #[cfg(windows)]
         {
             let sanitized = sanitize_pipe_component(user);
-            let _ = state_dir;
-            Self::WindowsNamedPipe(format!(r"\\.\pipe\wot-{sanitized}"))
+            let suffix = windows_state_pipe_suffix(state_dir);
+            Self::WindowsNamedPipe(format!(r"\\.\pipe\wot-{sanitized}{suffix}"))
         }
         #[cfg(not(windows))]
         {
@@ -48,13 +48,83 @@ impl IpcEndpoint {
         #[cfg(windows)]
         {
             let sanitized = sanitize_pipe_component(user);
-            let _ = state_dir;
-            Self::WindowsNamedPipe(format!(r"\\.\pipe\wot-scm-{sanitized}"))
+            let suffix = windows_state_pipe_suffix(state_dir);
+            Self::WindowsNamedPipe(format!(r"\\.\pipe\wot-scm-{sanitized}{suffix}"))
         }
         #[cfg(not(windows))]
         {
             let _ = user;
             Self::UnixSocket(state_dir.join("scm.sock"))
+        }
+    }
+}
+
+#[cfg(windows)]
+fn normalize_windows_state_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn windows_state_pipe_suffix(state_dir: &Path) -> String {
+    let default_dir = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .filter(|v| !v.is_empty())
+                .map(|p| PathBuf::from(p).join("AppData").join("Local"))
+        })
+        .map(|base| base.join("wot"));
+
+    let norm_state = normalize_windows_state_path(state_dir);
+    if let Some(def) = default_dir
+        && norm_state == normalize_windows_state_path(&def)
+    {
+        return String::new();
+    }
+    let digest = blake3::hash(norm_state.as_bytes());
+    let hex_str = digest.to_hex();
+    format!("-{}", &hex_str[..12])
+}
+
+/// Probe whether `endpoint` is currently bound and listening.
+#[must_use]
+pub fn is_endpoint_reachable(endpoint: &IpcEndpoint) -> bool {
+    match endpoint {
+        IpcEndpoint::UnixSocket(path) => path.exists(),
+        IpcEndpoint::WindowsNamedPipe(pipe_name) => {
+            #[cfg(windows)]
+            {
+                use std::ffi::OsStr;
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Foundation::{ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT};
+                use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+                let wide: Vec<u16> = OsStr::new(pipe_name)
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: `wide` is NUL-terminated UTF-16 valid for the call duration.
+                let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), 1) };
+                if ok != 0 {
+                    return true;
+                }
+                let err = std::io::Error::last_os_error().raw_os_error();
+                matches!(
+                    err,
+                    Some(code) if code == ERROR_SEM_TIMEOUT as i32 || code == ERROR_PIPE_BUSY as i32
+                )
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = pipe_name;
+                false
+            }
         }
     }
 }
@@ -300,9 +370,19 @@ impl IpcServer {
                 #[cfg(windows)]
                 {
                     let _ = policy;
+                    let initial = tokio::net::windows::named_pipe::ServerOptions::new()
+                        .first_pipe_instance(true)
+                        .reject_remote_clients(true)
+                        .create(pipe_name)?;
                     let pipe = pipe_name.clone();
                     let cookie_arc = Arc::new(cookie);
-                    tokio::spawn(run_windows_pipe_loop(pipe, cookie_arc, handler, rx))
+                    tokio::spawn(run_windows_pipe_loop(
+                        initial,
+                        pipe,
+                        cookie_arc,
+                        handler,
+                        rx,
+                    ))
                 }
                 #[cfg(not(windows))]
                 {
@@ -385,12 +465,32 @@ impl IpcClient {
             IpcEndpoint::WindowsNamedPipe(pipe_name) => {
                 #[cfg(windows)]
                 {
-                    let mut client = tokio::net::windows::named_pipe::ClientOptions::new()
-                        .open(pipe_name)
-                        .map_err(|e| WorkstationError::Ipc {
-                            code: WireErrorCode::BrainUnreachable,
-                            msg: format!("failed to open named pipe `{pipe_name}`: {e}"),
-                        })?;
+                    const ERROR_PIPE_BUSY_CODE: i32 =
+                        windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32;
+                    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                    let mut client = loop {
+                        match tokio::net::windows::named_pipe::ClientOptions::new().open(pipe_name)
+                        {
+                            Ok(c) => break c,
+                            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY_CODE) => {
+                                if tokio::time::Instant::now() >= deadline {
+                                    return Err(WorkstationError::Ipc {
+                                        code: WireErrorCode::BrainUnreachable,
+                                        msg: format!(
+                                            "timed out waiting for busy named pipe `{pipe_name}`: {e}"
+                                        ),
+                                    });
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            Err(e) => {
+                                return Err(WorkstationError::Ipc {
+                                    code: WireErrorCode::BrainUnreachable,
+                                    msg: format!("failed to open named pipe `{pipe_name}`: {e}"),
+                                });
+                            }
+                        }
+                    };
                     roundtrip_stream(&mut client, &encoded, self.limits).await
                 }
                 #[cfg(not(windows))]
@@ -443,6 +543,15 @@ async fn roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(reply)
 }
 
+async fn drain_before_close<S: AsyncRead + Unpin>(stream: &mut S) {
+    let mut drain = [0u8; 1];
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        stream.read(&mut drain),
+    )
+    .await;
+}
+
 async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer: PeerIdentity,
@@ -458,6 +567,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 let reply: WireReply<serde_json::Value> =
                     WireReply::err_code("unknown", WireErrorCode::PathInvalid, e.to_string());
                 let _ = write_reply(&mut stream, &reply, limits).await;
+                drain_before_close(&mut stream).await;
                 break;
             }
         };
@@ -478,6 +588,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 "invalid or missing local IPC cookie",
             );
             let _ = write_reply(&mut stream, &reply, limits).await;
+            drain_before_close(&mut stream).await;
             break;
         }
         let reply = handler(peer.clone(), req).await;
@@ -526,6 +637,24 @@ async fn read_async_frame<R: AsyncRead + Unpin>(
     }
 }
 
+fn spawn_ipc_connection<S>(
+    tasks: &mut tokio::task::JoinSet<()>,
+    stream: S,
+    peer: PeerIdentity,
+    cookie: &Arc<String>,
+    handler: &IpcHandler,
+    limits: FrameLimits,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    while tasks.try_join_next().is_some() {}
+    let cookie_c = Arc::clone(cookie);
+    let handler_c = Arc::clone(handler);
+    tasks.spawn(async move {
+        handle_connection(stream, peer, &cookie_c, &handler_c, limits).await;
+    });
+}
+
 #[cfg(unix)]
 async fn run_unix_accept_loop(
     listener: tokio::net::UnixListener,
@@ -535,6 +664,7 @@ async fn run_unix_accept_loop(
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let limits = FrameLimits::default();
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
@@ -545,14 +675,12 @@ async fn run_unix_accept_loop(
                     drop(stream);
                     continue;
                 };
-                let cookie_c = Arc::clone(&cookie);
-                let handler_c = Arc::clone(&handler);
-                tokio::spawn(async move {
-                    handle_connection(stream, peer, &cookie_c, &handler_c, limits).await;
-                });
+                spawn_ipc_connection(&mut tasks, stream, peer, &cookie, &handler, limits);
             }
         }
     }
+    drop(listener);
+    tasks.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -610,6 +738,7 @@ fn verify_unix_peer(stream: &tokio::net::UnixStream, policy: PeerPolicy) -> Resu
 
 #[cfg(windows)]
 async fn run_windows_pipe_loop(
+    mut server: tokio::net::windows::named_pipe::NamedPipeServer,
     pipe_name: String,
     cookie: Arc<String>,
     handler: IpcHandler,
@@ -617,13 +746,7 @@ async fn run_windows_pipe_loop(
 ) {
     use tokio::net::windows::named_pipe::ServerOptions;
     let limits = FrameLimits::default();
-    let Ok(mut server) = ServerOptions::new()
-        .first_pipe_instance(true)
-        .reject_remote_clients(true)
-        .create(&pipe_name)
-    else {
-        return;
-    };
+    let mut tasks = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
@@ -632,26 +755,84 @@ async fn run_windows_pipe_loop(
                 if res.is_err() {
                     break;
                 }
-                let connected = server;
-                server = match ServerOptions::new()
+                let next_server = match ServerOptions::new()
                     .reject_remote_clients(true)
                     .create(&pipe_name)
                 {
                     Ok(next) => next,
                     Err(_) => break,
                 };
-                let Ok(peer) = verify_windows_pipe_peer(&connected) else {
-                    drop(connected);
-                    continue;
+                let connected = std::mem::replace(&mut server, next_server);
+                let peer = match verify_windows_pipe_peer(&connected) {
+                    Ok(peer) => peer,
+                    Err(err) => {
+                        tracing::warn!(%err, "rejected Windows named pipe peer");
+                        drop(connected);
+                        continue;
+                    }
                 };
-                let cookie_c = Arc::clone(&cookie);
-                let handler_c = Arc::clone(&handler);
-                tokio::spawn(async move {
-                    handle_connection(connected, peer, &cookie_c, &handler_c, limits).await;
-                });
+                spawn_ipc_connection(&mut tasks, connected, peer, &cookie, &handler, limits);
             }
         }
     }
+    drop(server);
+    tasks.shutdown().await;
+}
+
+#[cfg(windows)]
+struct WinHandleGuard(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for WinHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Guard owns a valid Win32 handle returned from OpenProcess/OpenProcessToken.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+struct LocalMemGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for LocalMemGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Guard owns a security descriptor allocated by GetSecurityInfo.
+            unsafe {
+                windows_sys::Win32::Foundation::LocalFree(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn read_windows_token_info(
+    token: windows_sys::Win32::Foundation::HANDLE,
+    class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+) -> std::result::Result<Vec<u8>, u32> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::GetTokenInformation;
+    let mut len = 0u32;
+    // SAFETY: Querying required byte length for `token` and `class`.
+    unsafe {
+        GetTokenInformation(token, class, std::ptr::null_mut(), 0, &mut len);
+    }
+    if len == 0 {
+        // SAFETY: Reads thread-local Win32 error code from the failed GetTokenInformation call.
+        return Err(unsafe { GetLastError() });
+    }
+    let mut buf = vec![0u8; len as usize];
+    // SAFETY: `buf` is `len` bytes long to receive the token information structure.
+    let ok = unsafe { GetTokenInformation(token, class, buf.as_mut_ptr().cast(), len, &mut len) };
+    if ok == 0 {
+        // SAFETY: Reads thread-local Win32 error code from the failed GetTokenInformation call.
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(buf)
 }
 
 #[cfg(windows)]
@@ -659,50 +840,49 @@ fn verify_windows_pipe_peer(
     pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
 ) -> Result<PeerIdentity> {
     use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        EqualSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
+        TokenOwner, TokenUser,
     };
-    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, RevertToSelf,
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
     unsafe {
-        let mut proc_token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut proc_token) == 0 {
+        let mut raw_proc_token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_proc_token) == 0 {
             return Err(WorkstationError::Ipc {
                 code: WireErrorCode::Unauthenticated,
-                msg: "OpenProcessToken failed".into(),
+                msg: format!("OpenProcessToken failed (win32={})", GetLastError()),
             });
         }
-        let mut proc_len = 0u32;
-        GetTokenInformation(proc_token, TokenUser, std::ptr::null_mut(), 0, &mut proc_len);
-        let mut proc_buf = vec![0u8; proc_len as usize];
-        let ok = GetTokenInformation(
-            proc_token,
-            TokenUser,
-            proc_buf.as_mut_ptr().cast(),
-            proc_len,
-            &mut proc_len,
-        );
-        if ok == 0 {
-            CloseHandle(proc_token);
-            return Err(WorkstationError::Ipc {
-                code: WireErrorCode::Unauthenticated,
-                msg: "GetTokenInformation failed for process".into(),
-            });
-        }
-        let proc_sid: PSID = (*(proc_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid;
+        let proc_token = WinHandleGuard(raw_proc_token);
 
-        // Verify pipe kernel object owner SID and impersonated client token SID.
+        let proc_user_buf = read_windows_token_info(proc_token.0, TokenUser).map_err(|rc| {
+            WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!("GetTokenInformation(TokenUser) failed for process (win32={rc})"),
+            }
+        })?;
+        let proc_sid: PSID = std::ptr::read_unaligned(proc_user_buf.as_ptr().cast::<TOKEN_USER>())
+            .User
+            .Sid;
+
+        let proc_owner_buf = read_windows_token_info(proc_token.0, TokenOwner).ok();
+        let proc_owner_sid: Option<PSID> = proc_owner_buf
+            .as_ref()
+            .map(|b| std::ptr::read_unaligned(b.as_ptr().cast::<TOKEN_OWNER>()).Owner);
+
+        // Verify pipe object owner SID against either process TokenUser or TokenOwner (elevated
+        // tokens assign TokenOwner, e.g. BUILTIN\Administrators, to newly created named pipes).
         let mut pipe_owner: PSID = std::ptr::null_mut();
         let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
         let sec_rc = GetSecurityInfo(
             pipe.as_raw_handle(),
-            SE_KERNEL_OBJECT,
+            SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION,
             &mut pipe_owner,
             std::ptr::null_mut(),
@@ -710,54 +890,65 @@ fn verify_windows_pipe_peer(
             std::ptr::null_mut(),
             &mut sd,
         );
-        if sec_rc != 0 || EqualSid(pipe_owner, proc_sid) == 0 {
-            if !sd.is_null() {
-                LocalFree(sd);
-            }
-            CloseHandle(proc_token);
+        let _sd_guard = LocalMemGuard(sd);
+        let matches_user =
+            !pipe_owner.is_null() && !proc_sid.is_null() && EqualSid(pipe_owner, proc_sid) != 0;
+        let matches_token_owner = !pipe_owner.is_null()
+            && proc_owner_sid.is_some_and(|sid| !sid.is_null() && EqualSid(pipe_owner, sid) != 0);
+        if sec_rc != 0 || (!matches_user && !matches_token_owner) {
             return Err(WorkstationError::Ipc {
                 code: WireErrorCode::Unauthenticated,
-                msg: "named pipe owner SID mismatch".into(),
+                msg: format!("named pipe owner SID mismatch (sec_rc={sec_rc})"),
             });
-        }
-        if !sd.is_null() {
-            LocalFree(sd);
         }
 
-        if ImpersonateNamedPipeClient(pipe.as_raw_handle()) == 0 {
-            CloseHandle(proc_token);
+        // Verify connected client process token user SID matches current process user SID without
+        // needing impersonation.
+        let mut client_pid: u32 = 0;
+        if GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client_pid) == 0 || client_pid == 0
+        {
             return Err(WorkstationError::Ipc {
                 code: WireErrorCode::Unauthenticated,
-                msg: "ImpersonateNamedPipeClient failed".into(),
+                msg: format!(
+                    "GetNamedPipeClientProcessId failed (win32={})",
+                    GetLastError()
+                ),
             });
         }
-        let mut client_token: HANDLE = std::ptr::null_mut();
-        let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut client_token);
-        RevertToSelf();
-        if opened == 0 {
-            CloseHandle(proc_token);
+        let raw_client_proc: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid);
+        if raw_client_proc.is_null() {
             return Err(WorkstationError::Ipc {
                 code: WireErrorCode::Unauthenticated,
-                msg: "OpenThreadToken failed for named pipe client".into(),
+                msg: format!(
+                    "OpenProcess failed for named pipe client (win32={})",
+                    GetLastError()
+                ),
             });
         }
-        let mut cli_len = 0u32;
-        GetTokenInformation(client_token, TokenUser, std::ptr::null_mut(), 0, &mut cli_len);
-        let mut cli_buf = vec![0u8; cli_len as usize];
-        let cli_ok = GetTokenInformation(
-            client_token,
-            TokenUser,
-            cli_buf.as_mut_ptr().cast(),
-            cli_len,
-            &mut cli_len,
-        );
-        let same_sid = cli_ok != 0
-            && EqualSid(
-                (*(cli_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid,
-                proc_sid,
-            ) != 0;
-        CloseHandle(client_token);
-        CloseHandle(proc_token);
+        let client_proc = WinHandleGuard(raw_client_proc);
+
+        let mut raw_client_token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(client_proc.0, TOKEN_QUERY, &mut raw_client_token) == 0 {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!(
+                    "OpenProcessToken failed for named pipe client (win32={})",
+                    GetLastError()
+                ),
+            });
+        }
+        let client_token = WinHandleGuard(raw_client_token);
+
+        let cli_user_buf = read_windows_token_info(client_token.0, TokenUser).map_err(|rc| {
+            WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!("GetTokenInformation(TokenUser) failed for pipe client (win32={rc})"),
+            }
+        })?;
+        let cli_sid: PSID = std::ptr::read_unaligned(cli_user_buf.as_ptr().cast::<TOKEN_USER>())
+            .User
+            .Sid;
+        let same_sid = !cli_sid.is_null() && !proc_sid.is_null() && EqualSid(cli_sid, proc_sid) != 0;
         if !same_sid {
             return Err(WorkstationError::Ipc {
                 code: WireErrorCode::Unauthenticated,
@@ -782,7 +973,7 @@ mod tests {
     #[tokio::test]
     async fn ipc_accepts_valid_peer_and_cookie_and_rejects_bad_cookie_and_bad_uid() {
         let td = tempfile::tempdir().unwrap();
-        let sock = td.path().join("ws_daemon.sock");
+        let endpoint = IpcEndpoint::for_daemon(td.path(), "testuser");
         let cookie = td.path().join("daemon.cookie");
 
         let handler: IpcHandler = Arc::new(|_peer, req| {
@@ -790,14 +981,15 @@ mod tests {
         });
 
         let srv = IpcServer::start(
-            IpcEndpoint::UnixSocket(sock.clone()),
+            endpoint.clone(),
             cookie.clone(),
             Arc::clone(&handler),
         )
         .await
         .unwrap();
+        assert!(is_endpoint_reachable(&endpoint));
 
-        let client = IpcClient::new(IpcEndpoint::UnixSocket(sock.clone()), &cookie);
+        let client = IpcClient::new(endpoint.clone(), &cookie);
         let ok = client
             .call(WireOp::ScmStatus {
                 ws_root: "/tmp/ws".into(),
@@ -834,6 +1026,7 @@ mod tests {
         assert_eq!(bad_tok.err.unwrap().code, WireErrorCode::Unauthenticated);
 
         srv.shutdown().await;
+        assert!(!is_endpoint_reachable(&endpoint));
 
         // Peer UID mismatch -> connection dropped immediately before reply.
         #[cfg(unix)]

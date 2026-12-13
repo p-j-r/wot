@@ -1,15 +1,15 @@
 //! Tier-2 VM projection helper (§8.2, §14.2, §5.3).
 //!
-//! * The host (`wot-node` / `eh-hand`) shares **read-only** base trees over VirtioFS (with
+//! * The host (`wot-node`) shares **read-only** base trees over VirtioFS (with
 //!   unreadable subtrees omitted completely).
 //! * The guest's writable upper layer and `scratch/` live only on the guest's `ext4`/`tmpfs`
 //!   disk.
-//! * A structured guest protocol (framed with [`wot_proto::Frame`] over `vsock` / `eh_link` /
+//! * A structured guest protocol (framed with [`wot_proto::Frame`] over `vsock` /
 //!   pipes) collects changes and scratch outputs from the guest and delivers `epoch_tomb`
 //!   scrubs into the guest.
-//! * The host checks **every** collected change against the session's `eh_grant`
+//! * The host checks **every** collected change against the session's delegation grant
 //!   ([`DelegationGrant`]) and §4.3 path rules before accepting or storing any bytes: an
-//!   agent in a VM can never smuggle writes to `.eh/`, `.wot/`, `OWNERS`, `protected_paths`,
+//!   agent in a VM can never smuggle writes to `.wot/`, `OWNERS`, `protected_paths`,
 //!   `.git`, `.wot-ws`, escaping symlinks, or paths outside `rw_prefixes`.
 
 use std::collections::BTreeMap;
@@ -48,7 +48,7 @@ pub enum VirtioGuestError {
     GuestPurgeLag { guest: u64, required: u64 },
 }
 
-/// Request sent from the host (`wot-node`) to the guest helper (`wot-sandbox-exec` / `eh-proc`
+/// Request sent from the host (`wot-node`) to the guest helper (`wot-sandbox-exec`
 /// in guest mode) over `vsock` / structured stream.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -136,7 +136,7 @@ impl From<&GuestBaseEntry> for BaseEntry {
     }
 }
 
-/// One raw change reported by the guest (untrusted until filtered by host against `eh_grant`).
+/// One raw change reported by the guest (untrusted until filtered by host against delegation grant).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestReportedChange {
     pub path: String,
@@ -529,7 +529,7 @@ fn read_regular_nofollow(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// One change accepted by the host after `eh_grant` and §4.3 validation.
+/// One change accepted by the host after delegation grant and §4.3 validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedGuestChange {
     pub path: String,
@@ -540,7 +540,7 @@ pub struct AcceptedGuestChange {
     pub symlink_target: Option<String>,
 }
 
-/// One change rejected by the host (outside `eh_grant`, protected path for agent, or §4.3
+/// One change rejected by the host (outside delegation grant, protected path for agent, or §4.3
 /// violation).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RejectedGuestChange {
@@ -571,7 +571,7 @@ pub struct VirtioGuestProjector {
 
 impl VirtioGuestProjector {
     /// Materialize the **read-only** VirtioFS base directory from `cache`, omitting any paths the
-    /// grant denies (`eh_grant.allows_read`) so the VM never even sees unreadable secrets, and
+    /// grant denies (`grant.allows_read`) so the VM never even sees unreadable secrets, and
     /// registering the base with `cache` for `purge_epoch` scrubbing.
     pub fn prepare_ro_base(
         &self,
@@ -606,7 +606,7 @@ impl VirtioGuestProjector {
         Ok(rep)
     }
 
-    /// Validate and filter guest-reported changes against `eh_grant` (`DelegationGrant`),
+    /// Validate and filter guest-reported changes against `grant` (`DelegationGrant`),
     /// §4.3 path rules, and protected-path rules, ingesting accepted file contents into `cache`.
     pub fn filter_and_ingest_changes(
         &self,
@@ -666,7 +666,7 @@ impl VirtioGuestProjector {
                 continue;
             }
 
-            // 2. Enforce `eh_grant` write permission + agent protected-path rule (§4.3, §14.2).
+            // 2. Enforce delegation grant write permission + agent protected-path rule (§4.3, §14.2).
             if !self
                 .grant
                 .allows_write(&self.repo, &ch.path, self.is_agent_session, &self.protected)
@@ -674,7 +674,7 @@ impl VirtioGuestProjector {
                 let reason = if self.is_agent_session && self.protected.is_protected(&ch.path) {
                     "protected path is read-only for agent sessions (§4.3)".to_owned()
                 } else {
-                    "path denied by eh_grant.vc (§14.2)".to_owned()
+                    "path denied by delegation grant (§14.2)".to_owned()
                 };
                 out.rejected.push(RejectedGuestChange {
                     path: ch.path,
@@ -836,7 +836,7 @@ mod tests {
     }
 
     #[test]
-    fn virtio_ro_base_omits_grant_denied_and_guest_changes_filtered_by_eh_grant() {
+    fn virtio_ro_base_omits_grant_denied_and_guest_changes_filtered_by_grant() {
         let td = tempfile::tempdir().unwrap();
         let cache = ObjectCache::open(CacheConfig::new(
             td.path().join("cache"),

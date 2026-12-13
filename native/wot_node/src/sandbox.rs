@@ -104,7 +104,7 @@ pub enum DenyRule {
     Basename(String),
 }
 
-/// The default `fs.deny` set every local `eh` Tier-1 grant adds (§14.2): `~/.ssh`,
+/// The default `fs.deny` set every local Tier-1 sandbox grant adds (§14.2): `~/.ssh`,
 /// `~/.config/wot*`, `~/.local/state/wot*`, the daemon sockets, plus `~/.wot` and the node's own
 /// secrets (`extra_literals`: device key, exec signing key, ...).
 #[must_use]
@@ -117,6 +117,14 @@ pub fn default_fs_deny(home: &Path, extra_literals: &[PathBuf]) -> Vec<DenyRule>
         DenyRule::Basename("ws_daemon.sock".to_owned()),
         DenyRule::Basename("scm.sock".to_owned()),
     ];
+    #[cfg(windows)]
+    {
+        for key in ["LOCALAPPDATA", "APPDATA"] {
+            if let Some(dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                v.push(DenyRule::Prefix(PathBuf::from(dir).join("wot")));
+            }
+        }
+    }
     v.extend(extra_literals.iter().cloned().map(DenyRule::Literal));
     v
 }
@@ -398,14 +406,41 @@ pub fn enforce_dep_fetch_args(argv: &[String]) -> Result<Vec<String>, SandboxErr
         .unwrap_or(prog)
         .to_ascii_lowercase();
     let mut out = argv.to_vec();
-    if matches!(name.as_str(), "npm" | "pnpm" | "yarn" | "bun" | "npx")
-        && !out.iter().any(|a| a == "--ignore-scripts")
+    if matches!(
+        name.as_str(),
+        "npm"
+            | "npm.cmd"
+            | "pnpm"
+            | "pnpm.cmd"
+            | "yarn"
+            | "yarn.cmd"
+            | "bun"
+            | "bun.exe"
+            | "npx"
+            | "npx.cmd"
+    ) && !out.iter().any(|a| a == "--ignore-scripts")
     {
         out.push("--ignore-scripts".to_owned());
     }
-    if matches!(name.as_str(), "sh" | "bash" | "zsh" | "dash") {
+    if matches!(
+        name.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+            | "wscript"
+            | "wscript.exe"
+            | "cscript"
+            | "cscript.exe"
+    ) {
         return Err(SandboxError::DepFetch(
-            "a shell is not a recognized fetcher: network access needs a package-manager command".into(),
+            "a shell is not a recognized fetcher: network access needs a package-manager command"
+                .into(),
         ));
     }
     Ok(out)
@@ -865,12 +900,35 @@ fn write_status_file(file: Option<fs::File>, st: &HelperStatus) {
 #[must_use]
 pub fn target_env(spec: &SandboxSpec) -> Vec<(String, String)> {
     let mut env = sanitize_env(&spec.env);
-    let mut set = |k: &str, v: String| {
-        env.retain(|(ek, _)| ek != k);
+    let set = |env: &mut Vec<(String, String)>, k: &str, v: String| {
+        env.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
         env.push((k.to_owned(), v));
     };
-    set("HOME", spec.home.to_string_lossy().into_owned());
-    set("TMPDIR", spec.tmp.to_string_lossy().into_owned());
+    set(&mut env, "HOME", spec.home.to_string_lossy().into_owned());
+    set(&mut env, "TMPDIR", spec.tmp.to_string_lossy().into_owned());
+    #[cfg(windows)]
+    {
+        set(
+            &mut env,
+            "USERPROFILE",
+            spec.home.to_string_lossy().into_owned(),
+        );
+        set(&mut env, "TEMP", spec.tmp.to_string_lossy().into_owned());
+        set(&mut env, "TMP", spec.tmp.to_string_lossy().into_owned());
+        let sysroot = std::env::var("SystemRoot")
+            .or_else(|_| std::env::var("WINDIR"))
+            .unwrap_or_else(|_| r"C:\Windows".to_owned());
+        if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("SystemRoot")) {
+            env.push(("SystemRoot".into(), sysroot.clone()));
+        }
+        if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("WINDIR")) {
+            env.push(("WINDIR".into(), sysroot.clone()));
+        }
+        if !env.iter().any(|(k, _)| k.eq_ignore_ascii_case("PATH")) {
+            env.push(("PATH".into(), format!(r"{sysroot}\System32;{sysroot}")));
+        }
+    }
+    #[cfg(not(windows))]
     if !env.iter().any(|(k, _)| k == "PATH") {
         env.push(("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()));
     }
@@ -981,9 +1039,22 @@ fn helper_run(spec: &SandboxSpec, status_path: &Path) -> i32 {
     if spec.require_enforcement {
         return helper_fail("no kernel sandbox backend on this platform");
     }
+    let mut argv = spec.argv.clone();
+    if argv.is_empty() {
+        return helper_fail("empty argv");
+    }
+    if spec.network == NetworkPolicy::DepFetch {
+        match enforce_dep_fetch_args(&argv) {
+            Ok(a) => argv = a,
+            Err(e) => return helper_fail(&e.to_string()),
+        }
+    }
+    for d in [&spec.home, &spec.tmp] {
+        let _ = fs::create_dir_all(d);
+    }
     let status_file = fs::File::create(status_path).ok();
-    let mut cmd = Command::new(&spec.argv[0]);
-    cmd.args(&spec.argv[1..])
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .env_clear()
         .envs(target_env(spec))
         .current_dir(&spec.cwd);
@@ -992,7 +1063,7 @@ fn helper_run(spec: &SandboxSpec, status_path: &Path) -> i32 {
         &HelperStatus {
             backend: SandboxBackend::LocalSandbox,
             enforced: false,
-            notes: vec![],
+            notes: vec!["no kernel sandbox: fs.deny is NOT enforced".into()],
         },
     );
     match cmd.status() {
@@ -1034,27 +1105,30 @@ mod tests {
     #[test]
     fn default_fs_deny_covers_the_plan_14_2_set() {
         let home = PathBuf::from("/home/alice");
-        let d = default_fs_deny(&home, &[PathBuf::from("/etc/eh-hand/exec.key")]);
-        assert!(d.contains(&DenyRule::Subpath("/home/alice/.ssh".into())));
-        assert!(d.contains(&DenyRule::Prefix("/home/alice/.config/wot".into())));
-        assert!(d.contains(&DenyRule::Prefix("/home/alice/.local/state/wot".into())));
-        assert!(d.contains(&DenyRule::Subpath("/home/alice/.wot".into())));
+        let d = default_fs_deny(&home, &[PathBuf::from("/etc/wot-node/exec.key")]);
+        assert!(d.contains(&DenyRule::Subpath(home.join(".ssh"))));
+        assert!(d.contains(&DenyRule::Prefix(home.join(".config").join("wot"))));
+        assert!(d.contains(&DenyRule::Prefix(
+            home.join(".local").join("state").join("wot")
+        )));
+        assert!(d.contains(&DenyRule::Subpath(home.join(".wot"))));
         assert!(d.contains(&DenyRule::Basename("ws_daemon.sock".into())));
         assert!(d.contains(&DenyRule::Basename("scm.sock".into())));
-        assert!(d.contains(&DenyRule::Literal("/etc/eh-hand/exec.key".into())));
+        assert!(d.contains(&DenyRule::Literal("/etc/wot-node/exec.key".into())));
     }
 
+    #[cfg(unix)]
     #[test]
     fn seatbelt_profile_denies_network_and_sensitive_paths() {
         let td = tempfile::tempdir().unwrap();
         let mut spec = SandboxSpec::new("r1", &td.path().join("root"), &td.path().join("ctl"), vec!["/bin/true".into()]);
-        spec.fs_deny = default_fs_deny(Path::new("/Users/alice"), &[PathBuf::from("/etc/eh-hand/exec.key")]);
+        spec.fs_deny = default_fs_deny(Path::new("/Users/alice"), &[PathBuf::from("/etc/wot-node/exec.key")]);
         let p = seatbelt_profile(&spec);
         assert!(p.contains("(deny network*)"));
         assert!(p.contains("/Users/alice/.ssh"));
         assert!(p.contains("\\.config/wot"));
         assert!(p.contains("ws_daemon\\.sock"));
-        assert!(p.contains("/etc/eh-hand/exec.key"));
+        assert!(p.contains("/etc/wot-node/exec.key"));
         spec.network = NetworkPolicy::DepFetch;
         let p = seatbelt_profile(&spec);
         assert!(!p.contains("(deny network*)"));

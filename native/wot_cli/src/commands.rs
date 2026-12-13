@@ -40,7 +40,7 @@ use wot_workstation::{
 use wot_cache_mount::cow::{ClonePolicy, SymlinkMode};
 
 use crate::auth::{
-    call_brain_op, ensure_not_agent_eh_token, load_stored_session, login, logout,
+    call_brain_op, ensure_not_agent_token, load_stored_session, login, logout,
 };
 use crate::completions::{CompletionShell, write_completions};
 use crate::daemon_client::{DaemonClient, run_daemon_server};
@@ -223,7 +223,7 @@ pub enum Commands {
     /// Print compact shell prompt status (`<= 5 ms`).
     Prompt(PromptArgs),
 
-    /// Generate shell completions (`bash`, `zsh`, `fish`).
+    /// Generate shell completions (`bash`, `zsh`, `fish`, `powershell`).
     Completions(CompletionsArgs),
 
     /// Generate roff manpages.
@@ -861,7 +861,7 @@ pub struct PromptArgs {
 
 #[derive(Debug, Args)]
 pub struct CompletionsArgs {
-    /// Target shell (`bash`, `zsh`, `fish`).
+    /// Target shell (`bash`, `zsh`, `fish`, `powershell`).
     #[arg(value_enum)]
     pub shell: CompletionShell,
 }
@@ -1049,7 +1049,12 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Diff(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let paths_opt = (!args.paths.is_empty()).then_some(args.paths);
+            let norm_paths: Vec<String> = args
+                .paths
+                .into_iter()
+                .map(|p| normalize_cli_repo_path(&p))
+                .collect();
+            let paths_opt = (!norm_paths.is_empty()).then_some(norm_paths);
             let val = exec_ws_cmd(
                 &cfg,
                 config_path.as_deref(),
@@ -1133,7 +1138,11 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Split(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let mut paths = args.paths;
+            let mut paths: Vec<String> = args
+                .paths
+                .into_iter()
+                .map(|p| normalize_cli_repo_path(&p))
+                .collect();
             if (args.interactive || paths.is_empty()) && !args.dry_run {
                 let sel = interactive_split_picker(&cfg, &ctx, args.revset.as_deref())?;
                 match sel {
@@ -1486,13 +1495,14 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 })
                 .transpose()?;
             let brain = TlsBrainClient::new(&addr, pk)?;
+            let norm_comment_path = args.path.as_deref().map(normalize_cli_repo_path);
             let data = brain
                 .comment(
                     &tok,
                     &ctx.repo_id,
                     cid,
                     tip,
-                    args.path.as_deref(),
+                    norm_comment_path.as_deref(),
                     args.line,
                     &args.message,
                     thread_id.map(|u| *u.as_bytes()),
@@ -1598,7 +1608,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             Ok(())
         }
         Some(Commands::Approve(args)) => {
-            ensure_not_agent_eh_token("wot approve")?;
+            ensure_not_agent_token("wot approve")?;
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "approve")?;
             let (cid, rev_id) = resolve_approve_target(&cfg, &ctx, &addr, pk, &tok, &args).await?;
@@ -1664,7 +1674,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         Some(Commands::Machine(cmd)) => handle_machine(&cfg, cmd, json_out).await,
         Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out).await,
         Some(Commands::Token(cmd)) => {
-            ensure_not_agent_eh_token("wot token create")?;
+            ensure_not_agent_token("wot token create")?;
             let (addr, _pk, tok) = require_brain_only(&cfg, "token create")?;
             let TokenSub::Create {
                 for_user,
@@ -1695,12 +1705,19 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             })?;
             let mut warnings = st.radar_warnings;
             if !args.paths.is_empty() {
+                let norm_filters: Vec<String> = args
+                    .paths
+                    .iter()
+                    .map(|p| normalize_cli_repo_path(p))
+                    .collect();
                 warnings.retain(|w| {
                     w.get("paths")
                         .and_then(|v| v.as_array())
                         .is_some_and(|arr| {
                             arr.iter().filter_map(|p| p.as_str()).any(|p| {
-                                args.paths.iter().any(|q| p.starts_with(q.trim_end_matches('/')))
+                                norm_filters
+                                    .iter()
+                                    .any(|q| p.starts_with(q.trim_end_matches('/')))
                             })
                         })
                 });
@@ -1753,7 +1770,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
 }
 
 async fn handle_flaky(cfg: &WorkstationConfig, cmd: FlakyCmd, json_out: bool) -> Result<(), CliError> {
-    ensure_not_agent_eh_token("wot admin flaky clear")?;
+    ensure_not_agent_token("wot admin flaky clear")?;
     let (addr, _pk, tok) = require_brain_only(cfg, "admin flaky")?;
     let FlakySub::Clear { repo, check_name } = cmd.sub;
     let (data, _) = call_brain_op(
@@ -1773,7 +1790,7 @@ async fn handle_flaky(cfg: &WorkstationConfig, cmd: FlakyCmd, json_out: bool) ->
 }
 
 async fn handle_release(cfg: &WorkstationConfig, cmd: ReleaseCmd, json_out: bool) -> Result<(), CliError> {
-    ensure_not_agent_eh_token("wot admin release cherry-pick")?;
+    ensure_not_agent_token("wot admin release cherry-pick")?;
     let (addr, _pk, tok) = require_brain_only(cfg, "admin release cherry-pick")?;
     let ReleaseSub::CherryPick {
         repo,
@@ -1808,7 +1825,7 @@ async fn handle_git_bridge(
     cmd: GitBridgeCmd,
     json_out: bool,
 ) -> Result<(), CliError> {
-    ensure_not_agent_eh_token("wot admin git")?;
+    ensure_not_agent_token("wot admin git")?;
     let (addr, _pk, tok) = require_brain_only(cfg, "admin git")?;
     let op = match cmd.sub {
         GitBridgeSub::Import {
@@ -1838,7 +1855,7 @@ async fn handle_git_bridge(
 }
 
 async fn handle_purge(cfg: &WorkstationConfig, args: PurgeArgs, json_out: bool) -> Result<(), CliError> {
-    ensure_not_agent_eh_token("wot admin purge")?;
+    ensure_not_agent_token("wot admin purge")?;
     let (addr, _pk, tok) = require_brain_only(cfg, "admin purge")?;
     let blob_id: ObjectId = args.blake3.parse().map_err(|e| {
         CliError::syntax(
@@ -1872,7 +1889,7 @@ async fn handle_machine(
     cmd: MachineCmd,
     json_out: bool,
 ) -> Result<(), CliError> {
-    ensure_not_agent_eh_token("wot admin machine")?;
+    ensure_not_agent_token("wot admin machine")?;
     let (addr, _pk, tok) = require_brain_only(cfg, "admin machine")?;
     let op = match cmd.sub {
         MachineSub::Pair {
@@ -1908,7 +1925,7 @@ async fn handle_machine(
 }
 
 async fn handle_user(cfg: &WorkstationConfig, cmd: UserCmd, json_out: bool) -> Result<(), CliError> {
-    ensure_not_agent_eh_token("wot admin user")?;
+    ensure_not_agent_token("wot admin user")?;
     let (addr, _pk, tok) = require_brain_only(cfg, "admin user")?;
     let op = match cmd.sub {
         UserSub::Add {
@@ -2172,7 +2189,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
             Ok(())
         }
         AuthSub::Status => {
-            if let Some(tok) = env::var_os("EH_TOKEN").filter(|v| !v.is_empty()) {
+            if let Some(tok) = env::var_os("WOT_AGENT_TOKEN").filter(|v| !v.is_empty()) {
                 let _ = tok;
                 if json_out {
                     println!(
@@ -2180,11 +2197,11 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
                         serde_json::json!({
                             "authenticated": true,
                             "principal_kind": "agent_session",
-                            "eh_token": true,
+                            "agent_token": true,
                         })
                     );
                 } else {
-                    println!("Active credential: agent session (EH_TOKEN); owner commands require a user session.");
+                    println!("Active credential: agent session (WOT_AGENT_TOKEN); owner commands require a user session.");
                 }
                 return Ok(());
             }
@@ -2227,6 +2244,14 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
     }
 }
 
+fn normalize_cli_repo_path(raw: &str) -> String {
+    let mut s = raw.replace('\\', "/");
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest.to_owned();
+    }
+    s
+}
+
 fn resolve_open_repo_and_dir(
     raw_repo: &str,
     raw_dir: Option<PathBuf>,
@@ -2235,10 +2260,13 @@ fn resolve_open_repo_and_dir(
     let looks_like_path = raw_repo == "."
         || raw_repo == ".."
         || raw_repo.starts_with("./")
+        || raw_repo.starts_with(".\\")
         || raw_repo.starts_with("../")
+        || raw_repo.starts_with("..\\")
         || raw_repo.starts_with('/')
         || raw_repo.ends_with('/')
-        || raw_repo.ends_with('\\');
+        || raw_repo.ends_with('\\')
+        || Path::new(raw_repo).is_absolute();
 
     let dir = match raw_dir {
         Some(d) => d,
@@ -2378,8 +2406,13 @@ async fn handle_open(
         .unwrap_or_default();
     let brain = TlsBrainClient::new(addr, pk)?;
     let daemon = Arc::new(WorkstationDaemon::open(cfg.clone())?);
+    let sparse_paths: Vec<String> = args
+        .sparse_paths
+        .iter()
+        .map(|p| normalize_cli_repo_path(p))
+        .collect();
     let mode = if args.sparse {
-        OpenWorkspaceMode::Sparse(args.sparse_paths.clone())
+        OpenWorkspaceMode::Sparse(sparse_paths.clone())
     } else {
         OpenWorkspaceMode::LocalFull
     };
@@ -2406,7 +2439,7 @@ async fn handle_open(
         brain_addr: Some(addr.to_owned()),
         local_store_dir: Some(cfg.resolved_local_store_dir().to_string_lossy().into_owned()),
         prompts_dir: Some(cfg.prompts_dir().to_string_lossy().into_owned()),
-        sparse_paths: args.sparse_paths.clone(),
+        sparse_paths: sparse_paths.clone(),
     };
     write_workspace_marker(&dir, &marker)?;
     upsert_workspace_registry(
@@ -2415,7 +2448,7 @@ async fn handle_open(
             ws_id: rep.ws_id.clone(),
             repo_id: rep.repo.clone(),
             ws_root: fs::canonicalize(&dir).unwrap_or(dir),
-            sparse_paths: args.sparse.then_some(args.sparse_paths),
+            sparse_paths: args.sparse.then_some(sparse_paths),
             scratch_paths: Vec::new(),
             main_seq: rep.main_seq,
         },
@@ -2449,8 +2482,9 @@ async fn handle_resolve(
     args: ResolveArgs,
     json_out: bool,
 ) -> Result<(), CliError> {
+    let norm_path = args.path.as_deref().map(normalize_cli_repo_path);
     if args.keep_mine || args.keep_incoming || args.keep_base || args.file.is_some() {
-        let path = args.path.ok_or_else(|| {
+        let path = norm_path.ok_or_else(|| {
             CliError::syntax(
                 "Specify the conflicted file path when using --keep-mine, --keep-incoming, --keep-base, or --file.",
                 "wot resolve <path> --keep-mine",
@@ -2483,7 +2517,7 @@ async fn handle_resolve(
         return Ok(());
     }
 
-    let items = collect_conflict_items(cfg, ctx, args.path.as_deref())?;
+    let items = collect_conflict_items(cfg, ctx, norm_path.as_deref())?;
     if items.is_empty() {
         println!("No unresolved conflicts in @.");
         return Ok(());
@@ -2592,7 +2626,7 @@ async fn handle_review(
             lines: Vec::new(),
         })
         .collect();
-    let is_user_session = env::var_os("EH_TOKEN").is_none_or(|v| v.is_empty());
+    let is_user_session = env::var_os("WOT_AGENT_TOKEN").is_none_or(|v| v.is_empty());
     let state = ReviewState::new(
         cid,
         prefix,
@@ -3089,7 +3123,7 @@ async fn handle_verify(
     }
 
     let report: wot_store::VerifyReport = if args.brain {
-        ensure_not_agent_eh_token("wot verify --brain")?;
+        ensure_not_agent_token("wot verify --brain")?;
         let (addr, _pk, tok) = require_brain_only(cfg, "verify")?;
         let mut ov_map = BTreeMap::new();
         for (k, v) in &opts.overrides {

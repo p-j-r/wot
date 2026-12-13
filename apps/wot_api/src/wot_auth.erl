@@ -189,7 +189,7 @@ init_brain(UserId0, DisplayName0, Email0, LoginKey0) ->
 -spec auth_challenge(binary() | string(), binary() | string()) ->
     {ok, map()} | {error, term()}.
 auth_challenge(UserId0, PubKey0) ->
-    case check_no_eh_token() of
+    case check_no_agent_token() of
         ok ->
             {ok, Pid} = ensure_started(),
             gen_server:call(Pid, {auth_challenge, to_bin(UserId0), to_bin_raw(PubKey0)});
@@ -243,15 +243,15 @@ build_signin_tuple_cbor(Domain, BrainSpki, UserId, PubKeyBin, Nonce, ExpNs) ->
 %%   2. OpenSSH `ssh-ed25519` / `sk-ssh-ed25519@openssh.com` SSHSIG (`wot-login-v1`),
 %%      delegated to `wot-engine` `sshsig_verify` when running (with pure-Erlang fallback),
 %%      recording `hw_flags`, `login_key_fp`, `login_ns`, `expires_ns` in `sessions` (`token_sha256`!).
-%% Refuses `EH_TOKEN` (`{error, user_session_required}`) and fails closed if `audit_dir` is unwritable!
+%% Refuses `WOT_AGENT_TOKEN` (`{error, user_session_required}`) and fails closed if `audit_dir` is unwritable!
 -spec auth_verify(binary() | string(), binary() | string(), binary() | string()) ->
     {ok, map()} | {error, term()}.
 auth_verify(ChallengeId0, PubKey0, Sig0) ->
-    case check_no_eh_token() of
+    case check_no_agent_token() of
         {error, _} = Err ->
             Err;
         ok ->
-            case is_eh_token_like(ChallengeId0) orelse is_eh_token_like(Sig0) of
+            case is_agent_token_like(ChallengeId0) orelse is_agent_token_like(Sig0) of
                 true ->
                     {error, user_session_required};
                 false ->
@@ -289,16 +289,16 @@ session_delegate(ParentTokenOrCtx, GrantMapOrCbor, TtlSecs)
                 machine ->
                     {error, grant_denied};
                 _ ->
-                    case wot_eh_grant:parse(GrantMapOrCbor) of
+                    case wot_grant:parse(GrantMapOrCbor) of
                         {error, _} ->
                             {error, grant_denied};
                         {ok, RequestedGrant} ->
                             ParentGrant = effective_parent_grant(ParentCtx),
-                            case wot_eh_grant:verify_subset(ParentGrant, GrantMapOrCbor) of
+                            case wot_grant:verify_subset(ParentGrant, GrantMapOrCbor) of
                                 {error, _} = SubErr ->
                                     SubErr;
                                 ok ->
-                                    Narrowed = wot_eh_grant:attenuate(ParentGrant, RequestedGrant),
+                                    Narrowed = wot_grant:attenuate(ParentGrant, RequestedGrant),
                                     IsMutating = maps:get(profile, Narrowed) =/= read_only
                                         andalso maps:get(rw, Narrowed) =/= [],
                                     case (not IsMutating) orelse (wot_audit:check_writable() =:= ok) of
@@ -757,7 +757,7 @@ caller_principal_json(Ctx) when is_map(Ctx) ->
         }
         || {K, Id} <- maps:get(via, Ctx, [])
     ],
-    Grant0 = maps:get(grant, Ctx, wot_eh_grant:full_user_grant()),
+    Grant0 = maps:get(grant, Ctx, wot_grant:full_user_grant()),
     Grant = case KindStr of
         <<"User">> when ViaJson =:= [] -> Grant0;
         _ -> Grant0#{allow_owners_approval => false}
@@ -776,7 +776,7 @@ caller_principal_json(Ctx) when is_map(Ctx) ->
         <<"user_name">> => UserName,
         <<"user_email">> => UserEmail,
         <<"via">> => ViaJson,
-        <<"grant">> => wot_eh_grant:to_json_map(Grant),
+        <<"grant">> => wot_grant:to_json_map(Grant),
         <<"expires_ns">> => ExpNs,
         <<"revoked">> => false,
         <<"login_key_fp">> => binary_to_list(FpBin),
@@ -1111,7 +1111,7 @@ mint_user_session(#user_rec{user_id = UserId}, StoredKey, HwFlags, LoginNs) ->
     TokenSha = crypto:hash(sha256, Token),
     KeyFp = crypto:hash(sha256, StoredKey),
     ExpiresNs = LoginNs + ?DEFAULT_SESSION_TTL_NS,
-    Grant = wot_eh_grant:full_user_grant(),
+    Grant = wot_grant:full_user_grant(),
     Rec = #session_rec{
         token_sha256 = TokenSha,
         session_id = SessionId,
@@ -1538,7 +1538,7 @@ validate_session_chain(#session_rec{token_sha256 = Sha} = Rec, NowNs, Visited) -
                         {error, _} = Err ->
                             Err;
                         {ok, AncestorGrant} ->
-                            EffGrant0 = wot_eh_grant:attenuate(AncestorGrant, Rec#session_rec.grant),
+                            EffGrant0 = wot_grant:attenuate(AncestorGrant, Rec#session_rec.grant),
                             EffGrant = case Rec#session_rec.principal_kind of
                                 user when Rec#session_rec.via =:= [] ->
                                     EffGrant0#{allow_owners_approval => true};
@@ -1566,7 +1566,7 @@ validate_session_chain(#session_rec{token_sha256 = Sha} = Rec, NowNs, Visited) -
     end.
 
 validate_ancestors(undefined, _NowNs, _Visited) ->
-    {ok, wot_eh_grant:full_user_grant()};
+    {ok, wot_grant:full_user_grant()};
 validate_ancestors(ParentSha, NowNs, Visited) ->
     case lists:member(ParentSha, Visited) of
         true ->
@@ -1590,9 +1590,9 @@ validate_ancestors(ParentSha, NowNs, Visited) ->
     end.
 
 merge_parent_child_grant(UpperGrant, #session_rec{principal_kind = user, via = [], grant = G}) ->
-    (wot_eh_grant:attenuate(UpperGrant, G))#{allow_owners_approval => true};
+    (wot_grant:attenuate(UpperGrant, G))#{allow_owners_approval => true};
 merge_parent_child_grant(UpperGrant, #session_rec{grant = G}) ->
-    wot_eh_grant:attenuate(UpperGrant, G).
+    wot_grant:attenuate(UpperGrant, G).
 
 key_fp_still_valid(<<0:256>>, _Keys) ->
     true;
@@ -1616,7 +1616,7 @@ authenticate_tokens_file_entry(TokenSha) ->
                         not_found -> {UserId, <<UserId/binary, "@wot.local">>}
                     end,
                     NowNs = erlang:system_time(nanosecond),
-                    Grant = (wot_eh_grant:full_user_grant())#{allow_owners_approval => false},
+                    Grant = (wot_grant:full_user_grant())#{allow_owners_approval => false},
                     {ok, #{
                         principal_kind => agent_session,
                         session_id => TokenId,
@@ -2035,18 +2035,9 @@ engine_read_owners_toml(Port, Repo, Path) ->
     end.
 
 engine_read_repo_hw_flag(Port, Repo) ->
-    WotHw = case engine_read_tip_file(Port, Repo, <<".wot/config.toml">>) of
-        {ok, B1} -> extract_toml_hw_flag(B1);
-        error -> undefined
-    end,
-    EhHw = case engine_read_tip_file(Port, Repo, <<".eh/project.toml">>) of
-        {ok, B2} -> extract_toml_hw_flag(B2);
-        error -> undefined
-    end,
-    %% `.eh/project.toml` wins key-by-key over `.wot/config.toml` (§4.3, §14.3).
-    case EhHw of
-        Bool when is_boolean(Bool) -> Bool;
-        undefined -> WotHw =:= true
+    case engine_read_tip_file(Port, Repo, <<".wot/config.toml">>) of
+        {ok, B1} -> extract_toml_hw_flag(B1) =:= true;
+        error -> false
     end.
 
 extract_toml_hw_flag(Bytes) ->
@@ -2069,7 +2060,7 @@ engine_read_tip_file(Port, Repo, Path) ->
         user_name => <<"Wot Brain">>,
         user_email => <<"brain@wot.local">>,
         via => [],
-        grant => wot_eh_grant:full_user_grant(),
+        grant => wot_grant:full_user_grant(),
         expires_ns => NowNs + 60000000000,
         login_key_fp => <<0:256>>,
         login_ns => NowNs,
@@ -2225,11 +2216,11 @@ acl_rule_overlaps(RulePrefix0, Target0) ->
     acl_prefix_matches(RP, T) orelse acl_prefix_matches(T, RP).
 
 effective_parent_grant(#{principal_kind := user, via := [], grant := G}) ->
-    wot_eh_grant:normalize(G);
+    wot_grant:normalize(G);
 effective_parent_grant(#{grant := G}) ->
-    (wot_eh_grant:normalize(G))#{allow_owners_approval => false};
+    (wot_grant:normalize(G))#{allow_owners_approval => false};
 effective_parent_grant(_) ->
-    wot_eh_grant:full_user_grant().
+    wot_grant:full_user_grant().
 
 resolve_parent_ctx(Token) when is_binary(Token); is_list(Token) ->
     authenticate_token(Token);
@@ -2391,7 +2382,7 @@ encode_session_cbor(#session_rec{} = S) ->
         user -> 0;
         agent_session -> 1
     end,
-    GrantBytes = wot_eh_grant:encode_cbor(S#session_rec.grant),
+    GrantBytes = wot_grant:encode_cbor(S#session_rec.grant),
     Base = [
         {0, {uint, KindU8}},
         {1, {text, S#session_rec.user_id}},
@@ -2446,9 +2437,9 @@ load_session_from_engine(TokenSha) ->
                         )
                 end,
                 Grant = case maps:find(3, M) of
-                    error -> wot_eh_grant:full_user_grant();
+                    error -> wot_grant:full_user_grant();
                     {ok, {bytes, GB}} ->
-                        {ok, G} = wot_eh_grant:decode_cbor(GB),
+                        {ok, G} = wot_grant:decode_cbor(GB),
                         G
                 end,
                 ExpNs = maps:get(4, M),
@@ -2676,18 +2667,18 @@ maybe_register_wot_place(#machine_rec{} = M) ->
             ok
     end.
 
-check_no_eh_token() ->
-    case os:getenv("EH_TOKEN") of
+check_no_agent_token() ->
+    case os:getenv("WOT_AGENT_TOKEN") of
         false -> ok;
         "" -> ok;
         _ -> {error, user_session_required}
     end.
 
-is_eh_token_like(Val) ->
+is_agent_token_like(Val) ->
     Bin = to_bin_raw(Val),
     case Bin of
-        <<"EH_TOKEN", _/binary>> -> true;
-        <<"eh_token:", _/binary>> -> true;
+        <<"WOT_AGENT_TOKEN", _/binary>> -> true;
+        <<"wot_agent_token:", _/binary>> -> true;
         <<"wot_agt_", _/binary>> -> true;
         _ -> false
     end.

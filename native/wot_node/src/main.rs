@@ -3,7 +3,7 @@
 //! Reads `config/node.toml`, loads the machine device key + optional `exec_signing_key`,
 //! connects to the brain over TLS 1.3 mTLS pinned to `brain_ed25519_pubkey`, performs the
 //! `machine_hello` (`purge_epoch` scrub), starts the quota poller and local `sccache` proxy,
-//! and services framed control requests on stdin/stdout (`eh` §2.2 port protocol) until EOF.
+//! and services framed control requests on stdin/stdout (§2.2 port protocol) until EOF.
 
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
@@ -11,12 +11,15 @@ use std::sync::Arc;
 
 use clap::Parser;
 use wot_cache_mount::WorkspaceMode;
+#[cfg(unix)]
 use wot_cache_mount::sccache_proxy::{BuildContext, MemorySharedSccache, SccacheProxy};
 use wot_model::DelegationGrant;
 use wot_proto::{
-    Frame, FrameLimits, MachineCapability, ObjectId, WireErrorCode, WireOp, WireReply,
-    WireRequest, read_frame,
+    Frame, FrameLimits, MachineCapability, WireErrorCode, WireOp, WireReply, WireRequest,
+    read_frame,
 };
+#[cfg(unix)]
+use wot_proto::ObjectId;
 use wot_node::{MtlsBrainClient, NodeConfig, WotNode, WsOpenParams};
 
 #[derive(Debug, Parser)]

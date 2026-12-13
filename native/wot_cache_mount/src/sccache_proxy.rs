@@ -18,7 +18,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use wot_proto::{MachineCapability, ObjectId};
@@ -28,7 +30,7 @@ use crate::{CacheMountError, Result};
 /// Where a job is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SandboxProvenance {
-    /// A single-use `eh_sandbox` / `LocalSandbox`.
+    /// A single-use `LocalSandbox`.
     LocalSandbox,
     /// A fresh single-task VM.
     EphemeralVm,

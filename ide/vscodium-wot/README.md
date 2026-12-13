@@ -59,7 +59,7 @@ The extension does not bind global keyboard shortcuts by default (`contributes.k
 | :--- | :--- | :--- | :--- |
 | `wot.scmSocketPath` | `string` | `""` | Override path to `wot _daemon` `scm-server` socket or Windows named pipe. |
 | `wot.cookiePath` | `string` | `""` | Override path to the local `scm-server` authentication cookie token file. |
-| `wot.protocol` | `"auto" \| "frame" \| "jsonl"` | `"auto"` | Wire framing mode: `eh` §2.2 length-prefixed binary frames, newline-delimited JSON, or `auto` (tries binary frames first, falling back to `jsonl` on closed/invalid-frame/EPIPE errors; rejects Erlang ETF byte `131`). |
+| `wot.protocol` | `"auto" \| "frame" \| "jsonl"` | `"auto"` | Wire framing mode: §2.2 length-prefixed binary frames, newline-delimited JSON, or `auto` (tries binary frames first, falling back to `jsonl` on closed/invalid-frame/EPIPE errors; rejects Erlang ETF byte `131`). |
 | `wot.inlineBlame` | `boolean` | `true` | Show inline blame annotation on the active cursor line. |
 | `wot.pollIntervalMs` | `number` | `2000` | Background `scm_status` and `wot_radar` polling interval in milliseconds (minimum `500` ms). |
 

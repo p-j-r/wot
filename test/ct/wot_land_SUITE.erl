@@ -292,8 +292,8 @@ t_self_approve_and_protected_paths(_Config) ->
     {ok, _, _, CarolCtx} = wot_ct_helpers:login_user_ed25519(<<"carol">>, CarolPub, CarolPriv),
 
     Repo = <<"owners_prot_repo">>,
-    %% Commit `.eh/project.toml`, root `OWNERS` (`self_approve = false`), `sub/OWNERS` (`self_approve = true` for `alice`)
-    EhProject = <<"protected_paths = [\"deploy/prod/**\"]\n">>,
+    %% Commit `.wot/config.toml`, root `OWNERS` (`self_approve = false`), `sub/OWNERS` (`self_approve = true` for `alice`)
+    WotConfig = <<"protected_paths = [\"deploy/prod/**\"]\n">>,
     RootOwners = <<"owners = [\"alice\", \"bob\"]\nself_approve = false\n">>,
     SubOwners = <<"owners = [\"alice\"]\nself_approve = true\ninherit = false\n">>,
     {ok, #{<<"change_id">> := InitCid, <<"rev_id">> := InitRev}} =
@@ -301,11 +301,11 @@ t_self_approve_and_protected_paths(_Config) ->
             <<"repo">> => Repo,
             <<"description">> => <<"setup owners and protected_paths">>,
             <<"edits">> => [
-                #{<<"kind">> => <<"write_bytes">>, <<"path">> => <<".eh/project.toml">>, <<"total_bytes">> => byte_size(EhProject)},
+                #{<<"kind">> => <<"write_bytes">>, <<"path">> => <<".wot/config.toml">>, <<"total_bytes">> => byte_size(WotConfig)},
                 #{<<"kind">> => <<"write_bytes">>, <<"path">> => <<"OWNERS">>, <<"total_bytes">> => byte_size(RootOwners)},
                 #{<<"kind">> => <<"write_bytes">>, <<"path">> => <<"sub/OWNERS">>, <<"total_bytes">> => byte_size(SubOwners)}
             ]
-        }, <<EhProject/binary, RootOwners/binary, SubOwners/binary>>),
+        }, <<WotConfig/binary, RootOwners/binary, SubOwners/binary>>),
     {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
         <<"repo">> => Repo, <<"change_id">> => InitCid, <<"expected_change_rev">> => InitRev
     }, <<>>),
@@ -346,7 +346,7 @@ t_self_approve_and_protected_paths(_Config) ->
     ok = wot_land:sync_wait(Repo),
     {ok, #{<<"status">> := <<"dropped">>}} = wot_land:status(Repo, SubAgCid),
 
-    %% D. Protected paths: `.eh/**`, `.wot/**`, `sub/OWNERS`, `deploy/prod/app.yaml`
+    %% D. Protected paths: `.wot/**`, `sub/OWNERS`, `deploy/prod/app.yaml`
     %% Agent session CANNOT commit/modify ANY protected path (`grant_denied`)
     lists:foreach(
         fun(ProtPath) ->
@@ -358,7 +358,7 @@ t_self_approve_and_protected_paths(_Config) ->
             end,
             ?assert(IsDenied, {agent_should_fail_protected, ProtPath, Res})
         end,
-        [<<".eh/evil.toml">>, <<".wot/checks/evil.toml">>, <<"sub/OWNERS">>, <<"deploy/prod/app.yaml">>]
+        [<<".wot/checks/evil.toml">>, <<"sub/OWNERS">>, <<"deploy/prod/app.yaml">>]
     ),
 
     %% E. Non-owner `carol` committing to `deploy/prod/app.yaml` / `sub/OWNERS`: even if approved by non-owner, NOT satisfied; requires actual owner's own session approval!
@@ -424,7 +424,7 @@ t_mode_b_post_submit_flaky_revert_and_fallback(_Config) ->
     ok = wot_land:set_mode(Repo, post_submit),
     ?assertEqual(post_submit, wot_land:get_mode(Repo)),
 
-    {ok, SubRef} = wot_eh_events:subscribe(),
+    {ok, SubRef} = wot_events:subscribe(),
 
     %% Batch 1: green
     {ok, #{<<"change_id">> := C1, <<"rev_id">> := R1}} =
@@ -459,9 +459,9 @@ t_mode_b_post_submit_flaky_revert_and_fallback(_Config) ->
     Reverts = drain_messages(brain_reverted),
     ?assertEqual([3, 4, 5], lists:sort(Reverts)),
 
-    CulpritEvents = collect_eh_events(post_submit_culprit, []),
+    CulpritEvents = collect_events(post_submit_culprit, []),
     ?assertEqual(3, length(CulpritEvents)),
-    ok = wot_eh_events:unsubscribe(SubRef),
+    ok = wot_events:unsubscribe(SubRef),
 
     %% `flaky_clear` refused from agent session, permitted from owner's own session
     ?assertEqual({error, user_session_required}, wot_land:flaky_clear(Repo, <<"flaky-lint">>, AgentCtx)),
@@ -578,10 +578,10 @@ drain_messages(Tag, Acc) ->
         lists:reverse(Acc)
     end.
 
-collect_eh_events(EvName, Acc) ->
+collect_events(EvName, Acc) ->
     receive
-        {wot_eh_event, EvName, Pay} -> collect_eh_events(EvName, [Pay | Acc]);
-        {wot_eh_event, _, _} -> collect_eh_events(EvName, Acc)
+        {wot_event, EvName, Pay} -> collect_events(EvName, [Pay | Acc]);
+        {wot_event, _, _} -> collect_events(EvName, Acc)
     after 200 ->
         lists:reverse(Acc)
     end.

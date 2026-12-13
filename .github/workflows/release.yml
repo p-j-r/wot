@@ -33,6 +33,9 @@ jobs:
           - os: macos-latest
             target: x86_64-apple-darwin
             cross: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross: false
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -72,7 +75,8 @@ jobs:
             cargo build --release -p wot_cli --bin wot
           fi
 
-      - name: Assemble wot-client archive and checksum
+      - name: Assemble wot-client archive and checksum (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           version="${{ steps.meta.outputs.version }}"
@@ -93,6 +97,7 @@ jobs:
           "${host_wot}" completions bash > "${stage}/completions/wot.bash"
           "${host_wot}" completions zsh > "${stage}/completions/_wot"
           "${host_wot}" completions fish > "${stage}/completions/wot.fish"
+          "${host_wot}" completions powershell > "${stage}/completions/wot.ps1"
           "${host_wot}" manpages --out "${stage}/man/man1"
 
           cp config/workstation.toml.example "${stage}/config/workstation.toml.example"
@@ -110,6 +115,37 @@ jobs:
             fi
           )
 
+      - name: Assemble wot-client archive and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $target = "${{ steps.meta.outputs.target }}"
+          $pkg = "wot-client-$version-$target"
+          $stage = "stage/$pkg"
+
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/completions", "$stage/man/man1", "$stage/config", "dist" | Out-Null
+          Copy-Item "native/target/$target/release/wot.exe" "$stage/bin/wot.exe" -Force
+          Copy-Item "native/target/$target/release/wot-git-shim.exe" "$stage/bin/wot-git-shim.exe" -Force
+
+          $wot = "$stage/bin/wot.exe"
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $stage) "completions/wot.bash"), (& $wot completions bash | Out-String), $utf8)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $stage) "completions/_wot"), (& $wot completions zsh | Out-String), $utf8)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $stage) "completions/wot.fish"), (& $wot completions fish | Out-String), $utf8)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path $stage) "completions/wot.ps1"), (& $wot completions powershell | Out-String), $utf8)
+          & $wot manpages --out "$stage/man/man1"
+
+          Copy-Item "config/workstation.toml.example" "$stage/config/workstation.toml.example" -Force
+          Copy-Item "README.md" "$stage/README.md" -Force
+          Copy-Item "AGENTS.md" "$stage/AGENTS.md" -Force
+          Copy-Item "SKILL.md" "$stage/SKILL.md" -Force
+
+          $zipRel = "dist/$pkg.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipRel -Force
+          $hash = (Get-FileHash -LiteralPath $zipRel -Algorithm SHA256).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "$pkg.zip.sha256"), "$hash  $pkg.zip`n", $utf8)
+
       - name: Upload client release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -118,13 +154,15 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.zip.sha256
 
   server:
     name: Server Bundle (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -137,6 +175,15 @@ jobs:
       - name: Install protobuf compiler (macOS)
         if: runner.os == 'macOS'
         run: brew install protobuf
+
+      - name: Install protobuf compiler (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            choco install protoc -y --no-progress
+          }
+          protoc --version
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -155,7 +202,9 @@ jobs:
       - name: Cache rebar3 dependencies
         uses: actions/cache@v4
         with:
-          path: ~/.cache/rebar3
+          path: |
+            ~/.cache/rebar3
+            ~/AppData/Local/rebar3
           key: ${{ runner.os }}-release-beam-27-${{ hashFiles('rebar.lock', 'rebar.config') }}
           restore-keys: |
             ${{ runner.os }}-release-beam-27-
@@ -173,7 +222,7 @@ jobs:
             raw="${GITHUB_REF_NAME}"
           fi
           version="${raw#v}"
-          target="$(rustc -vV | awk '/^host:/ {print $2}')"
+          target="$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "target=${target}" >> "$GITHUB_OUTPUT"
 
@@ -181,17 +230,27 @@ jobs:
         working-directory: native
         run: cargo build --release -p wot_engine -p wot_git
 
-      - name: Stage server binaries into priv/bin
+      - name: Stage server binaries into priv/bin (Unix)
+        if: runner.os != 'Windows'
         run: |
           mkdir -p apps/wot_core/priv/bin
           cp native/target/release/wot-engine apps/wot_core/priv/bin/wot-engine
           cp native/target/release/wot-git apps/wot_core/priv/bin/wot-git
           chmod +x apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git
 
+      - name: Stage server binaries into priv/bin (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path apps/wot_core/priv/bin | Out-Null
+          Copy-Item native/target/release/wot-engine.exe apps/wot_core/priv/bin/wot-engine.exe -Force
+          Copy-Item native/target/release/wot-git.exe apps/wot_core/priv/bin/wot-git.exe -Force
+
       - name: Assemble portable ERTS wotd release
         run: rebar3 as prod release
 
-      - name: Assemble wot-server archive and checksum
+      - name: Assemble wot-server archive and checksum (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           version="${{ steps.meta.outputs.version }}"
@@ -216,6 +275,28 @@ jobs:
             fi
           )
 
+      - name: Assemble wot-server archive and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $target = "${{ steps.meta.outputs.target }}"
+          $pkg = "wot-server-$version-$target"
+          $stage = "stage/$pkg"
+
+          New-Item -ItemType Directory -Force -Path "$stage/config", "$stage/docs", "dist" | Out-Null
+          Copy-Item "_build/prod/rel/wotd" "$stage/wotd" -Recurse -Force
+          Copy-Item "config/wotd.toml" "$stage/config/wotd.toml" -Force
+          Copy-Item "config/acls.toml" "$stage/config/acls.toml" -Force
+          Copy-Item "config/sys.config" "$stage/config/sys.config" -Force
+          Copy-Item "docs/operator-guide.md" "$stage/docs/operator-guide.md" -Force
+
+          $zipRel = "dist/$pkg.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipRel -Force
+          $hash = (Get-FileHash -LiteralPath $zipRel -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "$pkg.zip.sha256"), "$hash  $pkg.zip`n", $utf8)
+
       - name: Upload server release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -224,13 +305,15 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.zip.sha256
 
   node:
     name: Node Bundle (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -257,7 +340,7 @@ jobs:
             raw="${GITHUB_REF_NAME}"
           fi
           version="${raw#v}"
-          target="$(rustc -vV | awk '/^host:/ {print $2}')"
+          target="$(rustc -vV | awk '/^host:/ {print $2}' | tr -d '\r')"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "target=${target}" >> "$GITHUB_OUTPUT"
 
@@ -265,7 +348,8 @@ jobs:
         working-directory: native
         run: cargo build --release -p wot_node
 
-      - name: Assemble wot-node archive and checksum
+      - name: Assemble wot-node archive and checksum (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           version="${{ steps.meta.outputs.version }}"
@@ -291,6 +375,27 @@ jobs:
             fi
           )
 
+      - name: Assemble wot-node archive and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $target = "${{ steps.meta.outputs.target }}"
+          $pkg = "wot-node-$version-$target"
+          $stage = "stage/$pkg"
+
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/config", "$stage/docs", "dist" | Out-Null
+          Copy-Item "native/target/release/wot-node.exe" "$stage/bin/wot-node.exe" -Force
+          Copy-Item "native/target/release/wot-sandbox-exec.exe" "$stage/bin/wot-sandbox-exec.exe" -Force
+          Copy-Item "config/node.toml" "$stage/config/node.toml" -Force
+          Copy-Item "docs/operator-guide.md" "$stage/docs/operator-guide.md" -Force
+
+          $zipRel = "dist/$pkg.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipRel -Force
+          $hash = (Get-FileHash -LiteralPath $zipRel -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "$pkg.zip.sha256"), "$hash  $pkg.zip`n", $utf8)
+
       - name: Upload node release artifact
         uses: actions/upload-artifact@v4
         with:
@@ -299,6 +404,8 @@ jobs:
           path: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.zip.sha256
 
   vsix:
     name: VSCodium Extension (.vsix)
@@ -367,7 +474,7 @@ jobs:
       - name: Generate combined SHA256SUMS
         run: |
           cd dist
-          LC_ALL=C sha256sum *.tar.gz *.vsix > SHA256SUMS
+          LC_ALL=C sha256sum *.tar.gz *.zip *.vsix > SHA256SUMS
           sha256sum -c SHA256SUMS
 
       - name: Upload combined release-bundle artifact
@@ -385,6 +492,8 @@ jobs:
           files: |
             dist/*.tar.gz
             dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.zip.sha256
             dist/*.vsix
             dist/*.vsix.sha256
             dist/SHA256SUMS

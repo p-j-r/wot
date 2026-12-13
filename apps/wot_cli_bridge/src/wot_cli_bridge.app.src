@@ -1,7 +1,7 @@
 {application, wot_cli_bridge,
- [{description, "Wot adapters for eh_grant.vc, eh_exec_pool, eh_space, and event streaming"},
+ [{description, "Wot delegation grant, execution, and event streaming bridge"},
   {vsn, "0.1.1"},
-  {registered, [wot_eh_grant, wot_eh_events]},
+  {registered, [wot_grant, wot_events]},
   {applications, [kernel, stdlib, wot_core, wot_api]},
   {env, []},
   {modules, []}]}.

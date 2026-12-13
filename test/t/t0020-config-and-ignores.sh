@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-TEST_DESCRIPTION='Configuration loading, .wot/config.toml [verify] overrides, .eh/project.toml + OWNERS derivation, and scratch_paths ignores'
+TEST_DESCRIPTION='Configuration loading, .wot/config.toml [verify] overrides, OWNERS derivation, and scratch_paths ignores'
 . "$(dirname "$0")/test-lib.sh"
 
 must_fail_nonzero() {
@@ -101,22 +101,18 @@ EOF
   )
 '
 
-test_expect_success PYTHON3 '.eh/project.toml precedence over .wot/config.toml and OWNERS derive cleanly via wot-engine' '
+test_expect_success PYTHON3 '.wot/config.toml and OWNERS derive cleanly via wot-engine' '
   wot open --plain ownersrepo "$TRASH_DIRECTORY/work/ws_owners" &&
   (
     cd ws_owners &&
-    mkdir -p .wot .eh sub &&
+    mkdir -p .wot sub &&
     cat >.wot/config.toml <<\EOF &&
-[workspace]
-scratch_paths = ["target/"]
-
-[access]
-auto_approve_if = "none"
-EOF
-    cat >.eh/project.toml <<\EOF &&
 [workspace]
 scratch_paths = ["custom_build/"]
 protected_paths = [".wot/config.toml"]
+
+[access]
+auto_approve_if = "none"
 EOF
     cat >OWNERS <<\EOF &&
 inherit = true
@@ -129,7 +125,7 @@ auto_approve_if = "checks_pass"
 EOF
     printf "fn hello() {}\n" >sub/lib.rs &&
     wot --json st >"$TRASH_DIRECTORY/owners_st.json" &&
-    test_json_check "$TRASH_DIRECTORY/owners_st.json" "any(e[\"path\"] == \".eh/project.toml\" for e in data[\"files\"])" &&
+    test_json_check "$TRASH_DIRECTORY/owners_st.json" "any(e[\"path\"] == \".wot/config.toml\" for e in data[\"files\"])" &&
     test_json_check "$TRASH_DIRECTORY/owners_st.json" "any(e[\"path\"] == \"OWNERS\" for e in data[\"files\"])" &&
     test_json_check "$TRASH_DIRECTORY/owners_st.json" "any(e[\"path\"] == \"sub/OWNERS\" for e in data[\"files\"])" &&
 

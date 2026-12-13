@@ -637,7 +637,14 @@ t_fail_closed_audit_dir_refuses_mutations(Config) ->
     }, <<>>),
 
     %% Remove write permission on `audit_dir` -> `wot_audit` MUST fail closed!
-    ok = file:change_mode(AuditDir, 8#0500),
+    BlockedPath = filename:join(proplists:get_value(tc_dir, Config), "blocked_audit_file"),
+    case os:type() of
+        {win32, nt} ->
+            ok = file:write_file(BlockedPath, <<"not a dir">>),
+            ok = wot_audit:set_audit_dir(BlockedPath);
+        _ ->
+            ok = file:change_mode(AuditDir, 8#0500)
+    end,
     ?assertEqual({error, audit_failed}, wot_audit:check_writable()),
 
     %% Mutations refused with `audit_failed`
@@ -660,7 +667,10 @@ t_fail_closed_audit_dir_refuses_mutations(Config) ->
         }, <<>>)),
 
     %% Restoring permissions unblocks mutations cleanly
-    ok = file:change_mode(AuditDir, 8#0755),
+    case os:type() of
+        {win32, nt} -> ok = wot_audit:set_audit_dir(AuditDir);
+        _ -> ok = file:change_mode(AuditDir, 8#0755)
+    end,
     ok = wot_audit:check_writable(),
     {ok, _} = wot_ct_helpers:commit_file(AliceCtx, <<"audit_repo">>, undefined, undefined, <<"ok.txt">>, <<"recovered\n">>, <<"recover">>),
     ok.
@@ -705,12 +715,44 @@ write_loose_object(StoreDir, ObjId, CborBytes) ->
     ok = file:write_file(ObjPath, CborBytes).
 
 run_wot_git_export_dry_run(LooseStoreDir, Repo, GitTargetDir, RevId) ->
-    _ = os:cmd("git init --bare " ++ GitTargetDir),
-    GitBin = wot_port:git_bin(),
-    Cmd = io_lib:format(
-        "~s export --store ~s --repo ~s --target ~s --at rev:~s --dry-run",
-        [GitBin, LooseStoreDir, Repo, GitTargetDir, RevId]
-    ),
-    Out = unicode:characters_to_binary(os:cmd(lists:flatten(Cmd))),
+    GitExe = case os:find_executable("git") of
+        false -> ct:fail(git_executable_not_found);
+        Path -> Path
+    end,
+    _ = run_exec_stdout(GitExe, ["init", "--bare", to_list(GitTargetDir)]),
+    WotGitExe = filename:absname(to_list(wot_port:git_bin())),
+    Out = run_exec_stdout(WotGitExe, [
+        "export",
+        "--store", to_list(LooseStoreDir),
+        "--repo", to_list(Repo),
+        "--target", to_list(GitTargetDir),
+        "--at", "rev:" ++ to_list(RevId),
+        "--dry-run"
+    ]),
     Decoded = json:decode(string:trim(Out)),
     maps:get(<<"tip_git_oid">>, Decoded).
+
+run_exec_stdout(ExecPath, Args) ->
+    Port = open_port(
+        {spawn_executable, ExecPath},
+        [{args, Args}, binary, stream, exit_status, use_stdio, hide]
+    ),
+    collect_port_stdout(Port, []).
+
+collect_port_stdout(Port, Acc) ->
+    receive
+        {Port, {data, Chunk}} ->
+            collect_port_stdout(Port, [Chunk | Acc]);
+        {Port, {exit_status, 0}} ->
+            iolist_to_binary(lists:reverse(Acc));
+        {Port, {exit_status, Status}} ->
+            ct:fail({exec_failed, Status, iolist_to_binary(lists:reverse(Acc))})
+    after 30000 ->
+        _ = try port_close(Port) catch _:_ -> ok end,
+        ct:fail({exec_timeout, iolist_to_binary(lists:reverse(Acc))})
+    end.
+
+to_list(V) when is_list(V) ->
+    V;
+to_list(V) when is_binary(V) ->
+    unicode:characters_to_list(V).

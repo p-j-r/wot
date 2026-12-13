@@ -110,7 +110,7 @@ test_expect_success PYTHON3 'Bug 1, Bug 2, Features 1/2/4/5/6/7: start->edit->st
   )
 '
 
-test_expect_success PYTHON3 'Bug 6 & Bug 7 & Feature 8: partial user gitconfig fallback, approve single-target syntax & EH_TOKEN exit 3' '
+test_expect_success PYTHON3 'Bug 6 & Bug 7 & Feature 8: partial user gitconfig fallback, approve single-target syntax & WOT_AGENT_TOKEN exit 3' '
   ISO_HOME="$TRASH_DIRECTORY/home_fb" &&
   ISO_CFG="$ISO_HOME/workstation.toml" &&
   ISO_STATE="$ISO_HOME/state" &&
@@ -135,10 +135,10 @@ EOF
       and data[\"entries\"][0][\"by_name\"] == \"Partial User\"
       and data[\"entries\"][0][\"by_email\"] == \"gitfb@example.com\"
     " &&
-    # Single-target approve syntax accepted by CLI parser & EH_TOKEN blocked with exit 3 before network call
-    test_expect_code 3 env -u GIT_CONFIG_GLOBAL EH_TOKEN=tok HOME="$ISO_HOME" WOT_CONFIG="$ISO_CFG" WOT_STATE_DIR="$ISO_STATE" wot approve @ --verdict approve 2>"$LOG_DIR/app_eh.err" &&
-    test_grep "EH_TOKEN" "$LOG_DIR/app_eh.err" &&
-    test_grep "^Run: env -u EH_TOKEN " "$LOG_DIR/app_eh.err"
+    # Single-target approve syntax accepted by CLI parser & WOT_AGENT_TOKEN blocked with exit 3 before network call
+    test_expect_code 3 env -u GIT_CONFIG_GLOBAL WOT_AGENT_TOKEN=tok HOME="$ISO_HOME" WOT_CONFIG="$ISO_CFG" WOT_STATE_DIR="$ISO_STATE" wot approve @ --verdict approve 2>"$LOG_DIR/app_agt.err" &&
+    test_grep "WOT_AGENT_TOKEN" "$LOG_DIR/app_agt.err" &&
+    test_grep "^Run: env -u WOT_AGENT_TOKEN " "$LOG_DIR/app_agt.err"
   )
 '
 

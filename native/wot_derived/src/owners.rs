@@ -1,5 +1,5 @@
 //! `OWNERS` prefix-tree map (`KvPartition::Derived`, `kind = 5, subkey = "o"`),
-//! `.eh/project.toml` over `.wot/config.toml` key-by-key configuration precedence (§4.3, §14.3, §22.1),
+//! `.wot/config.toml` configuration parsing (§4.3, §22.1),
 //! and `config/acls.toml` longest-prefix evaluator + `acl_domain_hash` (§9.1, §10, §22.1).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,9 +130,9 @@ pub fn parse_owners_toml(toml_str: &str) -> Result<OwnersRule, DerivedError> {
     })
 }
 
-// ── `.wot/config.toml` & `.eh/project.toml` Key-by-Key Precedence ───────────
+// ── `.wot/config.toml` Configuration Parsing ──────────────────────────────────
 
-/// `[workspace]` settings merged from `.wot/config.toml` and `.eh/project.toml` (§22.1).
+/// `[workspace]` settings from `.wot/config.toml` (§22.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSection {
     pub scratch_paths: Vec<String>,
@@ -144,7 +144,7 @@ pub struct WorkspaceSection {
     pub disk_budget: Option<String>,
 }
 
-/// `[access]` settings merged from `.wot/config.toml` and `.eh/project.toml` (§9.1, §22.1).
+/// `[access]` settings from `.wot/config.toml` (§9.1, §22.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessSection {
     pub auto_approve_if: AutoApprovePolicy,
@@ -162,7 +162,7 @@ impl Default for AccessSection {
     }
 }
 
-/// `[checks]` settings merged from `.wot/config.toml` and `.eh/project.toml` (§22.1).
+/// `[checks]` settings from `.wot/config.toml` (§22.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChecksSection {
     pub landing_mode: String,
@@ -178,7 +178,7 @@ impl Default for ChecksSection {
     }
 }
 
-/// Effective repository configuration after key-by-key merging `.eh/project.toml` over `.wot/config.toml`.
+/// Effective repository configuration parsed from `.wot/config.toml` (with optional overlay).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoConfig {
     pub workspace: WorkspaceSection,
@@ -187,25 +187,24 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
-    /// Parse `.wot/config.toml` (optional) and `.eh/project.toml` (optional), applying
-    /// **key-by-key** `.eh/project.toml` precedence over `.wot/config.toml` (§4.3, §14.3, §22.1).
+    /// Parse `.wot/config.toml` (optional) and an optional override TOML layer, applying
+    /// **key-by-key** precedence over `.wot/config.toml` (§4.3, §22.1).
     pub fn from_toml_layers(
         wot_config_toml: Option<&str>,
-        eh_project_toml: Option<&str>,
+        override_toml: Option<&str>,
     ) -> Result<Self, DerivedError> {
         let mut merged = toml::Table::new();
         if let Some(wot_src) = wot_config_toml {
-            let wot_tbl: toml::Table = toml::from_str(wot_src)
+            let mut wot_tbl: toml::Table = toml::from_str(wot_src)
                 .map_err(|e| DerivedError::ConfigParse(format!(".wot/config.toml: {e}")))?;
+            promote_top_level_workspace_keys(&mut wot_tbl);
             merge_toml_tables_key_by_key(&mut merged, wot_tbl);
         }
-        if let Some(eh_src) = eh_project_toml {
-            let mut eh_tbl: toml::Table = toml::from_str(eh_src)
-                .map_err(|e| DerivedError::ConfigParse(format!(".eh/project.toml: {e}")))?;
-            // `.eh/project.toml` may specify `protected_paths`, `warm_seed`, `disk_budget`,
-            // `scratch_paths`, or `keep_ignored` either at root level or under `[workspace]` (§22.1).
-            promote_top_level_workspace_keys(&mut eh_tbl);
-            merge_toml_tables_key_by_key(&mut merged, eh_tbl);
+        if let Some(ov_src) = override_toml {
+            let mut ov_tbl: toml::Table = toml::from_str(ov_src)
+                .map_err(|e| DerivedError::ConfigParse(format!("override config: {e}")))?;
+            promote_top_level_workspace_keys(&mut ov_tbl);
+            merge_toml_tables_key_by_key(&mut merged, ov_tbl);
         }
 
         Self::from_merged_table(&merged)
@@ -294,7 +293,7 @@ impl RepoConfig {
         Ok(cfg)
     }
 
-    /// Build a `ProtectedPathMatcher` combining built-in protected paths (`.eh/**`, `.wot/**`,
+    /// Build a `ProtectedPathMatcher` combining built-in protected paths (`.wot/**`,
     /// `(^|.*/)OWNERS$`) with `self.workspace.protected_paths`.
     pub fn protected_matcher(&self) -> Result<ProtectedPathMatcher, DerivedError> {
         ProtectedPathMatcher::new(&self.workspace.protected_paths)
@@ -315,7 +314,7 @@ fn merge_toml_tables_key_by_key(base: &mut toml::Table, overlay: toml::Table) {
     }
 }
 
-fn promote_top_level_workspace_keys(eh_tbl: &mut toml::Table) {
+fn promote_top_level_workspace_keys(tbl: &mut toml::Table) {
     const MIRRORED_WS_KEYS: &[&str] = &[
         "protected_paths",
         "warm_seed",
@@ -325,18 +324,17 @@ fn promote_top_level_workspace_keys(eh_tbl: &mut toml::Table) {
     ];
     let mut promoted = Vec::new();
     for &key in MIRRORED_WS_KEYS {
-        if let Some(val) = eh_tbl.remove(key) {
+        if let Some(val) = tbl.remove(key) {
             promoted.push((key.to_owned(), val));
         }
     }
     if !promoted.is_empty() {
-        let ws_entry = eh_tbl
+        let ws_entry = tbl
             .entry("workspace")
             .or_insert_with(|| toml::Value::Table(toml::Table::new()));
         if let toml::Value::Table(ws_sub) = ws_entry {
             for (k, v) in promoted {
-                // Explicit `[workspace].<key>` inside `.eh/project.toml` or top-level `.eh/project.toml`
-                // both override `.wot/config.toml`.
+                // Explicit `[workspace].<key>` or top-level keys populate `[workspace]`.
                 ws_sub.entry(k).or_insert(v);
             }
         }
@@ -370,17 +368,17 @@ pub struct OwnersDecision {
     pub self_approve: bool,
     /// Effective `auto_approve_if` policy (forced to `AutoApprovePolicy::None` for protected paths!).
     pub auto_approve_if: AutoApprovePolicy,
-    /// True if `path` is a protected path (`.eh/**`, `.wot/**`, `**/OWNERS`, or `protected_paths`).
+    /// True if `path` is a protected path (`.wot/**`, `**/OWNERS`, or `protected_paths`).
     pub is_protected: bool,
     /// True if changes to `path` require approval specifically from a repository root owner
-    /// (root `OWNERS`, `.eh/**`, `.wot/**`).
+    /// (root `OWNERS`, `.wot/**`).
     pub requires_root_owner: bool,
 }
 
 /// Persisted repository `OwnersMap` (`KvPartition::Derived`, `kind = 5, subkey = "o"`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnersMap {
-    /// Merged effective repository configuration (`.eh/project.toml` over `.wot/config.toml`).
+    /// Effective repository configuration parsed from `.wot/config.toml`.
     pub config: RepoConfig,
     /// Directory prefix (`""` for root `"OWNERS"`, `"apps/wot_core"` for `"apps/wot_core/OWNERS"`) -> `OwnersRule`.
     pub rules_by_dir: BTreeMap<String, OwnersRule>,
@@ -400,8 +398,7 @@ impl OwnersMap {
     /// Build `OwnersMap` from an in-memory map of `(repo_path -> utf8_contents)`.
     pub fn build_from_file_map(files: &BTreeMap<String, String>) -> Result<Self, DerivedError> {
         let wot_cfg = files.get(".wot/config.toml").map(String::as_str);
-        let eh_cfg = files.get(".eh/project.toml").map(String::as_str);
-        let config = RepoConfig::from_toml_layers(wot_cfg, eh_cfg)?;
+        let config = RepoConfig::from_toml_layers(wot_cfg, None)?;
 
         let mut rules_by_dir = BTreeMap::new();
         for (path, content) in files {
@@ -456,8 +453,6 @@ impl OwnersMap {
         let matcher = self.config.protected_matcher()?;
         let is_protected = matcher.is_protected(norm);
         let requires_root_owner = norm == "OWNERS"
-            || norm == ".eh"
-            || norm.starts_with(".eh/")
             || norm == ".wot"
             || norm.starts_with(".wot/");
 
@@ -724,14 +719,13 @@ pub fn stage_owners_map(
     Ok(map)
 }
 
-/// True if `path` is an `OWNERS`, `.wot/config.toml`, or `.eh/project.toml` file whose change
+/// True if `path` is an `OWNERS` or `.wot/config.toml` file whose change
 /// requires refreshing `OwnersMap`.
 #[must_use]
 pub fn is_owners_or_config_path(path: &[u8]) -> bool {
     path == b"OWNERS"
         || path.ends_with(b"/OWNERS")
         || path == b".wot/config.toml"
-        || path == b".eh/project.toml"
 }
 
 fn collect_owners_and_config_files(

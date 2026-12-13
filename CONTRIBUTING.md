@@ -16,9 +16,9 @@ Defined in [`rebar.config`](rebar.config) (`minimum_otp_vsn = "27"`):
 
 | App | Modules | Responsibility |
 | :--- | :--- | :--- |
-| `apps/wot_core/` | 14 modules (`wot_app`, `wot_sup`, `wot_port`, `wot_ref_reg`, `wot_ref_sup`, `wot_ref`, `wot_ref_writer`, `wot_land`, `wot_change`, `wot_derive`, `wot_gc`, `wot_radar`, `wot_place`, `wot_ra_machine`) | Per-ref `gen_statem` actors, 64-shard 2 ms group-commit writers, Mode A/B speculative landing train + bisection, review/OWNERS lifecycle, derived-data fence, GC/purge, collision radar, compute placement, Raft replication (`ra`), and `eh` §2.2 port drivers (`wot-engine`, `wot-git`) |
+| `apps/wot_core/` | 14 modules (`wot_app`, `wot_sup`, `wot_port`, `wot_ref_reg`, `wot_ref_sup`, `wot_ref`, `wot_ref_writer`, `wot_land`, `wot_change`, `wot_derive`, `wot_gc`, `wot_radar`, `wot_place`, `wot_ra_machine`) | Per-ref `gen_statem` actors, 64-shard 2 ms group-commit writers, Mode A/B speculative landing train + bisection, review/OWNERS lifecycle, derived-data fence, GC/purge, collision radar, compute placement, Raft replication (`ra`), and §2.2 port drivers (`wot-engine`, `wot-git`) |
 | `apps/wot_api/` | `wot_api_sup`, `wot_api_srv`, `wot_auth`, `wot_audit` | TLS 1.3 (`:9443`) and local Unix socket listeners, Ed25519 SPKI cert pinning, FIDO2 `sk-` / `ssh-ed25519` challenge auth, `tokens_file` and delegation tokens, ACL enforcement, and fail-closed `audit.log` |
-| `apps/wot_cli_bridge/` | [`wot_eh_grant.erl`](apps/wot_cli_bridge/src/wot_eh_grant.erl), [`wot_eh_events.erl`](apps/wot_cli_bridge/src/wot_eh_events.erl) | `eh_grant.vc` parsing/clamping, mandatory local `fs.deny`, protected-path blocks, 7 §14.1 events, and `wot_exec_action` / `eh_space` harness adapters |
+| `apps/wot_cli_bridge/` | [`wot_grant.erl`](apps/wot_cli_bridge/src/wot_grant.erl), [`wot_events.erl`](apps/wot_cli_bridge/src/wot_events.erl) | Delegation grant parsing/clamping, mandatory local `fs.deny`, protected-path blocks, 7 §14.1 events, and `wot_exec_action` / `wot_place` adapters |
 
 ### Rust Native Workspace (`native/`)
 
@@ -26,7 +26,7 @@ Defined in [`native/Cargo.toml`](native/Cargo.toml) (`edition = "2024"`, `resolv
 
 | Crate | Purpose |
 | :--- | :--- |
-| `wot_proto` | `eh` §2.2 binary framing (`4 MiB` control / `1 MiB` stream), 26 `WireErrorCode`s, CLI `ExitCode` (`0..=5`), Bao chunk verification, SSHSIG |
+| `wot_proto` | §2.2 binary framing (`4 MiB` control / `1 MiB` stream), 26 `WireErrorCode`s, CLI `ExitCode` (`0..=5`), Bao chunk verification, SSHSIG |
 | `wot_model` | RFC 8949 strict Core Deterministic CBOR codec, tagged objects (`0..=6`), random-first `k..z` `ChangeId`, FastCDC (`1/4/8 MiB`), §4.3 path rules, Unicode 16.0.0 case folding, principals |
 | `wot_store` | Single-writer `fjall 3.1` + `64 MiB` `GRVPACK1`/`GREC` packs + `GBAO` outboards, `LooseStore`, compaction, GC, physical purge, and `wot verify` engine |
 | `wot_merge` | Histogram 3-way line merge (arbitrary bytes, disjoint-edit friendly), first-class conflicts, origin-labelled markers |
@@ -114,10 +114,10 @@ luac5.1 -p ide/neovim-wot/lua/wot/init.lua
 2. **Cross-Language Determinism:**
    - `shard_for_ref(repo_id, ref_name)` must remain identical in Rust (`wot_store`) and Erlang (`wot_ref_reg`): `sha256(<<(repo_id.len() as u16):big, repo_id, ref_name>>)[0] & 63`.
    - `wot_model::cbor` must strictly follow RFC 8949 §4.2.1 Core Deterministic CBOR.
-   - `eh` §2.2 framing must enforce `4 MiB` control / `1 MiB` stream caps and fail closed on Erlang External Term Format (`<<131, ...>>`).
+   - §2.2 framing must enforce `4 MiB` control / `1 MiB` stream caps and fail closed on Erlang External Term Format (`<<131, ...>>`).
 3. **Storage & Security Safety:**
    - Never use filesystem hardlinks in `wot_cache_mount` (CoW reflink/`clonefile`/ReFS or plain copy only).
-   - Never expose `exec_signing_key` inside `wot-sandbox-exec`, and never allow `EH_TOKEN` / `tokens_file` callers to invoke user-only or owner actions.
+   - Never expose `exec_signing_key` inside `wot-sandbox-exec`, and never allow `WOT_AGENT_TOKEN` / `tokens_file` callers to invoke user-only or owner actions.
 4. **Recording Changes:**
    - Log architectural decisions, benchmark measurements, and deviations in [`DECISIONS.md`](DECISIONS.md).
    - Track audience separation and exposure boundaries in [`FEATURES.md`](FEATURES.md).

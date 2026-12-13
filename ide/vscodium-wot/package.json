@@ -132,7 +132,7 @@
           "type": "string",
           "enum": ["auto", "frame", "jsonl"],
           "default": "auto",
-          "description": "Wire framing mode for scm-server (eh §2.2 length-prefixed binary frames or newline-delimited JSON)."
+          "description": "Wire framing mode for scm-server (§2.2 length-prefixed binary frames or newline-delimited JSON)."
         },
         "wot.inlineBlame": {
           "type": "boolean",

@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% @doc Machine scheduler and cache/disk coordinator prior to `eh_exec_pool` integration.
+%%% @doc Machine scheduler and cache/disk coordinator.
 %%% @end
 %%%-------------------------------------------------------------------
 -module(wot_place).

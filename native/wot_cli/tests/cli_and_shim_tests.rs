@@ -27,7 +27,7 @@ fn isolated_wot_cmd(state_dir: &Path, cwd: &Path) -> Command {
     cmd.current_dir(cwd)
         .env("WOT_STATE_DIR", state_dir)
         .env("WOT_NO_AUTO_DAEMON", "1")
-        .env_remove("EH_TOKEN")
+        .env_remove("WOT_AGENT_TOKEN")
         .env_remove("WOT_BRAIN_ADDR")
         .env_remove("WOT_BRAIN_SOCK")
         .env_remove("WOT_BRAIN_PUBKEY")
@@ -82,7 +82,7 @@ fn cli_help_has_zero_git_verbs_and_zero_ours_theirs() {
 
 #[test]
 fn completions_and_manpages_generate_valid_outputs() {
-    for shell in ["bash", "zsh", "fish"] {
+    for shell in ["bash", "zsh", "fish", "powershell"] {
         let out = Command::new(wot_bin())
             .args(["completions", shell])
             .output()
@@ -120,11 +120,14 @@ fn prompt_benchmark_and_fast_binary_read_under_5ms_p99() {
     fs::create_dir_all(ws_dir.join(".wot-ws")).unwrap();
 
     let ws_id = "ws-bench-01";
+    let prompts_toml = prompts_dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
     fs::write(
         ws_dir.join(".wot-ws/workspace.toml"),
         format!(
-            "ws_id = \"{ws_id}\"\nrepo_id = \"wot\"\nmode = \"plain\"\nprompts_dir = \"{}\"\n",
-            prompts_dir.display()
+            "ws_id = \"{ws_id}\"\nrepo_id = \"wot\"\nmode = \"plain\"\nprompts_dir = \"{prompts_toml}\"\n"
         ),
     )
     .unwrap();
@@ -425,15 +428,15 @@ fn exit_codes_0_through_5_and_three_part_errors_verified() {
         .unwrap();
     assert_eq!(syn.status.code(), Some(2));
 
-    // Exit 3: EH_TOKEN on `wot auth login`
-    let auth_eh = isolated_wot_cmd(&state_dir, td.path())
-        .env("EH_TOKEN", "agent-grant-tok")
+    // Exit 3: WOT_AGENT_TOKEN on `wot auth login`
+    let auth_agent = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_AGENT_TOKEN", "agent-grant-tok")
         .args(["auth", "login"])
         .output()
         .unwrap();
-    assert_eq!(auth_eh.status.code(), Some(3));
-    let auth_err = String::from_utf8_lossy(&auth_eh.stderr);
-    assert!(auth_err.contains("EH_TOKEN"));
+    assert_eq!(auth_agent.status.code(), Some(3));
+    let auth_err = String::from_utf8_lossy(&auth_agent.stderr);
+    assert!(auth_err.contains("WOT_AGENT_TOKEN"));
     assert!(auth_err.contains("Run:"));
 
     // Exit 1: Domain error (switch to unknown change in plain workspace)
@@ -557,21 +560,32 @@ fn auth_login_with_sk_hardware_key_and_spki_binding() {
     )
     .unwrap();
 
-    let mock_keygen = td.path().join("mock-ssh-keygen.sh");
-    fs::write(
-        &mock_keygen,
-        "#!/bin/sh\n\
-         # Expected: -Y sign -f <key> -n wot-login-v1 <challenge_file>\n\
-         FILE=\"\"\n\
-         for arg in \"$@\"; do FILE=\"$arg\"; done\n\
-         printf 'MOCK-SSHSIG-SK-UP' > \"${FILE}.sig\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&mock_keygen, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let mock_keygen = if cfg!(windows) {
+        let p = td.path().join("mock-ssh-keygen.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\n:loop\r\nif \"%~1\"==\"\" goto :done\r\nset \"LAST=%~1\"\r\nshift\r\ngoto :loop\r\n:done\r\n<nul set /p=\"MOCK-SSHSIG-SK-UP\">\"%LAST%.sig\"\r\nexit /b 0\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = td.path().join("mock-ssh-keygen.sh");
+        fs::write(
+            &p,
+            "#!/bin/sh\n\
+             # Expected: -Y sign -f <key> -n wot-login-v1 <challenge_file>\n\
+             FILE=\"\"\n\
+             for arg in \"$@\"; do FILE=\"$arg\"; done\n\
+             printf 'MOCK-SSHSIG-SK-UP' > \"${FILE}.sig\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
 
     let brain_sk = SigningKey::from_bytes(&[9u8; 32]);
     let brain_pk_bytes = brain_sk.verifying_key().to_bytes();
@@ -769,10 +783,16 @@ fn daemon_ipc_serves_wot_st_and_watch_once() {
         .spawn()
         .unwrap();
 
-    // Wait for `ws_daemon.sock` + `daemon.cookie`
+    // Wait for `ws_daemon` IPC endpoint + `daemon.cookie`
+    let uid_for_ep = wot_cli::load_workstation_config(None)
+        .map(|c| c.user.user_id)
+        .unwrap_or_else(|_| "user".to_owned());
+    let expected_ep = wot_workstation::IpcEndpoint::for_daemon(&ws_sentinel, &uid_for_ep);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while Instant::now() < deadline {
-        if ws_sentinel.join("daemon.cookie").exists() && ws_sentinel.join("ws_daemon.sock").exists() {
+        if ws_sentinel.join("daemon.cookie").exists()
+            && wot_workstation::is_endpoint_reachable(&expected_ep)
+        {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -928,19 +948,30 @@ fn git_shim_tmpdir_real_git_strips_git_env_and_rejects_symlinks_with_nofollow() 
     assert!(String::from_utf8_lossy(&status.stdout).contains("hello.txt"));
 
     // Verify `WOT_REAL_GIT_BIN` wrapper observes stripped `GIT_*` env vars and hardened `-c` flags!
-    let env_probe = td.path().join("probe-git.sh");
-    fs::write(
-        &env_probe,
-        "#!/bin/sh\n\
-         echo \"ARGS:$*\"\n\
-         env | grep '^GIT_' || echo 'NO_GIT_ENV'\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&env_probe, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let env_probe = if cfg!(windows) {
+        let p = td.path().join("probe-git.cmd");
+        fs::write(
+            &p,
+            "@echo off\r\nset GIT_ >nul 2>&1\r\nif not errorlevel 1 (echo LEAKED_GIT_ENV & exit /b 41)\r\necho NO_GIT_ENV\r\necho ARGS:%*\r\n",
+        )
+        .unwrap();
+        p
+    } else {
+        let p = td.path().join("probe-git.sh");
+        fs::write(
+            &p,
+            "#!/bin/sh\n\
+             echo \"ARGS:$*\"\n\
+             env | grep '^GIT_' || echo 'NO_GIT_ENV'\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
     let probe_out = Command::new(shim_bin())
         .args(["-C", repo_dir.to_str().unwrap(), "status"])
         .env("WOT_REAL_GIT_BIN", &env_probe)
@@ -954,8 +985,21 @@ fn git_shim_tmpdir_real_git_strips_git_env_and_rejects_symlinks_with_nofollow() 
     let probe_text = String::from_utf8_lossy(&probe_out.stdout);
     assert!(probe_text.contains("NO_GIT_ENV"), "leaked GIT_* env:\n{probe_text}");
     assert!(probe_text.contains("core.fsmonitor=false"));
-    assert!(probe_text.contains("core.hooksPath=/dev/null"));
+    let expected_hooks_flag = if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
+    assert!(probe_text.contains(expected_hooks_flag), "missing hooks flag in:\n{probe_text}");
     assert!(probe_text.contains("protocol.ext.allow=never"));
+
+    // Escape via `..` outside $TMPDIR must fail on every OS.
+    let dotdot = Command::new(shim_bin())
+        .current_dir(&repo_dir)
+        .args(["-C", "../../../../outside_nonexistent_dir", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(dotdot.status.code(), Some(1), "'..' escape outside $TMPDIR must fail");
 
     // Symlink rejection (O_NOFOLLOW): symlink to outside $TMPDIR and symlink to inside $TMPDIR.
     #[cfg(unix)]
@@ -985,14 +1029,6 @@ fn git_shim_tmpdir_real_git_strips_git_env_and_rejects_symlinks_with_nofollow() 
             .output()
             .unwrap();
         assert_eq!(gd.status.code(), Some(1), "symlink --git-dir must be rejected");
-
-        // Escape via `..` outside $TMPDIR
-        let dotdot = Command::new(shim_bin())
-            .current_dir(&repo_dir)
-            .args(["-C", "../../../../etc", "status"])
-            .output()
-            .unwrap();
-        assert_eq!(dotdot.status.code(), Some(1), "'..' escape outside $TMPDIR must fail");
     }
 }
 

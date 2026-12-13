@@ -1,4 +1,4 @@
-//! The `eh` §2.2 framed worker (`wot-git serve`) and the CLI-helper entry points.
+//! The §2.2 framed worker (`wot-git serve`) and the CLI-helper entry points.
 //!
 //! Wire format (`<<FrameLen:32/big, JsonLen:32/big, JsonHeader, RawPayload>>`, ≤ 4 MiB control
 //! frames, ≤ 1 MiB payload chunks) comes from `wot_proto::frame`. Each request is a §21.1 JSON

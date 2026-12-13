@@ -496,7 +496,7 @@ pub enum WireOp {
         direction: String,
     },
 
-    // ── Machines & eh_space ───────────────────────────────────────────────
+    // ── Machines & Build Nodes ──────────────────────────────────────────────
     MachineHello {
         machine_id: String,
         purge_epoch: u64,

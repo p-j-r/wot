@@ -1,4 +1,4 @@
-//! Shell completions generator (`wot completions bash|zsh|fish`, §8.3, §21.3).
+//! Shell completions generator (`wot completions bash|zsh|fish|powershell`, §8.3, §21.3).
 
 use std::io::Write;
 
@@ -14,6 +14,8 @@ pub enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+    #[value(name = "powershell")]
+    PowerShell,
 }
 
 impl From<CompletionShell> for Shell {
@@ -22,6 +24,7 @@ impl From<CompletionShell> for Shell {
             CompletionShell::Bash => Shell::Bash,
             CompletionShell::Zsh => Shell::Zsh,
             CompletionShell::Fish => Shell::Fish,
+            CompletionShell::PowerShell => Shell::PowerShell,
         }
     }
 }

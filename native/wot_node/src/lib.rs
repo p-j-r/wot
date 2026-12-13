@@ -1,4 +1,4 @@
-//! `wot_node` — the trusted compute-host daemon (`wot-node` / `eh-hand`), single-use sandbox
+//! `wot_node` — the trusted compute-host daemon (`wot-node`), single-use sandbox
 //! runner (`sandbox`, `wot-sandbox-exec`), result signer (`signer`), and Tier-2 VM projection
 //! helper (`virtio_guest`).
 //!
@@ -122,7 +122,7 @@ struct NodeTomlEnvelope {
     node: NodeConfig,
 }
 
-/// Configuration for `wot-node` / `eh-hand` (`config/node.toml`, §22.1).
+/// Configuration for `wot-node` (`config/node.toml`, §22.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeConfig {
     pub machine_id: String,
@@ -163,7 +163,11 @@ const fn default_quota_poll_ms() -> u64 {
     DEFAULT_POLL_INTERVAL_MS
 }
 fn default_real_git_bin() -> PathBuf {
-    PathBuf::from("/usr/bin/git")
+    if cfg!(windows) {
+        PathBuf::from("git.exe")
+    } else {
+        PathBuf::from("/usr/bin/git")
+    }
 }
 
 impl NodeConfig {
@@ -428,7 +432,7 @@ pub fn build_mtls_client_config(
             PrivateKeyDer::Pkcs8(ident.key_der),
         )
         .map_err(|e| NodeError::Tls(e.to_string()))?;
-    cfg.alpn_protocols = vec![b"wot-eh-link-v1".to_vec()];
+    cfg.alpn_protocols = vec![b"wot-node-v1".to_vec()];
     Ok(cfg)
 }
 
@@ -451,7 +455,7 @@ pub fn build_mtls_server_config(
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![ident.cert_der], PrivateKeyDer::Pkcs8(ident.key_der))
         .map_err(|e| NodeError::Tls(e.to_string()))?;
-    cfg.alpn_protocols = vec![b"wot-eh-link-v1".to_vec()];
+    cfg.alpn_protocols = vec![b"wot-node-v1".to_vec()];
     Ok(cfg)
 }
 
@@ -499,7 +503,7 @@ fn next_unique_id(prefix: &str) -> String {
     format!("{prefix}-{ns:016x}-{pid:08x}-{seq:08x}")
 }
 
-/// Transport abstraction between `wot-node` and the brain (`wotd` / `eh_link`).
+/// Transport abstraction between `wot-node` and the brain (`wotd`).
 pub trait BrainNodeClient: Send + Sync {
     /// `machine_hello {machine_id, purge_epoch, cache_free_bytes}` (§21.2).
     fn machine_hello(
@@ -2165,6 +2169,7 @@ impl WotNode {
         spec.require_enforcement = require_enforcement;
 
         let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/nonexistent"));
         let mut secrets = vec![self.cfg.device_key_path.clone()];
@@ -2506,7 +2511,31 @@ fn available_disk_bytes(path: &Path) -> u64 {
         }
         0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut free_avail: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut total_free: u64 = 0;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and output pointers are valid stack locals.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &raw mut free_avail,
+                &raw mut total_bytes,
+                &raw mut total_free,
+            )
+        };
+        if ok != 0 { free_avail } else { 0 }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         0
@@ -2518,12 +2547,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sample_node_toml_parses_and_has_no_legacy_eh_hand_paths() {
+    fn sample_node_toml_parses_with_wot_node_paths() {
         let raw = include_str!("../../../config/node.toml");
-        assert!(
-            !raw.contains("eh-hand"),
-            "config/node.toml must not contain legacy eh-hand paths:\n{raw}"
-        );
         let cfg = NodeConfig::from_toml_str(raw).expect("config/node.toml must parse");
         assert_eq!(cfg.machine_id, "worker-linux-01");
         assert_eq!(cfg.device_key_path, PathBuf::from("/etc/wot-node/node.key"));

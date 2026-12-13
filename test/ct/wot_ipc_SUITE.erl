@@ -1,5 +1,5 @@
 %%%-------------------------------------------------------------------
-%%% @doc Wave 5 Common Test suite: `eh` §2.2 IPC framing, PropEr
+%%% @doc Wave 5 Common Test suite: §2.2 IPC framing, PropEr
 %%% adversarial resilience against `wot_port` & live `wot-engine`,
 %%% and multi-chunk `bao_chunk` streaming + corruption detection.
 %%% @end
