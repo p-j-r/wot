@@ -2501,6 +2501,7 @@ fn available_disk_bytes(path: &Path) -> u64 {
         // SAFETY: `c` is valid NUL-terminated and `st` is properly aligned.
         let rc = unsafe { libc::statvfs(c.as_ptr(), &raw mut st) };
         if rc == 0 {
+            #[allow(clippy::useless_conversion)]
             return u64::from(st.f_bavail).saturating_mul(st.f_frsize);
         }
         0

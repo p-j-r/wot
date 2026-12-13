@@ -719,11 +719,11 @@ impl AuditHandle {
         }
         #[cfg(target_os = "linux")]
         {
-            return match self.fan {
+            match self.fan {
                 Some(Ok(f)) => ReadAudit::Reads(f.finish()),
                 Some(Err(e)) => ReadAudit::Unavailable(e),
                 None => ReadAudit::Off,
-            };
+            }
         }
         #[cfg(target_os = "macos")]
         {
