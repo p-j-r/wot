@@ -112,6 +112,14 @@ fn format_short_entry_id(id: &EntryId) -> String {
             }
             format!("gitlink:{s}")
         }
+        EntryId::GitSha256(git) => {
+            let mut s = String::with_capacity(20);
+            for b in &git[..6] {
+                use std::fmt::Write as _;
+                let _ = write!(&mut s, "{b:02x}");
+            }
+            format!("gitlink:{s}")
+        }
     }
 }
 
@@ -557,8 +565,16 @@ fn describe_side_payload(
             }
             Ok(format!("git_oid={hex}"))
         }
+        (EntryKind::Gitlink, EntryId::GitSha256(oid)) => {
+            let mut hex = String::with_capacity(64);
+            for b in oid {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            Ok(format!("git_oid={hex}"))
+        }
         (_, EntryId::Wot(oid)) => Ok(oid.to_string()),
-        (_, EntryId::GitOid(_)) => Ok("git_oid".to_owned()),
+        (_, EntryId::GitOid(_) | EntryId::GitSha256(_)) => Ok("git_oid".to_owned()),
     }
 }
 
@@ -913,7 +929,7 @@ fn decode_standard_base64(input: &str) -> Result<Vec<u8>, MergeError> {
         return Err(MergeError::InvalidPath("invalid base64 length".to_owned()));
     }
     let mut out = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = b64_val(chunk[0])?;
         let b = b64_val(chunk[1])?;
         out.push((a << 2) | (b >> 4));

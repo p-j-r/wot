@@ -8,6 +8,7 @@ pub mod gc;
 pub mod loose;
 pub mod pack;
 pub mod purge;
+pub mod verify;
 
 pub use backend::{
     BatchOp, KvEntry, KvPartition, StoreBackend, StoreError, WriteBatch, purge_epoch_tomb_key,
@@ -22,3 +23,7 @@ pub use gc::{GcConfig, GcReport, object_children};
 pub use loose::LooseStore;
 pub use pack::{BaoObject, DurabilityEvent, FjallPackStore, PackConfig};
 pub use purge::{PurgeReport, PurgeTomb};
+pub use verify::{
+    CheckSeverity, VerifyCheckId, VerifyFinding, VerifyOptions, VerifyReport, verify_loose_store,
+    verify_pack_store, verify_store_path,
+};

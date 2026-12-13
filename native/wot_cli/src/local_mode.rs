@@ -58,7 +58,10 @@ pub fn init_plain_workspace(
     caller: &SessionContext,
 ) -> Result<OpenWorkspaceReport, CliError> {
     fs::create_dir_all(ws_root)?;
-    let cfg = plain_config_for_workspace(base_cfg, ws_root, None);
+    let ws_root_abs = fs::canonicalize(ws_root).unwrap_or_else(|_| {
+        std::env::current_dir().map_or_else(|_| ws_root.to_path_buf(), |cwd| cwd.join(ws_root))
+    });
+    let cfg = plain_config_for_workspace(base_cfg, &ws_root_abs, None);
     let daemon = WorkstationDaemon::open(cfg.clone())?;
 
     let empty_tree = daemon
@@ -192,9 +195,9 @@ pub fn init_plain_workspace(
         prompts_dir: Some(cfg.prompts_dir().to_string_lossy().into_owned()),
         sparse_paths: Vec::new(),
     };
-    write_workspace_marker(ws_root, &marker)?;
+    write_workspace_marker(&ws_root_abs, &marker)?;
 
-    register_plain_workspace(&daemon, ws_root, &marker)?;
+    register_plain_workspace(&daemon, &ws_root_abs, &marker)?;
     let snap = daemon.snapshot_working_copy(ws_id, caller)?;
     let _ = daemon.refresh_prompt(ws_id, false);
     let prefix = cid.to_k_to_z()[..cfg.ui.short_change_prefix_min.min(32)].to_owned();
@@ -202,7 +205,7 @@ pub fn init_plain_workspace(
     Ok(OpenWorkspaceReport {
         ws_id: ws_id.to_owned(),
         repo: repo_id.to_owned(),
-        dir: ws_root.to_path_buf(),
+        dir: ws_root_abs,
         main_seq: 1,
         current_change_id: cid,
         change_prefix: prefix,
@@ -243,7 +246,7 @@ pub fn register_plain_workspace(
     marker: &WorkspaceMarker,
 ) -> Result<(), CliError> {
     let store = daemon.local_store().as_ref();
-    let base_entries = hydrate_base_entries(store, ws_root, &marker.ws_id, &marker.repo_id);
+    let base_entries = hydrate_base_entries(store, &marker.ws_id, &marker.repo_id);
     let main_seq = wot_vcs::main_tip(store, &marker.repo_id)
         .ok()
         .flatten()
@@ -272,7 +275,6 @@ pub fn register_plain_workspace(
 
 fn hydrate_base_entries(
     store: &dyn StoreBackend,
-    ws_root: &Path,
     ws_id: &str,
     repo_id: &str,
 ) -> BTreeMap<String, BaseEntry> {
@@ -302,13 +304,12 @@ fn hydrate_base_entries(
     let Ok(rev) = load_revision(store, &tip) else {
         return out;
     };
-    collect_base_from_tree(store, ws_root, &rev.tree, "", &mut out);
+    collect_base_from_tree(store, &rev.tree, "", &mut out);
     out
 }
 
 fn collect_base_from_tree(
     store: &dyn StoreBackend,
-    ws_root: &Path,
     tree_id: &ObjectId,
     prefix: &str,
     out: &mut BTreeMap<String, BaseEntry>,
@@ -325,27 +326,17 @@ fn collect_base_from_tree(
         };
         let EntryId::Wot(eid) = e.id else { continue };
         match e.kind {
-            EntryKind::Tree => collect_base_from_tree(store, ws_root, &eid, &rel, out),
+            EntryKind::Tree => collect_base_from_tree(store, &eid, &rel, out),
             EntryKind::File | EntryKind::Exec => {
-                let full = ws_root.join(&rel);
-                if let Ok(meta) = fs::symlink_metadata(&full)
-                    && !meta.file_type().is_symlink()
-                {
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .and_then(|d| i64::try_from(d.as_nanos()).ok());
-                    out.insert(
-                        rel,
-                        BaseEntry::File {
-                            id: eid,
-                            size: meta.len(),
-                            exec: e.kind == EntryKind::Exec,
-                            mtime_ns,
-                        },
-                    );
-                }
+                out.insert(
+                    rel,
+                    BaseEntry::File {
+                        id: eid,
+                        size: e.size,
+                        exec: e.kind == EntryKind::Exec,
+                        mtime_ns: None,
+                    },
+                );
             }
             EntryKind::Symlink => {
                 if let Ok(bytes) = wot_merge::read_blob_bytes(store, &eid) {

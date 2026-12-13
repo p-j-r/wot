@@ -59,7 +59,7 @@ hex = "0.4.3"
 base64 = "0.23.1"
 
 # Git, regex, diff, globbing
-gix = { version = "0.90.0", features = ["blocking-network-client", "revision", "index", "worktree-mutation"] }
+gix = { version = "0.90.0", features = ["blocking-network-client", "revision", "index", "worktree-mutation", "sha256"] }
 regex = "1.13.2"
 similar = "3.3.0"
 globset = "0.4.22"

@@ -1132,7 +1132,7 @@ fn same_entry(a: Option<&TreeEntry>, b: Option<&TreeEntry>) -> bool {
 fn as_wot_id(entry: &TreeEntry) -> Option<ObjectId> {
     match entry.id {
         EntryId::Wot(id) => Some(id),
-        EntryId::GitOid(_) => None,
+        EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
     }
 }
 
@@ -1166,7 +1166,9 @@ pub fn compute_entry_size(
     id: EntryId,
 ) -> Result<u64, MergeError> {
     match (kind, id) {
-        (EntryKind::Gitlink, _) => Ok(20),
+        (EntryKind::Gitlink, EntryId::GitOid(_)) => Ok(20),
+        (EntryKind::Gitlink, EntryId::GitSha256(_)) => Ok(32),
+        (EntryKind::Gitlink, EntryId::Wot(_)) => Ok(20),
         (EntryKind::Conflict, _) => Ok(0),
         (EntryKind::Tree, EntryId::Wot(tid)) => {
             let t = load_tree(store, &tid)?;
@@ -1183,6 +1185,7 @@ pub fn compute_entry_size(
             }
         }
         (_, EntryId::GitOid(_)) => Ok(20),
+        (_, EntryId::GitSha256(_)) => Ok(32),
     }
 }
 

@@ -17,7 +17,7 @@ use wot_model::{
 };
 use wot_proto::ObjectId;
 
-use crate::{GitError, GitOid, Result};
+use crate::{GitError, GitHashKind, GitOid, Result, oid_hex, parse_oid};
 
 /// `git_map` value kind: a commit.
 pub const GIT_KIND_COMMIT: u8 = 1;
@@ -48,18 +48,18 @@ fn repo_prefix(tag: u8, repo: &str) -> Result<Vec<u8>> {
     Ok(k)
 }
 
-/// Forward key: `0x01 | repo_len_u16 | repo | git_oid(20)`.
+/// Forward key: `0x01 | repo_len_u16 | repo | git_oid(20|32)`.
 pub fn git_map_forward_key(repo: &str, oid: &GitOid) -> Result<Vec<u8>> {
     let mut k = repo_prefix(0x01, repo)?;
-    k.extend_from_slice(oid);
+    k.extend_from_slice(oid.as_bytes());
     Ok(k)
 }
 
-/// Reverse key: `0x02 | repo_len_u16 | repo | wot_id(32) | git_oid(20)`.
+/// Reverse key: `0x02 | repo_len_u16 | repo | wot_id(32) | git_oid(20|32)`.
 pub fn git_map_reverse_key(repo: &str, wot_id: &ObjectId, oid: &GitOid) -> Result<Vec<u8>> {
     let mut k = repo_prefix(0x02, repo)?;
     k.extend_from_slice(wot_id.as_bytes());
-    k.extend_from_slice(oid);
+    k.extend_from_slice(oid.as_bytes());
     Ok(k)
 }
 
@@ -123,11 +123,13 @@ pub fn parse_main_seq_value(v: &[u8]) -> Result<(ObjectId, ObjectId, i64)> {
 
 /// Forward `git_map` value:
 /// `{0: wot_id(32), 1: git_kind_u8, 2: raw_headers_bstr, 3?: unusual_modes [{0: path, 1: mode}],
-///   4?: empty_dirs [bstr], 5?: raw_message_bstr}`.
+///   4?: empty_dirs [bstr], 5?: raw_message_bstr, 6?: raw_commit_blake3(32)}`.
 ///
 /// `raw_headers` holds every commit header line after the `tree`/`parent` lines, byte-exact
 /// (author, committer, `encoding`, `gpgsig`, extra headers …) **without** the blank separator.
 /// Key `5` (an extension to §20.1) preserves the message verbatim when it is not valid UTF-8.
+/// Key `6` records `blake3(raw_commit_bytes)` to detect hypothetical SHA-1 collision substitution on
+/// incremental import.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitMapEntry {
     pub wot_id: ObjectId,
@@ -136,6 +138,7 @@ pub struct GitMapEntry {
     pub unusual_modes: Vec<GitUnusualMode>,
     pub empty_dirs: Vec<Vec<u8>>,
     pub raw_message: Option<Vec<u8>>,
+    pub raw_commit_blake3: Option<ObjectId>,
 }
 
 impl GitMapEntry {
@@ -174,6 +177,9 @@ impl GitMapEntry {
         }
         m.insert_opt(5, self.raw_message.as_ref(), |b| {
             CborValue::bytes(b.as_slice())
+        });
+        m.insert_opt(6, self.raw_commit_blake3.as_ref(), |id| {
+            CborValue::bytes(id.as_bytes().as_slice())
         });
         Ok(m.encode()?)
     }
@@ -221,6 +227,13 @@ impl GitMapEntry {
             Some(_) => return Err(bad("key 5 must be bytes".into())),
             None => None,
         };
+        let raw_commit_blake3 = match r.take_opt(6) {
+            Some(CborValue::Bytes(b)) => {
+                Some(ObjectId::from_slice(b).map_err(|e| GitError::Invalid(format!("key 6: {e}")))?)
+            }
+            Some(_) => return Err(bad("key 6 must be bytes".into())),
+            None => None,
+        };
         r.finish().map_err(bad)?;
         Ok(Self {
             wot_id,
@@ -229,6 +242,7 @@ impl GitMapEntry {
             unusual_modes,
             empty_dirs,
             raw_message,
+            raw_commit_blake3,
         })
     }
 }
@@ -279,13 +293,20 @@ impl ObjKind {
     }
 }
 
+/// Hash of a git object (`"<kind> <len>\0" || data`) using `sha1dc` for SHA-1 or SHA-256.
+pub fn git_hash_for(hash_kind: GitHashKind, kind: ObjKind, data: &[u8]) -> Result<GitOid> {
+    match gix::objs::compute_hash(hash_kind.to_gix(), kind.to_gix(), data) {
+        Ok(id) => GitOid::from_slice(id.as_bytes()),
+        Err(e) => Err(GitError::Collision {
+            oid: "<sha1dc>".to_owned(),
+            why: e.to_string(),
+        }),
+    }
+}
+
 /// SHA-1 of a git object (`"<kind> <len>\0" || data`).
 pub fn git_hash(kind: ObjKind, data: &[u8]) -> Result<GitOid> {
-    let id =
-        gix::objs::compute_hash(gix::hash::Kind::Sha1, kind.to_gix(), data).map_err(crate::gx)?;
-    let mut out = [0u8; 20];
-    out.copy_from_slice(id.as_bytes());
-    Ok(out)
+    git_hash_for(GitHashKind::Sha1, kind, data)
 }
 
 // ── modes ───────────────────────────────────────────────────────────────────
@@ -334,8 +355,10 @@ pub struct RawTreeEntry {
     pub oid: GitOid,
 }
 
-/// Parse a raw git tree object body (strict: octal modes, no leading zeros, 20-byte SHA-1s).
-pub fn parse_tree(data: &[u8]) -> Result<Vec<RawTreeEntry>> {
+/// Parse a raw git tree object body (strict: octal modes, no leading zeros, 20-byte SHA-1 or
+/// 32-byte SHA-256 OIDs matching `hash_kind`).
+pub fn parse_tree_with(data: &[u8], hash_kind: GitHashKind) -> Result<Vec<RawTreeEntry>> {
+    let oid_len = hash_kind.len_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < data.len() {
@@ -363,15 +386,19 @@ pub fn parse_tree(data: &[u8]) -> Result<Vec<RawTreeEntry>> {
             .ok_or_else(|| GitError::Repo("malformed tree: missing name terminator".into()))?;
         let name = data[i..i + nul].to_vec();
         i += nul + 1;
-        if i + 20 > data.len() {
+        if i + oid_len > data.len() {
             return Err(GitError::Repo("malformed tree: truncated object id".into()));
         }
-        let mut oid = [0u8; 20];
-        oid.copy_from_slice(&data[i..i + 20]);
-        i += 20;
+        let oid = GitOid::from_slice(&data[i..i + oid_len])?;
+        i += oid_len;
         out.push(RawTreeEntry { mode, name, oid });
     }
     Ok(out)
+}
+
+/// Parse a raw SHA-1 git tree object body.
+pub fn parse_tree(data: &[u8]) -> Result<Vec<RawTreeEntry>> {
+    parse_tree_with(data, GitHashKind::Sha1)
 }
 
 /// Encode git tree entries (the caller supplies them in canonical order).
@@ -383,7 +410,7 @@ pub fn encode_tree(entries: &[RawTreeEntry]) -> Vec<u8> {
         out.push(b' ');
         out.extend_from_slice(&e.name);
         out.push(0);
-        out.extend_from_slice(&e.oid);
+        out.extend_from_slice(e.oid.as_bytes());
     }
     out
 }
@@ -428,12 +455,8 @@ pub struct ParsedCommit {
 fn hex_line(line: &[u8], prefix: &[u8]) -> Option<GitOid> {
     let rest = line.strip_prefix(prefix)?;
     let rest = rest.strip_suffix(b"\n")?;
-    if rest.len() != 40 {
-        return None;
-    }
-    let mut out = [0u8; 20];
-    hex::decode_to_slice(rest, &mut out).ok()?;
-    Some(out)
+    let s = std::str::from_utf8(rest).ok()?;
+    parse_oid(s).ok()
 }
 
 fn next_line<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
@@ -455,13 +478,18 @@ pub fn parse_commit(data: &[u8]) -> Result<ParsedCommit> {
     let first =
         next_line(data, &mut pos).ok_or_else(|| GitError::Repo("empty commit object".into()))?;
     let tree = hex_line(first, b"tree ")
-        .ok_or_else(|| GitError::Repo("commit does not start with a `tree <sha1>` line".into()))?;
+        .ok_or_else(|| GitError::Repo("commit does not start with a `tree <oid>` line".into()))?;
     let mut parents = Vec::new();
     loop {
         let save = pos;
         match next_line(data, &mut pos) {
             Some(l) => {
                 if let Some(p) = hex_line(l, b"parent ") {
+                    if p.kind() != tree.kind() {
+                        return Err(GitError::Repo(
+                            "commit mixes SHA-1 and SHA-256 tree/parent object IDs".into(),
+                        ));
+                    }
                     parents.push(p);
                 } else {
                     pos = save;
@@ -526,9 +554,9 @@ pub fn encode_commit(
     message: &[u8],
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw_headers.len() + message.len() + 128);
-    out.extend_from_slice(format!("tree {}\n", hex::encode(tree)).as_bytes());
+    out.extend_from_slice(format!("tree {}\n", oid_hex(tree)).as_bytes());
     for p in parents {
-        out.extend_from_slice(format!("parent {}\n", hex::encode(p)).as_bytes());
+        out.extend_from_slice(format!("parent {}\n", oid_hex(p)).as_bytes());
     }
     out.extend_from_slice(raw_headers);
     out.push(b'\n');
@@ -706,7 +734,7 @@ pub fn derive_change_id(repo: &str, git_oid: &GitOid, commit_secs: i64) -> Chang
     hasher.update(b"wot-git-change-id-v1\0");
     hasher.update(repo.as_bytes());
     hasher.update(b"\0");
-    hasher.update(git_oid);
+    hasher.update(git_oid.as_bytes());
     let h = *hasher.finalize().as_bytes();
     let ms = u64::try_from(commit_secs.max(0))
         .unwrap_or(0)
@@ -848,19 +876,24 @@ mod tests {
 
     #[test]
     fn git_map_keys_match_spec_layout() {
-        let oid = [7u8; 20];
+        let oid = GitOid::from([7u8; 20]);
         let k = git_map_forward_key("repo", &oid).unwrap();
         assert_eq!(k[0], 0x01);
         assert_eq!(&k[1..3], &[0, 4]);
         assert_eq!(&k[3..7], b"repo");
-        assert_eq!(&k[7..], &oid);
+        assert_eq!(&k[7..], oid.as_bytes());
         let wid = ObjectId::hash_bytes(b"x");
         let r = git_map_reverse_key("repo", &wid, &oid).unwrap();
         assert_eq!(r[0], 0x02);
         assert_eq!(&r[7..39], wid.as_bytes());
-        assert_eq!(&r[39..], &oid);
+        assert_eq!(&r[39..], oid.as_bytes());
         assert!(r.starts_with(&git_map_reverse_prefix("repo", &wid).unwrap()));
         assert!(git_map_forward_key("a\0b", &oid).is_err());
+
+        let oid256 = GitOid::from([8u8; 32]);
+        let k256 = git_map_forward_key("repo", &oid256).unwrap();
+        assert_eq!(&k256[7..], oid256.as_bytes());
+        assert_ne!(k, k256);
     }
 
     #[test]
@@ -875,6 +908,7 @@ mod tests {
             }],
             empty_dirs: vec![b"d".to_vec()],
             raw_message: Some(vec![0xff, b'\n']),
+            raw_commit_blake3: Some(ObjectId::hash_bytes(b"raw commit")),
         };
         let bytes = e.to_cbor_bytes().unwrap();
         assert_eq!(GitMapEntry::from_cbor_bytes(&bytes).unwrap(), e);
@@ -882,6 +916,7 @@ mod tests {
             unusual_modes: vec![],
             empty_dirs: vec![],
             raw_message: None,
+            raw_commit_blake3: None,
             ..e
         };
         let b2 = minimal.to_cbor_bytes().unwrap();
@@ -906,12 +941,12 @@ mod tests {
             RawTreeEntry {
                 mode: 0o100_644,
                 name: b"a".to_vec(),
-                oid: [1; 20],
+                oid: GitOid::from([1; 20]),
             },
             RawTreeEntry {
                 mode: 0o040_000,
                 name: b"d".to_vec(),
-                oid: [2; 20],
+                oid: GitOid::from([2; 20]),
             },
         ];
         let raw = encode_tree(&entries);
@@ -919,6 +954,24 @@ mod tests {
         let mut padded = b"040000 d\0".to_vec();
         padded.extend_from_slice(&[0; 20]);
         assert!(parse_tree(&padded).is_err());
+
+        let entries256 = vec![
+            RawTreeEntry {
+                mode: 0o100_644,
+                name: b"a".to_vec(),
+                oid: GitOid::from([3; 32]),
+            },
+            RawTreeEntry {
+                mode: 0o160_000,
+                name: b"sub".to_vec(),
+                oid: GitOid::from([4; 32]),
+            },
+        ];
+        let raw256 = encode_tree(&entries256);
+        assert_eq!(
+            parse_tree_with(&raw256, GitHashKind::Sha256).unwrap(),
+            entries256
+        );
     }
 
     #[test]
@@ -995,10 +1048,31 @@ author A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nhi\n";
     }
 
     #[test]
+    fn commit_parse_encode_sha256_and_reject_mixed() {
+        let raw256 = b"tree 6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321\n\
+parent 1111111111111111111111111111111111111111111111111111111111111111\n\
+author A <a@x> 1700000000 +0000\n\
+committer A <a@x> 1700000000 +0000\n\nsha256 msg\n";
+        let pc = parse_commit(raw256).unwrap();
+        assert_eq!(pc.tree.kind(), GitHashKind::Sha256);
+        assert_eq!(
+            encode_commit(&pc.tree, &pc.parents, &pc.raw_headers, &pc.message),
+            raw256
+        );
+
+        let mixed = b"tree 6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321\n\
+parent 1111111111111111111111111111111111111111\n\
+author A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nbad\n";
+        assert!(parse_commit(mixed).is_err());
+    }
+
+    #[test]
     fn change_id_is_deterministic_v7() {
-        let a = derive_change_id("r", &[1; 20], 1_700_000_000);
-        assert_eq!(a, derive_change_id("r", &[1; 20], 1_700_000_000));
-        assert_ne!(a, derive_change_id("r", &[2; 20], 1_700_000_000));
+        let oid1 = GitOid::from([1; 20]);
+        let oid2 = GitOid::from([2; 20]);
+        let a = derive_change_id("r", &oid1, 1_700_000_000);
+        assert_eq!(a, derive_change_id("r", &oid1, 1_700_000_000));
+        assert_ne!(a, derive_change_id("r", &oid2, 1_700_000_000));
         assert_eq!(a.as_uuid().get_version_num(), 7);
     }
 

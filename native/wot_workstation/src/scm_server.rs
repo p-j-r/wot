@@ -277,7 +277,7 @@ fn load_parent_and_disk_text(
                                 )
                             })?
                         }
-                        wot_model::EntryId::GitOid(_) => String::new(),
+                        wot_model::EntryId::GitOid(_) | wot_model::EntryId::GitSha256(_) => String::new(),
                     }
                 }
                 _ => String::new(),

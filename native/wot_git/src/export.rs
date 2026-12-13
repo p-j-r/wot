@@ -25,10 +25,10 @@ use crate::import::{read_main_seq, read_map_entry};
 use crate::meta::{
     ObjKind, RawTreeEntry, canonical_extra_for_commit, default_mode, derive_change_id_from,
     encode_commit, encode_tree, format_message_with_trailers, format_name_email, format_tz,
-    git_hash, git_map_reverse_prefix, main_seq_key, main_seq_value, parse_commit,
+    git_hash_for, git_map_reverse_prefix, main_seq_key, main_seq_value, parse_commit,
 };
 use crate::source::{GitSink, ObjectSource};
-use crate::{GitError, GitOid, Result, oid_hex};
+use crate::{GitError, GitHashKind, GitOid, Result, oid_hex};
 
 /// Resolves a principal to the `Name <email>` used in a `Co-authored-by:` trailer.
 pub trait IdentityResolver {
@@ -104,6 +104,9 @@ pub struct ExportOptions {
     pub at: ExportAt,
     /// `None` writes objects only and leaves every ref alone.
     pub lease: Option<RefLease>,
+    /// Target git object format when initializing or validating a target repository.
+    /// `None` auto-detects from `git_map` (defaulting to SHA-1 for native history).
+    pub object_format: Option<GitHashKind>,
 }
 
 impl ExportOptions {
@@ -115,6 +118,7 @@ impl ExportOptions {
             ref_name: "refs/heads/main".into(),
             at: ExportAt::Tip,
             lease: Some(RefLease::FastForward),
+            object_format: None,
         }
     }
 }
@@ -199,6 +203,7 @@ pub struct Exporter<'a> {
     repo: &'a str,
     sink: Option<&'a GitSink>,
     resolver: &'a dyn IdentityResolver,
+    hash_kind: GitHashKind,
     commits: HashMap<ObjectId, GitOid>,
     blobs: HashMap<ObjectId, GitOid>,
     trees: HashMap<ObjectId, GitOid>,
@@ -211,7 +216,8 @@ pub struct Exporter<'a> {
 }
 
 impl<'a> Exporter<'a> {
-    /// `sink == None` computes OIDs without writing anything (dry run).
+    /// `sink == None` computes SHA-1 OIDs without writing anything (use [`Self::with_hash_kind`]
+    /// for SHA-256 dry runs).
     #[must_use]
     pub fn new(
         store: &'a dyn StoreBackend,
@@ -219,11 +225,13 @@ impl<'a> Exporter<'a> {
         sink: Option<&'a GitSink>,
         resolver: &'a dyn IdentityResolver,
     ) -> Self {
+        let hash_kind = sink.map_or(GitHashKind::Sha1, GitSink::hash_kind);
         Self {
             store,
             repo,
             sink,
             resolver,
+            hash_kind,
             commits: HashMap::new(),
             blobs: HashMap::new(),
             trees: HashMap::new(),
@@ -231,6 +239,38 @@ impl<'a> Exporter<'a> {
             synthesized: 0,
             skipped_existing: 0,
         }
+    }
+
+    /// Construct an [`Exporter`] pinned to an explicit hash format.
+    pub fn with_hash_kind(
+        store: &'a dyn StoreBackend,
+        repo: &'a str,
+        sink: Option<&'a GitSink>,
+        resolver: &'a dyn IdentityResolver,
+        hash_kind: GitHashKind,
+    ) -> Result<Self> {
+        if let Some(s) = sink
+            && s.hash_kind() != hash_kind
+        {
+            return Err(GitError::Unsupported(format!(
+                "target git repository is `{}` but requested `{}`",
+                s.hash_kind().as_str(),
+                hash_kind.as_str()
+            )));
+        }
+        Ok(Self {
+            store,
+            repo,
+            sink,
+            resolver,
+            hash_kind,
+            commits: HashMap::new(),
+            blobs: HashMap::new(),
+            trees: HashMap::new(),
+            reused_imported: 0,
+            synthesized: 0,
+            skipped_existing: 0,
+        })
     }
 
     /// An imported commit the target repository already holds is reused as is (git writes a
@@ -252,7 +292,7 @@ impl<'a> Exporter<'a> {
     fn emit(&self, kind: ObjKind, data: &[u8]) -> Result<GitOid> {
         match self.sink {
             Some(s) => s.write(kind, data),
-            None => git_hash(kind, data),
+            None => git_hash_for(self.hash_kind, kind, data),
         }
     }
 
@@ -324,7 +364,24 @@ impl<'a> Exporter<'a> {
                         .ok_or_else(|| GitError::Unsupported("entry has no git mode".into()))?;
                     (mode, self.blob_oid(&b)?)
                 }
-                (EntryKind::Gitlink, EntryId::GitOid(o)) => (0o160_000, o),
+                (EntryKind::Gitlink, EntryId::GitOid(o)) => {
+                    if self.hash_kind != GitHashKind::Sha1 {
+                        return Err(GitError::Unsupported(
+                            "cannot export 20-byte SHA-1 gitlink into a SHA-256 git repository"
+                                .into(),
+                        ));
+                    }
+                    (0o160_000, GitOid::Sha1(o))
+                }
+                (EntryKind::Gitlink, EntryId::GitSha256(o)) => {
+                    if self.hash_kind != GitHashKind::Sha256 {
+                        return Err(GitError::Unsupported(
+                            "cannot export 32-byte SHA-256 gitlink into a SHA-1 git repository"
+                                .into(),
+                        ));
+                    }
+                    (0o160_000, GitOid::Sha256(o))
+                }
                 (EntryKind::Conflict, _) => {
                     return Err(GitError::Unsupported(format!(
                         "cannot export a conflicted tree (entry `{}`)",
@@ -375,19 +432,18 @@ impl<'a> Exporter<'a> {
             .ok_or_else(|| GitError::Invalid("export produced no commit".into()))
     }
 
-    /// Every git OID Wot associates with `rev` (reverse `git_map`), ascending.
+    /// Every git OID Wot associates with `rev` matching `self.hash_kind`, ascending.
     fn mapped_git_oids(&self, rev: &ObjectId) -> Result<Vec<GitOid>> {
         let prefix = git_map_reverse_prefix(self.repo, rev)?;
         let rows = self.store.kv_prefix_scan(KvPartition::GitMap, &prefix)?;
+        let want_len = self.hash_kind.len_bytes();
         Ok(rows
             .into_iter()
             .filter_map(|(k, _)| {
                 let tail = k.get(prefix.len()..)?;
-                let mut o = [0u8; 20];
-                (tail.len() == 20).then(|| {
-                    o.copy_from_slice(tail);
-                    o
-                })
+                (tail.len() == want_len)
+                    .then(|| GitOid::from_slice(tail).ok())
+                    .flatten()
             })
             .collect())
     }
@@ -422,7 +478,7 @@ impl<'a> Exporter<'a> {
                 .clone()
                 .unwrap_or_else(|| rev.description.clone().into_bytes());
             let bytes = encode_commit(&tree_oid, &parent_oids, &entry.raw_headers, &message);
-            if git_hash(ObjKind::Commit, &bytes)? != *mapped {
+            if git_hash_for(self.hash_kind, ObjKind::Commit, &bytes)? != *mapped {
                 continue;
             }
             // The stored git_meta_hash must describe exactly what we just rebuilt.
@@ -441,7 +497,7 @@ impl<'a> Exporter<'a> {
         if let Some(first) = candidates.first() {
             return Err(GitError::RoundTrip {
                 oid: oid_hex(first),
-                why: "no git_map entry rebuilds to its recorded SHA-1".into(),
+                why: "no git_map entry rebuilds to its recorded git OID".into(),
             });
         }
 
@@ -509,10 +565,58 @@ pub fn resolve_at(
     }
 }
 
-/// The git SHA-1 `rev` would export to, without writing anything.
+/// Detect the git hash format (`sha1` vs `sha256`) of `repo` by scanning reverse `git_map`
+/// entries along `tip_rev` and its first-parent chain (up to 64 revisions).
+pub fn detect_repo_hash_kind(
+    store: &dyn StoreBackend,
+    repo: &str,
+    tip_rev: &ObjectId,
+) -> Result<GitHashKind> {
+    let mut cur = Some(*tip_rev);
+    let mut saw_sha1 = false;
+    let mut saw_sha256 = false;
+    for _ in 0..64 {
+        let Some(rev_id) = cur else {
+            break;
+        };
+        let prefix = git_map_reverse_prefix(repo, &rev_id)?;
+        for (k, _) in store.kv_prefix_scan(KvPartition::GitMap, &prefix)? {
+            match k.len().checked_sub(prefix.len()) {
+                Some(20) => saw_sha1 = true,
+                Some(32) => saw_sha256 = true,
+                _ => {}
+            }
+        }
+        if saw_sha1 || saw_sha256 {
+            break;
+        }
+        let Ok(rev) = load_revision(store, &rev_id) else {
+            break;
+        };
+        cur = rev.parents.first().copied();
+    }
+    if saw_sha256 && !saw_sha1 {
+        Ok(GitHashKind::Sha256)
+    } else {
+        Ok(GitHashKind::Sha1)
+    }
+}
+
+/// The git OID `rev` would export to under auto-detected hash format, without writing anything.
 pub fn compute_git_oid(store: &dyn StoreBackend, repo: &str, rev: &ObjectId) -> Result<GitOid> {
+    let hash_kind = detect_repo_hash_kind(store, repo, rev)?;
+    compute_git_oid_with_hash(store, repo, rev, hash_kind)
+}
+
+/// The git OID `rev` would export to under `hash_kind`, without writing anything.
+pub fn compute_git_oid_with_hash(
+    store: &dyn StoreBackend,
+    repo: &str,
+    rev: &ObjectId,
+    hash_kind: GitHashKind,
+) -> Result<GitOid> {
     let resolver = StoreIdentityResolver(store);
-    Exporter::new(store, repo, None, &resolver).export_revision(rev)
+    Exporter::with_hash_kind(store, repo, None, &resolver, hash_kind)?.export_revision(rev)
 }
 
 /// Is `anc` reachable from `desc` through commit parents?
@@ -543,7 +647,30 @@ pub fn export(
     target: &Path,
 ) -> Result<ExportReport> {
     let (tip_rev, _) = resolve_at(store, &opts.repo_id, &opts.at)?;
-    let sink = GitSink::open_or_init(target)?;
+    let init_hash = match opts.object_format {
+        Some(k) => k,
+        None => detect_repo_hash_kind(store, &opts.repo_id, &tip_rev)?,
+    };
+    let sink = GitSink::open_or_init_with_hash(target, init_hash)?;
+    if let Some(req_fmt) = opts.object_format
+        && req_fmt != sink.hash_kind()
+    {
+        return Err(GitError::Unsupported(format!(
+            "target git repository is `{}` but requested `{}`",
+            sink.hash_kind().as_str(),
+            req_fmt.as_str()
+        )));
+    }
+    if let Some(RefLease::Expect(want)) = &opts.lease
+        && want.kind() != sink.hash_kind()
+    {
+        return Err(GitError::Invalid(format!(
+            "lease expected OID {} ({}) does not match target format `{}`",
+            oid_hex(want),
+            want.kind().as_str(),
+            sink.hash_kind().as_str()
+        )));
+    }
     let resolver = StoreIdentityResolver(store);
     let mut ex = Exporter::new(store, &opts.repo_id, Some(&sink), &resolver);
     let tip_git_oid = ex.export_revision(&tip_rev)?;

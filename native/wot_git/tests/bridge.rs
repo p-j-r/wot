@@ -13,7 +13,7 @@ use wot_git::import::{ImportOptions, ImportReport, import_path, read_main_seq, r
 use wot_git::meta::{GitMapEntry, canonical_extra_for_commit, parse_commit, parse_tree};
 use wot_git::sanitize::{QuarantineContext, ViolationKind, check_direct_push};
 use wot_git::source::{GitSink, GitSource, ObjectSource};
-use wot_git::{oid_hex, parse_oid};
+use wot_git::{GitHashKind, GitOid, oid_hex, parse_oid};
 use wot_model::{
     ByChain, ChangedOp, CoAuthor, EntryId, EntryKind, PrincipalKind, Provenance, RevisionObject,
     Timestamps, TreeEntry, TreeObject, ViaEntry, WotObject,
@@ -638,7 +638,7 @@ fn lease_semantics_never_overwrite_the_host() {
         export(&store, &o, &target),
         Err(GitError::LeaseRejected(_))
     ));
-    o.lease = Some(RefLease::Expect([9; 20]));
+    o.lease = Some(RefLease::Expect(GitOid::from([9; 20])));
     assert!(matches!(
         export(&store, &o, &target),
         Err(GitError::LeaseRejected(_))
@@ -701,7 +701,7 @@ fn quarantine_detects_hostile_direct_push_and_prints_safe_command() {
         branch_ref: "refs/heads/main",
         known_good_git_oid: Some(&known_good),
     };
-    let is_known = |o: &[u8; 20]| read_map_entry(&store, REPO, o).unwrap().is_some();
+    let is_known = |o: &GitOid| read_map_entry(&store, REPO, o).unwrap().is_some();
     let report = check_direct_push(&hostile, &host_tip, &is_known, &ctx).unwrap();
     assert!(report.quarantined);
     assert_eq!(report.commits.len(), 1);
@@ -855,7 +855,7 @@ fn git_map_rows_follow_the_section_20_1_layout() {
     let (git, rev) = rep.commits[0];
     // forward: 0x01 | repo_len_u16 | repo | git_oid
     let mut fk = vec![0x01, 0, 1, b'r'];
-    fk.extend_from_slice(&git);
+    fk.extend_from_slice(git.as_bytes());
     let fv = store
         .kv_get(KvPartition::GitMap, &fk)
         .unwrap()
@@ -863,10 +863,11 @@ fn git_map_rows_follow_the_section_20_1_layout() {
     let entry = GitMapEntry::from_cbor_bytes(&fv).unwrap();
     assert_eq!(entry.wot_id, rev);
     assert_eq!(entry.git_kind, 1);
+    assert!(entry.raw_commit_blake3.is_some());
     // reverse: 0x02 | repo_len_u16 | repo | wot_id | git_oid  ->  1B presence tag
     let mut rk = vec![0x02, 0, 1, b'r'];
     rk.extend_from_slice(rev.as_bytes());
-    rk.extend_from_slice(&git);
+    rk.extend_from_slice(git.as_bytes());
     assert_eq!(
         store.kv_get(KvPartition::GitMap, &rk).unwrap(),
         Some(vec![1])
@@ -875,4 +876,325 @@ fn git_map_rows_follow_the_section_20_1_layout() {
     let rows = store.kv_prefix_scan(KvPartition::GitMap, &[0x01]).unwrap();
     assert_eq!(rows.len(), 4);
     let _ = (parse_oid, ExportAt::Tip);
+}
+
+fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
+    let git = git_bin().expect("/usr/bin/git must exist");
+    let out = std::process::Command::new(git)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Alice Test")
+        .env("GIT_AUTHOR_EMAIL", "alice@test.example")
+        .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+        .env("GIT_COMMITTER_NAME", "Alice Test")
+        .env("GIT_COMMITTER_EMAIL", "alice@test.example")
+        .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+        .args(["-c", "core.hooksPath=/dev/null", "-c", "init.defaultBranch=main"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn overwrite_loose_object(git_dir: &std::path::Path, target_hex: &str, replacement_hex: &str) {
+    let dst = git_dir
+        .join("objects")
+        .join(&target_hex[..2])
+        .join(&target_hex[2..]);
+    let src = git_dir
+        .join("objects")
+        .join(&replacement_hex[..2])
+        .join(&replacement_hex[2..]);
+    assert!(dst.is_file(), "expected loose object at {}", dst.display());
+    assert!(src.is_file(), "expected loose object at {}", src.display());
+    let bytes = std::fs::read(&src).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    std::fs::write(&dst, bytes).unwrap();
+}
+
+#[test]
+fn tampered_local_blob_rejected_on_import() {
+    if git_bin().is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-q"]);
+    std::fs::write(work.join("a.txt"), b"clean content\n").unwrap();
+    run_git(&work, &["add", "a.txt"]);
+    run_git(&work, &["commit", "-q", "-m", "initial"]);
+
+    let blob_clean = run_git(&work, &["rev-parse", "HEAD:a.txt"]);
+    std::fs::write(tmp.path().join("evil.txt"), b"tampered payload\n").unwrap();
+    let blob_evil = run_git(
+        &work,
+        &[
+            "hash-object",
+            "-w",
+            tmp.path().join("evil.txt").to_str().unwrap(),
+        ],
+    );
+    overwrite_loose_object(&work.join(".git"), &blob_clean, &blob_evil);
+
+    let (_d, store) = new_store();
+    let err = import_path(&store, &work, &ImportOptions::new(REPO)).unwrap_err();
+    assert!(
+        matches!(&err, GitError::Collision { oid, .. } if oid == &blob_clean),
+        "expected Collision for {blob_clean}, got {err:?}"
+    );
+    assert_store_empty(&store);
+}
+
+#[test]
+fn tampered_local_tree_rejected_on_import() {
+    if git_bin().is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-q"]);
+    std::fs::write(work.join("a.txt"), b"v1\n").unwrap();
+    run_git(&work, &["add", "a.txt"]);
+    run_git(&work, &["commit", "-q", "-m", "c1"]);
+    let tree1 = run_git(&work, &["rev-parse", "HEAD^{tree}"]);
+
+    std::fs::write(work.join("b.txt"), b"v2\n").unwrap();
+    run_git(&work, &["add", "b.txt"]);
+    run_git(&work, &["commit", "-q", "-m", "c2"]);
+    let tree2 = run_git(&work, &["rev-parse", "HEAD^{tree}"]);
+
+    // Point HEAD back to c1 and overwrite loose tree1 with tree2's compressed object bytes.
+    run_git(&work, &["reset", "--hard", "-q", "HEAD~1"]);
+    overwrite_loose_object(&work.join(".git"), &tree1, &tree2);
+
+    let (_d, store) = new_store();
+    let err = import_path(&store, &work, &ImportOptions::new(REPO)).unwrap_err();
+    assert!(
+        matches!(&err, GitError::Collision { oid, .. } if oid == &tree1),
+        "expected Collision for {tree1}, got {err:?}"
+    );
+    assert_store_empty(&store);
+}
+
+#[test]
+fn incremental_import_rejects_git_map_collision() {
+    let (_d0, full) = new_store();
+    let full_rep = import_bundle(&full, "basic_history.bundle");
+    let c1_oid = full_rep.commits[0].0;
+    let c1_hex = oid_hex(&c1_oid);
+
+    // 1. Collision when incremental import sees `c1` as the branch tip.
+    let (_d1, store_tip) = new_store();
+    let mut o1 = ImportOptions::new(REPO);
+    o1.until = Some(c1_hex.clone());
+    import_path(&store_tip, &fixture("basic_history.bundle"), &o1).unwrap();
+
+    let key = wot_git::meta::git_map_forward_key(REPO, &c1_oid).unwrap();
+    let mut entry = GitMapEntry::from_cbor_bytes(
+        &store_tip.kv_get(KvPartition::GitMap, &key).unwrap().unwrap(),
+    )
+    .unwrap();
+    let orig_blake3 = entry.raw_commit_blake3.expect("new imports record raw_commit_blake3");
+    entry.raw_commit_blake3 = Some(wot_proto::ObjectId::hash_bytes(b"colliding commit body"));
+    store_tip
+        .kv_put(KvPartition::GitMap, &key, &entry.to_cbor_bytes().unwrap())
+        .unwrap();
+
+    let err_tip = import_path(&store_tip, &fixture("basic_history.bundle"), &o1).unwrap_err();
+    assert!(
+        matches!(&err_tip, GitError::Collision { oid, .. } if oid == &c1_hex),
+        "expected tip Collision for {c1_hex}, got {err_tip:?}"
+    );
+
+    // 2. Collision when `c1` is encountered as an ancestor during incremental discovery of `main`.
+    let err_parent = import_path(
+        &store_tip,
+        &fixture("basic_history.bundle"),
+        &ImportOptions::new(REPO),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err_parent, GitError::Collision { oid, .. } if oid == &c1_hex),
+        "expected ancestor Collision for {c1_hex}, got {err_parent:?}"
+    );
+
+    // 3. Legacy `git_map` entry (raw_commit_blake3 = None) still detects header/message tampering.
+    entry.raw_commit_blake3 = None;
+    entry.raw_headers = b"author Spoofed <spoof@example.com> 1 +0000\ncommitter Spoofed <spoof@example.com> 1 +0000\n".to_vec();
+    store_tip
+        .kv_put(KvPartition::GitMap, &key, &entry.to_cbor_bytes().unwrap())
+        .unwrap();
+    let err_legacy = import_path(
+        &store_tip,
+        &fixture("basic_history.bundle"),
+        &ImportOptions::new(REPO),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err_legacy, GitError::Collision { oid, .. } if oid == &c1_hex),
+        "expected legacy Collision for {c1_hex}, got {err_legacy:?}"
+    );
+    assert_ne!(
+        orig_blake3,
+        wot_proto::ObjectId::hash_bytes(b"colliding commit body")
+    );
+}
+
+#[test]
+fn sha256_repo_and_v3_bundle_roundtrip() {
+    if git_bin().is_none() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("sha256_work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "--object-format=sha256", "-q"]);
+
+    // c1 (main): file, exec script, symlink, nested dir, and 32-byte SHA-256 submodule gitlink.
+    std::fs::create_dir_all(work.join("bin")).unwrap();
+    std::fs::create_dir_all(work.join("src")).unwrap();
+    std::fs::write(work.join("README.md"), b"hello sha256\n").unwrap();
+    std::fs::write(work.join("bin/run.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            work.join("bin/run.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("README.md", work.join("link")).unwrap();
+    }
+    std::fs::write(work.join("src/a.txt"), b"alpha\n").unwrap();
+    run_git(&work, &["add", "README.md", "bin/run.sh", "src/a.txt"]);
+    #[cfg(unix)]
+    run_git(&work, &["add", "link"]);
+    let sub256 = "22".repeat(32);
+    run_git(
+        &work,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub256},submod"),
+        ],
+    );
+    run_git(&work, &["commit", "-q", "-m", "root sha256"]);
+
+    // Side branch + main rename + 2-parent merge.
+    run_git(&work, &["checkout", "-q", "-b", "feat"]);
+    std::fs::write(work.join("feat.txt"), b"feature\n").unwrap();
+    run_git(&work, &["add", "feat.txt"]);
+    run_git(&work, &["commit", "-q", "-m", "feat"]);
+
+    run_git(&work, &["checkout", "-q", "main"]);
+    run_git(&work, &["mv", "src/a.txt", "src/b.txt"]);
+    run_git(&work, &["commit", "-q", "-m", "rename a->b"]);
+    run_git(&work, &["merge", "--no-ff", "-q", "-m", "merge feat", "feat"]);
+    let expected_tip = run_git(&work, &["rev-parse", "HEAD"]);
+    assert_eq!(expected_tip.len(), 64);
+
+    // Create a v3 `@object-format=sha256` bundle.
+    let bundle_path = tmp.path().join("sha256.bundle");
+    run_git(
+        &work,
+        &[
+            "bundle",
+            "create",
+            bundle_path.to_str().unwrap(),
+            "--all",
+        ],
+    );
+    let hdr_bytes = std::fs::read(&bundle_path).unwrap();
+    let hdr = wot_git::source::parse_bundle_header(&hdr_bytes).unwrap();
+    assert_eq!(hdr.hash_kind, GitHashKind::Sha256);
+
+    // Import from both the live SHA-256 repo and the v3 bundle.
+    let (_dr, store_repo) = new_store();
+    let rep_repo = import_path(&store_repo, &work, &ImportOptions::new(REPO)).unwrap();
+    assert_eq!(rep_repo.object_format, GitHashKind::Sha256);
+    assert_eq!(oid_hex(&rep_repo.tip_git_oid), expected_tip);
+    assert_eq!(rep_repo.imported, 4);
+
+    let (_db, store_bundle) = new_store();
+    let rep_bundle = import_path(&store_bundle, &bundle_path, &ImportOptions::new(REPO)).unwrap();
+    assert_eq!(rep_bundle.object_format, GitHashKind::Sha256);
+    assert_eq!(rep_bundle.tip_rev, rep_repo.tip_rev);
+    assert_eq!(rep_bundle.tip_git_oid, rep_repo.tip_git_oid);
+
+    // Verify SHA-256 gitlink in Wot's TreeObject.
+    let tip_rev = load_rev(&store_repo, &rep_repo.tip_rev);
+    let tip_tree = load_tree(&store_repo, &tip_rev.tree);
+    let sub_ent = tip_tree.entries.iter().find(|e| e.name == b"submod").unwrap();
+    assert_eq!(sub_ent.kind, EntryKind::Gitlink);
+    assert!(matches!(sub_ent.id, EntryId::GitSha256(o) if o == [0x22; 32]));
+    assert_eq!(sub_ent.size, 32);
+
+    // Dry-run & real export auto-detect SHA-256 without explicit flag and round-trip 64-hex OIDs byte-for-byte.
+    for (git, rev) in &rep_repo.commits {
+        assert_eq!(compute_git_oid(&store_repo, REPO, rev).unwrap(), *git);
+    }
+    let exported_dir = tmp.path().join("exported_sha256.git");
+    let mut eo = ExportOptions::new(REPO);
+    eo.lease = Some(RefLease::Create);
+    let exp = export(&store_repo, &eo, &exported_dir).unwrap();
+    assert_eq!(exp.tip_git_oid, rep_repo.tip_git_oid);
+
+    let src_live = GitSource::open(&work).unwrap();
+    let src_exp = GitSource::open(&exported_dir).unwrap();
+    assert_eq!(src_exp.hash_kind(), GitHashKind::Sha256);
+    assert_eq!(
+        assert_reachable(&src_live, &rep_repo.tip_git_oid),
+        assert_reachable(&src_exp, &rep_repo.tip_git_oid)
+    );
+    let out_rev = run_git(
+        &exported_dir,
+        &["--git-dir", exported_dir.to_str().unwrap(), "rev-parse", "refs/heads/main"],
+    );
+    assert_eq!(out_rev, expected_tip);
+    run_git(
+        &exported_dir,
+        &[
+            "--git-dir",
+            exported_dir.to_str().unwrap(),
+            "fsck",
+            "--strict",
+            "--full",
+            "--no-dangling",
+        ],
+    );
+
+    // Cross-format export with SHA-256 gitlink into SHA-1 must fail clearly.
+    let mut bad_eo = ExportOptions::new(REPO);
+    bad_eo.object_format = Some(GitHashKind::Sha1);
+    let bad_dir = tmp.path().join("bad_sha1.git");
+    assert!(matches!(
+        export(&store_repo, &bad_eo, &bad_dir),
+        Err(GitError::Unsupported(_))
+    ));
+
+    // Incremental import on SHA-256 repo after adding one more commit.
+    std::fs::write(work.join("next.txt"), b"next\n").unwrap();
+    run_git(&work, &["add", "next.txt"]);
+    run_git(&work, &["commit", "-q", "-m", "inc"]);
+    let next_tip = run_git(&work, &["rev-parse", "HEAD"]);
+    let inc = import_path(&store_repo, &work, &ImportOptions::new(REPO)).unwrap();
+    assert_eq!(inc.imported, 1);
+    assert_eq!(inc.already_known, 1);
+    assert_eq!(oid_hex(&inc.tip_git_oid), next_tip);
+    let inc_exp = export(&store_repo, &ExportOptions::new(REPO), &exported_dir).unwrap();
+    assert_eq!(oid_hex(&inc_exp.tip_git_oid), next_tip);
 }

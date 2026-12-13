@@ -9,6 +9,7 @@
     start_link/0,
     start_link/1,
     run_sweep/1,
+    verify_store/1,
     purge/3,
     purge_epoch/0,
     tombs_since/1
@@ -45,6 +46,14 @@ start_link(Opts) when is_map(Opts) ->
 run_sweep(Opts) when is_map(Opts) ->
     try
         gen_server:call(?MODULE, {run_sweep, Opts}, 60000)
+    catch
+        exit:Reason -> {error, Reason}
+    end.
+
+-spec verify_store(map()) -> {ok, map()} | {error, term()}.
+verify_store(Opts) when is_map(Opts) ->
+    try
+        gen_server:call(?MODULE, {verify_store, Opts}, 120000)
     catch
         exit:Reason -> {error, Reason}
     end.
@@ -105,6 +114,36 @@ handle_call({run_sweep, Opts}, _From, State) ->
         <<"min_gc_age_secs">> => MinAge
     },
     Reply = case wot_port:call(Port, Req, <<>>, 60000) of
+        {ok, #{<<"ok">> := true, <<"data">> := Data}, _, _} ->
+            {ok, Data};
+        {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->
+            {error, map_err(Err)};
+        Err ->
+            Err
+    end,
+    {reply, Reply, State};
+handle_call({verify_store, Opts}, _From, State) ->
+    Port = maps:get(engine_port, Opts, State#state.engine_port),
+    RawRoots = maps:get(roots, Opts, maps:get(<<"roots">>, Opts, [])),
+    Roots = [wot_ref:format_blake3(wot_ref:parse_blake3(R)) || R <- RawRoots],
+    Strict = maps:get(strict, Opts, maps:get(<<"strict">>, Opts, false)),
+    Unreachable = maps:get(unreachable, Opts, maps:get(<<"unreachable">>, Opts, false)),
+    Full = maps:get(full, Opts, maps:get(<<"full">>, Opts, false)),
+    Overrides0 = maps:get(overrides, Opts, maps:get(<<"overrides">>, Opts, #{})),
+    Overrides = maps:fold(
+        fun(K, V, Acc) -> Acc#{wot_ref:to_bin(K) => wot_ref:to_bin(V)} end,
+        #{},
+        Overrides0
+    ),
+    Req = #{
+        <<"op">> => <<"store_verify">>,
+        <<"strict">> => Strict =:= true,
+        <<"unreachable">> => Unreachable =:= true,
+        <<"full">> => Full =:= true,
+        <<"roots">> => Roots,
+        <<"overrides">> => Overrides
+    },
+    Reply = case wot_port:call(Port, Req, <<>>, 120000) of
         {ok, #{<<"ok">> := true, <<"data">> := Data}, _, _} ->
             {ok, Data};
         {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->

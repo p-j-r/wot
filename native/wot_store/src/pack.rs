@@ -46,7 +46,7 @@ pub const INDEX_ENTRY_LEN: u64 = 48;
 /// Footer: `index_offset(u64) | entry_count(u64) | footer_blake3(32)`.
 pub const FOOTER_LEN: u64 = 48;
 /// `GBAO` + id(32) + outboard_len(4).
-const GBAO_FIXED_LEN: u64 = 40;
+pub(crate) const GBAO_FIXED_LEN: u64 = 40;
 
 pub const CODEC_RAW: u8 = 0;
 pub const CODEC_ZSTD: u8 = 1;
@@ -136,10 +136,10 @@ pub fn now_ns() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
-fn be32(b: &[u8]) -> u32 {
+pub(crate) fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes(b.try_into().expect("4 bytes"))
 }
-fn be64(b: &[u8]) -> u64 {
+pub(crate) fn be64(b: &[u8]) -> u64 {
     u64::from_be_bytes(b.try_into().expect("8 bytes"))
 }
 
@@ -456,7 +456,9 @@ pub(crate) fn read_sealed_index(path: &Path, footer: &Footer) -> io::Result<Vec<
     let mut buf = vec![0u8; (footer.entry_count * INDEX_ENTRY_LEN) as usize];
     read_exact_at(&f, &mut buf, footer.index_offset)?;
     Ok(buf
-        .chunks_exact(INDEX_ENTRY_LEN as usize)
+        .as_chunks::<{ INDEX_ENTRY_LEN as usize }>()
+        .0
+        .iter()
         .map(|e| ScanRec {
             id: ObjectId(e[0..32].try_into().expect("32")),
             offset: be64(&e[32..40]),

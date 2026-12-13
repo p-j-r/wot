@@ -379,6 +379,8 @@ is_owner_action_op(<<"reload_acls">>) -> true;
 is_owner_action_op(<<"purge">>) -> true;
 is_owner_action_op(<<"purge_blob">>) -> true;
 is_owner_action_op(<<"gc_sweep">>) -> true;
+is_owner_action_op(<<"store_verify">>) -> true;
+is_owner_action_op(<<"verify">>) -> true;
 is_owner_action_op(<<"release_cherry_pick">>) -> true;
 is_owner_action_op(<<"flaky_clear">>) -> true;
 is_owner_action_op(<<"set_push_policy">>) -> true;
@@ -600,6 +602,13 @@ route_operation(CallerCtx, <<"gc_sweep">>, Args, _Payload, _Extra) ->
     case wot_auth:check_owner_action(CallerCtx, undefined, brain, gc_sweep) of
         {error, _} = Err -> Err;
         ok -> wot_gc:run_sweep(Args)
+    end;
+
+route_operation(CallerCtx, Method, Args, _Payload, _Extra)
+  when Method =:= <<"store_verify">>; Method =:= <<"verify">> ->
+    case wot_auth:check_owner_action(CallerCtx, undefined, brain, store_verify) of
+        {error, _} = Err -> Err;
+        ok -> wot_gc:verify_store(Args)
     end;
 
 %% ── Landing (`wot_land`) ────────────────────────────────────────────

@@ -208,6 +208,9 @@ pub enum Commands {
     /// Watch workspace changes and update prompt status.
     Watch(WatchArgs),
 
+    /// Verify repository and object-store integrity (connectivity, hashes, ref logs, and schemas).
+    Verify(VerifyArgs),
+
     /// Print compact shell prompt status (`<= 5 ms`).
     Prompt(PromptArgs),
 
@@ -687,6 +690,31 @@ pub struct WatchArgs {
     /// Perform a single snapshot + prompt refresh and exit.
     #[arg(long)]
     pub once: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct VerifyArgs {
+    /// Verify the local workstation or workspace object store (default unless --brain or --store is set).
+    #[arg(long)]
+    pub local: bool,
+    /// Verify the central brain object store (brain owner only).
+    #[arg(long)]
+    pub brain: bool,
+    /// Explicit path to a LooseStore or FjallPackStore directory.
+    #[arg(long, value_name = "PATH")]
+    pub store: Option<PathBuf>,
+    /// Promote configurable checks to errors and verify full pack footers and Bao outboards.
+    #[arg(long)]
+    pub strict: bool,
+    /// List live objects unreachable from any root.
+    #[arg(long)]
+    pub unreachable: bool,
+    /// Verify sealed pack footer checksums and full 64 KiB Bao outboards.
+    #[arg(long)]
+    pub full: bool,
+    /// Override a check severity (`<check_id>=<ignore|warn|error>`).
+    #[arg(long = "check", value_name = "ID=SEVERITY")]
+    pub checks: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1591,6 +1619,17 @@ async fn dispatch_async(cli: Cli, cfg: WorkstationConfig) -> Result<(), CliError
             }
             Ok(())
         }
+        Some(Commands::Verify(args)) => {
+            handle_verify(
+                &cfg,
+                ws_override.as_deref(),
+                repo_override.as_deref(),
+                plain_flag,
+                args,
+                json_out,
+            )
+            .await
+        }
         Some(Commands::Prompt(_) | Commands::Completions(_) | Commands::Manpages(_) | Commands::Daemon) => {
             unreachable!("handled before async dispatch")
         }
@@ -2270,7 +2309,7 @@ fn collect_conflict_items(
                 .first()
                 .and_then(|s| match s.id {
                     EntryId::Wot(id) => read_blob_bytes(store, &id).ok(),
-                    EntryId::GitOid(_) => None,
+                    EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
                 })
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
@@ -2279,7 +2318,7 @@ fn collect_conflict_items(
                 .get(1)
                 .and_then(|s| match s.id {
                     EntryId::Wot(id) => read_blob_bytes(store, &id).ok(),
-                    EntryId::GitOid(_) => None,
+                    EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
                 })
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
@@ -2288,7 +2327,7 @@ fn collect_conflict_items(
                 .first()
                 .and_then(|s| match s.id {
                     EntryId::Wot(id) => read_blob_bytes(store, &id).ok(),
-                    EntryId::GitOid(_) => None,
+                    EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
                 })
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .unwrap_or_default();
@@ -2322,7 +2361,7 @@ fn lookup_entry_id(store: &dyn wot_store::StoreBackend, tree_id: &ObjectId, rel:
         }
         match entry.id {
             EntryId::Wot(sub) => cur_tree = sub,
-            EntryId::GitOid(_) => return None,
+            EntryId::GitOid(_) | EntryId::GitSha256(_) => return None,
         }
     }
     None
@@ -2447,6 +2486,176 @@ fn load_key_material(path_or_key: &str) -> Result<String, CliError> {
         Ok(fs::read_to_string(p)?.trim().to_owned())
     } else {
         Ok(path_or_key.trim().to_owned())
+    }
+}
+
+async fn handle_verify(
+    cfg: &WorkstationConfig,
+    ws_override: Option<&str>,
+    repo_override: Option<&str>,
+    plain_flag: bool,
+    args: VerifyArgs,
+    json_out: bool,
+) -> Result<(), CliError> {
+    if args.brain && (args.local || args.store.is_some()) {
+        return Err(CliError::syntax(
+            "Cannot combine --brain with --local or --store.",
+            "wot verify --brain  OR  wot verify --local",
+        ));
+    }
+
+    let mut opts = wot_store::VerifyOptions {
+        strict: args.strict,
+        unreachable: args.unreachable,
+        full: args.full,
+        roots: Vec::new(),
+        overrides: BTreeMap::new(),
+    };
+
+    // Load optional [verify] check overrides from `<ws_root>/.wot/config.toml` if in a workspace.
+    if let Ok(cwd) = env::current_dir()
+        && let Some((ws_root, _)) = find_workspace_root(&cwd)
+    {
+        let repo_cfg = ws_root.join(".wot").join("config.toml");
+        if repo_cfg.is_file()
+            && let Ok(raw) = fs::read_to_string(&repo_cfg)
+            && let Ok(val) = toml::from_str::<toml::Value>(&raw)
+            && let Some(tbl) = val.get("verify").and_then(toml::Value::as_table)
+        {
+            for (k, v) in tbl {
+                if let Some(sev) = v.as_str() {
+                    opts.apply_override_str(&format!("{k}={sev}")).map_err(|e| {
+                        CliError::syntax(
+                            format!("Invalid [verify] entry '{k} = {sev}' in {}: {e}", repo_cfg.display()),
+                            "wot verify --strict",
+                        )
+                    })?;
+                }
+            }
+        }
+    }
+
+    for spec in &args.checks {
+        opts.apply_override_str(spec).map_err(|e| {
+            CliError::syntax(
+                format!("Invalid --check value '{spec}': {e}"),
+                "wot verify --check case_collision=ignore",
+            )
+        })?;
+    }
+
+    let report: wot_store::VerifyReport = if args.brain {
+        ensure_not_agent_eh_token("wot verify --brain")?;
+        let (addr, _pk, tok) = require_brain_only(cfg, "verify")?;
+        let mut ov_map = BTreeMap::new();
+        for (k, v) in &opts.overrides {
+            ov_map.insert(k.to_string(), v.to_string());
+        }
+        let (data, _) = call_brain_op(
+            &addr,
+            Some(&tok),
+            "verify",
+            WireOp::StoreVerify {
+                strict: opts.strict,
+                unreachable: opts.unreachable,
+                full: opts.full,
+                roots: opts.roots.clone(),
+                overrides: ov_map,
+            },
+            Vec::new(),
+        )
+        .await?;
+        serde_json::from_value(data).map_err(|e| {
+            CliError::domain(
+                format!("Invalid store_verify payload from brain: {e}"),
+                Vec::new(),
+                "wot verify --local",
+            )
+        })?
+    } else {
+        let store_path = if let Some(p) = args.store {
+            p
+        } else {
+            let ctx = resolve_workspace_context(cfg, ws_override, repo_override, plain_flag)?;
+            if ctx.is_plain() {
+                let pcfg = plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref());
+                wot_workstation::expand_user_path(&pcfg.workstation.local_store_dir)
+            } else {
+                wot_workstation::expand_user_path(&cfg.workstation.local_store_dir)
+            }
+        };
+        wot_store::verify_store_path(&store_path, &opts).map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("Locked") || msg.contains("locked") {
+                CliError::domain(
+                    format!("Local object store at {} is currently locked by 'wot _daemon'.", store_path.display()),
+                    vec![format!("store: {}", store_path.display())],
+                    "Stop the running daemon or inspect the central brain with 'wot verify --brain'.",
+                )
+            } else {
+                CliError::domain(
+                    format!("Store verification failed to open {}: {msg}", store_path.display()),
+                    vec![format!("store: {}", store_path.display())],
+                    "wot verify --store <PATH>",
+                )
+            }
+        })?
+    };
+
+    if json_out {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
+        );
+    } else {
+        println!(
+            "Verified {} store: {} objects, {} pack segments, {} bao records, {} refs ({} ref-log entries), {} purge tombstones",
+            report.store_kind,
+            report.objects_scanned,
+            report.segments_checked,
+            report.bao_checked,
+            report.refs_checked,
+            report.ref_log_entries_checked,
+            report.purged_tombstones
+        );
+        println!(
+            "  reachable: {}, unreachable: {}, warnings: {}, errors: {}",
+            report.reachable_objects,
+            report.unreachable_objects.len(),
+            report.warning_count,
+            report.error_count
+        );
+        for f in &report.findings {
+            let obj = f
+                .object_id
+                .as_ref()
+                .map_or_else(String::new, |id| format!(" {id}"));
+            let loc = f
+                .location
+                .as_deref()
+                .map_or_else(String::new, |l| format!(" ({l})"));
+            println!("  [{}] {}{}{}: {}", f.severity, f.check, obj, loc, f.message);
+        }
+    }
+
+    if report.ok {
+        Ok(())
+    } else {
+        let context: Vec<String> = report
+            .findings
+            .iter()
+            .filter(|f| f.severity == wot_store::CheckSeverity::Error)
+            .take(5)
+            .map(|f| format!("{}: {}", f.check, f.message))
+            .collect();
+        Err(CliError::domain(
+            format!(
+                "Verification failed with {} error(s) and {} warning(s).",
+                report.error_count, report.warning_count
+            ),
+            context,
+            "Re-sync or restore corrupted objects from a healthy replica, or inspect '--json' output.",
+        ))
     }
 }
 

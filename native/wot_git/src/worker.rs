@@ -34,7 +34,7 @@ use crate::import::{ImportOptions, import_path, queue_map_entry, read_map_entry}
 use crate::meta::{GitMapEntry, ImportIdentity, ObjKind, git_map_forward_key};
 use crate::sanitize::{Mode, QuarantineContext, Sanitizer, check_direct_push};
 use crate::source::{GitSink, GitSource, ObjectSource};
-use crate::{GitError, GitOid, Result, oid_hex, parse_oid};
+use crate::{GitError, GitHashKind, GitOid, Result, oid_hex, parse_oid};
 
 /// Why [`serve`] returned.
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +119,9 @@ fn export_options(h: &Value) -> Result<ExportOptions> {
     });
     if h.get("objects_only").and_then(Value::as_bool) == Some(true) {
         o.lease = None;
+    }
+    if let Some(fmt) = opt_str(h, "object_format") {
+        o.object_format = Some(GitHashKind::parse(fmt)?);
     }
     Ok(o)
 }
@@ -255,7 +258,11 @@ fn obj_stream<R: Read, W: Write>(r: &mut R, w: &mut W, h: &Value, req_id: &str) 
                     buf.len()
                 )));
             }
-            let sink = GitSink::open_or_init(sink_path)?;
+            let hash_kind = opt_str(h, "object_format")
+                .map(GitHashKind::parse)
+                .transpose()?
+                .unwrap_or(GitHashKind::Sha1);
+            let sink = GitSink::open_or_init_with_hash(sink_path, hash_kind)?;
             let oid = sink.write(kind, &buf)?;
             let reply: WireReply = WireReply::ok(
                 req_id,
@@ -361,6 +368,7 @@ pub fn inspect_source(path: &Path, branch: Option<&str>) -> Result<Value> {
         stack.extend(pc.parents);
     }
     Ok(json!({
+        "object_format": src.hash_kind().as_str(),
         "refs": out_refs,
         "tip_ref": ref_name,
         "tip": oid_hex(&tip),

@@ -1,5 +1,6 @@
 //! Wire protocol envelopes, `AtSelector`, and §21.2 operations.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -416,6 +417,18 @@ pub enum WireOp {
         blob_id: ObjectId,
         epoch: u64,
         purged_ns: i64,
+    },
+    StoreVerify {
+        #[serde(default)]
+        strict: bool,
+        #[serde(default)]
+        unreachable: bool,
+        #[serde(default)]
+        full: bool,
+        #[serde(default)]
+        roots: Vec<ObjectId>,
+        #[serde(default)]
+        overrides: BTreeMap<String, String>,
     },
 
     // ── wotd ⇄ wot-engine: Key-value, checks, action cache, sshsig ────────

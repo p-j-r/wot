@@ -27,13 +27,13 @@ use wot_store::{KvPartition, StoreBackend, WriteBatch};
 use crate::changes::{TreeCache, diff_trees};
 use crate::meta::{
     GIT_KIND_COMMIT, GIT_MAP_REVERSE_PRESENCE, GitMapEntry, ImportIdentity, ObjKind,
-    canonical_extra_for_commit, classify_mode, derive_change_id, encode_commit, git_hash,
+    canonical_extra_for_commit, classify_mode, derive_change_id, encode_commit, git_hash_for,
     git_map_forward_key, git_map_reverse_key, is_lfs_pointer, main_seq_key, main_seq_prefix,
-    main_seq_value, parse_commit, parse_ident, parse_main_seq_value, parse_tree,
+    main_seq_value, parse_commit, parse_ident, parse_main_seq_value, parse_tree_with,
 };
 use crate::sanitize::{Mode, Sanitizer, Warnings};
 use crate::source::{GitSource, ObjectSource};
-use crate::{GitError, GitOid, Result, oid_hex, parse_oid};
+use crate::{GitError, GitHashKind, GitOid, Result, oid_hex, parse_oid};
 
 /// Import parameters.
 #[derive(Debug, Clone)]
@@ -85,6 +85,7 @@ pub struct Divergence {
 /// What an import did.
 #[derive(Debug, Clone)]
 pub struct ImportReport {
+    pub object_format: GitHashKind,
     pub source_ref: String,
     pub tip_git_oid: GitOid,
     pub tip_rev: ObjectId,
@@ -110,6 +111,7 @@ impl ImportReport {
     #[must_use]
     pub fn to_json(&self) -> Value {
         json!({
+            "object_format": self.object_format.as_str(),
             "source_ref": self.source_ref,
             "tip_git_oid": oid_hex(&self.tip_git_oid),
             "tip_rev": self.tip_rev.to_prefixed_string(),
@@ -252,7 +254,7 @@ impl<'a> Converter<'a> {
         if kind != ObjKind::Tree {
             return Err(GitError::Repo(format!("{} is not a tree", oid_hex(oid))));
         }
-        let raw = parse_tree(&data)?;
+        let raw = parse_tree_with(&data, oid.kind())?;
         let mut entries = Vec::with_capacity(raw.len());
         let mut unusual: Vec<(Vec<u8>, u32)> = Vec::new();
         let mut empties: Vec<Vec<u8>> = Vec::new();
@@ -285,7 +287,10 @@ impl<'a> Converter<'a> {
                     let (id, size) = self.blob(&e.oid, false)?;
                     (EntryId::Wot(id), size)
                 }
-                EntryKind::Gitlink => (EntryId::GitOid(e.oid), 20),
+                EntryKind::Gitlink => match e.oid {
+                    GitOid::Sha1(arr) => (EntryId::GitOid(arr), 20),
+                    GitOid::Sha256(arr) => (EntryId::GitSha256(arr), 32),
+                },
                 EntryKind::Conflict => {
                     return Err(GitError::Repo("conflict entry in git tree".into()));
                 }
@@ -325,6 +330,61 @@ fn secs_to_ns(secs: i64) -> i64 {
 
 // ── the import ──────────────────────────────────────────────────────────────
 
+fn verify_known_commit(
+    store: &dyn StoreBackend,
+    src: &dyn ObjectSource,
+    oid: &GitOid,
+    entry: &GitMapEntry,
+) -> Result<()> {
+    let (kind, raw) = src.read(oid)?;
+    if kind != ObjKind::Commit {
+        return Err(GitError::Repo(format!("{} is not a commit", oid_hex(oid))));
+    }
+    let actual_blake3 = ObjectId::hash_bytes(&raw);
+    if let Some(expected) = entry.raw_commit_blake3 {
+        if actual_blake3 != expected {
+            return Err(GitError::Collision {
+                oid: oid_hex(oid),
+                why: format!(
+                    "incremental import commit {} has BLAKE3 {} but git_map recorded {} (possible collision / split-view substitution)",
+                    oid_hex(oid),
+                    actual_blake3,
+                    expected,
+                ),
+            });
+        }
+    } else {
+        let pc = parse_commit(&raw)?;
+        let rev = match store.get_model_object(&entry.wot_id)? {
+            WotObject::Revision(r) => r,
+            other => {
+                return Err(GitError::Invalid(format!(
+                    "{} is a {:?}, not a revision",
+                    entry.wot_id,
+                    other.tag()
+                )));
+            }
+        };
+        let expected_msg = entry
+            .raw_message
+            .as_deref()
+            .unwrap_or(rev.description.as_bytes());
+        if pc.raw_headers != entry.raw_headers
+            || pc.message != expected_msg
+            || pc.parents.len() != rev.parents.len()
+        {
+            return Err(GitError::Collision {
+                oid: oid_hex(oid),
+                why: format!(
+                    "incremental import commit {} headers/message/parents differ from legacy git_map entry",
+                    oid_hex(oid)
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Import `path` (work tree, bare repository, or bundle file).
 pub fn import_path(
     store: &dyn StoreBackend,
@@ -351,7 +411,13 @@ pub fn import(
     // 1. discover (parents first) ------------------------------------------------------------
     let mut known: HashMap<GitOid, ObjectId> = HashMap::new();
     let lookup_known = |oid: &GitOid| -> Result<Option<ObjectId>> {
-        Ok(read_map_entry(store, repo, oid)?.map(|e| e.wot_id))
+        match read_map_entry(store, repo, oid)? {
+            Some(e) => {
+                verify_known_commit(store, src, oid, &e)?;
+                Ok(Some(e.wot_id))
+            }
+            None => Ok(None),
+        }
     };
     let mut order: Vec<Discovered> = Vec::new();
     let mut visited: HashSet<GitOid> = HashSet::new();
@@ -520,17 +586,18 @@ pub fn import(
             unusual_modes: extra.unusual_modes.clone(),
             empty_dirs: extra.empty_dir_paths.clone(),
             raw_message,
+            raw_commit_blake3: Some(ObjectId::hash_bytes(&raw)),
         };
-        // Exactness guard: the bytes we can rebuild must hash to the commit's own SHA-1.
+        // Exactness guard: the bytes we can rebuild must hash to the commit's own git OID.
         let msg: &[u8] = entry
             .raw_message
             .as_deref()
             .unwrap_or(pc.message.as_slice());
         let rebuilt = encode_commit(&pc.tree, &pc.parents, &entry.raw_headers, msg);
-        if git_hash(ObjKind::Commit, &rebuilt)? != d.oid {
+        if git_hash_for(d.oid.kind(), ObjKind::Commit, &rebuilt)? != d.oid {
             return Err(GitError::RoundTrip {
                 oid: oid_hex(&d.oid),
-                why: "rebuilt commit does not hash to the original SHA-1".into(),
+                why: "rebuilt commit does not hash to the original git OID".into(),
             });
         }
         let mut batch = WriteBatch::new();
@@ -593,8 +660,7 @@ pub fn import(
         }
         if let Some((idx, first_seq)) = assign_from {
             let mut batch = WriteBatch::new();
-            let mut seq = first_seq;
-            for (g, rev) in chain_revs.iter().skip(idx) {
+            for (seq, (g, rev)) in (first_seq..).zip(chain_revs.iter().skip(idx)) {
                 let (_, tree, landed) = done[g];
                 batch.put(
                     KvPartition::MainSeq,
@@ -602,7 +668,6 @@ pub fn import(
                     main_seq_value(rev, &tree, landed),
                 );
                 main_entries.push((seq, *rev));
-                seq += 1;
             }
             if !batch.is_empty() {
                 store.kv_write_batch(batch)?;
@@ -611,6 +676,7 @@ pub fn import(
     }
 
     Ok(ImportReport {
+        object_format: src.hash_kind(),
         source_ref,
         tip_git_oid: tip,
         tip_rev,

@@ -138,10 +138,8 @@ pub fn unpack_trigrams(packed: &[u8]) -> Result<Vec<[u8; 3]>, SearchError> {
             packed.len()
         )));
     }
-    Ok(packed
-        .chunks_exact(3)
-        .map(|c| [c[0], c[1], c[2]])
-        .collect())
+    let (chunks, _) = packed.as_chunks::<3>();
+    Ok(chunks.to_vec())
 }
 
 /// Load a `Blob` (`Inline` or `Chunked`) only if its total size is `<= MAX_INDEXABLE_BLOB_BYTES`,

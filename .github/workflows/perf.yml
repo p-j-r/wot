@@ -1,0 +1,74 @@
+name: Performance Benchmarks
+
+on:
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: Benchmark corpus scale
+        type: choice
+        options:
+          - quick
+          - small
+          - medium
+        default: small
+        required: false
+      vs_git:
+        description: Include Git baseline comparison
+        type: boolean
+        default: true
+        required: false
+  schedule:
+    - cron: '0 4 * * 0'
+
+concurrency:
+  group: perf-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  perf:
+    name: Performance Suite (${{ inputs.scale || 'small' }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf compiler
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Build release binaries
+        working-directory: native
+        run: cargo build --release --bins
+
+      - name: Run performance benchmarks
+        run: |
+          vs_git_flag="--vs-git"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.vs_git }}" = "false" ]; then
+            vs_git_flag=""
+          fi
+          ./test/perf/run.sh --scale "${{ inputs.scale || 'small' }}" $vs_git_flag --out perf-out
+
+      - name: Publish benchmark summary
+        if: always()
+        run: |
+          if [ -f perf-out/summary.md ]; then
+            cat perf-out/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload benchmark artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-out
+          path: perf-out
+          retention-days: 30

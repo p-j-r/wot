@@ -1684,11 +1684,11 @@ pub fn graph_changes(
     ws_id: &str,
     revset: Option<&str>,
 ) -> Result<Vec<LogEntry>> {
-    let _ = daemon.snapshot_working_copy(ws_id, caller)?;
+    let snap = daemon.snapshot_working_copy(ws_id, caller)?;
     let info = daemon.workspace_info(ws_id)?;
     let eng = local_engine(daemon);
     let query = revset.unwrap_or("mine() | main");
-    Ok(eng.log(&info.repo_id, query, None, caller)?)
+    Ok(eng.log_with_at(&info.repo_id, query, None, Some(snap.change_id), caller)?)
 }
 
 /// `wot desc [<revset>] -m <msg>`: snapshots `@` and updates change description. Works offline.
@@ -2111,6 +2111,13 @@ pub fn resolve_conflict(
         let _ = fs::remove_file(&sidecar);
     }
     sync_working_copy_to_tree(daemon, ws_id, &info.repo_id, cid, &res.tree_id)?;
+    let resolved_flat = flatten_tree_entries(daemon.local_store().as_ref(), &res.tree_id, "")?;
+    if !resolved_flat.contains_key(path) {
+        let victim = info.ws_root.join(path);
+        if fs::symlink_metadata(&victim).is_ok() {
+            let _ = fs::remove_file(&victim);
+        }
+    }
 
     let mut ws_state = read_ws_state(daemon.local_store().as_ref(), ws_id)?.unwrap_or_default();
     ws_state.repo_id = info.repo_id.clone();
@@ -3234,7 +3241,7 @@ fn under_prefix(path: &str, prefix: &str) -> bool {
 fn is_opaque_subtree(store: &dyn StoreBackend, id: &EntryId) -> bool {
     match id {
         EntryId::Wot(tid) => !store.has_obj(tid).unwrap_or(false),
-        EntryId::GitOid(_) => true,
+        EntryId::GitOid(_) | EntryId::GitSha256(_) => true,
     }
 }
 

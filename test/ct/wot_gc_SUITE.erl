@@ -26,13 +26,15 @@
     init_per_testcase/2,
     end_per_testcase/2,
     t_gc_preserves_young_transitive_leased_sweeps_unreachable_in_one_cycle/1,
-    t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect/1
+    t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect/1,
+    t_store_verify_clean_strict_and_unreachable/1
 ]).
 
 all() ->
     [
         t_gc_preserves_young_transitive_leased_sweeps_unreachable_in_one_cycle,
-        t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect
+        t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect,
+        t_store_verify_clean_strict_and_unreachable
     ].
 
 init_per_suite(Config) ->
@@ -470,6 +472,60 @@ t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect(Config) 
     after
         try wot_port:stop(WsPort) catch _:_ -> ok end
     end,
+    ok.
+
+%%--------------------------------------------------------------------
+%% 3. Store integrity verification (`wot_gc:verify_store/1` / `store_verify`)
+%%--------------------------------------------------------------------
+
+t_store_verify_clean_strict_and_unreachable(_Config) ->
+    {ok, EmptyTreeId, _} = wot_ct_helpers:put_raw_object(
+        wot_ct_helpers:encode_tree_cbor([])
+    ),
+    {ok, RevId, _} = wot_ct_helpers:put_raw_object(
+        wot_ct_helpers:encode_revision_cbor(#{
+            tree_id => EmptyTreeId,
+            description => <<"verify root">>
+        })
+    ),
+    {ok, OrphanId, _} = wot_ct_helpers:put_raw_object(
+        wot_ct_helpers:encode_blob_inline_cbor(<<"verify_orphan_blob">>)
+    ),
+
+    %% Clean store when passing `RevId` as root and `unreachable = true`:
+    %% `OrphanId` is flagged as a warning, `ok = true`.
+    {ok, Rep1} = wot_gc:verify_store(#{
+        roots => [RevId],
+        strict => false,
+        unreachable => true,
+        full => true
+    }),
+    ?assertEqual(true, maps:get(<<"ok">>, Rep1)),
+    ?assertEqual(0, maps:get(<<"error_count">>, Rep1)),
+    ?assert(maps:get(<<"warning_count">>, Rep1) >= 1),
+    Unreach = maps:get(<<"unreachable_objects">>, Rep1),
+    ?assert(lists:member(OrphanId, Unreach)),
+    ?assertNot(lists:member(RevId, Unreach)),
+
+    %% With `strict = true, unreachable = true`, `unreachable_object` becomes an error (`ok = false`).
+    {ok, RepStrict} = wot_gc:verify_store(#{
+        roots => [RevId],
+        strict => true,
+        unreachable => true,
+        full => true
+    }),
+    ?assertEqual(false, maps:get(<<"ok">>, RepStrict)),
+    ?assert(maps:get(<<"error_count">>, RepStrict) >= 1),
+
+    %% Overriding `unreachable_object` back to `ignore` restores `ok = true` under `--strict`.
+    {ok, RepOver} = wot_gc:verify_store(#{
+        roots => [RevId],
+        strict => true,
+        unreachable => true,
+        overrides => #{<<"unreachable_object">> => <<"ignore">>}
+    }),
+    ?assertEqual(true, maps:get(<<"ok">>, RepOver)),
+    ?assertEqual(0, maps:get(<<"error_count">>, RepOver)),
     ok.
 
 %%--------------------------------------------------------------------

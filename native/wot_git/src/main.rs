@@ -7,13 +7,15 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use wot_git::export::{ExportOptions, RefLease, compute_git_oid, export};
+use wot_git::export::{
+    ExportOptions, RefLease, compute_git_oid, compute_git_oid_with_hash, export,
+};
 use wot_git::import::{ImportOptions, import_path, read_map_entry};
 use wot_git::meta::ImportIdentity;
 use wot_git::sanitize::{QuarantineContext, check_direct_push};
 use wot_git::source::GitSource;
 use wot_git::worker::{inspect_source, parse_at, serve};
-use wot_git::{GitError, parse_oid};
+use wot_git::{GitError, GitHashKind, GitOid, parse_oid};
 use wot_store::{LooseStore, StoreBackend};
 
 #[derive(Parser)]
@@ -77,7 +79,10 @@ enum Cmd {
         /// Only write objects; leave refs alone.
         #[arg(long)]
         objects_only: bool,
-        /// Print the SHA-1 without writing anything.
+        /// Target object format (`sha1` or `sha256`; auto-detected when omitted).
+        #[arg(long)]
+        object_format: Option<String>,
+        /// Print the git OID without writing anything.
         #[arg(long)]
         dry_run: bool,
     },
@@ -147,6 +152,7 @@ fn run(cli: Cli) -> Result<Value, GitError> {
             at,
             expect,
             objects_only,
+            object_format,
             dry_run,
         } => {
             let store = LooseStore::open(store)?;
@@ -155,9 +161,15 @@ fn run(cli: Cli) -> Result<Value, GitError> {
             if let Some(a) = at {
                 o.at = parse_at(&a)?;
             }
+            if let Some(fmt) = object_format {
+                o.object_format = Some(GitHashKind::parse(&fmt)?);
+            }
             if dry_run {
                 let (rev, _) = wot_git::export::resolve_at(&store, &repo, &o.at)?;
-                let oid = compute_git_oid(&store, &repo, &rev)?;
+                let oid = match o.object_format {
+                    Some(k) => compute_git_oid_with_hash(&store, &repo, &rev, k)?,
+                    None => compute_git_oid(&store, &repo, &rev)?,
+                };
                 return Ok(
                     json!({"tip_rev": rev.to_prefixed_string(), "tip_git_oid": wot_git::oid_hex(&oid)}),
                 );
@@ -189,7 +201,7 @@ fn run(cli: Cli) -> Result<Value, GitError> {
                 "refs/heads/main".into()
             };
             let store = store.map(LooseStore::open).transpose()?;
-            let known = |o: &[u8; 20]| {
+            let known = |o: &GitOid| {
                 store.as_ref().is_some_and(|s| {
                     read_map_entry(s as &dyn StoreBackend, &repo, o)
                         .ok()
@@ -219,6 +231,7 @@ fn run(cli: Cli) -> Result<Value, GitError> {
                     "unusual_modes": e.unusual_modes.iter().map(|u| json!({"path": String::from_utf8_lossy(&u.path), "mode": format!("{:o}", u.mode)})).collect::<Vec<_>>(),
                     "empty_dirs": e.empty_dirs.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>(),
                     "raw_message": e.raw_message.is_some(),
+                    "raw_commit_blake3": e.raw_commit_blake3.map(|id| id.to_prefixed_string()),
                 }),
                 None => json!({"found": false}),
             })

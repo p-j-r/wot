@@ -58,9 +58,12 @@ pub enum GitError {
     /// Something requested does not exist.
     #[error("not found: {0}")]
     NotFound(String),
-    /// Unsupported input (sha256 repositories, bundle prerequisites, ...).
+    /// Unsupported input (unknown hash format, bundle prerequisites, ...).
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// Git object digest collision (`sha1dc` or `git_map` raw-byte mismatch).
+    #[error("git hash collision or integrity mismatch for {oid}: {why}")]
+    Collision { oid: String, why: String },
     /// Bad caller input.
     #[error("invalid argument: {0}")]
     Invalid(String),
@@ -76,6 +79,7 @@ impl GitError {
                 .map_or(WireErrorCode::PathInvalid, |v| v.kind.wire_code()),
             Self::Store(e) => e.wire_error_code(),
             Self::LeaseRejected(_) => WireErrorCode::LeaseRejected,
+            Self::Collision { .. } => WireErrorCode::CasMismatch,
             Self::NotFound(_) => WireErrorCode::NotFound,
             Self::Io(_) => WireErrorCode::Enospc,
             Self::Repo(_) | Self::Unsupported(_) | Self::Invalid(_) | Self::Cbor(_) => {
@@ -94,24 +98,170 @@ pub fn gx<E: Display>(e: E) -> GitError {
     GitError::Repo(e.to_string())
 }
 
-/// A raw SHA-1 git object ID.
-pub type GitOid = [u8; 20];
+/// Git object hash format supported by the bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GitHashKind {
+    Sha1,
+    Sha256,
+}
 
-/// Parse a 40-character hex git object ID.
-pub fn parse_oid(hex_str: &str) -> Result<GitOid> {
-    let mut out = [0u8; 20];
-    if hex_str.len() != 40 {
-        return Err(GitError::Invalid(format!(
-            "not a 40-hex git oid: `{hex_str}`"
-        )));
+impl GitHashKind {
+    /// Digest length in raw bytes (`20` for SHA-1, `32` for SHA-256).
+    #[must_use]
+    pub const fn len_bytes(self) -> usize {
+        match self {
+            Self::Sha1 => 20,
+            Self::Sha256 => 32,
+        }
     }
-    hex::decode_to_slice(hex_str, &mut out)
-        .map_err(|_| GitError::Invalid(format!("not a 40-hex git oid: `{hex_str}`")))?;
-    Ok(out)
+
+    /// Digest length in lowercase hex characters (`40` for SHA-1, `64` for SHA-256).
+    #[must_use]
+    pub const fn len_hex(self) -> usize {
+        match self {
+            Self::Sha1 => 40,
+            Self::Sha256 => 64,
+        }
+    }
+
+    /// Git config / bundle capability name (`"sha1"` or `"sha256"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    /// Parse `"sha1"` or `"sha256"`.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "sha1" => Ok(Self::Sha1),
+            "sha256" => Ok(Self::Sha256),
+            other => Err(GitError::Unsupported(format!(
+                "unsupported git object-format `{other}`"
+            ))),
+        }
+    }
+
+    /// Convert to `gix::hash::Kind`.
+    #[must_use]
+    pub const fn to_gix(self) -> gix::hash::Kind {
+        match self {
+            Self::Sha1 => gix::hash::Kind::Sha1,
+            Self::Sha256 => gix::hash::Kind::Sha256,
+        }
+    }
+
+    /// Convert from `gix::hash::Kind`.
+    pub fn from_gix(k: gix::hash::Kind) -> Result<Self> {
+        match k {
+            gix::hash::Kind::Sha1 => Ok(Self::Sha1),
+            gix::hash::Kind::Sha256 => Ok(Self::Sha256),
+            #[allow(unreachable_patterns)]
+            other => Err(GitError::Unsupported(format!(
+                "unsupported git hash kind `{other}`"
+            ))),
+        }
+    }
+
+    /// Well-known empty tree OID for this hash format.
+    #[must_use]
+    pub const fn empty_tree(self) -> GitOid {
+        match self {
+            Self::Sha1 => crate::source::EMPTY_TREE_SHA1,
+            Self::Sha256 => crate::source::EMPTY_TREE_SHA256,
+        }
+    }
+}
+
+/// A raw git object ID (20-byte SHA-1 or 32-byte SHA-256).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GitOid {
+    Sha1([u8; 20]),
+    Sha256([u8; 32]),
+}
+
+impl GitOid {
+    /// Hash algorithm of this OID.
+    #[must_use]
+    pub const fn kind(&self) -> GitHashKind {
+        match self {
+            Self::Sha1(_) => GitHashKind::Sha1,
+            Self::Sha256(_) => GitHashKind::Sha256,
+        }
+    }
+
+    /// Raw digest bytes (`20` or `32`).
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Sha1(b) => b,
+            Self::Sha256(b) => b,
+        }
+    }
+
+    /// Construct from a 20-byte (SHA-1) or 32-byte (SHA-256) slice.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        match bytes.len() {
+            20 => {
+                let mut arr = [0u8; 20];
+                arr.copy_from_slice(bytes);
+                Ok(Self::Sha1(arr))
+            }
+            32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(bytes);
+                Ok(Self::Sha256(arr))
+            }
+            other => Err(GitError::Invalid(format!(
+                "git oid must be 20 or 32 bytes, got {other}"
+            ))),
+        }
+    }
+
+    /// Lowercase hex encoding (`40` or `64` chars).
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.as_bytes())
+    }
+}
+
+impl From<[u8; 20]> for GitOid {
+    fn from(value: [u8; 20]) -> Self {
+        Self::Sha1(value)
+    }
+}
+
+impl From<[u8; 32]> for GitOid {
+    fn from(value: [u8; 32]) -> Self {
+        Self::Sha256(value)
+    }
+}
+
+/// Parse a 40-character (SHA-1) or 64-character (SHA-256) hex git object ID.
+pub fn parse_oid(hex_str: &str) -> Result<GitOid> {
+    match hex_str.len() {
+        40 => {
+            let mut out = [0u8; 20];
+            hex::decode_to_slice(hex_str, &mut out)
+                .map_err(|_| GitError::Invalid(format!("not a 40-hex git oid: `{hex_str}`")))?;
+            Ok(GitOid::Sha1(out))
+        }
+        64 => {
+            let mut out = [0u8; 32];
+            hex::decode_to_slice(hex_str, &mut out)
+                .map_err(|_| GitError::Invalid(format!("not a 64-hex git oid: `{hex_str}`")))?;
+            Ok(GitOid::Sha256(out))
+        }
+        _ => Err(GitError::Invalid(format!(
+            "not a 40- or 64-hex git oid: `{hex_str}`"
+        ))),
+    }
 }
 
 /// Lowercase hex of a git object ID.
 #[must_use]
 pub fn oid_hex(oid: &GitOid) -> String {
-    hex::encode(oid)
+    oid.to_hex()
 }

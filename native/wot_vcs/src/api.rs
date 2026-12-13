@@ -372,7 +372,7 @@ pub fn principal_of(c: &SessionContext) -> String {
 fn entry_oid(e: &TreeEntry) -> Option<ObjectId> {
     match e.id {
         EntryId::Wot(id) => Some(id),
-        EntryId::GitOid(_) => None,
+        EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
     }
 }
 
@@ -1470,13 +1470,28 @@ impl WotVcsEngine<'_> {
     /// `log(repo, revset_or_path, range?)`: a revset, or else a path's landing history.
     /// `range` is `"N..M"` (main sequence bounds) or a result limit.
     pub fn log(&self, repo: &str, revset_or_path: &str, range: Option<&str>, c: &SessionContext) -> VcsResult<Vec<LogEntry>> {
+        self.log_with_at(repo, revset_or_path, range, None, c)
+    }
+
+    /// Variant of [`Self::log`] that binds `@` to `current_change` when evaluating revsets.
+    pub fn log_with_at(
+        &self,
+        repo: &str,
+        revset_or_path: &str,
+        range: Option<&str>,
+        current_change: Option<ChangeId>,
+        c: &SessionContext,
+    ) -> VcsResult<Vec<LogEntry>> {
         self.check_repo(c, repo)?;
         let mains = crate::traits::main_entries_since(self.store, repo, 0)?;
         let rev_seq: HashMap<ObjectId, u64> = mains.iter().map(|(s, e)| (e.revision, *s)).collect();
         if let Some((seq, _)) = mains.last() {
             self.fence(repo, *seq)?;
         }
-        let ctx = wot_revset::EvalContext::new(repo).with_user(&c.user_id);
+        let mut ctx = wot_revset::EvalContext::new(repo).with_user(&c.user_id);
+        if let Some(cid) = current_change {
+            ctx = ctx.with_current_change(cid);
+        }
         let mut out = Vec::new();
         match wot_revset::eval_revset(self.store, &ctx, revset_or_path) {
             Ok(revs) => {

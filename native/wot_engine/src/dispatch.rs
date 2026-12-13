@@ -330,6 +330,13 @@ impl EngineDispatcher {
                 epoch,
                 purged_ns,
             } => one(self.purge_blob(repo, *blob_id, *epoch, *purged_ns)),
+            WireOp::StoreVerify {
+                strict,
+                unreachable,
+                full,
+                roots,
+                overrides,
+            } => one(self.store_verify(*strict, *unreachable, *full, roots, overrides)),
             WireOp::KvGet { part, key_b64 } => one(self.kv_get(part, key_b64)),
             WireOp::KvPut {
                 part,
@@ -719,6 +726,30 @@ impl EngineDispatcher {
             "blame_rows_dropped": blame_rows,
             "action_cache_rows_dropped": cache_rows,
         }))
+    }
+
+    fn store_verify(
+        &self,
+        strict: bool,
+        unreachable: bool,
+        full: bool,
+        roots: &[ObjectId],
+        overrides: &std::collections::BTreeMap<String, String>,
+    ) -> OpResult<Value> {
+        let mut opts = wot_store::VerifyOptions {
+            strict,
+            unreachable,
+            full,
+            roots: roots.to_vec(),
+            overrides: std::collections::BTreeMap::new(),
+        };
+        for (k, v) in overrides {
+            opts.apply_override_str(&format!("{k}={v}"))
+                .map_err(|e| OpError::invalid(e.to_string()))?;
+        }
+        let report = wot_store::verify_pack_store(&self.store, &opts)?;
+        serde_json::to_value(&report)
+            .map_err(|e| OpError::invalid(format!("failed to serialize verify report: {e}")))
     }
 
     /// Delete `action_cache` (+ LRU) rows whose result (or action inputs) reaches any of `gone`.

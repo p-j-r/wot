@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use wot_git::meta::{ObjKind, parse_commit, parse_tree};
+use wot_git::meta::{ObjKind, parse_commit, parse_tree_with};
 use wot_git::source::{GitSource, ObjectSource};
 use wot_git::{GitOid, oid_hex};
 use wot_model::{RevisionObject, TreeObject, WotObject};
@@ -67,7 +67,7 @@ pub fn assert_reachable(src: &dyn ObjectSource, commit: &GitOid) -> usize {
                 stack.extend(pc.parents);
             }
             ObjKind::Tree => {
-                for e in parse_tree(&d).unwrap() {
+                for e in parse_tree_with(&d, c.kind()).unwrap() {
                     if e.mode != 0o160_000 {
                         stack.push(e.oid);
                     }
@@ -83,7 +83,7 @@ pub fn tree_entries(src: &GitSource, commit: &GitOid) -> Vec<wot_git::meta::RawT
     let (_, d) = src.read(commit).unwrap();
     let pc = parse_commit(&d).unwrap();
     let (_, t) = src.read(&pc.tree).unwrap();
-    parse_tree(&t).unwrap()
+    parse_tree_with(&t, pc.tree.kind()).unwrap()
 }
 
 pub fn git_bin() -> Option<&'static str> {

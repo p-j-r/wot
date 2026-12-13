@@ -190,34 +190,42 @@ pub enum ObjectError {
 
 // ── Shared IDs & Helpers ────────────────────────────────────────────────────
 
-/// Tree / Conflict / ChangedEntry target ID: 32-byte Wot `ObjectId` or 20-byte Git OID (for `Gitlink`).
+/// Tree / Conflict / ChangedEntry target ID: 32-byte Wot `ObjectId` or 20/32-byte Git OID (for `Gitlink`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum EntryId {
     Wot(ObjectId),
     GitOid([u8; 20]),
+    GitSha256([u8; 32]),
 }
 
 impl EntryId {
-    /// Return raw bytes (`32` for Wot objects, `20` for Gitlink).
+    /// Return raw bytes (`32` for Wot objects or SHA-256 Gitlinks, `20` for SHA-1 Gitlinks).
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Wot(id) => id.as_bytes(),
             Self::GitOid(oid) => oid,
+            Self::GitSha256(oid) => oid,
         }
     }
 
     fn from_kind_bytes(kind: EntryKind, bytes: &[u8]) -> Result<Self, ObjectError> {
         match kind {
-            EntryKind::Gitlink => {
-                let arr: [u8; 20] = bytes.try_into().map_err(|_| {
-                    ObjectError::Schema(format!(
-                        "gitlink entry id must be 20 bytes, got {}",
-                        bytes.len()
-                    ))
-                })?;
-                Ok(Self::GitOid(arr))
-            }
+            EntryKind::Gitlink => match bytes.len() {
+                20 => {
+                    let mut arr = [0u8; 20];
+                    arr.copy_from_slice(bytes);
+                    Ok(Self::GitOid(arr))
+                }
+                32 => {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(bytes);
+                    Ok(Self::GitSha256(arr))
+                }
+                other => Err(ObjectError::Schema(format!(
+                    "gitlink entry id must be 20 or 32 bytes, got {other}"
+                ))),
+            },
             _ => Ok(Self::Wot(ObjectId::from_slice(bytes).map_err(|e| {
                 ObjectError::Schema(format!("entry id: {e}"))
             })?)),
@@ -576,12 +584,20 @@ impl TreeObject {
                         ));
                     }
                 }
+                (EntryKind::Gitlink, EntryId::GitSha256(_)) => {
+                    if entry.size != 32 {
+                        return Err(ObjectError::Schema(
+                            "sha256 gitlink entry size must be 32".to_owned(),
+                        ));
+                    }
+                }
                 (EntryKind::Gitlink, EntryId::Wot(_)) => {
                     return Err(ObjectError::Schema(
-                        "gitlink entry must use 20-byte git OID".to_owned(),
+                        "gitlink entry must use 20-byte SHA-1 or 32-byte SHA-256 git OID"
+                            .to_owned(),
                     ));
                 }
-                (_, EntryId::GitOid(_)) => {
+                (_, EntryId::GitOid(_) | EntryId::GitSha256(_)) => {
                     return Err(ObjectError::Schema(
                         "non-gitlink entry must use 32-byte Wot ObjectId".to_owned(),
                     ));
@@ -928,9 +944,9 @@ impl RevisionObject {
             if let (Some(kind), Some(id)) = (c.new_kind, c.new_id) {
                 match (kind, id) {
                     (EntryKind::Gitlink, EntryId::Wot(_)) => {
-                        return Err(ObjectError::Schema("gitlink changed entry needs 20-byte GitOid".to_owned()));
+                        return Err(ObjectError::Schema("gitlink changed entry needs 20-byte GitOid or 32-byte GitSha256".to_owned()));
                     }
-                    (k, EntryId::GitOid(_)) if k != EntryKind::Gitlink => {
+                    (k, EntryId::GitOid(_) | EntryId::GitSha256(_)) if k != EntryKind::Gitlink => {
                         return Err(ObjectError::Schema("non-gitlink changed entry needs 32-byte ObjectId".to_owned()));
                     }
                     _ => {}
@@ -1358,10 +1374,11 @@ impl ConflictObject {
                 match (side.kind, side.id) {
                     (EntryKind::Gitlink, EntryId::Wot(_)) => {
                         return Err(ObjectError::Schema(
-                            "conflict gitlink side must have 20-byte GitOid".to_owned(),
+                            "conflict gitlink side must have 20-byte GitOid or 32-byte GitSha256"
+                                .to_owned(),
                         ));
                     }
-                    (k, EntryId::GitOid(_)) if k != EntryKind::Gitlink => {
+                    (k, EntryId::GitOid(_) | EntryId::GitSha256(_)) if k != EntryKind::Gitlink => {
                         return Err(ObjectError::Schema(
                             "conflict non-gitlink side must have 32-byte ObjectId".to_owned(),
                         ));
@@ -2419,5 +2436,121 @@ mod tests {
 
         let bad_json = br#"[{"path":"a","start_line":5,"end_line":3,"severity":"error","rule_id":"r","message":"m"}]"#;
         assert!(parse_diagnostics_json(bad_json).is_err());
+    }
+
+    #[test]
+    fn gitlink_sha1_and_sha256_cbor_roundtrip_and_validation() {
+        let sha1_id = EntryId::GitOid([0x11; 20]);
+        let sha256_id = EntryId::GitSha256([0x22; 32]);
+        let tree = TreeObject::new(
+            vec![
+                TreeEntry {
+                    name: b"sub1".to_vec(),
+                    kind: EntryKind::Gitlink,
+                    id: sha1_id,
+                    size: 20,
+                },
+                TreeEntry {
+                    name: b"sub256".to_vec(),
+                    kind: EntryKind::Gitlink,
+                    id: sha256_id,
+                    size: 32,
+                },
+            ],
+            None,
+        )
+        .unwrap();
+        let bytes = WotObject::Tree(tree).to_cbor_bytes().unwrap();
+        let WotObject::Tree(decoded_tree) = WotObject::from_cbor_bytes(&bytes).unwrap() else {
+            panic!("expected Tree");
+        };
+        assert_eq!(decoded_tree.entries[0].id, sha1_id);
+        assert_eq!(decoded_tree.entries[1].id, sha256_id);
+
+        // Mismatched sizes must fail validation.
+        assert!(
+            TreeObject::new(
+                vec![TreeEntry {
+                    name: b"bad1".to_vec(),
+                    kind: EntryKind::Gitlink,
+                    id: sha1_id,
+                    size: 32,
+                }],
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            TreeObject::new(
+                vec![TreeEntry {
+                    name: b"bad256".to_vec(),
+                    kind: EntryKind::Gitlink,
+                    id: sha256_id,
+                    size: 20,
+                }],
+                None
+            )
+            .is_err()
+        );
+
+        let rev = RevisionObject {
+            tree: ObjectId::hash_bytes(b"t"),
+            parents: vec![],
+            changed: vec![ChangedEntry {
+                path: b"sub256".to_vec(),
+                op: ChangedOp::Add,
+                new_kind: Some(EntryKind::Gitlink),
+                new_id: Some(sha256_id),
+                old_kind: None,
+                old_path: None,
+            }],
+            change_id: ChangeId::from_bytes([7u8; 16]),
+            description: "gitlink256".to_owned(),
+            by: ByChain {
+                user_id: "u".to_owned(),
+                via: vec![],
+                name: "U".to_owned(),
+                email: "u@e".to_owned(),
+            },
+            provenance: Provenance::default(),
+            timestamps: Timestamps {
+                author_ns: 1,
+                author_tz_min: 0,
+                commit_ns: 1,
+                commit_tz_min: 0,
+            },
+            git_meta_hash: None,
+            co_authors: vec![],
+            predecessors: vec![],
+            git_author: None,
+        };
+        let rbytes = WotObject::Revision(rev).to_cbor_bytes().unwrap();
+        let WotObject::Revision(rdecoded) = WotObject::from_cbor_bytes(&rbytes).unwrap() else {
+            panic!("expected Revision");
+        };
+        assert_eq!(rdecoded.changed[0].new_id, Some(sha256_id));
+
+        let conflict = ConflictObject::new(
+            vec![ConflictSide {
+                kind: EntryKind::Gitlink,
+                id: sha256_id,
+                role: ConflictRole::Base,
+                change_id: None,
+                main_seq: None,
+            }],
+            vec![ConflictSide {
+                kind: EntryKind::Gitlink,
+                id: sha1_id,
+                role: ConflictRole::OntoTarget,
+                change_id: None,
+                main_seq: None,
+            }],
+        );
+        let cbytes = WotObject::Conflict(conflict).to_cbor_bytes().unwrap();
+        let WotObject::Conflict(cdecoded) = WotObject::from_cbor_bytes(&cbytes).unwrap() else {
+            panic!("expected Conflict");
+        };
+        assert_eq!(cdecoded.removes[0].id, sha256_id);
+        assert_eq!(cdecoded.adds[0].id, sha1_id);
     }
 }

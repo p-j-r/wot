@@ -328,6 +328,7 @@ fn read_tree_file(store: &dyn StoreBackend, mut tree_id: ObjectId, path: &str) -
                     Some((entry.kind, read_blob_bytes(store, &bid).unwrap()))
                 }
                 (k, EntryId::GitOid(g)) => Some((k, g.to_vec())),
+                (k, EntryId::GitSha256(g)) => Some((k, g.to_vec())),
                 (k, EntryId::Wot(id)) => Some((k, id.as_bytes().to_vec())),
             };
         }

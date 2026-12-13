@@ -24,7 +24,7 @@ use wot_model::{
 };
 use wot_proto::WireErrorCode;
 
-use crate::meta::{ObjKind, classify_mode, parse_commit, parse_tree, tree_entry_cmp};
+use crate::meta::{ObjKind, classify_mode, parse_commit, parse_tree_with, tree_entry_cmp};
 use crate::source::ObjectSource;
 use crate::{GitError, GitOid, Result, oid_hex};
 
@@ -295,6 +295,7 @@ impl<'a> Sanitizer<'a> {
         let violations_before = self.violations.len();
         let (kind, data) = match self.src.read(oid) {
             Ok(x) => x,
+            Err(e @ GitError::Collision { .. }) => return Err(e),
             Err(e) => {
                 self.report(ViolationKind::MissingObject, path, e.to_string())?;
                 return Ok(0);
@@ -308,7 +309,7 @@ impl<'a> Sanitizer<'a> {
             )?;
             return Ok(0);
         }
-        let entries = match parse_tree(&data) {
+        let entries = match parse_tree_with(&data, oid.kind()) {
             Ok(e) => e,
             Err(e) => {
                 self.report(ViolationKind::MalformedTree, path, e.to_string())?;
@@ -420,6 +421,7 @@ impl<'a> Sanitizer<'a> {
         }
         let target = match self.src.read(oid) {
             Ok((_, d)) => d,
+            Err(e @ GitError::Collision { .. }) => return Err(e),
             Err(e) => return self.report(ViolationKind::MissingObject, full, e.to_string()),
         };
         let path_str = String::from_utf8_lossy(full);
@@ -621,7 +623,7 @@ mod tests {
 
     fn scan(m: &Mem, root: GitOid) -> Result<Sanitizer<'_>> {
         let mut s = Sanitizer::new(m, Mode::FailFast);
-        s.scan_commit(&[9; 20], &root)?;
+        s.scan_commit(&GitOid::from([9; 20]), &root)?;
         Ok(s)
     }
 
@@ -776,11 +778,11 @@ mod tests {
         let limit = MAX_BLOB_BYTES as u64;
         let ok = Sized(&m, big, limit);
         Sanitizer::new(&ok, Mode::FailFast)
-            .scan_commit(&[9; 20], &root)
+            .scan_commit(&GitOid::from([9; 20]), &root)
             .unwrap();
         let too_big = Sized(&m, big, limit + 1);
         let err = Sanitizer::new(&too_big, Mode::FailFast)
-            .scan_commit(&[9; 20], &root)
+            .scan_commit(&GitOid::from([9; 20]), &root)
             .unwrap_err();
         assert!(matches!(&err, GitError::Rejected(v) if v[0].kind == ViolationKind::BlobTooLarge));
         assert_eq!(err.wire_code(), WireErrorCode::SizeLimitExceeded);
@@ -824,7 +826,7 @@ mod tests {
         let commit = {
             let body = format!(
                 "tree {}\nauthor A <a@x> 1 +0000\ncommitter A <a@x> 1 +0000\n\nm\n",
-                hex::encode(root)
+                oid_hex(&root)
             );
             m.put(ObjKind::Commit, body.as_bytes())
         };
@@ -841,7 +843,7 @@ mod tests {
             cmd,
             format!(
                 "git push --force-with-lease=refs/heads/main:{} origin abc:refs/heads/main",
-                hex::encode(commit)
+                oid_hex(&commit)
             )
         );
         let clean = check_direct_push(&m, &commit, &|o| *o == commit, &ctx).unwrap();

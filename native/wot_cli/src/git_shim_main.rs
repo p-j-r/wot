@@ -410,6 +410,8 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             }
             Ok(0)
         }
+        "ls-files" => handle_ls_files(ws_root, &parsed.sub_args),
+        "diff" => handle_diff(&parsed.sub_args),
         // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint (§8.2).
         "commit" | "push" | "pull" | "fetch" | "merge" | "rebase" | "checkout" | "switch"
         | "reset" | "revert" | "cherry-pick" | "add" | "rm" | "mv" | "stash" | "tag"
@@ -421,6 +423,185 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             "git command '{other}' is not supported inside a Wot workspace; use 'wot' commands instead (run 'wot --help')."
         )),
     }
+}
+
+fn handle_ls_files(ws_root: &Path, sub_args: &[String]) -> Result<u8, String> {
+    let mut nul_delim = false;
+    let mut only_others = false;
+    let mut only_deleted_or_modified = false;
+    let mut filters: Vec<String> = Vec::new();
+    let mut seen_dashdash = false;
+
+    for arg in sub_args {
+        if !seen_dashdash && arg == "--" {
+            seen_dashdash = true;
+            continue;
+        }
+        if !seen_dashdash && arg.starts_with('-') {
+            match arg.as_str() {
+                "-z" => nul_delim = true,
+                "-c" | "--cached" | "--full-name" | "-s" | "--stage" | "--exclude-standard" => {}
+                "-o" | "--others" => only_others = true,
+                "-d" | "--deleted" | "-m" | "--modified" => only_deleted_or_modified = true,
+                other => {
+                    return Err(format!(
+                        "unsupported 'git ls-files {other}' flag in Wot workspace; use 'wot st'."
+                    ));
+                }
+            }
+        } else {
+            filters.push(arg.trim_start_matches("./").trim_end_matches('/').to_owned());
+        }
+    }
+
+    let mut paths = Vec::new();
+    if only_others {
+        if let Ok(extra) = env::var("WOT_GIT_LS_OTHERS") {
+            paths.extend(
+                extra
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_owned),
+            );
+        }
+    } else if !only_deleted_or_modified {
+        collect_ws_files(ws_root, ws_root, &mut paths);
+    }
+
+    paths.sort();
+    paths.dedup();
+    if !filters.is_empty() {
+        paths.retain(|p| {
+            filters
+                .iter()
+                .any(|f| f.is_empty() || p == f || p.starts_with(&format!("{f}/")))
+        });
+    }
+
+    for p in paths {
+        if nul_delim {
+            print!("{p}\0");
+        } else {
+            println!("{p}");
+        }
+    }
+    Ok(0)
+}
+
+fn collect_ws_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut ents: Vec<_> = rd.flatten().collect();
+    ents.sort_by_key(|e| e.file_name());
+    for ent in ents {
+        let name = ent.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str == SENTINEL_WOT_WS || name_str == ".git" || name_str.starts_with(".wot-conflict.")
+        {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            collect_ws_files(root, &path, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            let mut s = String::new();
+            for (idx, comp) in rel.components().enumerate() {
+                if idx > 0 {
+                    s.push('/');
+                }
+                s.push_str(&comp.as_os_str().to_string_lossy());
+            }
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+}
+
+fn handle_diff(sub_args: &[String]) -> Result<u8, String> {
+    let mut name_only = false;
+    let mut stat = false;
+    let mut quiet = false;
+    let mut seen_dashdash = false;
+    let mut path_filters: Vec<String> = Vec::new();
+
+    for arg in sub_args {
+        if !seen_dashdash && arg == "--" {
+            seen_dashdash = true;
+            continue;
+        }
+        if !seen_dashdash && arg.starts_with('-') {
+            if arg.starts_with("--output") {
+                return Err(
+                    "mutating 'git diff --output' is disabled inside a Wot workspace. Use 'wot diff' instead."
+                        .to_owned(),
+                );
+            }
+            match arg.as_str() {
+                "--name-only" => name_only = true,
+                "--stat" | "--numstat" | "--shortstat" => stat = true,
+                "--quiet" | "--exit-code" => quiet = true,
+                "--cached" | "--staged" | "--no-ext-diff" | "--no-color" | "-p" | "--patch"
+                | "-U0" => {}
+                s if s.starts_with("-U") || s.starts_with("--unified=") => {}
+                _ => {}
+            }
+        } else if seen_dashdash {
+            path_filters.push(arg.trim_start_matches("./").trim_end_matches('/').to_owned());
+        }
+    }
+
+    let raw_diff = env::var("WOT_GIT_DIFF").unwrap_or_default();
+    let porcelain = env::var("WOT_GIT_STATUS_PORCELAIN").unwrap_or_default();
+    let changed_paths: Vec<String> = porcelain
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim_end();
+            if trimmed.len() >= 4 {
+                Some(trimmed[3..].trim().to_owned())
+            } else {
+                None
+            }
+        })
+        .filter(|p| {
+            path_filters.is_empty()
+                || path_filters
+                    .iter()
+                    .any(|f| f.is_empty() || p == f || p.starts_with(&format!("{f}/")))
+        })
+        .collect();
+
+    let has_diff = !raw_diff.is_empty() || !changed_paths.is_empty();
+    if quiet {
+        return Ok(u8::from(has_diff));
+    }
+    if name_only {
+        for p in &changed_paths {
+            println!("{p}");
+        }
+        return Ok(0);
+    }
+    if stat {
+        if !changed_paths.is_empty() {
+            for p in &changed_paths {
+                println!(" {p} | changed");
+            }
+            println!(" {} file(s) changed", changed_paths.len());
+        }
+        return Ok(0);
+    }
+    if !raw_diff.is_empty() {
+        print!("{raw_diff}");
+        if !raw_diff.ends_with('\n') {
+            println!();
+        }
+    }
+    Ok(0)
 }
 
 fn format_git_placeholders(

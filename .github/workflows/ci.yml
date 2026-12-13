@@ -117,6 +117,36 @@ jobs:
       - name: Assemble wotd release
         run: rebar3 release
 
+  shell-tests:
+    name: Shell & Corpus Tests (${{ matrix.os }})
+    needs: rust
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download staged native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: wot-native-bins-${{ matrix.os }}
+          path: apps/wot_core/priv/bin
+
+      - name: Mark native binaries executable
+        run: chmod +x apps/wot_core/priv/bin/wot apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git apps/wot_core/priv/bin/wot-git-shim apps/wot_core/priv/bin/wot-node apps/wot_core/priv/bin/wot-sandbox-exec
+
+      - name: Run TAP black-box test suite
+        run: prove -j4 test/t/t[0-9]*.sh
+
+      - name: Run Git compatibility smoke corpus
+        run: ./test/git-compat/run-upstream-corpus.sh --smoke
+
+      - name: Run performance smoke suite
+        run: ./test/perf/run.sh --quick --vs-git --out /tmp/wot-perf-smoke
+
   ide:
     name: IDE extensions
     runs-on: ubuntu-latest
