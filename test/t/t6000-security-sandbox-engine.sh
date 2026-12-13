@@ -76,7 +76,8 @@ test_expect_success PYTHON3 'wot-sandbox-exec scrubs GIT_*/LD_*/DYLD_*, sets RLI
   printf "sock\n" >"$SOCK_DIR/ws_daemon.sock" &&
   printf "sock\n" >"$SOCK_DIR/scm.sock" &&
   printf "MACHINE_EXEC_KEY\n" >"$EXEC_KEY" &&
-  printf "OUTSIDE_SECRET\n" >"$TRASH_DIRECTORY/outside_ro.txt" &&
+  mkdir -p "$TRASH_DIRECTORY/outside_dir" &&
+  printf "OUTSIDE_SECRET\n" >"$TRASH_DIRECTORY/outside_dir/outside_ro.txt" &&
 
   # Probe strongest enforceable backend on this host (strict Seatbelt on macOS; bwrap -> landlock -> local_sandbox fallback on Linux if userns/AppArmor blocks bwrap).
   PROBE_ROOT="$TRASH_DIRECTORY/probe_root" &&
@@ -124,7 +125,7 @@ PYEOF
   SPEC_PATH="$CTL_DIR/run1.spec.json" &&
   STATUS_PATH="$CTL_DIR/run1.status.json" &&
 
-  python3 - "$FAKE_HOME" "$SOCK_DIR" "$EXEC_KEY" "$SBX_ROOT" "$CTL_DIR" "$SPEC_PATH" "$CHOSEN_BACKEND" "$TRASH_DIRECTORY/outside_ro.txt" <<\PYEOF
+  python3 - "$FAKE_HOME" "$SOCK_DIR" "$EXEC_KEY" "$SBX_ROOT" "$CTL_DIR" "$SPEC_PATH" "$CHOSEN_BACKEND" "$TRASH_DIRECTORY/outside_dir/outside_ro.txt" <<\PYEOF
 import json, sys
 fake_home, sock_dir, exec_key, root, ctl, spec_path, chosen, outside_file = sys.argv[1:9]
 enforce_fs = "1" if chosen != "local_sandbox" else "0"
@@ -220,6 +221,7 @@ PYEOF
 
   test_path_is_file "$SBX_ROOT/out.txt" &&
   test_grep "^sandbox_ok$" "$SBX_ROOT/out.txt" &&
+  [ "$(cat "$TRASH_DIRECTORY/outside_dir/outside_ro.txt")" = "OUTSIDE_SECRET" ] &&
   test_path_is_file "$STATUS_PATH" &&
   if [ "$(uname -s)" = "Darwin" ]; then
     test_json_check "$STATUS_PATH" "data[\"backend\"] == \"seatbelt\" and data[\"enforced\"] is True and isinstance(data[\"notes\"], list)"

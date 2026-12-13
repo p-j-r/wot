@@ -113,21 +113,33 @@ PYEOF
 test_expect_success GIT 'wot-git inspect flags and wot-git import rejects escaping symlinks and .git paths in git trees' '
   has_prereq PYTHON3 &&
   git_clean init --bare bad_git.git &&
-  python3 - <<\PYEOF | git_clean -C bad_git.git fast-import --quiet &&
-import sys
-def blk(s):
-    b = s.encode("utf-8")
-    return f"data {len(b)}\n".encode("utf-8") + b + b"\n"
-sys.stdout.buffer.write(
-    b"blob\nmark :1\n" + blk("evil\n") +
-    b"blob\nmark :2\n" + blk("../escaped") +
-    b"commit refs/heads/main\nmark :3\n"
-    b"author Alice <alice@example.com> 1700000000 +0000\n"
-    b"committer Alice <alice@example.com> 1700000000 +0000\n" +
-    blk("bad git tree\n") +
-    b"M 100644 :1 .git/config\n"
-    b"M 120000 :2 esc_link\n"
-)
+  python3 - bad_git.git <<\PYEOF &&
+import hashlib, os, sys, zlib
+repo = sys.argv[1]
+def write_obj(kind, body):
+    raw = f"{kind} {len(body)}\0".encode("utf-8") + body
+    oid = hashlib.sha1(raw).hexdigest()
+    p = os.path.join(repo, "objects", oid[:2], oid[2:])
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as f:
+        f.write(zlib.compress(raw))
+    return oid, bytes.fromhex(oid)
+_, evil_b = write_obj("blob", b"evil\n")
+_, sym_b = write_obj("blob", b"../escaped")
+_, dotgit_t = write_obj("tree", b"100644 config\0" + evil_b)
+root_t_hex, _ = write_obj("tree", b"40000 .git\0" + dotgit_t + b"120000 esc_link\0" + sym_b)
+commit_body = (
+    f"tree {root_t_hex}\n"
+    "author Alice <alice@example.com> 1700000000 +0000\n"
+    "committer Alice <alice@example.com> 1700000000 +0000\n\n"
+    "bad git tree\n"
+).encode("utf-8")
+commit_hex, _ = write_obj("commit", commit_body)
+os.makedirs(os.path.join(repo, "refs", "heads"), exist_ok=True)
+with open(os.path.join(repo, "refs", "heads", "main"), "w", encoding="utf-8") as f:
+    f.write(commit_hex + "\n")
+with open(os.path.join(repo, "HEAD"), "w", encoding="utf-8") as f:
+    f.write("ref: refs/heads/main\n")
 PYEOF
   wot-git inspect bad_git.git >"$TRASH_DIRECTORY/insp.json" 2>"$TRASH_DIRECTORY/insp.err" &&
   test_json_check "$TRASH_DIRECTORY/insp.json" "any(v[\"kind\"] == \"forbidden_component\" for v in data[\"violations\"]) and any(v[\"kind\"] == \"escaping_symlink\" for v in data[\"violations\"])" &&
