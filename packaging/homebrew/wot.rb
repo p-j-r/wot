@@ -7,24 +7,18 @@ class Wot < Formula
   on_macos do
     on_arm do
       url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_ACTUAL_SHA256"
+      sha256 "f783fb83193e27ce674481f40ffbc1b316635518178d4cc2491d870fd932a7f0"
     end
 
-    on_intel do
-      url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_ACTUAL_SHA256"
-    end
+    # x86_64-apple-darwin will be added when a corresponding Intel macOS release runner is enabled.
   end
 
   on_linux do
-    on_arm do
-      url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_ACTUAL_SHA256"
-    end
+    # aarch64-unknown-linux-gnu will be added when a corresponding Linux ARM64 release runner is enabled.
 
     on_intel do
       url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_ACTUAL_SHA256"
+      sha256 "fec2a7c0fc59a4af0613b99aa7c8b36eaad58637809e4c0d84373ee6e03a82fb"
     end
   end
 
