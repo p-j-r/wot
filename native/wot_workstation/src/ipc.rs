@@ -386,11 +386,27 @@ async fn roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
     encoded_req: &[u8],
     limits: FrameLimits,
 ) -> Result<WireReply<serde_json::Value>> {
-    stream.write_all(encoded_req).await?;
-    stream.flush().await?;
+    let map_disconnect = |e: std::io::Error| match e.kind() {
+        std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::UnexpectedEof => WorkstationError::Ipc {
+            code: WireErrorCode::Unauthenticated,
+            msg: format!("local IPC peer closed connection (rejected or unauthorized): {e}"),
+        },
+        _ => WorkstationError::Io(e),
+    };
+    stream.write_all(encoded_req).await.map_err(map_disconnect)?;
+    stream.flush().await.map_err(map_disconnect)?;
     let mut buf = Vec::new();
     let frame = read_async_frame(stream, &mut buf, limits)
-        .await?
+        .await
+        .map_err(|err| match err {
+            WorkstationError::Io(e) | WorkstationError::Frame(FrameError::Io(e)) => {
+                map_disconnect(e)
+            }
+            other => other,
+        })?
         .ok_or_else(|| WorkstationError::Ipc {
             code: WireErrorCode::Unauthenticated,
             msg: "local IPC peer closed connection (rejected or unauthorized)".into(),

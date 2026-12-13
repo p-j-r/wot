@@ -420,4 +420,75 @@ test_expect_success GIT 'incremental import, --until, --dry-run, and --expect le
   [ "$(git_clean --git-dir="$EXP" rev-parse refs/heads/main)" = "$TIP_OID" ]
 '
 
+test_expect_success PYTHON3,GIT 'Git SHA-256 repository and v3 @object-format=sha256 bundle round-trip with SHA-256 gitlink' '
+  REPO256="$TRASH_DIRECTORY/repo_sha256" &&
+  BUNDLE256="$TRASH_DIRECTORY/sha256.bundle" &&
+  STORE_REPO256="$TRASH_DIRECTORY/st_sha256_repo" &&
+  STORE_BND256="$TRASH_DIRECTORY/st_sha256_bundle" &&
+  EXP256="$TRASH_DIRECTORY/exp_sha256.git" &&
+
+  mkdir -p "$REPO256" &&
+  git_clean -C "$REPO256" -c init.defaultBranch=main init --object-format=sha256 -q &&
+  printf "hello sha256\n" >"$REPO256/README.md" &&
+  printf "#!/bin/sh\necho hi\n" >"$REPO256/run.sh" &&
+  chmod +x "$REPO256/run.sh" &&
+  ln -s README.md "$REPO256/README.link" &&
+  git_clean -C "$REPO256" add README.md run.sh README.link &&
+  git_clean -C "$REPO256" update-index --add --cacheinfo 160000 2222222222222222222222222222222222222222222222222222222222222222 vendor/sha256dep &&
+  git_clean -C "$REPO256" -c user.name="Alice Sha256" -c user.email="alice@example.com" commit -q -m "sha256 root" &&
+  TIP_SHA256="$(git_clean -C "$REPO256" rev-parse main)" &&
+  [ "${#TIP_SHA256}" -eq 64 ] &&
+  git_clean -C "$REPO256" bundle create "$BUNDLE256" main &&
+
+  wot-git inspect "$REPO256" >"$TRASH_DIRECTORY/sha256_inspect_repo.json" &&
+  wot-git inspect "$BUNDLE256" >"$TRASH_DIRECTORY/sha256_inspect_bnd.json" &&
+
+  wot-git import --store "$STORE_REPO256" --repo sha256_r --source "$REPO256" >"$TRASH_DIRECTORY/sha256_imp_repo.json" &&
+  wot-git import --store "$STORE_BND256" --repo sha256_b --source "$BUNDLE256" >"$TRASH_DIRECTORY/sha256_imp_bnd.json" &&
+
+  test_json_check "$TRASH_DIRECTORY/sha256_imp_repo.json" "
+    data[\"object_format\"] == \"sha256\" and
+    data[\"tip_git_oid\"] == \"$TIP_SHA256\" and
+    data[\"tip_rev\"].startswith(\"blake3:\")
+  " &&
+  test_json_check "$TRASH_DIRECTORY/sha256_imp_bnd.json" "
+    data[\"object_format\"] == \"sha256\" and
+    data[\"tip_git_oid\"] == \"$TIP_SHA256\" and
+    data[\"tip_rev\"].startswith(\"blake3:\")
+  " &&
+
+  wot verify --store "$STORE_REPO256" --strict --full --json >"$TRASH_DIRECTORY/sha256_ver_repo.json" &&
+  wot verify --store "$STORE_BND256" --strict --full --json >"$TRASH_DIRECTORY/sha256_ver_bnd.json" &&
+  test_json_check "$TRASH_DIRECTORY/sha256_ver_repo.json" "data[\"ok\"] is True and data[\"error_count\"] == 0" &&
+  test_json_check "$TRASH_DIRECTORY/sha256_ver_bnd.json" "data[\"ok\"] is True and data[\"error_count\"] == 0" &&
+
+  wot-git export --store "$STORE_BND256" --repo sha256_b --target "$EXP256" &&
+  git_clean --git-dir="$EXP256" fsck --strict --full --no-dangling &&
+  [ "$(git_clean --git-dir="$EXP256" rev-parse --show-object-format)" = "sha256" ] &&
+  [ "$(git_clean --git-dir="$EXP256" rev-parse refs/heads/main)" = "$TIP_SHA256" ]
+'
+
+test_expect_success PYTHON3,GIT 'SHA-1 bridge hardening rejects tampered loose Git object on wot-git import' '
+  TAMPER_REPO="$TRASH_DIRECTORY/repo_tamper" &&
+  STORE_TAMPER="$TRASH_DIRECTORY/st_tamper" &&
+
+  mkdir -p "$TAMPER_REPO" &&
+  git_clean -C "$TAMPER_REPO" -c init.defaultBranch=main init -q &&
+  printf "hello\n" >"$TAMPER_REPO/hello.txt" &&
+  git_clean -C "$TAMPER_REPO" add hello.txt &&
+  git_clean -C "$TAMPER_REPO" -c user.name="Alice Hardened" -c user.email="alice@example.com" commit -q -m "initial" &&
+  BLOB_OID="$(git_clean -C "$TAMPER_REPO" rev-parse main:hello.txt)" &&
+
+  python3 - "$TAMPER_REPO/.git/objects/${BLOB_OID:0:2}/${BLOB_OID:2}" <<\PYEOF &&
+import os, sys, zlib
+obj_path = sys.argv[1]
+os.chmod(obj_path, 0o644)
+with open(obj_path, "wb") as f:
+    f.write(zlib.compress(b"blob 6\0TAMPER"))
+PYEOF
+
+  test_must_fail wot-git import --store "$STORE_TAMPER" --repo tamper --source "$TAMPER_REPO" >"$TRASH_DIRECTORY/tamper.out" 2>"$TRASH_DIRECTORY/tamper.err" &&
+  grep -Eqi "collision|mismatch|digest|corrupt|cas" "$TRASH_DIRECTORY/tamper.err"
+'
+
 test_done
