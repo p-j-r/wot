@@ -1,0 +1,34 @@
+{
+  "cbor_hex": "8204a20081a400000158208d978cf29ab102f44006e8cd32a70e0c657065564117dcbb00f4f2e57667f2810200041912cc0182a40000015820a344f3f656bc560ee671379d403a40f433cd9d32538e61c277687c87cb5a5db2020103500193a8b2111172228333444455556666a400000158208b9a59ac64bbb5da2383ed7059bc73ec7b9f521c32cf9d235f20e7c09e57f24d0202041912cf",
+  "input": {
+    "adds": [
+      {
+        "change_id": "0193a8b2-1111-7222-8333-444455556666",
+        "id": "blake3:a344f3f656bc560ee671379d403a40f433cd9d32538e61c277687c87cb5a5db2",
+        "kind": 0,
+        "main_seq": null,
+        "role": 1
+      },
+      {
+        "change_id": null,
+        "id": "blake3:8b9a59ac64bbb5da2383ed7059bc73ec7b9f521c32cf9d235f20e7c09e57f24d",
+        "kind": 0,
+        "main_seq": 4815,
+        "role": 2
+      }
+    ],
+    "removes": [
+      {
+        "change_id": null,
+        "id": "blake3:8d978cf29ab102f44006e8cd32a70e0c657065564117dcbb00f4f2e57667f281",
+        "kind": 0,
+        "main_seq": 4812,
+        "role": 0
+      }
+    ]
+  },
+  "object_id": "blake3:1dfd8c5143b7c0c28104b6ed36dcd71876c9a8f032212bdfb898e41c4452ebd7",
+  "object_type": "conflict",
+  "schema_version": 1,
+  "tag": 4
+}

@@ -1,0 +1,29 @@
+[package]
+name = "wot_reapi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+wot_proto.workspace = true
+wot_model.workspace = true
+wot_store.workspace = true
+wot_vcs.workspace = true
+blake3.workspace = true
+hex.workspace = true
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+tracing.workspace = true
+
+[build-dependencies]
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

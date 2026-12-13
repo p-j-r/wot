@@ -1,0 +1,3989 @@
+//! §7 / §21.2 Version Control Server API (`WotVcsEngine`) over any [`StoreBackend`].
+//!
+//! Security invariants enforced here (§5.1, §9.1, §9.2, §15):
+//! - every call checks the caller's session (active, repository scope) and path ACLs while
+//!   walking trees; agents can never fetch an object by `blake3:` ID (no such method exists, and
+//!   object IDs are stripped from replies to agent sessions);
+//! - every write handler refuses agent-session writes to protected paths (`(^|.*/)OWNERS$`,
+//!   `.eh/**`, `.wot/**`, `protected_paths` at `main@tip`) with `grant_denied`;
+//! - new revisions get `by` stamped from the session; rewrites (move, fold, split, resolve, …)
+//!   keep a predecessor's `by` (`verify_attribution`);
+//! - owner actions (`approve` where an owner is needed, `release_cherry_pick`, …) need a user's own
+//!   session (`user_session_required`) and optionally a fresh hardware-key touch;
+//! - check definitions are read **only** from `main@tip`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use uuid::Uuid;
+use wot_derived::{
+    AutoApprovePolicy, CheckSpec, OwnersMap, PackageGraph, compute_affected_checks,
+    compute_minimal_input_root, read_checks_from_tree,
+};
+use wot_merge::{
+    MergeBaseSpec, MergeContext, ResolveChoice, RevisionOrTree, SideOrigin,
+    compute_changed_entries, load_revision, load_tree, read_blob_bytes, three_way_merge_trees,
+    write_blob_bytes,
+};
+use wot_model::{
+    ByChain, ChangeId, ChangeStatus, ChangedEntry, ChangedOp, CoAuthor, EntryId, EntryKind,
+    OpenChangeIndex, PrincipalKind, ProtectedPathMatcher, Provenance, RevisionObject,
+    SessionContext, Timestamps, TreeEntry, TreeObject, Verdict, WotObject, check_owner_action,
+    parse_diagnostics_json, validate_repo_path,
+};
+use wot_proto::{AtSelector, ObjectId, WireErrorCode};
+use wot_store::fjall_kv::{MainSeqEntry, export_names_key, review_comments_key};
+use wot_store::{KvPartition, StoreBackend};
+
+use crate::traits::{
+    Approval, AuditEvent, AuditEventSink, ChangeMeta, CheckExecutor, CheckOutcome,
+    KvPrincipalDirectory, NullAuditSink, PlainCommitter, PrincipalDirectory, RefCommitter, RefTxn,
+    SystemClock, UploadTicket, VcsClock, VcsConfig, VcsError, VcsResult, change_ref_name,
+    main_entry, main_tip, put_upload_lease, read_change_meta, read_ref_head, scan_change_metas,
+    stage_change_meta, take_upload_lease, upload_lease_id,
+};
+
+/// Serializes all ref-moving writes made through `WotVcsEngine` in this process (the brain's
+/// per-ref `wot_ref` processes serialize them again on the Erlang side).
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// `derived` partition kind used for stored check runs (`subkey = change_id(16) | rev(32)`).
+/// Kinds `0..=6` and `255` are taken by `wot_derived` (§20.1); see DECISIONS.
+pub const DERIVED_KIND_CHECK_RUNS: u8 = 7;
+
+// ─────────────────────────────── selectors ───────────────────────────────
+
+/// `at` selector (§21.2) extended with `main@tip`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum At {
+    MainSeq(u64),
+    MainTip,
+    Rev(ObjectId),
+    Change(ChangeId),
+    KToZ(String),
+    Ws(String),
+}
+
+impl fmt::Display for At {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MainSeq(n) => write!(f, "main@{n}"),
+            Self::MainTip => f.write_str("main@tip"),
+            Self::Rev(id) => write!(f, "rev:{id}"),
+            Self::Change(c) => write!(f, "change:{}", c.as_uuid()),
+            Self::KToZ(p) => write!(f, "k_to_z:{p}"),
+            Self::Ws(w) => write!(f, "ws:{w}"),
+        }
+    }
+}
+
+impl From<AtSelector> for At {
+    fn from(a: AtSelector) -> Self {
+        match a {
+            AtSelector::Main(n) => Self::MainSeq(n),
+            AtSelector::Rev(id) => Self::Rev(id),
+            AtSelector::Change(u) => Self::Change(ChangeId::from(u)),
+            AtSelector::KToZ(p) => Self::KToZ(p),
+            AtSelector::Ws(w) => Self::Ws(w),
+        }
+    }
+}
+
+impl FromStr for At {
+    type Err = VcsError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "main@tip" | "main" | "tip" => Ok(Self::MainTip),
+            _ => AtSelector::from_str(s)
+                .map(Self::from)
+                .map_err(|e| VcsError::invalid(e.to_string())),
+        }
+    }
+}
+
+impl Serialize for At {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for At {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A resolved `at` selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resolved {
+    /// Revision (absent for `main@tip` of an empty repository; for `ws:` it is the base revision).
+    pub rev: Option<ObjectId>,
+    /// Root tree to read from (for `ws:` the overlay is applied).
+    pub tree: ObjectId,
+    pub main_seq: Option<u64>,
+    pub change_id: Option<ChangeId>,
+}
+
+// ─────────────────────────────── public views ───────────────────────────────
+
+/// Reply of [`WotVcsEngine::api_call`]: JSON `data` plus raw `RawPayload` frames to stream after it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ApiReply {
+    pub data: Value,
+    /// Encoded `bao_chunk` packets (`RawPayload`), one per follow-up frame.
+    pub payload_frames: Vec<Vec<u8>>,
+}
+
+impl ApiReply {
+    fn json(data: Value) -> Self {
+        Self {
+            data,
+            payload_frames: Vec::new(),
+        }
+    }
+}
+
+/// One directory entry (`list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirEntryView {
+    pub name: String,
+    pub kind: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+}
+
+/// `stat` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatView {
+    pub path: String,
+    pub kind: String,
+    pub size: u64,
+    pub executable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<ObjectId>,
+}
+
+/// `read` result (`bytes` travel as `RawPayload`, never base64).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadView {
+    pub path: String,
+    pub kind: String,
+    pub size: u64,
+    pub executable: bool,
+    #[serde(skip)]
+    pub bytes: Vec<u8>,
+    /// For conflicted paths: the origin-labelled sides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<Value>,
+}
+
+/// A changed path (`diff`, `show`, commit results).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangedView {
+    pub path: String,
+    pub op: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified: Option<String>,
+}
+
+/// `show` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RevisionView {
+    pub id: ObjectId,
+    pub change_id: String,
+    pub change_prefix: String,
+    pub parents: Vec<ObjectId>,
+    pub predecessors: Vec<ObjectId>,
+    pub description: String,
+    pub by: String,
+    pub by_name: String,
+    pub by_email: String,
+    pub co_authors: Vec<String>,
+    pub author_ns: i64,
+    pub commit_ns: i64,
+    pub changed: Vec<ChangedView>,
+}
+
+/// `log` entry (§22.2 item 6 `LogEntry`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogEntry {
+    pub seq: Option<u64>,
+    pub rev: ObjectId,
+    pub change_id: String,
+    pub by: String,
+    pub desc: String,
+    pub ts: i64,
+}
+
+/// One file edit of an atomic `commit` (§7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    WriteBytes {
+        path: String,
+        content: Content,
+        executable: Option<bool>,
+    },
+    Chmod {
+        path: String,
+        executable: bool,
+    },
+    Delete {
+        path: String,
+    },
+    Rename {
+        old_path: String,
+        new_path: String,
+    },
+    ReplaceExact {
+        path: String,
+        old_text: String,
+        new_text: String,
+    },
+}
+
+/// Content of a `write_bytes` edit: bytes streamed in this call, or an engine-verified upload
+/// staged earlier **by the same session** (never a caller-supplied hash).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Content {
+    Bytes(Vec<u8>),
+    Upload(String),
+}
+
+/// `commit(repo, base_rev, change_id?, expected_change_rev?, edits[], description)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitRequest {
+    pub repo: String,
+    /// `None` = `main@tip`; `Some(ZERO)` = the empty root.
+    pub base_rev: Option<ObjectId>,
+    pub change_id: Option<ChangeId>,
+    pub expected_change_rev: Option<ObjectId>,
+    pub edits: Vec<Edit>,
+    pub description: String,
+    pub provenance: Provenance,
+}
+
+/// Result of every operation that writes a change revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChangeWrite {
+    pub change_id: String,
+    pub change_prefix: String,
+    pub rev_id: ObjectId,
+    pub tree_id: ObjectId,
+    pub changed: Vec<ChangedView>,
+    pub conflicts: Vec<String>,
+    pub approvals_preserved: bool,
+}
+
+/// `status` result (`ChangeStatus {status, rev_id, conflicts}` plus readiness).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChangeStatusView {
+    pub change_id: String,
+    pub change_prefix: String,
+    pub status: String,
+    pub rev_id: ObjectId,
+    pub description: String,
+    pub owner: String,
+    pub conflicts: Vec<String>,
+    pub approvals: Vec<Approval>,
+    pub approvals_satisfied: bool,
+    pub missing_approvals: Vec<Value>,
+    pub checks: Vec<CheckOutcome>,
+    pub split_parent: Option<String>,
+    pub imported_from: Option<crate::traits::ImportedFrom>,
+    pub revisions: usize,
+}
+
+/// `check` result (`CheckRun {passed, action_result_ids}`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CheckRunView {
+    pub passed: bool,
+    pub ran: bool,
+    pub ratified_at_main_seq: u64,
+    pub checks: Vec<CheckOutcome>,
+    pub action_result_ids: Vec<ObjectId>,
+}
+
+/// `land` result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LandResult {
+    pub main_seq: u64,
+    pub rev_id: ObjectId,
+    pub tree_id: ObjectId,
+}
+
+// ─────────────────────────────── small helpers ───────────────────────────────
+
+#[must_use]
+pub fn entry_kind_str(k: EntryKind) -> &'static str {
+    match k {
+        EntryKind::File => "file",
+        EntryKind::Exec => "exec",
+        EntryKind::Symlink => "symlink",
+        EntryKind::Tree => "tree",
+        EntryKind::Gitlink => "gitlink",
+        EntryKind::Conflict => "conflict",
+    }
+}
+
+#[must_use]
+pub fn changed_op_str(op: ChangedOp) -> &'static str {
+    match op {
+        ChangedOp::Add => "add",
+        ChangedOp::Mod => "mod",
+        ChangedOp::Del => "del",
+        ChangedOp::Mode => "mode",
+        ChangedOp::Rename => "rename",
+    }
+}
+
+#[must_use]
+pub fn cid_str(c: &ChangeId) -> String {
+    c.as_uuid().hyphenated().to_string()
+}
+
+fn utf8(p: &[u8]) -> String {
+    String::from_utf8_lossy(p).into_owned()
+}
+
+fn is_agent(c: &SessionContext) -> bool {
+    c.principal_kind == PrincipalKind::AgentSession
+        || c.via.iter().any(|v| v.kind == PrincipalKind::AgentSession)
+}
+
+/// Canonical principal string of a session (`user:alice`, `session:s1<user:alice`).
+#[must_use]
+pub fn principal_of(c: &SessionContext) -> String {
+    c.to_by_chain().to_principal_string()
+}
+
+fn entry_oid(e: &TreeEntry) -> Option<ObjectId> {
+    match e.id {
+        EntryId::Wot(id) => Some(id),
+        EntryId::GitOid(_) => None,
+    }
+}
+
+fn changed_paths(changed: &[ChangedEntry]) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for c in changed {
+        out.insert(utf8(&c.path));
+        if let Some(op) = &c.old_path {
+            out.insert(utf8(op));
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn conflict_paths(changed: &[ChangedEntry]) -> Vec<String> {
+    changed
+        .iter()
+        .filter(|c| c.new_kind == Some(EntryKind::Conflict))
+        .map(|c| utf8(&c.path))
+        .collect()
+}
+
+fn status_str(s: ChangeStatus) -> &'static str {
+    match s {
+        ChangeStatus::Open => "open",
+        ChangeStatus::Landing => "landing",
+        ChangeStatus::Landed => "landed",
+        ChangeStatus::Dropped => "dropped",
+        ChangeStatus::WaitingOnParent => "waiting_on_parent",
+    }
+}
+
+fn prune_revisions(meta: &mut ChangeMeta, cap: usize) {
+    let cap = cap.max(1);
+    while meta.revisions.len() > cap {
+        let keep: BTreeSet<ObjectId> = meta.approvals.iter().map(|a| a.rev).collect();
+        let last = meta.revisions.len() - 1;
+        let Some(idx) = (0..last).find(|&i| !keep.contains(&meta.revisions[i])) else {
+            break;
+        };
+        meta.revisions.remove(idx);
+    }
+}
+
+/// Walk every non-tree entry under `tree_id`, calling `f(path, entry)`; `f` returns `false` to stop.
+pub fn walk_leaves(
+    store: &dyn StoreBackend,
+    tree_id: &ObjectId,
+    prefix: &str,
+    f: &mut dyn FnMut(&str, &TreeEntry) -> VcsResult<bool>,
+) -> VcsResult<bool> {
+    let tree = load_tree(store, tree_id)?;
+    for e in &tree.entries {
+        let name = utf8(&e.name);
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if e.kind == EntryKind::Tree {
+            if let Some(id) = entry_oid(e)
+                && !walk_leaves(store, &id, &path, f)?
+            {
+                return Ok(false);
+            }
+        } else if !f(&path, e)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Find the entry at `comps` under `root` (`None` if absent). The root itself is a synthetic tree entry.
+pub fn lookup_entry(
+    store: &dyn StoreBackend,
+    root: &ObjectId,
+    comps: &[&str],
+) -> VcsResult<Option<TreeEntry>> {
+    let mut cur = TreeEntry {
+        name: Vec::new(),
+        kind: EntryKind::Tree,
+        id: EntryId::Wot(*root),
+        size: 0,
+    };
+    for comp in comps {
+        if cur.kind != EntryKind::Tree {
+            return Ok(None);
+        }
+        let Some(id) = entry_oid(&cur) else {
+            return Ok(None);
+        };
+        let tree = load_tree(store, &id)?;
+        match tree.entries.into_iter().find(|e| e.name == comp.as_bytes()) {
+            Some(e) => cur = e,
+            None => return Ok(None),
+        }
+    }
+    if comps.is_empty() {
+        cur.size = load_tree(store, root)?.entries.iter().map(|e| e.size).sum();
+    }
+    Ok(Some(cur))
+}
+
+fn split_path(path: &str) -> VcsResult<Vec<&str>> {
+    if path.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(validate_repo_path(path)?)
+}
+
+// ─────────────────────────────── tree editor ───────────────────────────────
+
+enum Slot {
+    Entry(TreeEntry),
+    Dir(Box<EditDir>),
+}
+
+#[derive(Default)]
+struct EditDir {
+    entries: BTreeMap<Vec<u8>, Slot>,
+    touched: bool,
+}
+
+/// Lazy, copy-on-write editor over a stored root tree.
+pub(crate) struct TreeEditor<'a> {
+    store: &'a dyn StoreBackend,
+    root: EditDir,
+}
+
+enum Found {
+    Leaf(TreeEntry),
+    Dir,
+}
+
+impl<'a> TreeEditor<'a> {
+    fn new(store: &'a dyn StoreBackend, root: &ObjectId) -> VcsResult<Self> {
+        Ok(Self {
+            store,
+            root: Self::load_dir(store, root)?,
+        })
+    }
+
+    fn load_dir(store: &dyn StoreBackend, id: &ObjectId) -> VcsResult<EditDir> {
+        let tree = load_tree(store, id)?;
+        Ok(EditDir {
+            entries: tree
+                .entries
+                .into_iter()
+                .map(|e| (e.name.clone(), Slot::Entry(e)))
+                .collect(),
+            touched: false,
+        })
+    }
+
+    fn descend<'d>(
+        store: &dyn StoreBackend,
+        dir: &'d mut EditDir,
+        comps: &[&str],
+        create: bool,
+    ) -> VcsResult<Option<&'d mut EditDir>> {
+        let Some((first, rest)) = comps.split_first() else {
+            return Ok(Some(dir));
+        };
+        let key = first.as_bytes().to_vec();
+        let need_load = match dir.entries.get(&key) {
+            None => {
+                if !create {
+                    return Ok(None);
+                }
+                dir.touched = true;
+                dir.entries.insert(
+                    key.clone(),
+                    Slot::Dir(Box::new(EditDir {
+                        entries: BTreeMap::new(),
+                        touched: true,
+                    })),
+                );
+                None
+            }
+            Some(Slot::Entry(e)) if e.kind == EntryKind::Tree => entry_oid(e),
+            Some(Slot::Entry(_)) => {
+                return Err(VcsError::invalid(format!(
+                    "`{first}` is a file, not a directory"
+                )));
+            }
+            Some(Slot::Dir(_)) => None,
+        };
+        if let Some(id) = need_load {
+            let loaded = Self::load_dir(store, &id)?;
+            dir.entries.insert(key.clone(), Slot::Dir(Box::new(loaded)));
+        }
+        match dir.entries.get_mut(&key) {
+            Some(Slot::Dir(d)) => Self::descend(store, d, rest, create),
+            _ => Ok(None),
+        }
+    }
+
+    fn get(&mut self, path: &str) -> VcsResult<Option<Found>> {
+        let comps = split_path(path)?;
+        let Some((last, parents)) = comps.split_last() else {
+            return Ok(Some(Found::Dir));
+        };
+        let Some(dir) = Self::descend(self.store, &mut self.root, parents, false)? else {
+            return Ok(None);
+        };
+        Ok(match dir.entries.get(last.as_bytes()) {
+            None => None,
+            Some(Slot::Dir(_)) => Some(Found::Dir),
+            Some(Slot::Entry(e)) if e.kind == EntryKind::Tree => Some(Found::Dir),
+            Some(Slot::Entry(e)) => Some(Found::Leaf(e.clone())),
+        })
+    }
+
+    fn set(&mut self, path: &str, mut entry: TreeEntry) -> VcsResult<()> {
+        let comps = split_path(path)?;
+        let Some((last, parents)) = comps.split_last() else {
+            return Err(VcsError::invalid("cannot write the repository root"));
+        };
+        let dir = Self::descend(self.store, &mut self.root, parents, true)?
+            .ok_or_else(|| VcsError::invalid(format!("cannot create parent of `{path}`")))?;
+        match dir.entries.get(last.as_bytes()) {
+            Some(Slot::Dir(_)) => {
+                return Err(VcsError::invalid(format!("`{path}` is a directory")));
+            }
+            Some(Slot::Entry(e)) if e.kind == EntryKind::Tree && entry.kind != EntryKind::Tree => {
+                return Err(VcsError::invalid(format!("`{path}` is a directory")));
+            }
+            _ => {}
+        }
+        entry.name = last.as_bytes().to_vec();
+        dir.touched = true;
+        dir.entries.insert(entry.name.clone(), Slot::Entry(entry));
+        Ok(())
+    }
+
+    fn remove(&mut self, path: &str) -> VcsResult<Option<Slot>> {
+        let comps = split_path(path)?;
+        let Some((last, parents)) = comps.split_last() else {
+            return Err(VcsError::invalid("cannot remove the repository root"));
+        };
+        let Some(dir) = Self::descend(self.store, &mut self.root, parents, false)? else {
+            return Ok(None);
+        };
+        let removed = dir.entries.remove(last.as_bytes());
+        if removed.is_some() {
+            dir.touched = true;
+        }
+        Ok(removed)
+    }
+
+    fn insert_slot(&mut self, path: &str, slot: Slot) -> VcsResult<()> {
+        let comps = split_path(path)?;
+        let Some((last, parents)) = comps.split_last() else {
+            return Err(VcsError::invalid("cannot write the repository root"));
+        };
+        let dir = Self::descend(self.store, &mut self.root, parents, true)?
+            .ok_or_else(|| VcsError::invalid(format!("cannot create parent of `{path}`")))?;
+        if dir.entries.contains_key(last.as_bytes()) {
+            return Err(VcsError::invalid(format!("`{path}` already exists")));
+        }
+        let slot = match slot {
+            Slot::Entry(mut e) => {
+                e.name = last.as_bytes().to_vec();
+                Slot::Entry(e)
+            }
+            d @ Slot::Dir(_) => d,
+        };
+        dir.touched = true;
+        dir.entries.insert(last.as_bytes().to_vec(), slot);
+        Ok(())
+    }
+
+    /// Every leaf path inside a removed slot (for permission checks on directory deletes/renames).
+    fn slot_leaves(store: &dyn StoreBackend, slot: &Slot, prefix: &str, out: &mut Vec<String>) -> VcsResult<()> {
+        match slot {
+            Slot::Entry(e) if e.kind == EntryKind::Tree => {
+                if let Some(id) = entry_oid(e) {
+                    walk_leaves(store, &id, prefix, &mut |p, _| {
+                        out.push(p.to_owned());
+                        Ok(true)
+                    })?;
+                }
+            }
+            Slot::Entry(_) => out.push(prefix.to_owned()),
+            Slot::Dir(d) => {
+                for (name, s) in &d.entries {
+                    Self::slot_leaves(store, s, &format!("{prefix}/{}", utf8(name)), out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write_dir(store: &dyn StoreBackend, dir: EditDir, is_root: bool) -> VcsResult<Option<(ObjectId, u64)>> {
+        let mut entries = Vec::with_capacity(dir.entries.len());
+        for (name, slot) in dir.entries {
+            match slot {
+                Slot::Entry(e) => entries.push(e),
+                Slot::Dir(d) => {
+                    if let Some((id, size)) = Self::write_dir(store, *d, false)? {
+                        entries.push(TreeEntry {
+                            name,
+                            kind: EntryKind::Tree,
+                            id: EntryId::Wot(id),
+                            size,
+                        });
+                    }
+                }
+            }
+        }
+        if entries.is_empty() && dir.touched && !is_root {
+            return Ok(None);
+        }
+        let size = entries.iter().map(|e| e.size).sum();
+        let tree = TreeObject::new(entries, None)?;
+        let id = store.put_model_object(&WotObject::Tree(tree))?;
+        Ok(Some((id, size)))
+    }
+
+    fn write(self) -> VcsResult<ObjectId> {
+        Ok(Self::write_dir(self.store, self.root, true)?
+            .expect("root is always written")
+            .0)
+    }
+}
+
+// ─────────────────────────────── engine ───────────────────────────────
+
+/// The shared VCS engine over any `StoreBackend` (brain `wot-engine` and offline workstation).
+pub struct WotVcsEngine<'s> {
+    pub store: &'s dyn StoreBackend,
+    pub cfg: VcsConfig,
+    pub clock: Arc<dyn VcsClock>,
+    pub audit: Arc<dyn AuditEventSink>,
+    pub committer: Arc<dyn RefCommitter>,
+    pub checks: Option<Arc<dyn CheckExecutor>>,
+}
+
+/// Owner/config snapshot read from `main@tip` (never from candidate changes).
+pub(crate) struct TipConfig {
+    pub(crate) tip: Option<(u64, MainSeqEntry)>,
+    pub(crate) owners: OwnersMap,
+    pub(crate) protected: ProtectedPathMatcher,
+}
+
+impl<'s> WotVcsEngine<'s> {
+    #[must_use]
+    pub fn new(store: &'s dyn StoreBackend, cfg: VcsConfig) -> Self {
+        Self {
+            store,
+            cfg,
+            clock: Arc::new(SystemClock),
+            audit: Arc::new(NullAuditSink),
+            committer: Arc::new(PlainCommitter),
+            checks: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn VcsClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    #[must_use]
+    pub fn with_audit(mut self, audit: Arc<dyn AuditEventSink>) -> Self {
+        self.audit = audit;
+        self
+    }
+
+    #[must_use]
+    pub fn with_committer(mut self, committer: Arc<dyn RefCommitter>) -> Self {
+        self.committer = committer;
+        self
+    }
+
+    #[must_use]
+    pub fn with_check_executor(mut self, checks: Arc<dyn CheckExecutor>) -> Self {
+        self.checks = Some(checks);
+        self
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        self.clock.now_ns()
+    }
+
+    pub(crate) fn audit(&self, kind: &str, repo: Option<&str>, c: &SessionContext, detail: Value) -> VcsResult<()> {
+        self.audit.record(&AuditEvent {
+            kind: kind.to_owned(),
+            repo: repo.map(str::to_owned),
+            principal: principal_of(c),
+            detail,
+            ts_ns: self.now(),
+        })
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'static, ()> {
+        WRITE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    // ── principals & access ─────────────────────────────────────────────
+
+    /// Resolve `api_call.caller_principal`:
+    /// - `token:<bearer>` → `sessions[sha256(bearer)]` (revocation, expiry, disabled users, replaced keys);
+    /// - `token_sha256:<hex>` → same, by hash;
+    /// - a JSON `SessionContext` object, pre-authenticated by `wotd` on the trusted port channel.
+    pub fn resolve_caller(&self, caller_principal: &str) -> VcsResult<SessionContext> {
+        let dir = KvPrincipalDirectory::new(self.store);
+        let now = self.now();
+        let ctx = if let Some(tok) = caller_principal.strip_prefix("token:") {
+            dir.resolve_token(tok, now)?
+        } else if let Some(h) = caller_principal.strip_prefix("token_sha256:") {
+            let raw: [u8; 32] = hex::decode(h)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| VcsError::new(WireErrorCode::Unauthenticated, "bad token hash"))?;
+            let rec = dir
+                .session(&raw)?
+                .ok_or_else(|| VcsError::new(WireErrorCode::Unauthenticated, "unknown session"))?;
+            dir.session_context(&rec, now)?
+        } else if caller_principal.trim_start().starts_with('{') {
+            let mut ctx: SessionContext = serde_json::from_str(caller_principal)
+                .map_err(|e| VcsError::new(WireErrorCode::Unauthenticated, e.to_string()))?;
+            if ctx.principal_kind != PrincipalKind::User || !ctx.via.is_empty() {
+                ctx.grant.allow_owners_approval = false;
+            }
+            ctx
+        } else {
+            return Err(VcsError::new(
+                WireErrorCode::Unauthenticated,
+                "caller_principal must be `token:…`, `token_sha256:…` or a session object",
+            ));
+        };
+        self.ensure_active(&ctx)?;
+        Ok(ctx)
+    }
+
+    fn ensure_active(&self, c: &SessionContext) -> VcsResult<()> {
+        if c.revoked || self.now() >= c.expires_ns {
+            return Err(VcsError::new(
+                WireErrorCode::Unauthenticated,
+                "session is revoked or expired; sign in again with `wot auth login`",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_repo(&self, c: &SessionContext, repo: &str) -> VcsResult<()> {
+        self.ensure_active(c)?;
+        if repo.is_empty() || repo.len() > 1024 || repo.contains('\0') {
+            return Err(VcsError::invalid("invalid repository id"));
+        }
+        if let wot_model::RepoScope::Allow(set) = &c.grant.repos
+            && !set.contains(repo)
+        {
+            return Err(VcsError::new(
+                WireErrorCode::GrantDenied,
+                format!("this session's grant does not include repository `{repo}`"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `c` may read `path` (grant ∩ `acls.toml`).
+    #[must_use]
+    pub fn can_read(&self, c: &SessionContext, repo: &str, path: &str) -> bool {
+        c.grant.allows_read(repo, path) && self.cfg.acls.can_read(repo, &c.user_id, path)
+    }
+
+    fn check_read(&self, c: &SessionContext, repo: &str, path: &str) -> VcsResult<()> {
+        if !c.grant.allows_read(repo, path) {
+            return Err(VcsError::new(
+                WireErrorCode::GrantDenied,
+                format!("your session's grant does not allow reading `{path}`"),
+            ));
+        }
+        if !self.cfg.acls.can_read(repo, &c.user_id, path) {
+            return Err(VcsError::new(
+                WireErrorCode::AclDenied,
+                format!("access lists do not allow `{}` to read `{path}`", c.user_id),
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_write(&self, c: &SessionContext, repo: &str, path: &str, protected: &ProtectedPathMatcher) -> VcsResult<()> {
+        let agent = is_agent(c);
+        if agent && protected.is_protected(path) {
+            return Err(VcsError::new(
+                WireErrorCode::GrantDenied,
+                format!(
+                    "agent sessions can only read protected file `{path}` (OWNERS, .eh/, .wot/, protected_paths); ask a user to make this edit"
+                ),
+            ));
+        }
+        if !c.grant.allows_write(repo, path, agent, protected) {
+            return Err(VcsError::new(
+                WireErrorCode::GrantDenied,
+                format!("your session's grant does not allow writing `{path}`"),
+            ));
+        }
+        if !self.cfg.acls.can_write(repo, &c.user_id, path) {
+            return Err(VcsError::new(
+                WireErrorCode::AclDenied,
+                format!("access lists do not allow `{}` to write `{path}`", c.user_id),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_changed_writable(&self, c: &SessionContext, repo: &str, changed: &[ChangedEntry], protected: &ProtectedPathMatcher) -> VcsResult<()> {
+        for p in changed_paths(changed) {
+            self.check_write(c, repo, &p, protected)?;
+        }
+        Ok(())
+    }
+
+    /// True if some readable path exists at or below `dir` (so listing `dir` is allowed).
+    pub(crate) fn may_read_below(&self, c: &SessionContext, repo: &str, dir: &str) -> bool {
+        if self.can_read(c, repo, dir) {
+            return true;
+        }
+        let under = |p: &str| dir.is_empty() || p == dir || p.starts_with(&format!("{dir}/"));
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(rules) = self.cfg.acls.repos.get(repo) {
+            candidates.extend(rules.iter().map(|r| r.path_prefix.clone()));
+        }
+        candidates.extend(c.grant.ro_prefixes.iter().cloned());
+        candidates.extend(c.grant.rw_prefixes.iter().cloned());
+        candidates
+            .iter()
+            .map(|p| p.trim_matches('/').to_owned())
+            .filter(|p| !p.is_empty() && under(p))
+            .any(|p| self.can_read(c, repo, &p))
+    }
+
+    fn brain_owners(&self) -> VcsResult<Vec<String>> {
+        let mut out: BTreeSet<String> = self.cfg.brain_owners.iter().cloned().collect();
+        out.extend(KvPrincipalDirectory::new(self.store).brain_owners()?);
+        Ok(out.into_iter().collect())
+    }
+
+    pub(crate) fn tip_config(&self, repo: &str) -> VcsResult<TipConfig> {
+        let tip = main_tip(self.store, repo)?;
+        let owners = match &tip {
+            Some((_, e)) => OwnersMap::build_from_tree(self.store, &e.tree)?,
+            None => OwnersMap::default(),
+        };
+        let protected = owners.config.protected_matcher()?;
+        Ok(TipConfig {
+            tip,
+            owners,
+            protected,
+        })
+    }
+
+    fn hw_required(&self, tc: &TipConfig) -> bool {
+        self.cfg.hardware_key_for_owner_actions || tc.owners.config.access.hardware_key_for_owner_actions
+    }
+
+    fn is_root_owner(&self, tc: &TipConfig, user: &str) -> VcsResult<bool> {
+        Ok(tc
+            .owners
+            .is_root_owner(user, Some(&self.cfg.acls.groups), &self.brain_owners()?))
+    }
+
+    // ── objects ──────────────────────────────────────────────────────────
+
+    pub(crate) fn empty_tree(&self) -> VcsResult<ObjectId> {
+        Ok(self
+            .store
+            .put_model_object(&WotObject::Tree(TreeObject::new(Vec::new(), None)?))?)
+    }
+
+    pub(crate) fn rev(&self, id: &ObjectId) -> VcsResult<RevisionObject> {
+        Ok(load_revision(self.store, id)?)
+    }
+
+    pub(crate) fn parent_tree(&self, rev: &RevisionObject) -> VcsResult<ObjectId> {
+        match rev.parents.first() {
+            Some(p) => Ok(self.rev(p)?.tree),
+            None => self.empty_tree(),
+        }
+    }
+
+    pub(crate) fn open_index(&self, repo: &str) -> VcsResult<OpenChangeIndex> {
+        Ok(OpenChangeIndex::from_ids(
+            scan_change_metas(self.store, repo)?
+                .into_iter()
+                .filter(|(_, m)| {
+                    matches!(
+                        m.status,
+                        ChangeStatus::Open | ChangeStatus::Landing | ChangeStatus::WaitingOnParent
+                    )
+                })
+                .map(|(c, _)| c),
+        ))
+    }
+
+    pub(crate) fn prefix_of(&self, repo: &str, cid: &ChangeId) -> String {
+        self.open_index(repo)
+            .map(|i| i.display_prefix(*cid))
+            .unwrap_or_else(|_| cid.to_k_to_z()[..4].to_owned())
+    }
+
+    pub(crate) fn changed_views(&self, c: &SessionContext, repo: &str, changed: &[ChangedEntry]) -> Vec<ChangedView> {
+        changed
+            .iter()
+            .filter(|e| {
+                self.can_read(c, repo, &utf8(&e.path))
+                    && e.old_path.as_ref().is_none_or(|o| self.can_read(c, repo, &utf8(o)))
+            })
+            .map(|e| ChangedView {
+                path: utf8(&e.path),
+                op: changed_op_str(e.op).to_owned(),
+                old_path: e.old_path.as_deref().map(utf8),
+                old_kind: e.old_kind.map(|k| entry_kind_str(k).to_owned()),
+                new_kind: e.new_kind.map(|k| entry_kind_str(k).to_owned()),
+                unified: None,
+            })
+            .collect()
+    }
+
+    // ── selectors ────────────────────────────────────────────────────────
+
+    /// Parse a change reference: a UUID, or a `k..z` prefix (open changes first, §4.1).
+    pub fn parse_change(&self, repo: &str, s: &str) -> VcsResult<ChangeId> {
+        let s = s.strip_prefix("change:").unwrap_or(s);
+        if let Ok(u) = Uuid::parse_str(s) {
+            return Ok(ChangeId::from(u));
+        }
+        let p = s.strip_prefix("k_to_z:").unwrap_or(s);
+        if p.is_empty() || !p.bytes().all(|b| (b'k'..=b'z').contains(&b)) {
+            return Err(VcsError::invalid(format!("`{s}` is not a change id or k..z prefix")));
+        }
+        self.resolve_k_to_z(repo, p)
+    }
+
+    fn resolve_k_to_z(&self, repo: &str, prefix: &str) -> VcsResult<ChangeId> {
+        let all = scan_change_metas(self.store, repo)?;
+        let open = OpenChangeIndex::from_ids(
+            all.iter()
+                .filter(|(_, m)| matches!(m.status, ChangeStatus::Open | ChangeStatus::Landing | ChangeStatus::WaitingOnParent))
+                .map(|(c, _)| *c),
+        );
+        let every = OpenChangeIndex::from_ids(all.iter().map(|(c, _)| *c));
+        wot_model::resolve_k_to_z_prefix(prefix, &open, &every).map_err(|e| match e {
+            wot_model::PrefixResolveError::Ambiguous { prefix, candidates } => VcsError::new(
+                WireErrorCode::AmbiguousPrefix,
+                format!("`{prefix}` matches {} changes; type more letters", candidates.len()),
+            )
+            .with_details(json!({
+                "candidates": candidates.iter().map(|c| c.to_k_to_z()).collect::<Vec<_>>()
+            })),
+            other => VcsError::not_found(other.to_string()),
+        })
+    }
+
+    fn change_tip(&self, repo: &str, cid: &ChangeId) -> VcsResult<(ChangeMeta, ObjectId)> {
+        let meta = read_change_meta(self.store, repo, cid)?
+            .ok_or_else(|| VcsError::not_found(format!("change {} not found", cid.to_k_to_z())))?;
+        let tip = meta
+            .tip()
+            .ok_or_else(|| VcsError::not_found("change has no revisions"))?;
+        Ok((meta, tip))
+    }
+
+    /// Resolve `main@<N>`, `main@tip`, `rev:`, `change:`, `k_to_z:` and `ws:` selectors (§21.2).
+    pub fn resolve_at(&self, repo: &str, at: &At, caller: &SessionContext) -> VcsResult<Resolved> {
+        self.check_repo(caller, repo)?;
+        match at {
+            At::MainTip => match main_tip(self.store, repo)? {
+                Some((seq, e)) => Ok(Resolved {
+                    rev: Some(e.revision),
+                    tree: e.tree,
+                    main_seq: Some(seq),
+                    change_id: None,
+                }),
+                None => Ok(Resolved {
+                    rev: None,
+                    tree: self.empty_tree()?,
+                    main_seq: Some(0),
+                    change_id: None,
+                }),
+            },
+            At::MainSeq(0) => Ok(Resolved {
+                rev: None,
+                tree: self.empty_tree()?,
+                main_seq: Some(0),
+                change_id: None,
+            }),
+            At::MainSeq(n) => {
+                let e = main_entry(self.store, repo, *n)?
+                    .ok_or_else(|| VcsError::not_found(format!("main@{n} does not exist yet")))?;
+                Ok(Resolved {
+                    rev: Some(e.revision),
+                    tree: e.tree,
+                    main_seq: Some(*n),
+                    change_id: None,
+                })
+            }
+            At::Rev(id) => {
+                let r = self.rev(id)?;
+                self.ensure_not_foreign_rev(repo, id, &r)?;
+                Ok(Resolved {
+                    rev: Some(*id),
+                    tree: r.tree,
+                    main_seq: None,
+                    change_id: Some(r.change_id),
+                })
+            }
+            At::Change(cid) => self.resolve_change_at(repo, cid),
+            At::KToZ(p) => {
+                let cid = self.resolve_k_to_z(repo, p)?;
+                self.resolve_change_at(repo, &cid)
+            }
+            At::Ws(ws) => self.resolve_ws(repo, ws),
+        }
+    }
+
+    fn resolve_change_at(&self, repo: &str, cid: &ChangeId) -> VcsResult<Resolved> {
+        let (_, tip) = self.change_tip(repo, cid)?;
+        Ok(Resolved {
+            rev: Some(tip),
+            tree: self.rev(&tip)?.tree,
+            main_seq: None,
+            change_id: Some(*cid),
+        })
+    }
+
+    /// `ws:<ws_id>`: the base revision with the workspace overlay applied (§20.1 `ws_rec`).
+    fn resolve_ws(&self, repo: &str, ws: &str) -> VcsResult<Resolved> {
+        use crate::traits::{bytes, oid, reader, req, text};
+        let raw = self
+            .store
+            .kv_get(KvPartition::WsRec, &wot_store::fjall_kv::ws_rec_key(ws))?
+            .ok_or_else(|| VcsError::not_found(format!("workspace `{ws}` not found")))?;
+        let v = wot_model::CborValue::decode(&raw)?;
+        let mut r = reader(&v)?;
+        if text(req(&mut r, 0)?)? != repo {
+            return Err(VcsError::not_found(format!("workspace `{ws}` belongs to another repository")));
+        }
+        let change_id = r
+            .take_opt(2)
+            .and_then(|x| bytes(x).ok())
+            .and_then(|b| ChangeId::from_slice(&b).ok());
+        let base = oid(req(&mut r, 3)?)?;
+        let base_tree = if base == ObjectId::ZERO {
+            self.empty_tree()?
+        } else {
+            self.rev(&base)?.tree
+        };
+        let mut tree = base_tree;
+        if let Some(wot_model::CborValue::Map(entries)) = r.take_opt(5)
+            && !entries.is_empty()
+        {
+            let mut ed = TreeEditor::new(self.store, &base_tree)?;
+            for (k, val) in entries {
+                let wot_model::CborValue::Text(path) = k else { continue };
+                let mut er = reader(val)?;
+                let kind = req(&mut er, 0)?.as_u8()?;
+                match (kind, er.take_opt(1)) {
+                    (0 | 1, Some(wot_model::CborValue::Bytes(b))) => {
+                        let ek = if kind == 1 { EntryKind::Exec } else { EntryKind::File };
+                        let (id, size) = if b.len() == 32
+                            && let Ok(id) = ObjectId::from_slice(b)
+                            && self.store.has_obj(&id)?
+                        {
+                            (id, wot_merge::compute_entry_size(self.store, ek, EntryId::Wot(id))?)
+                        } else {
+                            write_blob_bytes(self.store, b)?
+                        };
+                        ed.set(path, TreeEntry { name: Vec::new(), kind: ek, id: EntryId::Wot(id), size })?;
+                    }
+                    _ => {
+                        ed.remove(path)?;
+                    }
+                }
+            }
+            tree = ed.write()?;
+        }
+        Ok(Resolved {
+            rev: (base != ObjectId::ZERO).then_some(base),
+            tree,
+            main_seq: None,
+            change_id,
+        })
+    }
+
+    /// Wait up to `derive_fence_timeout_ms` for `derived_seq >= N`, then derive synchronously (§6).
+    fn fence(&self, repo: &str, seq: u64) -> VcsResult<()> {
+        if seq > 0 {
+            wot_derived::wait_or_derive_up_to(self.store, repo, seq, self.cfg.derive_fence_timeout_ms)?;
+        }
+        Ok(())
+    }
+
+    fn at_selector(&self, repo: &str, at: &At, r: &Resolved) -> AtSelector {
+        match (at, r.main_seq, r.rev) {
+            (At::Ws(w), _, _) => AtSelector::Ws(w.clone()),
+            (_, Some(n), _) => AtSelector::Main(n),
+            (_, None, Some(rev)) => AtSelector::Rev(rev),
+            _ => {
+                let _ = repo;
+                AtSelector::Main(0)
+            }
+        }
+    }
+}
+
+/// `acls.toml` adapter for `wot_search`.
+struct AclAdapter<'a>(&'a wot_derived::AclConfig);
+
+impl wot_search::AclEvaluator for AclAdapter<'_> {
+    fn can_read(&self, repo: &str, user_id: &str, path: &str) -> bool {
+        self.0.can_read(repo, user_id, path)
+    }
+}
+
+fn unified_diff(old: &[u8], new: &[u8], path: &str) -> Option<String> {
+    if old.contains(&0) || new.contains(&0) || old.len() > (1 << 20) || new.len() > (1 << 20) {
+        return None;
+    }
+    let (Ok(o), Ok(n)) = (std::str::from_utf8(old), std::str::from_utf8(new)) else {
+        return None;
+    };
+    let diff = similar::TextDiff::from_lines(o, n);
+    Some(
+        diff.unified_diff()
+            .context_radius(3)
+            .header(&format!("a/{path}"), &format!("b/{path}"))
+            .to_string(),
+    )
+}
+
+// ─────────────────────────────── read APIs ───────────────────────────────
+
+impl WotVcsEngine<'_> {
+    fn blob_at(&self, tree: &ObjectId, path: &str) -> VcsResult<Option<Vec<u8>>> {
+        let comps = split_path(path)?;
+        match lookup_entry(self.store, tree, &comps)? {
+            Some(e) if matches!(e.kind, EntryKind::File | EntryKind::Exec | EntryKind::Symlink) => {
+                match entry_oid(&e) {
+                    Some(id) => Ok(Some(read_blob_bytes(self.store, &id)?)),
+                    None => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `read(repo, path, at)`: ACL-checked before the tree walk; never by object ID.
+    pub fn read(&self, repo: &str, path: &str, at: &At, c: &SessionContext) -> VcsResult<ReadView> {
+        self.check_repo(c, repo)?;
+        let comps = split_path(path)?;
+        if comps.is_empty() {
+            return Err(VcsError::invalid("the repository root is a directory; use `list`"));
+        }
+        let norm = comps.join("/");
+        self.check_read(c, repo, &norm)?;
+        let r = self.resolve_at(repo, at, c)?;
+        let e = lookup_entry(self.store, &r.tree, &comps)?
+            .ok_or_else(|| VcsError::not_found(format!("`{norm}` does not exist at {at}")))?;
+        let mut view = ReadView {
+            path: norm.clone(),
+            kind: entry_kind_str(e.kind).to_owned(),
+            size: e.size,
+            executable: e.kind == EntryKind::Exec,
+            bytes: Vec::new(),
+            conflict: None,
+        };
+        match (e.kind, entry_oid(&e)) {
+            (EntryKind::Tree, _) => {
+                return Err(VcsError::invalid(format!("`{norm}` is a directory; use `list`")));
+            }
+            (EntryKind::File | EntryKind::Exec | EntryKind::Symlink, Some(id)) => {
+                view.bytes = read_blob_bytes(self.store, &id)?;
+            }
+            (EntryKind::Conflict, Some(id)) => {
+                let conflict = wot_merge::load_conflict(self.store, &id)?;
+                let idx = self.open_index(repo)?;
+                let ctx = wot_merge::ViewerContext {
+                    viewer_change_id: r.change_id,
+                    viewer_kind: if is_agent(c) {
+                        wot_merge::ViewerKind::Agent
+                    } else {
+                        wot_merge::ViewerKind::User
+                    },
+                    open_changes: Some(&idx),
+                    agent_authored_changes: None,
+                };
+                let labels: Vec<String> = conflict
+                    .removes
+                    .iter()
+                    .chain(conflict.adds.iter())
+                    .map(|s| wot_merge::format_conflict_side_label(s, &ctx))
+                    .collect();
+                match wot_merge::render_conflict(self.store, norm.as_bytes(), &conflict, &ctx)? {
+                    wot_merge::RenderedConflict::InlineMarkers { content, executable } => {
+                        view.bytes = content;
+                        view.executable = executable;
+                        view.conflict = Some(json!({"labels": labels, "rendering": "inline"}));
+                    }
+                    wot_merge::RenderedConflict::Sidecar { kind, sidecar_name, sidecar_bytes } => {
+                        view.bytes = sidecar_bytes;
+                        view.conflict = Some(json!({
+                            "labels": labels,
+                            "rendering": "sidecar",
+                            "sidecar": utf8(&sidecar_name),
+                            "kind": format!("{kind:?}"),
+                        }));
+                    }
+                }
+            }
+            _ => {}
+        }
+        view.size = view.bytes.len() as u64;
+        Ok(view)
+    }
+
+    /// `read` as a verified stream: `RawPayload` `bao_chunk` packets (64 KiB groups).
+    pub fn read_streamed(&self, repo: &str, path: &str, at: &At, c: &SessionContext) -> VcsResult<ApiReply> {
+        let view = self.read(repo, path, at, c)?;
+        let (root, packets) = wot_proto::bao::encode_all_chunks(&view.bytes)
+            .map_err(|e| VcsError::invalid(e.to_string()))?;
+        let mut frames = Vec::with_capacity(packets.len());
+        for p in packets {
+            frames.push(p.encode().map_err(|e| VcsError::invalid(e.to_string()))?);
+        }
+        let mut data = serde_json::to_value(&view)?;
+        data["root"] = json!(root);
+        data["chunks"] = json!(frames.len());
+        Ok(ApiReply {
+            data,
+            payload_frames: frames,
+        })
+    }
+
+    /// `list(repo, dir, at)`: entries the caller may not read are skipped.
+    pub fn list(&self, repo: &str, dir: &str, at: &At, c: &SessionContext) -> VcsResult<Vec<DirEntryView>> {
+        self.check_repo(c, repo)?;
+        let comps = if dir == "/" { Vec::new() } else { split_path(dir)? };
+        let norm = comps.join("/");
+        if !self.may_read_below(c, repo, &norm) {
+            self.check_read(c, repo, &norm)?;
+        }
+        let r = self.resolve_at(repo, at, c)?;
+        let e = lookup_entry(self.store, &r.tree, &comps)?
+            .ok_or_else(|| VcsError::not_found(format!("`{norm}` does not exist at {at}")))?;
+        if e.kind != EntryKind::Tree {
+            return Err(VcsError::invalid(format!("`{norm}` is not a directory")));
+        }
+        let tree = load_tree(self.store, &entry_oid(&e).unwrap_or(r.tree))?;
+        let agent = is_agent(c);
+        let mut out = Vec::new();
+        for ent in tree.entries {
+            let name = utf8(&ent.name);
+            let child = if norm.is_empty() { name.clone() } else { format!("{norm}/{name}") };
+            let readable = self.can_read(c, repo, &child);
+            if !(readable || ent.kind == EntryKind::Tree && self.may_read_below(c, repo, &child)) {
+                continue;
+            }
+            out.push(DirEntryView {
+                name,
+                kind: entry_kind_str(ent.kind).to_owned(),
+                size: if readable { ent.size } else { 0 },
+                id: if agent || !readable { None } else { entry_oid(&ent) },
+            });
+        }
+        Ok(out)
+    }
+
+    /// `stat(repo, path, at)`.
+    pub fn stat(&self, repo: &str, path: &str, at: &At, c: &SessionContext) -> VcsResult<StatView> {
+        self.check_repo(c, repo)?;
+        let comps = if path == "/" { Vec::new() } else { split_path(path)? };
+        let norm = comps.join("/");
+        if !(comps.is_empty() && self.may_read_below(c, repo, "")) {
+            self.check_read(c, repo, &norm)?;
+        }
+        let r = self.resolve_at(repo, at, c)?;
+        let e = lookup_entry(self.store, &r.tree, &comps)?
+            .ok_or_else(|| VcsError::not_found(format!("`{norm}` does not exist at {at}")))?;
+        Ok(StatView {
+            path: norm,
+            kind: entry_kind_str(e.kind).to_owned(),
+            size: e.size,
+            executable: e.kind == EntryKind::Exec,
+            id: if is_agent(c) { None } else { entry_oid(&e) },
+        })
+    }
+
+    /// `diff(repo, a, b, paths?)` with access filtering before anything is counted.
+    pub fn diff(&self, repo: &str, a: &At, b: &At, paths: Option<&[String]>, c: &SessionContext) -> VcsResult<Vec<ChangedView>> {
+        let ra = self.resolve_at(repo, a, c)?;
+        let rb = self.resolve_at(repo, b, c)?;
+        let changed = compute_changed_entries(self.store, ra.tree, rb.tree)?;
+        let selected = |p: &str| {
+            paths.is_none_or(|ps| {
+                ps.iter().any(|f| {
+                    let f = f.trim_matches('/');
+                    f.is_empty() || p == f || p.starts_with(&format!("{f}/"))
+                })
+            })
+        };
+        let mut out = Vec::new();
+        for mut v in self.changed_views(c, repo, &changed) {
+            if !selected(&v.path) && !v.old_path.as_deref().is_some_and(selected) {
+                continue;
+            }
+            let old_path = v.old_path.clone().unwrap_or_else(|| v.path.clone());
+            let old = self.blob_at(&ra.tree, &old_path)?.unwrap_or_default();
+            let new = self.blob_at(&rb.tree, &v.path)?.unwrap_or_default();
+            v.unified = unified_diff(&old, &new, &v.path);
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Reject revisions that explicitly belong to another repository via `change_ids`.
+    pub(crate) fn ensure_not_foreign_rev(&self, repo: &str, rev_id: &ObjectId, rev: &RevisionObject) -> VcsResult<()> {
+        if self.rev_in_repo(repo, rev_id, rev)? {
+            return Ok(());
+        }
+        if let Some(owner_repo) = self.store.kv_get(
+            KvPartition::ChangeIds,
+            &wot_store::fjall_kv::change_ids_rev_key(&rev.change_id.display_bytes()),
+        )? && owner_repo.as_slice() != repo.as_bytes()
+        {
+            return Err(VcsError::not_found(format!("revision {rev_id} is not in `{repo}`")));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rev_in_repo(&self, repo: &str, rev_id: &ObjectId, rev: &RevisionObject) -> VcsResult<bool> {
+        if let Some(meta) = read_change_meta(self.store, repo, &rev.change_id)? {
+            if meta.revisions.contains(rev_id) {
+                return Ok(true);
+            }
+            // Pruned or predecessor revisions of the same change still belong to the repository.
+            return Ok(true);
+        }
+        Ok(crate::traits::main_entries_since(self.store, repo, 0)?
+            .iter()
+            .any(|(_, e)| &e.revision == rev_id))
+    }
+
+    /// `show(repo, rev)`: only revisions that belong to `repo`; changed paths filtered by ACL.
+    pub fn show(&self, repo: &str, rev_id: &ObjectId, c: &SessionContext) -> VcsResult<RevisionView> {
+        self.check_repo(c, repo)?;
+        let rev = self.rev(rev_id)?;
+        if !self.rev_in_repo(repo, rev_id, &rev)? {
+            return Err(VcsError::not_found(format!("revision {rev_id} is not in `{repo}`")));
+        }
+        Ok(RevisionView {
+            id: *rev_id,
+            change_id: cid_str(&rev.change_id),
+            change_prefix: self.prefix_of(repo, &rev.change_id),
+            parents: rev.parents.clone(),
+            predecessors: rev.predecessors.clone(),
+            description: rev.description.clone(),
+            by: rev.by.to_principal_string(),
+            by_name: rev.by.name.clone(),
+            by_email: rev.by.email.clone(),
+            co_authors: rev
+                .co_authors
+                .iter()
+                .map(|a| format!("{}:{}", match a.kind {
+                    PrincipalKind::User => "user",
+                    PrincipalKind::AgentSession => "session",
+                    PrincipalKind::Machine => "machine",
+                }, a.id))
+                .collect(),
+            author_ns: rev.timestamps.author_ns,
+            commit_ns: rev.timestamps.commit_ns,
+            changed: self.changed_views(c, repo, &rev.changed),
+        })
+    }
+
+    fn log_entry(&self, rev_id: ObjectId, seq: Option<u64>) -> VcsResult<(LogEntry, RevisionObject)> {
+        let rev = self.rev(&rev_id)?;
+        Ok((
+            LogEntry {
+                seq,
+                rev: rev_id,
+                change_id: cid_str(&rev.change_id),
+                by: rev.by.to_principal_string(),
+                desc: rev.description.clone(),
+                ts: rev.timestamps.commit_ns,
+            },
+            rev,
+        ))
+    }
+
+    /// `log(repo, revset_or_path, range?)`: a revset, or else a path's landing history.
+    /// `range` is `"N..M"` (main sequence bounds) or a result limit.
+    pub fn log(&self, repo: &str, revset_or_path: &str, range: Option<&str>, c: &SessionContext) -> VcsResult<Vec<LogEntry>> {
+        self.check_repo(c, repo)?;
+        let mains = crate::traits::main_entries_since(self.store, repo, 0)?;
+        let rev_seq: HashMap<ObjectId, u64> = mains.iter().map(|(s, e)| (e.revision, *s)).collect();
+        if let Some((seq, _)) = mains.last() {
+            self.fence(repo, *seq)?;
+        }
+        let ctx = wot_revset::EvalContext::new(repo).with_user(&c.user_id);
+        let mut out = Vec::new();
+        match wot_revset::eval_revset(self.store, &ctx, revset_or_path) {
+            Ok(revs) => {
+                for id in revs {
+                    let (entry, rev) = self.log_entry(id, rev_seq.get(&id).copied())?;
+                    let paths = changed_paths(&rev.changed);
+                    if !paths.is_empty() && !paths.iter().any(|p| self.can_read(c, repo, p)) {
+                        continue;
+                    }
+                    out.push(entry);
+                }
+            }
+            Err(revset_err) => {
+                let comps = split_path(revset_or_path).map_err(|_| VcsError::from(revset_err))?;
+                let norm = comps.join("/");
+                self.check_read(c, repo, &norm)?;
+                let mut seqs = wot_derived::get_path_history(self.store, repo, &norm)?;
+                seqs.sort_unstable_by(|a, b| b.cmp(a));
+                for s in seqs {
+                    if let Some(e) = main_entry(self.store, repo, s)? {
+                        out.push(self.log_entry(e.revision, Some(s))?.0);
+                    }
+                }
+            }
+        }
+        if let Some(range) = range {
+            if let Some((lo, hi)) = range.split_once("..") {
+                let lo: u64 = lo.parse().unwrap_or(0);
+                let hi: u64 = hi.parse().unwrap_or(u64::MAX);
+                out.retain(|e| e.seq.is_some_and(|s| s >= lo && s <= hi));
+            } else if let Ok(limit) = range.trim_start_matches("limit:").parse::<usize>() {
+                out.truncate(limit);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `blame(repo, path, at)`.
+    pub fn blame(&self, repo: &str, path: &str, at: &At, c: &SessionContext) -> VcsResult<Vec<wot_derived::BlameLine>> {
+        self.check_repo(c, repo)?;
+        let norm = split_path(path)?.join("/");
+        self.check_read(c, repo, &norm)?;
+        let r = self.resolve_at(repo, at, c)?;
+        match (r.main_seq, r.rev) {
+            (Some(n), Some(_)) if n > 0 => {
+                self.fence(repo, n)?;
+                Ok(wot_derived::blame_at_main_seq(self.store, repo, &norm, n)?)
+            }
+            (_, Some(rev)) => Ok(wot_derived::blame_at_revision(self.store, repo, &norm, rev)?),
+            _ => Err(VcsError::not_found(format!("`{norm}` has no history at {at}"))),
+        }
+    }
+
+    /// `merge_base(repo, a, b)`.
+    pub fn merge_base(&self, repo: &str, a: &At, b: &At, c: &SessionContext) -> VcsResult<Option<ObjectId>> {
+        let ra = self.resolve_at(repo, a, c)?.rev;
+        let rb = self.resolve_at(repo, b, c)?.rev;
+        let (Some(ra), Some(rb)) = (ra, rb) else {
+            return Ok(None);
+        };
+        match wot_derived::merge_base(self.store, repo, &ra, &rb) {
+            Ok(Some(m)) => Ok(Some(m)),
+            _ => Ok(wot_merge::find_common_base(self.store, ra, rb)?),
+        }
+    }
+
+    /// `resolve_prefix(repo, k_to_z_prefix)` → candidate change IDs (open changes first).
+    pub fn resolve_prefix(&self, repo: &str, prefix: &str, c: &SessionContext) -> VcsResult<Vec<Value>> {
+        self.check_repo(c, repo)?;
+        let p = prefix.trim();
+        if p.is_empty() || !p.bytes().all(|b| (b'k'..=b'z').contains(&b)) {
+            return Err(VcsError::invalid("a k..z prefix uses only the letters k to z"));
+        }
+        let all = scan_change_metas(self.store, repo)?;
+        let idx = self.open_index(repo)?;
+        let matches = |c: &ChangeId| c.to_k_to_z().starts_with(p);
+        let open: Vec<&(ChangeId, ChangeMeta)> = all
+            .iter()
+            .filter(|(c, m)| matches(c) && matches!(m.status, ChangeStatus::Open | ChangeStatus::Landing | ChangeStatus::WaitingOnParent))
+            .collect();
+        let chosen: Vec<&(ChangeId, ChangeMeta)> = if open.is_empty() {
+            all.iter().filter(|(c, _)| matches(c)).collect()
+        } else {
+            open
+        };
+        Ok(chosen
+            .into_iter()
+            .map(|(cid, m)| {
+                json!({
+                    "change_id": cid_str(cid),
+                    "prefix": idx.display_prefix(*cid),
+                    "status": status_str(m.status),
+                    "description": m.description,
+                })
+            })
+            .collect())
+    }
+
+    /// `search(repo, regex, at, paths?)`: ACL filtering happens before ranking/counting.
+    pub fn search(&self, repo: &str, regex: &str, at: &At, paths: Option<&[String]>, c: &SessionContext) -> VcsResult<Vec<wot_search::SearchHit>> {
+        let r = self.resolve_at(repo, at, c)?;
+        if let Some(n) = r.main_seq {
+            self.fence(repo, n)?;
+        }
+        let sel = self.at_selector(repo, at, &r);
+        Ok(wot_search::search(
+            self.store,
+            &AclAdapter(&self.cfg.acls),
+            c,
+            repo,
+            regex,
+            &sel,
+            paths,
+        )?)
+    }
+
+    fn check_runs_key(repo: &str, cid: &ChangeId, rev: &ObjectId) -> Vec<u8> {
+        let mut sub = cid.as_bytes().to_vec();
+        sub.extend_from_slice(rev.as_bytes());
+        wot_store::fjall_kv::derived_key(repo, DERIVED_KIND_CHECK_RUNS, &sub)
+    }
+
+    fn stored_check_runs(&self, repo: &str, cid: &ChangeId, rev: &ObjectId) -> VcsResult<Vec<CheckOutcome>> {
+        match self.store.kv_get(KvPartition::Derived, &Self::check_runs_key(repo, cid, rev))? {
+            Some(b) => Ok(serde_json::from_slice(&b)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// `findings(repo, change_id, rev?)`: diagnostics of the change's check results, ACL-filtered.
+    pub fn findings(&self, repo: &str, cid: &ChangeId, rev: Option<ObjectId>, c: &SessionContext) -> VcsResult<Vec<wot_model::DiagnosticItem>> {
+        self.check_repo(c, repo)?;
+        let (_, tip) = self.change_tip(repo, cid)?;
+        let rev = rev.unwrap_or(tip);
+        let mut out = Vec::new();
+        for run in self.stored_check_runs(repo, cid, &rev)? {
+            for rid in run.action_result_ids {
+                let WotObject::ActionResult(res) = self.store.get_model_object(&rid)? else {
+                    continue;
+                };
+                let Some(diag) = res.core.diagnostics else { continue };
+                let items = parse_diagnostics_json(&read_blob_bytes(self.store, &diag)?)?;
+                out.extend(items.into_iter().filter(|d| self.can_read(c, repo, &d.path)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `symbols(repo, name, at)` [G8].
+    pub fn symbols(&self, repo: &str, name: &str, at: &At, c: &SessionContext) -> VcsResult<Vec<wot_derived::SymbolRecord>> {
+        let r = self.resolve_at(repo, at, c)?;
+        if let Some(n) = r.main_seq {
+            self.fence(repo, n)?;
+        }
+        let sel = self.at_selector(repo, at, &r);
+        let recs = wot_derived::symbols_with_acl(self.store, Some(&self.cfg.acls), &c.user_id, repo, name, &sel)?;
+        Ok(recs
+            .into_iter()
+            .filter(|s| c.grant.allows_read(repo, &s.path))
+            .collect())
+    }
+}
+
+// ─────────────────────────────── write helpers ───────────────────────────────
+
+fn norm_path(path: &str) -> VcsResult<String> {
+    Ok(validate_repo_path(path)?.join("/"))
+}
+
+fn count_overlapping(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return 0;
+    }
+    hay.windows(needle.len()).filter(|w| *w == needle).count()
+}
+
+fn provenance_for(c: &SessionContext, mut p: Provenance) -> Provenance {
+    if p.session_id.is_none()
+        && let Some(v) = c.via.iter().rev().find(|v| v.kind == PrincipalKind::AgentSession)
+    {
+        p.session_id = Some(v.id.clone());
+    }
+    p
+}
+
+fn caller_co_author(c: &SessionContext, role: &str) -> CoAuthor {
+    match c.via.iter().rev().find(|v| v.kind == PrincipalKind::AgentSession) {
+        Some(v) => CoAuthor {
+            kind: PrincipalKind::AgentSession,
+            id: v.id.clone(),
+            role: Some(role.to_owned()),
+        },
+        None => CoAuthor {
+            kind: PrincipalKind::User,
+            id: c.user_id.clone(),
+            role: Some(role.to_owned()),
+        },
+    }
+}
+
+fn push_co_author(list: &mut Vec<CoAuthor>, a: CoAuthor) {
+    if !list.iter().any(|x| x.kind == a.kind && x.id == a.id) {
+        list.push(a);
+    }
+}
+
+fn mutable_status(meta: &ChangeMeta, cid: &ChangeId) -> VcsResult<()> {
+    let short = &cid.to_k_to_z()[..8];
+    match meta.status {
+        ChangeStatus::Open | ChangeStatus::WaitingOnParent => Ok(()),
+        ChangeStatus::Landing => Err(VcsError::new(
+            WireErrorCode::CasMismatch,
+            format!("change {short} is landing; cancel the submission before amending it"),
+        )),
+        ChangeStatus::Landed => Err(VcsError::new(
+            WireErrorCode::CasMismatch,
+            format!("change {short} already landed; start a new change with `wot start`"),
+        )),
+        ChangeStatus::Dropped => Err(VcsError::new(
+            WireErrorCode::CasMismatch,
+            format!("change {short} was dropped; run `wot undo` to restore it"),
+        )),
+    }
+}
+
+impl WotVcsEngine<'_> {
+    /// Stage engine-verified `write_bytes` content for a later `commit` by the **same** session.
+    pub fn stage_upload(&self, c: &SessionContext, data: &[u8]) -> VcsResult<UploadTicket> {
+        self.ensure_active(c)?;
+        if data.len() as u64 > self.cfg.max_blob_bytes {
+            return Err(VcsError::new(
+                WireErrorCode::SizeLimitExceeded,
+                format!("file is {} bytes; the limit is {}", data.len(), self.cfg.max_blob_bytes),
+            ));
+        }
+        let (blob_id, size) = write_blob_bytes(self.store, data)?;
+        let nonce: [u8; 16] = rand::random();
+        let upload_id = upload_lease_id(&principal_of(c), &nonce);
+        let expires_ns = self.now().saturating_add(
+            i64::try_from(self.cfg.upload_lease_secs).unwrap_or(600).saturating_mul(1_000_000_000),
+        );
+        put_upload_lease(self.store, &upload_id, &blob_id, expires_ns)?;
+        Ok(UploadTicket {
+            upload_id,
+            blob_id,
+            size,
+            expires_ns,
+        })
+    }
+
+    fn ensure_change_writer(&self, c: &SessionContext, meta: &ChangeMeta, tip_rev: &RevisionObject, cid: &ChangeId) -> VcsResult<()> {
+        if c.user_id == meta.owner_user_id {
+            return Ok(());
+        }
+        let last_session = c
+            .via
+            .iter()
+            .rev()
+            .find(|v| v.kind == PrincipalKind::AgentSession)
+            .map(|v| v.id.as_str());
+        let handed = tip_rev.co_authors.iter().any(|a| {
+            a.role.as_deref() == Some("handoff_to")
+                && ((a.kind == PrincipalKind::User && a.id == c.user_id)
+                    || (a.kind == PrincipalKind::AgentSession && Some(a.id.as_str()) == last_session))
+        });
+        if handed {
+            return Ok(());
+        }
+        Err(VcsError::new(
+            WireErrorCode::AclDenied,
+            format!(
+                "change {} belongs to {}; ask them to `wot handoff` it to you",
+                &cid.to_k_to_z()[..8],
+                meta.owner_user_id
+            ),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_rev(
+        &self,
+        tree: ObjectId,
+        parents: Vec<ObjectId>,
+        cid: ChangeId,
+        description: String,
+        by: ByChain,
+        provenance: Provenance,
+        predecessors: Vec<ObjectId>,
+        co_authors: Vec<CoAuthor>,
+        author_ns: Option<i64>,
+    ) -> VcsResult<RevisionObject> {
+        let parent_tree = match parents.first() {
+            Some(p) => self.rev(p)?.tree,
+            None => self.empty_tree()?,
+        };
+        let changed = compute_changed_entries(self.store, parent_tree, tree)?;
+        let now = self.now();
+        let rev = RevisionObject {
+            tree,
+            parents,
+            changed,
+            change_id: cid,
+            description,
+            by,
+            provenance,
+            timestamps: Timestamps {
+                author_ns: author_ns.unwrap_or(now),
+                author_tz_min: 0,
+                commit_ns: now,
+                commit_tz_min: 0,
+            },
+            git_meta_hash: None,
+            co_authors,
+            predecessors,
+            git_author: None,
+        };
+        rev.validate()?;
+        Ok(rev)
+    }
+
+    /// Store `rev`, CAS `change/<id>` and stage `change_meta` (with the rev cap) into `txn`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_change_rev(
+        &self,
+        txn: &mut RefTxn<'_>,
+        repo: &str,
+        cid: &ChangeId,
+        meta: &mut ChangeMeta,
+        expected_tip: Option<ObjectId>,
+        rev: &RevisionObject,
+        who: &str,
+        reason: &str,
+    ) -> VcsResult<ObjectId> {
+        let rev_id = self.store.put_model_object(&WotObject::Revision(rev.clone()))?;
+        let ref_name = change_ref_name(cid);
+        if let (Some(h), Some(exp)) = (txn.head(repo, &ref_name)?, expected_tip)
+            && h.head != exp
+        {
+            return Err(VcsError::new(
+                WireErrorCode::CasMismatch,
+                format!("change moved: expected {exp}, it is now at {}; re-read and retry", h.head),
+            ));
+        }
+        txn.advance(repo, &ref_name, rev_id, who, self.now(), reason)?;
+        meta.revisions.push(rev_id);
+        prune_revisions(meta, self.cfg.open_change_rev_cap);
+        stage_change_meta(&mut txn.batch, repo, cid, meta)?;
+        Ok(rev_id)
+    }
+
+    pub(crate) fn commit_txn(&self, mut txn: RefTxn<'_>) -> VcsResult<Vec<crate::traits::RefLogRow>> {
+        let batch = std::mem::take(&mut txn.batch);
+        self.committer.commit(self.store, batch)?;
+        Ok(txn.rows)
+    }
+
+    fn change_write(&self, c: &SessionContext, repo: &str, cid: &ChangeId, rev_id: ObjectId, rev: &RevisionObject, preserved: bool) -> ChangeWrite {
+        ChangeWrite {
+            change_id: cid_str(cid),
+            change_prefix: self.prefix_of(repo, cid),
+            rev_id,
+            tree_id: rev.tree,
+            changed: self.changed_views(c, repo, &rev.changed),
+            conflicts: conflict_paths(&rev.changed),
+            approvals_preserved: preserved,
+        }
+    }
+
+    fn apply_edit(&self, c: &SessionContext, repo: &str, protected: &ProtectedPathMatcher, ed: &mut TreeEditor<'_>, edit: &Edit) -> VcsResult<()> {
+        match edit {
+            Edit::WriteBytes { path, content, executable } => {
+                let norm = norm_path(path)?;
+                self.check_write(c, repo, &norm, protected)?;
+                let (blob, size) = match content {
+                    Content::Bytes(b) => {
+                        if b.len() as u64 > self.cfg.max_blob_bytes {
+                            return Err(VcsError::new(
+                                WireErrorCode::SizeLimitExceeded,
+                                format!("`{norm}` is {} bytes; the limit is {}", b.len(), self.cfg.max_blob_bytes),
+                            ));
+                        }
+                        write_blob_bytes(self.store, b)?
+                    }
+                    Content::Upload(id) => {
+                        let blob = take_upload_lease(self.store, id, &principal_of(c), self.now())?;
+                        let WotObject::Blob(b) = self.store.get_model_object(&blob)? else {
+                            return Err(VcsError::new(WireErrorCode::LeaseRejected, "upload is not a blob"));
+                        };
+                        (blob, b.total_size())
+                    }
+                };
+                let existing = ed.get(&norm)?;
+                if matches!(existing, Some(Found::Dir)) {
+                    return Err(VcsError::invalid(format!("`{norm}` is a directory")));
+                }
+                let kind = match (executable, &existing) {
+                    (Some(true), _) => EntryKind::Exec,
+                    (Some(false), _) => EntryKind::File,
+                    (None, Some(Found::Leaf(e))) if e.kind == EntryKind::Exec => EntryKind::Exec,
+                    _ => EntryKind::File,
+                };
+                ed.set(&norm, TreeEntry { name: Vec::new(), kind, id: EntryId::Wot(blob), size })
+            }
+            Edit::Chmod { path, executable } => {
+                let norm = norm_path(path)?;
+                self.check_write(c, repo, &norm, protected)?;
+                match ed.get(&norm)? {
+                    Some(Found::Leaf(mut e)) if matches!(e.kind, EntryKind::File | EntryKind::Exec) => {
+                        e.kind = if *executable { EntryKind::Exec } else { EntryKind::File };
+                        ed.set(&norm, e)
+                    }
+                    Some(_) => Err(VcsError::invalid(format!("`{norm}` is not a regular file"))),
+                    None => Err(VcsError::not_found(format!("`{norm}` does not exist"))),
+                }
+            }
+            Edit::Delete { path } => {
+                let norm = norm_path(path)?;
+                self.check_write(c, repo, &norm, protected)?;
+                let slot = ed
+                    .remove(&norm)?
+                    .ok_or_else(|| VcsError::not_found(format!("`{norm}` does not exist")))?;
+                let mut leaves = Vec::new();
+                TreeEditor::slot_leaves(self.store, &slot, &norm, &mut leaves)?;
+                for p in leaves {
+                    self.check_write(c, repo, &p, protected)?;
+                }
+                Ok(())
+            }
+            Edit::Rename { old_path, new_path } => {
+                let old = norm_path(old_path)?;
+                let new = norm_path(new_path)?;
+                self.check_write(c, repo, &old, protected)?;
+                self.check_write(c, repo, &new, protected)?;
+                if new == old || new.starts_with(&format!("{old}/")) {
+                    return Err(VcsError::invalid(format!("cannot move `{old}` into itself")));
+                }
+                let slot = ed
+                    .remove(&old)?
+                    .ok_or_else(|| VcsError::not_found(format!("`{old}` does not exist")))?;
+                let mut leaves = Vec::new();
+                TreeEditor::slot_leaves(self.store, &slot, &old, &mut leaves)?;
+                for p in leaves {
+                    self.check_write(c, repo, &p, protected)?;
+                    let moved = format!("{new}{}", &p[old.len()..]);
+                    self.check_write(c, repo, &moved, protected)?;
+                }
+                ed.insert_slot(&new, slot)
+            }
+            Edit::ReplaceExact { path, old_text, new_text } => {
+                let norm = norm_path(path)?;
+                self.check_write(c, repo, &norm, protected)?;
+                if old_text.is_empty() {
+                    return Err(VcsError::invalid("replace_exact needs a non-empty old_text"));
+                }
+                let Some(Found::Leaf(e)) = ed.get(&norm)? else {
+                    return Err(VcsError::not_found(format!("`{norm}` does not exist")));
+                };
+                if !matches!(e.kind, EntryKind::File | EntryKind::Exec) {
+                    return Err(VcsError::invalid(format!("`{norm}` is not a regular file")));
+                }
+                let bytes = read_blob_bytes(self.store, &entry_oid(&e).unwrap_or(ObjectId::ZERO))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| VcsError::invalid(format!("`{norm}` is not UTF-8 text")))?;
+                match count_overlapping(text.as_bytes(), old_text.as_bytes()) {
+                    0 => Err(VcsError::new(
+                        WireErrorCode::ExactMatchMissing,
+                        format!("old_text was not found in `{norm}`; re-read the file and retry"),
+                    )),
+                    1 => {
+                        let updated = text.replacen(old_text.as_str(), new_text, 1);
+                        let (id, size) = write_blob_bytes(self.store, updated.as_bytes())?;
+                        ed.set(&norm, TreeEntry { name: Vec::new(), kind: e.kind, id: EntryId::Wot(id), size })
+                    }
+                    n => Err(VcsError::new(
+                        WireErrorCode::ExactMatchAmbiguous,
+                        format!("old_text occurs {n} times in `{norm}`; include more surrounding text"),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Atomic multi-file `commit` (§7): all edits apply together or not at all.
+    pub fn commit(&self, c: &SessionContext, req: &CommitRequest) -> VcsResult<ChangeWrite> {
+        let repo = req.repo.as_str();
+        self.check_repo(c, repo)?;
+        if req.edits.is_empty() {
+            return Err(VcsError::invalid("commit needs at least one edit"));
+        }
+        if req.edits.len() > self.cfg.max_tree_entries {
+            return Err(VcsError::new(
+                WireErrorCode::SizeLimitExceeded,
+                format!("edit count {} exceeds max_tree_entries {}", req.edits.len(), self.cfg.max_tree_entries),
+            ));
+        }
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let existing = match req.change_id {
+            Some(cid) => read_change_meta(self.store, repo, &cid)?.map(|m| (cid, m)),
+            None => None,
+        };
+        let (cid, mut meta, parents, base_tree, predecessors, co_authors, prev_desc, expected_tip) =
+            if let Some((cid, meta)) = existing {
+                mutable_status(&meta, &cid)?;
+                let tip = meta.tip().ok_or_else(|| VcsError::not_found("change has no revisions"))?;
+                let tip_rev = self.rev(&tip)?;
+                self.ensure_change_writer(c, &meta, &tip_rev, &cid)?;
+                if let Some(exp) = req.expected_change_rev
+                    && exp != tip
+                {
+                    return Err(VcsError::new(
+                        WireErrorCode::CasMismatch,
+                        format!("change moved: expected {exp}, it is now at {tip}; re-read and retry"),
+                    ));
+                }
+                if let Some(b) = req.base_rev {
+                    let matches_parent = if b == ObjectId::ZERO {
+                        tip_rev.parents.is_empty()
+                    } else {
+                        tip_rev.parents.first() == Some(&b)
+                    };
+                    if b != tip && !matches_parent {
+                        return Err(VcsError::new(
+                            WireErrorCode::CasMismatch,
+                            format!("base {b} is neither the change tip nor its parent; re-read and retry"),
+                        ));
+                    }
+                }
+                let desc = tip_rev.description.clone();
+                (cid, meta, tip_rev.parents.clone(), tip_rev.tree, vec![tip], tip_rev.co_authors.clone(), desc, Some(tip))
+            } else {
+                let cid = req.change_id.unwrap_or_else(ChangeId::new_v7);
+                let base = match req.base_rev {
+                    None => tc.tip.as_ref().map(|(_, e)| e.revision),
+                    Some(z) if z == ObjectId::ZERO => None,
+                    Some(b) => Some(b),
+                };
+                let (parents, base_tree) = match base {
+                    Some(b) => {
+                        let brev = self.rev(&b)?;
+                        self.ensure_not_foreign_rev(repo, &b, &brev)?;
+                        (vec![b], brev.tree)
+                    }
+                    None => (Vec::new(), self.empty_tree()?),
+                };
+                let meta = ChangeMeta {
+                    revisions: Vec::new(),
+                    description: req.description.clone(),
+                    owner_user_id: c.user_id.clone(),
+                    owner_via: c.via.clone(),
+                    approvals: Vec::new(),
+                    split_parent: None,
+                    status: ChangeStatus::Open,
+                    imported_from: None,
+                };
+                (cid, meta, parents, base_tree, Vec::new(), Vec::new(), String::new(), None)
+            };
+
+        let mut ed = TreeEditor::new(self.store, &base_tree)?;
+        for edit in &req.edits {
+            self.apply_edit(c, repo, &tc.protected, &mut ed, edit)?;
+        }
+        let tree = ed.write()?;
+        if self.cfg.max_tree_entries < wot_model::MAX_TREE_ENTRIES {
+            let mut count = 0usize;
+            walk_leaves(self.store, &tree, "", &mut |_, _| {
+                count += 1;
+                Ok(count <= self.cfg.max_tree_entries)
+            })?;
+            if count > self.cfg.max_tree_entries {
+                return Err(VcsError::new(
+                    WireErrorCode::SizeLimitExceeded,
+                    format!("tree entries exceed max_tree_entries ({})", self.cfg.max_tree_entries),
+                ));
+            }
+        }
+        let description = if req.description.is_empty() { prev_desc.clone() } else { req.description.clone() };
+        if let Some(tip) = expected_tip
+            && tree == base_tree
+            && description == prev_desc
+        {
+            let rev = self.rev(&tip)?;
+            return Ok(self.change_write(c, repo, &cid, tip, &rev, true));
+        }
+        let rev = self.build_rev(
+            tree,
+            parents,
+            cid,
+            description.clone(),
+            c.to_by_chain(),
+            provenance_for(c, req.provenance.clone()),
+            predecessors,
+            co_authors,
+            None,
+        )?;
+        meta.description = description;
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, &cid, &mut meta, expected_tip, &rev, &principal_of(c), "commit")?;
+        self.commit_txn(txn)?;
+        self.audit("commit", Some(repo), c, json!({"change_id": cid_str(&cid), "rev": rev_id}))?;
+        Ok(self.change_write(c, repo, &cid, rev_id, &rev, false))
+    }
+
+    /// `change_create(repo, ws_id, description, base?)`: an empty change on `base` (default `main@tip`).
+    pub fn change_create(&self, c: &SessionContext, repo: &str, ws_id: &str, description: &str, base: Option<&At>) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let r = self.resolve_at(repo, base.unwrap_or(&At::MainTip), c)?;
+        let cid = ChangeId::new_v7();
+        let rev = self.build_rev(
+            r.tree,
+            r.rev.into_iter().collect(),
+            cid,
+            description.to_owned(),
+            c.to_by_chain(),
+            provenance_for(c, Provenance::default()),
+            Vec::new(),
+            Vec::new(),
+            None,
+        )?;
+        let mut meta = ChangeMeta {
+            revisions: Vec::new(),
+            description: description.to_owned(),
+            owner_user_id: c.user_id.clone(),
+            owner_via: c.via.clone(),
+            approvals: Vec::new(),
+            split_parent: None,
+            status: ChangeStatus::Open,
+            imported_from: None,
+        };
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, &cid, &mut meta, None, &rev, &principal_of(c), "change_create")?;
+        if !ws_id.is_empty() {
+            self.stage_ws_change(&mut txn, repo, ws_id, &cid)?;
+        }
+        self.commit_txn(txn)?;
+        self.audit("change_create", Some(repo), c, json!({"change_id": cid_str(&cid)}))?;
+        Ok(self.change_write(c, repo, &cid, rev_id, &rev, false))
+    }
+
+    /// Point `ws_rec.current_change_id` (key 2) at `cid` when the workspace exists.
+    fn stage_ws_change(&self, txn: &mut RefTxn<'_>, repo: &str, ws_id: &str, cid: &ChangeId) -> VcsResult<()> {
+        let key = wot_store::fjall_kv::ws_rec_key(ws_id);
+        let Some(raw) = self.store.kv_get(KvPartition::WsRec, &key)? else {
+            return Ok(());
+        };
+        let v = wot_model::CborValue::decode(&raw)?;
+        let wot_model::CborValue::Map(mut entries) = v else {
+            return Err(VcsError::invalid("ws_rec is not a map"));
+        };
+        let repo_ok = entries.iter().any(|(k, val)| {
+            k.as_u64().ok() == Some(0) && *val == wot_model::CborValue::text(repo)
+        });
+        if !repo_ok {
+            return Err(VcsError::not_found(format!("workspace `{ws_id}` belongs to another repository")));
+        }
+        for (k, val) in &mut entries {
+            if k.as_u64().ok() == Some(2) {
+                *val = wot_model::CborValue::bytes(cid.as_bytes().to_vec());
+            }
+        }
+        txn.batch.put(KvPartition::WsRec, key, wot_model::CborValue::Map(entries).encode()?);
+        Ok(())
+    }
+
+    /// `change_amend(repo, ws_id, change_id, expected_rev)`: snapshot the workspace into the change.
+    pub fn change_amend(&self, c: &SessionContext, repo: &str, ws_id: &str, cid: &ChangeId, expected_rev: &ObjectId) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        if *expected_rev != tip {
+            return Err(VcsError::new(
+                WireErrorCode::CasMismatch,
+                format!("change moved: expected {expected_rev}, it is now at {tip}"),
+            ));
+        }
+        let ws = self.resolve_ws(repo, ws_id)?;
+        let delta = compute_changed_entries(self.store, tip_rev.tree, ws.tree)?;
+        self.check_changed_writable(c, repo, &delta, &tc.protected)?;
+        if delta.is_empty() {
+            return Ok(self.change_write(c, repo, cid, tip, &tip_rev, true));
+        }
+        let rev = self.build_rev(
+            ws.tree,
+            tip_rev.parents.clone(),
+            *cid,
+            tip_rev.description.clone(),
+            c.to_by_chain(),
+            provenance_for(c, Provenance::default()),
+            vec![tip],
+            tip_rev.co_authors.clone(),
+            None,
+        )?;
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev, &principal_of(c), "change_amend")?;
+        self.commit_txn(txn)?;
+        Ok(self.change_write(c, repo, cid, rev_id, &rev, false))
+    }
+
+    fn seq_of(&self, repo: &str, rev: &ObjectId) -> VcsResult<Option<u64>> {
+        Ok(crate::traits::main_entries_since(self.store, repo, 0)?
+            .into_iter()
+            .find(|(_, e)| &e.revision == rev)
+            .map(|(s, _)| s))
+    }
+
+    /// Normalized diff identity (`patch_id`, §9.2): paths, ops and changed line content only, so a
+    /// clean rebase onto a moved base keeps the same id.
+    pub fn patch_id(&self, parent_tree: &ObjectId, tree: &ObjectId) -> VcsResult<ObjectId> {
+        patch_id_in(self.store, parent_tree, tree)
+    }
+}
+
+pub(crate) fn patch_id_in(store: &dyn StoreBackend, parent_tree: &ObjectId, tree: &ObjectId) -> VcsResult<ObjectId> {
+    let changed = compute_changed_entries(store, *parent_tree, *tree)?;
+    let mut h = blake3::Hasher::new();
+    for e in &changed {
+        h.update(&e.path);
+        h.update(&[0, e.op.to_u8()]);
+        if let Some(op) = &e.old_path {
+            h.update(op);
+        }
+        h.update(&[0, e.new_kind.map_or(255, EntryKind::to_u8)]);
+        let path = utf8(&e.path);
+        let old_path = e.old_path.as_deref().map_or_else(|| path.clone(), utf8);
+        let blob_at_in = |tid: &ObjectId, p: &str| -> VcsResult<Option<Vec<u8>>> {
+            let comps = split_path(p)?;
+            match lookup_entry(store, tid, &comps)? {
+                Some(ent) if matches!(ent.kind, EntryKind::File | EntryKind::Exec | EntryKind::Symlink) => {
+                    match entry_oid(&ent) {
+                        Some(id) => Ok(Some(read_blob_bytes(store, &id)?)),
+                        None => Ok(None),
+                    }
+                }
+                _ => Ok(None),
+            }
+        };
+        let old = blob_at_in(parent_tree, &old_path)?.unwrap_or_default();
+        let new = if e.op == ChangedOp::Del {
+            Vec::new()
+        } else {
+            blob_at_in(tree, &path)?.unwrap_or_default()
+        };
+        match (std::str::from_utf8(&old), std::str::from_utf8(&new)) {
+            (Ok(o), Ok(n)) if !o.contains('\0') && !n.contains('\0') => {
+                let diff = similar::TextDiff::from_lines(o, n);
+                for ch in diff.iter_all_changes() {
+                    match ch.tag() {
+                        similar::ChangeTag::Equal => {}
+                        similar::ChangeTag::Delete => {
+                            h.update(b"-");
+                            h.update(ch.value().as_bytes());
+                        }
+                        similar::ChangeTag::Insert => {
+                            h.update(b"+");
+                            h.update(ch.value().as_bytes());
+                        }
+                    }
+                }
+            }
+            _ => {
+                h.update(blake3::hash(&new).as_bytes());
+            }
+        }
+        h.update(&[0xff]);
+    }
+    Ok(ObjectId::from_bytes(*h.finalize().as_bytes()))
+}
+
+impl WotVcsEngine<'_> {
+
+    pub(crate) fn merge_context(&self, repo: &str, base: Option<&ObjectId>, cid: &ChangeId, onto: &ObjectId) -> VcsResult<MergeContext> {
+        let onto_seq = self.seq_of(repo, onto)?;
+        Ok(MergeContext {
+            base: SideOrigin {
+                change_id: None,
+                main_seq: match base {
+                    Some(b) => self.seq_of(repo, b)?,
+                    None => None,
+                },
+            },
+            rebased: SideOrigin {
+                change_id: Some(*cid),
+                main_seq: None,
+            },
+            onto: SideOrigin {
+                change_id: if onto_seq.is_none() { Some(self.rev(onto)?.change_id) } else { None },
+                main_seq: onto_seq,
+            },
+        })
+    }
+
+    /// Rebase a change tip onto `onto` (3-way, predecessors-aware) without writing refs.
+    /// Returns `(new_rev, clean, approvals_preserved)`.
+    pub(crate) fn rebase_rev(&self, repo: &str, cid: &ChangeId, tip: &ObjectId, tip_rev: &RevisionObject, onto: &ObjectId, protected: &ProtectedPathMatcher) -> VcsResult<(RevisionObject, bool, bool)> {
+        let old_base = tip_rev.parents.first().copied();
+        let base_spec = match old_base {
+            Some(b) => MergeBaseSpec::Revision(b),
+            None => MergeBaseSpec::Tree(self.empty_tree()?),
+        };
+        let ctx = self.merge_context(repo, old_base.as_ref(), cid, onto)?;
+        let merged = three_way_merge_trees(self.store, base_spec, RevisionOrTree::Revision(*tip), RevisionOrTree::Revision(*onto), ctx)?;
+        let rev = self.build_rev(
+            merged.root_tree_id,
+            vec![*onto],
+            *cid,
+            tip_rev.description.clone(),
+            tip_rev.by.clone(),
+            tip_rev.provenance.clone(),
+            vec![*tip],
+            tip_rev.co_authors.clone(),
+            Some(tip_rev.timestamps.author_ns),
+        )?;
+        wot_model::verify_attribution(&rev.by, &tip_rev.by, &[&tip_rev.by])?;
+        let clean = merged.is_clean();
+        let protected_touched = changed_paths(&rev.changed).iter().any(|p| protected.is_protected(p))
+            || changed_paths(&tip_rev.changed).iter().any(|p| protected.is_protected(p));
+        let preserved = clean && !protected_touched && {
+            let old_parent_tree = self.parent_tree(tip_rev)?;
+            let onto_tree = self.rev(onto)?.tree;
+            self.patch_id(&old_parent_tree, &tip_rev.tree)? == self.patch_id(&onto_tree, &rev.tree)?
+        };
+        Ok((rev, clean, preserved))
+    }
+
+    /// `move_change(repo, change_id, onto_rev)` (§9.2, §22.2 item 1). Earlier approvals survive only
+    /// a conflict-free move with an unchanged normalized `patch_id` and no protected-file edits.
+    pub fn move_change(&self, c: &SessionContext, repo: &str, cid: &ChangeId, onto: &ObjectId) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        self.move_change_locked(c, repo, cid, onto, "move")
+    }
+
+    pub(crate) fn move_change_locked(&self, c: &SessionContext, repo: &str, cid: &ChangeId, onto: &ObjectId, reason: &str) -> VcsResult<ChangeWrite> {
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        if tip_rev.parents.first() == Some(onto) {
+            return Ok(self.change_write(c, repo, cid, tip, &tip_rev, true));
+        }
+        let onto_rev = self.rev(onto)?;
+        if !self.rev_in_repo(repo, onto, &onto_rev)? {
+            return Err(VcsError::not_found(format!("revision {onto} is not in `{repo}`")));
+        }
+        let (rev, _clean, preserved) = self.rebase_rev(repo, cid, &tip, &tip_rev, onto, &tc.protected)?;
+        self.check_changed_writable(c, repo, &rev.changed, &tc.protected)?;
+        let new_id = WotObject::Revision(rev.clone()).object_id()?;
+        if preserved {
+            let carried: Vec<Approval> = meta
+                .approvals
+                .iter()
+                .filter(|a| a.rev == tip)
+                .map(|a| Approval { rev: new_id, ..a.clone() })
+                .collect();
+            meta.approvals.extend(carried);
+        }
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev, &principal_of(c), reason)?;
+        self.commit_txn(txn)?;
+        let has_approvals = meta.approvals.iter().any(|a| a.rev == rev_id);
+        Ok(self.change_write(c, repo, cid, rev_id, &rev, preserved && has_approvals))
+    }
+
+    /// Apply `entries` (taken from `source_tree`) on top of `base_tree`.
+    fn apply_changes(&self, base_tree: &ObjectId, entries: &[ChangedEntry], source_tree: &ObjectId) -> VcsResult<ObjectId> {
+        let mut ed = TreeEditor::new(self.store, base_tree)?;
+        for e in entries {
+            let path = utf8(&e.path);
+            if let Some(op) = &e.old_path {
+                ed.remove(&utf8(op))?;
+            }
+            if e.op == ChangedOp::Del {
+                ed.remove(&path)?;
+                continue;
+            }
+            let comps = split_path(&path)?;
+            let Some(src) = lookup_entry(self.store, source_tree, &comps)? else {
+                continue;
+            };
+            ed.remove(&path)?;
+            ed.insert_slot(&path, Slot::Entry(src))?;
+        }
+        ed.write()
+    }
+
+    fn new_meta_like(meta: &ChangeMeta, description: String, split_parent: Option<ChangeId>) -> ChangeMeta {
+        ChangeMeta {
+            revisions: Vec::new(),
+            description,
+            owner_user_id: meta.owner_user_id.clone(),
+            owner_via: meta.owner_via.clone(),
+            approvals: Vec::new(),
+            split_parent,
+            status: ChangeStatus::Open,
+            imported_from: None,
+        }
+    }
+
+    /// `split_change(repo, change_id, paths[])`: the selected paths move into a new change based on
+    /// the original parent; the original change keeps the rest, stacked on top (tree unchanged).
+    pub fn split_change(&self, c: &SessionContext, repo: &str, cid: &ChangeId, selectors: &[String]) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        let parent_tree = self.parent_tree(&tip_rev)?;
+        let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
+        self.check_changed_writable(c, repo, &changed, &tc.protected)?;
+        let matches = |p: &[u8]| {
+            let p = utf8(p);
+            selectors.iter().any(|s| {
+                let s = s.trim_matches('/');
+                !s.is_empty() && (p == s || p.starts_with(&format!("{s}/")))
+            })
+        };
+        let selected: Vec<ChangedEntry> = changed
+            .iter()
+            .filter(|e| matches(&e.path) || e.old_path.as_deref().is_some_and(matches))
+            .cloned()
+            .collect();
+        if selected.is_empty() || selected.len() == changed.len() {
+            return Err(VcsError::invalid("choose some, but not all, of the change's paths to split out"));
+        }
+        let first_tree = self.apply_changes(&parent_tree, &selected, &tip_rev.tree)?;
+        let new_cid = ChangeId::new_v7();
+        let rev1 = self.build_rev(
+            first_tree,
+            tip_rev.parents.clone(),
+            new_cid,
+            tip_rev.description.clone(),
+            tip_rev.by.clone(),
+            tip_rev.provenance.clone(),
+            vec![tip],
+            tip_rev.co_authors.clone(),
+            Some(tip_rev.timestamps.author_ns),
+        )?;
+        let who = principal_of(c);
+        let mut txn = RefTxn::new(self.store);
+        let mut meta1 = Self::new_meta_like(&meta, meta.description.clone(), None);
+        let rev1_id = self.stage_change_rev(&mut txn, repo, &new_cid, &mut meta1, None, &rev1, &who, "split")?;
+        let rev2 = self.build_rev(
+            tip_rev.tree,
+            vec![rev1_id],
+            *cid,
+            tip_rev.description.clone(),
+            tip_rev.by.clone(),
+            tip_rev.provenance.clone(),
+            vec![tip],
+            tip_rev.co_authors.clone(),
+            Some(tip_rev.timestamps.author_ns),
+        )?;
+        let rev2_id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev2, &who, "split")?;
+        self.commit_txn(txn)?;
+        Ok(json!({
+            "first": self.change_write(c, repo, &new_cid, rev1_id, &rev1, false),
+            "rest": self.change_write(c, repo, cid, rev2_id, &rev2, false),
+        }))
+    }
+
+    /// `split_by_owner(repo, change_id)` [G8, §9.3]: one linked change per `OWNERS` group, each
+    /// recording `split_parent`; the original change becomes the (dropped) split parent record.
+    pub fn split_by_owner(&self, c: &SessionContext, repo: &str, cid: &ChangeId) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        let parent_tree = self.parent_tree(&tip_rev)?;
+        let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
+        self.check_changed_writable(c, repo, &changed, &tc.protected)?;
+        let brain_owners = self.brain_owners()?;
+        let mut groups: BTreeMap<BTreeSet<String>, (BTreeSet<String>, Vec<ChangedEntry>)> = BTreeMap::new();
+        for e in &changed {
+            let d = tc.owners.resolve(&utf8(&e.path), Some(&self.cfg.acls.groups), &brain_owners)?;
+            let dir_label = if d.matched_dir.is_empty() {
+                "(root)".to_owned()
+            } else {
+                d.matched_dir
+            };
+            let slot = groups.entry(d.required_approvers).or_default();
+            slot.0.insert(dir_label);
+            slot.1.push(e.clone());
+        }
+        if groups.len() <= 1 {
+            return Ok(json!({
+                "split_parent": cid_str(cid),
+                "parts": [self.change_write(c, repo, cid, tip, &tip_rev, true)],
+                "split": false,
+            }));
+        }
+        let who = principal_of(c);
+        let mut txn = RefTxn::new(self.store);
+        let mut parts = Vec::new();
+        for (owners, (dirs, entries)) in &groups {
+            let tree = self.apply_changes(&parent_tree, entries, &tip_rev.tree)?;
+            let part_cid = ChangeId::new_v7();
+            let dirs_vec: Vec<String> = dirs.iter().cloned().collect();
+            let label = dirs_vec.join(", ");
+            let desc = format!("{} [{label}]", tip_rev.description);
+            let rev = self.build_rev(
+                tree,
+                tip_rev.parents.clone(),
+                part_cid,
+                desc.clone(),
+                tip_rev.by.clone(),
+                tip_rev.provenance.clone(),
+                vec![tip],
+                tip_rev.co_authors.clone(),
+                Some(tip_rev.timestamps.author_ns),
+            )?;
+            let mut pm = Self::new_meta_like(&meta, desc, Some(*cid));
+            let rev_id = self.stage_change_rev(&mut txn, repo, &part_cid, &mut pm, None, &rev, &who, "split_by_owner")?;
+            parts.push((part_cid, rev_id, rev, dirs_vec, owners.clone()));
+        }
+        meta.status = ChangeStatus::Dropped;
+        stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
+        self.commit_txn(txn)?;
+        self.audit("split_by_owner", Some(repo), c, json!({"change_id": cid_str(cid), "parts": parts.len()}))?;
+        let parts_json: Vec<Value> = parts
+            .iter()
+            .map(|(pc, id, rev, dirs, owners)| {
+                let mut v = serde_json::to_value(self.change_write(c, repo, pc, *id, rev, false)).unwrap_or(Value::Null);
+                v["owners_dir"] = json!(dirs.first().cloned().unwrap_or_default());
+                v["owners_dirs"] = json!(dirs);
+                v["owners"] = json!(owners);
+                v
+            })
+            .collect();
+        Ok(json!({"split_parent": cid_str(cid), "parts": parts_json, "split": true}))
+    }
+
+    /// `fold_change(repo, dst, src)`: squash `src`'s diff into `dst`; `src` is dropped.
+    pub fn fold_change(&self, c: &SessionContext, repo: &str, dst: &ChangeId, src: &ChangeId) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        if dst == src {
+            return Err(VcsError::invalid("cannot fold a change into itself"));
+        }
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut dmeta, dtip) = self.change_tip(repo, dst)?;
+        let (mut smeta, stip) = self.change_tip(repo, src)?;
+        mutable_status(&dmeta, dst)?;
+        mutable_status(&smeta, src)?;
+        let drev = self.rev(&dtip)?;
+        let srev = self.rev(&stip)?;
+        self.ensure_change_writer(c, &dmeta, &drev, dst)?;
+        self.ensure_change_writer(c, &smeta, &srev, src)?;
+        let base_spec = match srev.parents.first() {
+            Some(b) => MergeBaseSpec::Revision(*b),
+            None => MergeBaseSpec::Tree(self.empty_tree()?),
+        };
+        let ctx = MergeContext {
+            base: SideOrigin::default(),
+            rebased: SideOrigin { change_id: Some(*src), main_seq: None },
+            onto: SideOrigin { change_id: Some(*dst), main_seq: None },
+        };
+        let merged = three_way_merge_trees(self.store, base_spec, RevisionOrTree::Revision(stip), RevisionOrTree::Revision(dtip), ctx)?;
+        let mut co = drev.co_authors.clone();
+        if srev.by != drev.by {
+            push_co_author(&mut co, CoAuthor { kind: PrincipalKind::User, id: srev.by.user_id.clone(), role: Some("folded".to_owned()) });
+        }
+        let desc = if srev.description.is_empty() || srev.description == drev.description {
+            drev.description.clone()
+        } else {
+            format!("{}\n\n{}", drev.description, srev.description)
+        };
+        let rev = self.build_rev(
+            merged.root_tree_id,
+            drev.parents.clone(),
+            *dst,
+            desc.clone(),
+            drev.by.clone(),
+            drev.provenance.clone(),
+            vec![dtip, stip],
+            co,
+            Some(drev.timestamps.author_ns),
+        )?;
+        self.check_changed_writable(c, repo, &rev.changed, &tc.protected)?;
+        dmeta.description = desc;
+        let who = principal_of(c);
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, dst, &mut dmeta, Some(dtip), &rev, &who, "fold")?;
+        smeta.status = ChangeStatus::Dropped;
+        stage_change_meta(&mut txn.batch, repo, src, &smeta)?;
+        self.commit_txn(txn)?;
+        Ok(self.change_write(c, repo, dst, rev_id, &rev, false))
+    }
+
+    /// `describe(repo, change_id, text)`: new revision, same tree; approvals carry over.
+    pub fn describe(&self, c: &SessionContext, repo: &str, cid: &ChangeId, text: &str) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        let rev = self.build_rev(
+            tip_rev.tree,
+            tip_rev.parents.clone(),
+            *cid,
+            text.to_owned(),
+            tip_rev.by.clone(),
+            tip_rev.provenance.clone(),
+            vec![tip],
+            tip_rev.co_authors.clone(),
+            Some(tip_rev.timestamps.author_ns),
+        )?;
+        let new_id = WotObject::Revision(rev.clone()).object_id()?;
+        let carried: Vec<Approval> = meta.approvals.iter().filter(|a| a.rev == tip).map(|a| Approval { rev: new_id, ..a.clone() }).collect();
+        meta.approvals.extend(carried);
+        meta.description = text.to_owned();
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev, &principal_of(c), "describe")?;
+        self.commit_txn(txn)?;
+        Ok(self.change_write(c, repo, cid, rev_id, &rev, true))
+    }
+
+    /// `undo_change(repo, change_id, target_rev?)`: a forward revision restoring an earlier one.
+    /// Refuses to roll back a change that already landed as `main@N`.
+    pub fn undo_change(&self, c: &SessionContext, repo: &str, cid: &ChangeId, target: Option<ObjectId>) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        if meta.status == ChangeStatus::Landed {
+            return Err(VcsError::new(
+                WireErrorCode::CasMismatch,
+                "this change already landed on main; start a new change that reverts it instead",
+            ));
+        }
+        if meta.status == ChangeStatus::Dropped {
+            meta.status = ChangeStatus::Open;
+        }
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        let target = match target {
+            Some(t) => t,
+            None if meta.revisions.len() >= 2 => meta.revisions[meta.revisions.len() - 2],
+            None => {
+                if meta.status == ChangeStatus::Open {
+                    // Undo of a drop only.
+                    let mut txn = RefTxn::new(self.store);
+                    stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
+                    self.commit_txn(txn)?;
+                    return Ok(self.change_write(c, repo, cid, tip, &tip_rev, true));
+                }
+                return Err(VcsError::not_found("nothing to undo"));
+            }
+        };
+        if !meta.revisions.contains(&target) && !tip_rev.predecessors.contains(&target) {
+            return Err(VcsError::not_found(format!("{target} is not a revision of this change")));
+        }
+        let trev = self.rev(&target)?;
+        let delta = compute_changed_entries(self.store, tip_rev.tree, trev.tree)?;
+        self.check_changed_writable(c, repo, &delta, &tc.protected)?;
+        let rev = self.build_rev(
+            trev.tree,
+            trev.parents.clone(),
+            *cid,
+            trev.description.clone(),
+            trev.by.clone(),
+            trev.provenance.clone(),
+            vec![tip, target],
+            trev.co_authors.clone(),
+            Some(trev.timestamps.author_ns),
+        )?;
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev, &principal_of(c), "undo")?;
+        self.commit_txn(txn)?;
+        Ok(self.change_write(c, repo, cid, rev_id, &rev, false))
+    }
+
+    /// `resolve_conflict(repo, change_id, path, choice)`.
+    pub fn resolve_conflict(&self, c: &SessionContext, repo: &str, cid: &ChangeId, path: &str, choice: ResolveChoice) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let norm = norm_path(path)?;
+        self.check_write(c, repo, &norm, &tc.protected)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        let new_tree = wot_merge::resolve_conflict_in_tree(self.store, tip_rev.tree, &norm, choice)?;
+        let mut co = tip_rev.co_authors.clone();
+        if c.user_id != tip_rev.by.user_id {
+            push_co_author(&mut co, caller_co_author(c, "resolved"));
+        }
+        let rev = self.build_rev(
+            new_tree,
+            tip_rev.parents.clone(),
+            *cid,
+            tip_rev.description.clone(),
+            tip_rev.by.clone(),
+            tip_rev.provenance.clone(),
+            vec![tip],
+            co,
+            Some(tip_rev.timestamps.author_ns),
+        )?;
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev, &principal_of(c), "resolve")?;
+        self.commit_txn(txn)?;
+        Ok(self.change_write(c, repo, cid, rev_id, &rev, false))
+    }
+
+    /// `drop_change(repo, change_id)`.
+    pub fn drop_change(&self, c: &SessionContext, repo: &str, cid: &ChangeId) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        meta.status = ChangeStatus::Dropped;
+        let mut txn = RefTxn::new(self.store);
+        stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
+        self.commit_txn(txn)?;
+        self.audit("drop_change", Some(repo), c, json!({"change_id": cid_str(cid)}))?;
+        Ok(json!({"change_id": cid_str(cid), "status": "dropped"}))
+    }
+}
+
+// ─────────────────────────────── collaboration, review, checks, landing ───────────────────────────────
+
+fn validate_export_name(name: &str) -> VcsResult<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with(['/', '-', '.'])
+        && !name.ends_with(['/', '.'])
+        && !name.contains("..")
+        && !name.contains("//")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'));
+    if ok {
+        Ok(())
+    } else {
+        Err(VcsError::invalid(format!(
+            "`{name}` is not a valid export name (letters, digits, - _ . / only)"
+        )))
+    }
+}
+
+/// Approval readiness of a change tip.
+struct ApprovalState {
+    satisfied: bool,
+    missing: Vec<Value>,
+}
+
+impl WotVcsEngine<'_> {
+    fn require_repo_writer(&self, c: &SessionContext, repo: &str) -> VcsResult<()> {
+        self.check_repo(c, repo)?;
+        if c.grant.rw_prefixes.is_empty() {
+            return Err(VcsError::new(WireErrorCode::GrantDenied, "this session is read-only"));
+        }
+        Ok(())
+    }
+
+    /// `export_name_set(repo, name, change_id)`.
+    pub fn export_name_set(&self, c: &SessionContext, repo: &str, name: &str, cid: &ChangeId) -> VcsResult<Value> {
+        self.require_repo_writer(c, repo)?;
+        validate_export_name(name)?;
+        let (_, tip) = self.change_tip(repo, cid)?;
+        wot_revset::put_export_name_entry(self.store, repo, name, *cid, tip, &principal_of(c), self.now())?;
+        Ok(json!({"name": name, "change_id": cid_str(cid), "rev": tip}))
+    }
+
+    /// `export_name_list(repo)`.
+    pub fn export_name_list(&self, c: &SessionContext, repo: &str) -> VcsResult<Vec<Value>> {
+        use crate::traits::{bytes, oid, reader, req, text};
+        self.check_repo(c, repo)?;
+        let prefix = export_names_key(repo, "");
+        let mut out = Vec::new();
+        for (k, v) in self.store.kv_prefix_scan(KvPartition::ExportNames, &prefix)? {
+            let name = utf8(&k[prefix.len()..]);
+            let val = wot_model::CborValue::decode(&v)?;
+            let mut r = reader(&val)?;
+            let cid = ChangeId::from_slice(&bytes(req(&mut r, 0)?)?).map_err(|e| VcsError::invalid(e.to_string()))?;
+            out.push(json!({
+                "name": name,
+                "change_id": cid_str(&cid),
+                "rev": oid(req(&mut r, 1)?)?,
+                "updated_by": text(req(&mut r, 2)?)?,
+                "updated_ns": req(&mut r, 3)?.as_i64()?,
+            }));
+        }
+        Ok(out)
+    }
+
+    /// `export_name_delete(repo, name)`.
+    pub fn export_name_delete(&self, c: &SessionContext, repo: &str, name: &str) -> VcsResult<Value> {
+        self.require_repo_writer(c, repo)?;
+        validate_export_name(name)?;
+        if !self.store.kv_delete(KvPartition::ExportNames, &export_names_key(repo, name))? {
+            return Err(VcsError::not_found(format!("export name `{name}` does not exist")));
+        }
+        Ok(json!({"name": name, "deleted": true}))
+    }
+
+    fn approver_ids(meta: &ChangeMeta, rev: &ObjectId) -> (BTreeSet<String>, bool, bool) {
+        let mut users = BTreeSet::new();
+        let mut agent_approval = false;
+        let mut blocked = false;
+        for a in meta.approvals.iter().filter(|a| &a.rev == rev) {
+            match a.verdict {
+                Verdict::Approve => {
+                    if let Some(u) = a.by_principal.strip_prefix("user:")
+                        && !u.contains('<')
+                    {
+                        users.insert(u.to_owned());
+                    } else {
+                        agent_approval = true;
+                    }
+                }
+                Verdict::Reject | Verdict::RequestChanges => blocked = true,
+            }
+        }
+        (users, agent_approval, blocked)
+    }
+
+    fn approval_state(
+        &self,
+        repo: &str,
+        tc: &TipConfig,
+        change: (&ChangeId, &ChangeMeta),
+        tip: (&ObjectId, &RevisionObject),
+        submitter: Option<&SessionContext>,
+    ) -> VcsResult<ApprovalState> {
+        let (cid, meta) = change;
+        let (tip, tip_rev) = tip;
+        let brain_owners = self.brain_owners()?;
+        let (approvers, agent_approval, blocked) = Self::approver_ids(meta, tip);
+        let checks_passed = {
+            let runs = self.stored_check_runs(repo, cid, tip)?;
+            !runs.is_empty() && runs.iter().all(|r| r.passed)
+        };
+        let mut missing = Vec::new();
+        let parent_tree = self.parent_tree(tip_rev)?;
+        let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
+        for path in changed_paths(&changed) {
+            let d = tc.owners.resolve(&path, Some(&self.cfg.acls.groups), &brain_owners)?;
+            let owner_ok = d.required_approvers.is_empty() || d.required_approvers.iter().any(|o| approvers.contains(o));
+            let auto_ok = match d.auto_approve_if {
+                AutoApprovePolicy::None => false,
+                AutoApprovePolicy::ChecksPass => checks_passed,
+                AutoApprovePolicy::Coordinator => agent_approval,
+            };
+            let self_ok = submitter.is_some_and(|s| {
+                wot_model::can_self_approve(&tip_rev.by, s, d.required_approvers.contains(&s.user_id), d.self_approve)
+            });
+            if !(owner_ok || auto_ok || self_ok) {
+                missing.push(json!({
+                    "path": path,
+                    "required_owners": d.required_approvers,
+                    "protected": d.is_protected,
+                    "root_owner": d.requires_root_owner,
+                }));
+            }
+        }
+        Ok(ApprovalState {
+            satisfied: !blocked && missing.is_empty(),
+            missing,
+        })
+    }
+
+    /// `approve(repo, change_id, revision_id, verdict)` (§9.1, §9.2, §22.2 item 5).
+    pub fn approve(&self, c: &SessionContext, repo: &str, cid: &ChangeId, revision: &ObjectId, verdict: Verdict) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, _) = self.change_tip(repo, cid)?;
+        if !meta.revisions.contains(revision) {
+            return Err(VcsError::not_found(format!("{revision} is not a revision of this change")));
+        }
+        if matches!(meta.status, ChangeStatus::Landed | ChangeStatus::Dropped) {
+            return Err(VcsError::new(WireErrorCode::CasMismatch, "change is no longer open"));
+        }
+        let rev = self.rev(revision)?;
+        let parent_tree = self.parent_tree(&rev)?;
+        let changed = compute_changed_entries(self.store, parent_tree, rev.tree)?;
+        let paths = changed_paths(&changed);
+        for p in &paths {
+            if !self.can_read(c, repo, p) {
+                return Err(VcsError::new(WireErrorCode::AclDenied, format!("you cannot read `{p}` in this change")));
+            }
+        }
+        if verdict == Verdict::Approve {
+            let brain_owners = self.brain_owners()?;
+            let mut decisions = Vec::new();
+            for p in &paths {
+                decisions.push(tc.owners.resolve(p, Some(&self.cfg.acls.groups), &brain_owners)?);
+            }
+            let agent_like = is_agent(c) || !c.is_user_own_session() || !c.grant.allow_owners_approval;
+            if agent_like {
+                let coordinator_ok = !decisions.is_empty()
+                    && decisions.iter().all(|d| d.auto_approve_if == AutoApprovePolicy::Coordinator && !d.is_protected);
+                if !coordinator_ok {
+                    return Err(VcsError::new(
+                        WireErrorCode::UserSessionRequired,
+                        "this approval needs an owner, from the owner's own session (agent sessions and tokens cannot approve)",
+                    ));
+                }
+            } else {
+                let has_permission = decisions
+                    .iter()
+                    .all(|d| d.required_approvers.is_empty() || d.required_approvers.contains(&c.user_id));
+                check_owner_action(c, has_permission, self.hw_required(&tc), self.cfg.hardware_login_fresh_secs, self.now())?;
+            }
+        }
+        let approval = Approval {
+            rev: *revision,
+            by_principal: principal_of(c),
+            verdict,
+            ts_ns: self.now(),
+            hw_key: c.hw_flags & wot_proto::SK_FLAG_USER_PRESENCE != 0,
+        };
+        meta.approvals.retain(|a| !(a.rev == *revision && a.by_principal == approval.by_principal));
+        meta.approvals.push(approval.clone());
+        let mut txn = RefTxn::new(self.store);
+        stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
+        self.commit_txn(txn)?;
+        self.audit("approve", Some(repo), c, json!({"change_id": cid_str(cid), "rev": revision, "verdict": format!("{verdict:?}")}))?;
+        Ok(json!({"change_id": cid_str(cid), "approval": approval}))
+    }
+
+    /// `comment(repo, change_id, revision_id, path?, line?, body, thread_id?)`. Threads are keyed by
+    /// change, so they survive moves and amends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn comment(&self, c: &SessionContext, repo: &str, cid: &ChangeId, revision: &ObjectId, path: Option<&str>, line: Option<u32>, body: &str, thread: Option<Uuid>) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        let _ = self.change_tip(repo, cid)?;
+        let norm = match path {
+            Some(p) => {
+                let n = norm_path(p)?;
+                self.check_read(c, repo, &n)?;
+                Some(n)
+            }
+            None => None,
+        };
+        if body.trim().is_empty() {
+            return Err(VcsError::invalid("a comment needs a body"));
+        }
+        let _g = self.lock();
+        let thread_bytes: [u8; 16] = match thread {
+            Some(t) => *t.as_bytes(),
+            None => rand::random(),
+        };
+        let base = review_comments_key(repo, cid.as_bytes(), &thread_bytes, 0);
+        let prefix = &base[..base.len() - 4];
+        let existing = self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)?.len();
+        if thread.is_some() && existing == 0 {
+            return Err(VcsError::not_found("review thread not found"));
+        }
+        let seq = u32::try_from(existing).unwrap_or(u32::MAX);
+        let mut m = wot_model::IntKeyMap::new();
+        m.insert(0, wot_model::CborValue::bytes(revision.as_bytes().to_vec()));
+        if let Some(n) = &norm {
+            m.insert(1, wot_model::CborValue::bytes(n.as_bytes().to_vec()));
+        }
+        if let Some(l) = line {
+            m.insert(2, wot_model::CborValue::uint(u64::from(l)));
+        }
+        m.insert(3, wot_model::CborValue::text(principal_of(c)));
+        m.insert(4, wot_model::CborValue::text(body));
+        m.insert(5, wot_model::CborValue::uint(0));
+        m.insert(6, wot_model::CborValue::sint(self.now()));
+        self.store.kv_put(
+            KvPartition::ReviewComments,
+            &review_comments_key(repo, cid.as_bytes(), &thread_bytes, seq),
+            &m.encode()?,
+        )?;
+        let thread_id = Uuid::from_bytes(thread_bytes);
+        self.audit("review_commented", Some(repo), c, json!({"change_id": cid_str(cid), "thread_id": thread_id.to_string()}))?;
+        Ok(json!({"thread_id": thread_id.to_string(), "comment_seq": seq}))
+    }
+
+    /// `comments(repo, change_id)`: threads, with comments on unreadable paths filtered out.
+    pub fn comments(&self, c: &SessionContext, repo: &str, cid: &ChangeId) -> VcsResult<Vec<Value>> {
+        use crate::traits::{bytes, oid, reader, req, text};
+        self.check_repo(c, repo)?;
+        let base = review_comments_key(repo, cid.as_bytes(), &[0u8; 16], 0);
+        let prefix = &base[..base.len() - 20];
+        let mut threads: BTreeMap<[u8; 16], Vec<Value>> = BTreeMap::new();
+        for (k, v) in self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)? {
+            if k.len() != prefix.len() + 20 {
+                continue;
+            }
+            let thread: [u8; 16] = k[prefix.len()..prefix.len() + 16].try_into().expect("16");
+            let seq = u32::from_be_bytes(k[prefix.len() + 16..].try_into().expect("4"));
+            let val = wot_model::CborValue::decode(&v)?;
+            let mut r = reader(&val)?;
+            let rev = oid(req(&mut r, 0)?)?;
+            let path = r.take_opt(1).map(bytes).transpose()?.map(|b| utf8(&b));
+            if let Some(p) = &path
+                && !self.can_read(c, repo, p)
+            {
+                continue;
+            }
+            let line = r.take_opt(2).map(wot_model::CborValue::as_u32).transpose()?;
+            threads.entry(thread).or_default().push(json!({
+                "seq": seq,
+                "rev": rev,
+                "path": path,
+                "line": line,
+                "by": text(req(&mut r, 3)?)?,
+                "body": text(req(&mut r, 4)?)?,
+                "status": if req(&mut r, 5)?.as_u8()? == 0 { "open" } else { "resolved" },
+                "ts_ns": req(&mut r, 6)?.as_i64()?,
+            }));
+        }
+        Ok(threads
+            .into_iter()
+            .map(|(t, cs)| json!({"thread_id": Uuid::from_bytes(t).to_string(), "comments": cs}))
+            .collect())
+    }
+
+    /// Parse a handoff target: `user:<id>`, a bare user id, `session:<id>`, `token:<tok>`, or
+    /// `token_sha256:<hex>`.
+    fn handoff_target(&self, target: &str) -> VcsResult<SessionContext> {
+        let dir = KvPrincipalDirectory::new(self.store);
+        if let Some(h) = target.strip_prefix("token_sha256:") {
+            let raw: [u8; 32] = hex::decode(h)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| VcsError::invalid("bad session hash"))?;
+            let rec = dir.session(&raw)?.ok_or_else(|| VcsError::not_found("unknown target session"))?;
+            return dir.session_context(&rec, self.now());
+        }
+        if let Some(tok) = target.strip_prefix("token:") {
+            return dir.resolve_token(tok, self.now());
+        }
+        if let Some(sid) = target.strip_prefix("session:") {
+            let now = self.now();
+            for (_, v) in self.store.kv_prefix_scan(KvPartition::Sessions, &[])? {
+                if let Ok(rec) = crate::traits::SessionRecord::decode(&v)
+                    && rec.via.last().is_some_and(|h| h.kind == PrincipalKind::AgentSession && h.id == sid)
+                {
+                    return dir.session_context(&rec, now);
+                }
+            }
+            return Err(VcsError::not_found(format!("agent session `{sid}` not found")));
+        }
+        let uid = target.strip_prefix("user:").unwrap_or(target);
+        let user = dir
+            .user(uid)?
+            .ok_or_else(|| VcsError::not_found(format!("user `{uid}` does not exist")))?;
+        if user.disabled {
+            return Err(VcsError::invalid(format!("user `{uid}` is disabled")));
+        }
+        Ok(SessionContext {
+            principal_kind: PrincipalKind::User,
+            user_id: uid.to_owned(),
+            user_name: user.display_name,
+            user_email: user.email,
+            via: Vec::new(),
+            grant: wot_model::DelegationGrant::full_user_grant(),
+            expires_ns: i64::MAX,
+            revoked: false,
+            login_key_fp: [0u8; 32],
+            login_ns: 0,
+            hw_flags: 0,
+        })
+    }
+
+    /// `handoff(repo, change_id, target_principal, note?)`: the receiver must be able to read and
+    /// write every changed path; both principals are recorded in `co_authors`.
+    pub fn handoff(&self, c: &SessionContext, repo: &str, cid: &ChangeId, target: &str, note: Option<&str>) -> VcsResult<ChangeWrite> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        let t = self.handoff_target(target)?;
+        let parent_tree = self.parent_tree(&tip_rev)?;
+        let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
+        for p in changed_paths(&changed) {
+            if !self.can_read(&t, repo, &p) || self.check_write(&t, repo, &p, &tc.protected).is_err() {
+                return Err(VcsError::new(
+                    WireErrorCode::AclDenied,
+                    format!("{} cannot read and write `{p}`, so the change cannot be handed to them", principal_of(&t)),
+                )
+                .with_details(json!({"path": p})));
+            }
+        }
+        let mut co = tip_rev.co_authors.clone();
+        push_co_author(&mut co, caller_co_author(c, "handoff_from"));
+        push_co_author(&mut co, caller_co_author(&t, "handoff_to"));
+        let rev = self.build_rev(
+            tip_rev.tree,
+            tip_rev.parents.clone(),
+            *cid,
+            tip_rev.description.clone(),
+            tip_rev.by.clone(),
+            tip_rev.provenance.clone(),
+            vec![tip],
+            co,
+            Some(tip_rev.timestamps.author_ns),
+        )?;
+        meta.owner_user_id = t.user_id.clone();
+        meta.owner_via = t.via.clone();
+        let mut txn = RefTxn::new(self.store);
+        let rev_id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev, &principal_of(c), "handoff")?;
+        self.commit_txn(txn)?;
+        self.audit(
+            "handoff_requested",
+            Some(repo),
+            c,
+            json!({"change_id": cid_str(cid), "from_principal": principal_of(c), "to_principal": principal_of(&t), "note": note}),
+        )?;
+        Ok(self.change_write(c, repo, cid, rev_id, &rev, false))
+    }
+
+    /// Ratified checks: `.wot/checks/*.toml` read **strictly** from `main@tip` (never a candidate).
+    pub fn ratified_checks(&self, repo: &str) -> VcsResult<(u64, Vec<CheckSpec>)> {
+        match main_tip(self.store, repo)? {
+            Some((seq, e)) => Ok((seq, read_checks_from_tree(self.store, &e.tree)?)),
+            None => Ok((0, Vec::new())),
+        }
+    }
+
+    /// `check(repo, change_id, affected=true)`.
+    pub fn check(&self, c: &SessionContext, repo: &str, cid: &ChangeId, affected: bool) -> VcsResult<CheckRunView> {
+        self.check_repo(c, repo)?;
+        let (_, tip) = self.change_tip(repo, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        let (tip_seq, checks) = self.ratified_checks(repo)?;
+        let main_tree = match main_tip(self.store, repo)? {
+            Some((_, e)) => e.tree,
+            None => self.empty_tree()?,
+        };
+        let parent_tree = self.parent_tree(&tip_rev)?;
+        let changed = changed_paths(&compute_changed_entries(self.store, parent_tree, tip_rev.tree)?);
+        let target_graph = PackageGraph::build_from_tree(self.store, &tip_rev.tree).ok();
+        let selected: Vec<CheckSpec> = match (&target_graph, affected) {
+            (Some(tg), true) => {
+                let base_graph = PackageGraph::build_from_tree(self.store, &main_tree).ok();
+                compute_affected_checks(base_graph.as_ref(), tg, &checks, &changed)
+                    .map(|p| p.affected_checks)
+                    .unwrap_or_else(|_| checks.clone())
+            }
+            _ => checks.clone(),
+        };
+        let mut outcomes = Vec::new();
+        let mut ran = self.checks.is_some();
+        for check in &selected {
+            let input_root = target_graph
+                .as_ref()
+                .and_then(|g| compute_minimal_input_root(self.store, &tip_rev.tree, g, check).ok())
+                .unwrap_or(tip_rev.tree);
+            match &self.checks {
+                Some(exec) => outcomes.push(exec.run_check(repo, check, &input_root, &tip)?),
+                None => {
+                    ran = false;
+                    outcomes.push(CheckOutcome {
+                        name: check.name.clone(),
+                        passed: false,
+                        exit_code: -1,
+                        action_result_ids: Vec::new(),
+                        cached: false,
+                    });
+                }
+            }
+        }
+        if ran {
+            self.store.kv_put(
+                KvPartition::Derived,
+                &Self::check_runs_key(repo, cid, &tip),
+                &serde_json::to_vec(&outcomes)?,
+            )?;
+        }
+        let ids: Vec<ObjectId> = outcomes.iter().flat_map(|o| o.action_result_ids.clone()).collect();
+        Ok(CheckRunView {
+            passed: ran && outcomes.iter().all(|o| o.passed),
+            ran,
+            ratified_at_main_seq: tip_seq,
+            checks: outcomes,
+            action_result_ids: ids,
+        })
+    }
+
+    /// `status(repo, change_id)`.
+    pub fn status(&self, c: &SessionContext, repo: &str, cid: &ChangeId) -> VcsResult<ChangeStatusView> {
+        self.check_repo(c, repo)?;
+        let (meta, tip) = self.change_tip(repo, cid)?;
+        let tip_rev = self.rev(&tip)?;
+        let tc = self.tip_config(repo)?;
+        let state = self.approval_state(repo, &tc, (cid, &meta), (&tip, &tip_rev), None)?;
+        Ok(ChangeStatusView {
+            change_id: cid_str(cid),
+            change_prefix: self.prefix_of(repo, cid),
+            status: status_str(meta.status).to_owned(),
+            rev_id: tip,
+            description: meta.description.clone(),
+            owner: meta.owner_user_id.clone(),
+            conflicts: conflict_paths(&tip_rev.changed)
+                .into_iter()
+                .filter(|p| self.can_read(c, repo, p))
+                .collect(),
+            approvals: meta.approvals.iter().filter(|a| a.rev == tip).cloned().collect(),
+            approvals_satisfied: state.satisfied,
+            missing_approvals: state.missing,
+            checks: self.stored_check_runs(repo, cid, &tip)?,
+            split_parent: meta.split_parent.as_ref().map(cid_str),
+            imported_from: meta.imported_from.clone(),
+            revisions: meta.revisions.len(),
+        })
+    }
+
+    /// `submit(repo, change_id, expected_revision_id, stack)`: lock the change for landing.
+    pub fn submit(&self, c: &SessionContext, repo: &str, cid: &ChangeId, expected: &ObjectId, _stack: bool) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        mutable_status(&meta, cid)?;
+        if *expected != tip {
+            return Err(VcsError::new(WireErrorCode::CasMismatch, format!("change moved: expected {expected}, it is now at {tip}")));
+        }
+        let tip_rev = self.rev(&tip)?;
+        self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
+        let parent_tree = self.parent_tree(&tip_rev)?;
+        let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
+        self.check_changed_writable(c, repo, &changed, &tc.protected)?;
+        let conflicts = conflict_paths(&tip_rev.changed);
+        if !conflicts.is_empty() {
+            return Err(VcsError::new(WireErrorCode::CheckFailed, format!("resolve conflicts first: {}", conflicts.join(", ")))
+                .with_details(json!({"conflicts": conflicts})));
+        }
+        meta.status = ChangeStatus::Landing;
+        let mut txn = RefTxn::new(self.store);
+        stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
+        self.commit_txn(txn)?;
+        self.audit("submit", Some(repo), c, json!({"change_id": cid_str(cid), "rev": tip}))?;
+        Ok(json!({"state": "landing", "change_id": cid_str(cid), "rev": tip}))
+    }
+
+    /// Land a change as the next `main@N` (in-process lander used by workstations, tests and
+    /// single-machine brains; the brain's `wot_land` train calls the same pieces). Requires owner
+    /// approvals (or self-approval / `auto_approve_if`), no conflicts, and a clean move onto `main@tip`.
+    pub fn land(&self, c: &SessionContext, repo: &str, cid: &ChangeId, expected: Option<&ObjectId>) -> VcsResult<LandResult> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        let tc = self.tip_config(repo)?;
+        let (mut meta, tip) = self.change_tip(repo, cid)?;
+        if !matches!(meta.status, ChangeStatus::Open | ChangeStatus::Landing) {
+            return Err(VcsError::new(WireErrorCode::CasMismatch, format!("change is {}", status_str(meta.status))));
+        }
+        if let Some(e) = expected
+            && *e != tip
+        {
+            return Err(VcsError::new(WireErrorCode::CasMismatch, format!("change moved: expected {e}, it is now at {tip}")));
+        }
+        let tip_rev = self.rev(&tip)?;
+        let conflicts = conflict_paths(&tip_rev.changed);
+        if !conflicts.is_empty() {
+            return Err(VcsError::new(WireErrorCode::CheckFailed, format!("resolve conflicts first: {}", conflicts.join(", "))));
+        }
+        let state = self.approval_state(repo, &tc, (cid, &meta), (&tip, &tip_rev), Some(c))?;
+        if !state.satisfied {
+            return Err(VcsError::new(
+                WireErrorCode::OwnersApprovalMissing,
+                "owner approval is missing; ask an owner to run `wot review`",
+            )
+            .with_details(json!({"missing": state.missing})));
+        }
+        let main_rev = tc.tip.as_ref().map(|(_, e)| e.revision);
+        let mut txn = RefTxn::new(self.store);
+        let who = principal_of(c);
+        let (final_id, final_rev) = match main_rev {
+            Some(m) if tip_rev.parents.first() != Some(&m) => {
+                let (rev, clean, preserved) = self.rebase_rev(repo, cid, &tip, &tip_rev, &m, &tc.protected)?;
+                if !clean {
+                    return Err(VcsError::new(WireErrorCode::CheckFailed, "the change conflicts with main@tip; run `wot sync` and resolve"));
+                }
+                let new_id = WotObject::Revision(rev.clone()).object_id()?;
+                if preserved {
+                    let carried: Vec<Approval> = meta.approvals.iter().filter(|a| a.rev == tip).map(|a| Approval { rev: new_id, ..a.clone() }).collect();
+                    meta.approvals.extend(carried);
+                }
+                let id = self.stage_change_rev(&mut txn, repo, cid, &mut meta, Some(tip), &rev, &who, "land_move")?;
+                (id, rev)
+            }
+            _ => (tip, tip_rev),
+        };
+        let seq = tc.tip.as_ref().map_or(0, |(s, _)| *s) + 1;
+        let landed_ns = self.now();
+        txn.advance(repo, "main", final_id, &who, landed_ns, &format!("land {}", cid_str(cid)))?;
+        txn.main_append(repo, seq, &MainSeqEntry { revision: final_id, tree: final_rev.tree, landed_ns })?;
+        meta.status = ChangeStatus::Landed;
+        stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
+        self.commit_txn(txn)?;
+        self.audit("change_landed", Some(repo), c, json!({"change_id": cid_str(cid), "main_seq": seq, "rev": final_id}))?;
+        Ok(LandResult { main_seq: seq, rev_id: final_id, tree_id: final_rev.tree })
+    }
+
+    /// `radar(repo, paths[])`: open changes touching the paths within `radar_window`.
+    pub fn radar(&self, c: &SessionContext, repo: &str, paths: &[String]) -> VcsResult<Vec<Value>> {
+        self.check_repo(c, repo)?;
+        let cutoff = self.now().saturating_sub(
+            i64::try_from(self.cfg.radar_window_secs).unwrap_or(3600).saturating_mul(1_000_000_000),
+        );
+        let wanted: Vec<String> = paths.iter().map(|p| p.trim_matches('/').to_owned()).collect();
+        let overlaps = |p: &str| {
+            wanted.is_empty()
+                || wanted.iter().any(|w| w.is_empty() || p == w || p.starts_with(&format!("{w}/")) || w.starts_with(&format!("{p}/")))
+        };
+        let idx = self.open_index(repo)?;
+        let mut out = Vec::new();
+        for (cid, meta) in scan_change_metas(self.store, repo)? {
+            if !matches!(meta.status, ChangeStatus::Open | ChangeStatus::Landing) {
+                continue;
+            }
+            let Some(tip) = meta.tip() else { continue };
+            let rev = self.rev(&tip)?;
+            if rev.timestamps.commit_ns < cutoff {
+                continue;
+            }
+            let hits: Vec<String> = changed_paths(&rev.changed)
+                .into_iter()
+                .filter(|p| overlaps(p) && self.can_read(c, repo, p))
+                .collect();
+            if !hits.is_empty() {
+                out.push(json!({
+                    "change_id": cid_str(&cid),
+                    "prefix": idx.display_prefix(cid),
+                    "owner": meta.owner_user_id,
+                    "by": rev.by.to_principal_string(),
+                    "paths": hits,
+                    "last_ns": rev.timestamps.commit_ns,
+                }));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `pin(goal_id, target_ids[])`: GC roots for a goal.
+    pub fn pin(&self, c: &SessionContext, goal_id: &str, targets: &[ObjectId]) -> VcsResult<Value> {
+        self.ensure_active(c)?;
+        if goal_id.is_empty() {
+            return Err(VcsError::invalid("pin needs a goal id"));
+        }
+        let mut m = wot_model::IntKeyMap::new();
+        m.insert(0, wot_model::CborValue::Array(targets.iter().map(|t| wot_model::CborValue::bytes(t.as_bytes().to_vec())).collect()));
+        self.store.kv_put(KvPartition::Pins, goal_id.as_bytes(), &m.encode()?)?;
+        Ok(json!({"goal_id": goal_id, "pinned": targets.len()}))
+    }
+
+    /// `unpin(goal_id)`.
+    pub fn unpin(&self, c: &SessionContext, goal_id: &str) -> VcsResult<Value> {
+        self.ensure_active(c)?;
+        let removed = self.store.kv_delete(KvPartition::Pins, goal_id.as_bytes())?;
+        Ok(json!({"goal_id": goal_id, "removed": removed}))
+    }
+
+    fn release_owner_check(&self, c: &SessionContext, repo: &str) -> VcsResult<TipConfig> {
+        let tc = self.tip_config(repo)?;
+        let has = self.is_root_owner(&tc, &c.user_id)?;
+        check_owner_action(c, has, self.hw_required(&tc), self.cfg.hardware_login_fresh_secs, self.now())?;
+        Ok(tc)
+    }
+
+    /// Start `release/<name>` at `main@N` (release owner = root owner, own session).
+    pub fn release_create(&self, c: &SessionContext, repo: &str, name: &str, main_seq: u64) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        validate_export_name(name)?;
+        let _g = self.lock();
+        self.release_owner_check(c, repo)?;
+        let e = main_entry(self.store, repo, main_seq)?.ok_or_else(|| VcsError::not_found(format!("main@{main_seq} does not exist")))?;
+        let ref_name = format!("release/{name}");
+        let mut txn = RefTxn::new(self.store);
+        txn.cas(&crate::traits::RefCas {
+            repo: repo.to_owned(),
+            ref_name: ref_name.clone(),
+            expected_seq: 0,
+            expected_head: None,
+            new_rev: e.revision,
+            who: principal_of(c),
+            when_ns: self.now(),
+            reason: format!("release from main@{main_seq}"),
+        })?;
+        self.commit_txn(txn)?;
+        self.audit("release_create", Some(repo), c, json!({"release": name, "main_seq": main_seq}))?;
+        Ok(json!({"release": ref_name, "rev": e.revision}))
+    }
+
+    /// `release_cherry_pick(repo, release_name, main_seq)`: owner action; must merge cleanly.
+    pub fn release_cherry_pick(&self, c: &SessionContext, repo: &str, name: &str, main_seq: u64) -> VcsResult<Value> {
+        self.check_repo(c, repo)?;
+        let _g = self.lock();
+        self.release_owner_check(c, repo)?;
+        let ref_name = format!("release/{name}");
+        let head = read_ref_head(self.store, repo, &ref_name)?
+            .ok_or_else(|| VcsError::not_found(format!("{ref_name} does not exist; create it first")))?;
+        let e = main_entry(self.store, repo, main_seq)?.ok_or_else(|| VcsError::not_found(format!("main@{main_seq} does not exist")))?;
+        let src = self.rev(&e.revision)?;
+        let base_spec = match src.parents.first() {
+            Some(p) => MergeBaseSpec::Revision(*p),
+            None => MergeBaseSpec::Tree(self.empty_tree()?),
+        };
+        let ctx = MergeContext {
+            base: SideOrigin { change_id: None, main_seq: main_seq.checked_sub(1) },
+            rebased: SideOrigin { change_id: None, main_seq: Some(main_seq) },
+            onto: SideOrigin { change_id: None, main_seq: None },
+        };
+        let merged = three_way_merge_trees(self.store, base_spec, RevisionOrTree::Revision(e.revision), RevisionOrTree::Revision(head.head), ctx)?;
+        if !merged.is_clean() {
+            return Err(VcsError::new(WireErrorCode::CheckFailed, format!("main@{main_seq} does not apply cleanly to {ref_name}")));
+        }
+        let rev = self.build_rev(
+            merged.root_tree_id,
+            vec![head.head],
+            src.change_id,
+            src.description.clone(),
+            src.by.clone(),
+            src.provenance.clone(),
+            vec![e.revision],
+            src.co_authors.clone(),
+            Some(src.timestamps.author_ns),
+        )?;
+        let rev_id = self.store.put_model_object(&WotObject::Revision(rev))?;
+        let mut txn = RefTxn::new(self.store);
+        txn.advance(repo, &ref_name, rev_id, &principal_of(c), self.now(), &format!("cherry-pick main@{main_seq}"))?;
+        self.commit_txn(txn)?;
+        self.audit("release_cherry_pick", Some(repo), c, json!({"release": name, "main_seq": main_seq, "rev": rev_id}))?;
+        Ok(json!({"release": ref_name, "rev": rev_id}))
+    }
+
+    /// `merge_rebase {repo, base_rev, head_rev, onto_rev, change_id, by, description, provenance,
+    /// co_authors?, predecessors?, timestamps}` (§21.2): stores the merged objects, moves no refs.
+    pub fn merge_rebase_json(&self, args: Value) -> VcsResult<Value> {
+        #[derive(Deserialize)]
+        struct Req {
+            #[allow(dead_code)]
+            repo: String,
+            base_rev: ObjectId,
+            head_rev: ObjectId,
+            onto_rev: ObjectId,
+            change_id: Uuid,
+            by: ByChain,
+            description: String,
+            #[serde(default)]
+            provenance: Option<Provenance>,
+            #[serde(default)]
+            co_authors: Option<Vec<CoAuthor>>,
+            #[serde(default)]
+            predecessors: Option<Vec<ObjectId>>,
+            timestamps: Timestamps,
+        }
+        let r: Req = serde_json::from_value(args)?;
+        let cid = ChangeId::from(r.change_id);
+        let base_spec = if r.base_rev == ObjectId::ZERO {
+            MergeBaseSpec::Tree(self.empty_tree()?)
+        } else {
+            MergeBaseSpec::Revision(r.base_rev)
+        };
+        let ctx = self.merge_context(&r.repo, Some(&r.base_rev), &cid, &r.onto_rev)?;
+        let merged = three_way_merge_trees(self.store, base_spec, RevisionOrTree::Revision(r.head_rev), RevisionOrTree::Revision(r.onto_rev), ctx)?;
+        let rev = RevisionObject {
+            tree: merged.root_tree_id,
+            parents: vec![r.onto_rev],
+            changed: merged.changed.clone(),
+            change_id: cid,
+            description: r.description,
+            by: r.by,
+            provenance: r.provenance.unwrap_or_default(),
+            timestamps: r.timestamps,
+            git_meta_hash: None,
+            co_authors: r.co_authors.unwrap_or_default(),
+            predecessors: r.predecessors.unwrap_or_else(|| vec![r.head_rev]),
+            git_author: None,
+        };
+        let head_by = self.rev(&r.head_rev)?.by;
+        wot_model::verify_attribution(&rev.by, &head_by, &[&head_by])?;
+        let rev_id = self.store.put_model_object(&WotObject::Revision(rev))?;
+        Ok(json!({
+            "rev_id": rev_id,
+            "tree_id": merged.root_tree_id,
+            "clean": merged.is_clean(),
+            "conflicts": merged.conflicts.iter().map(|c| utf8(&c.path)).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// `check_get_ratified {repo, main_seq}`: checks and config strictly from `main@tip`.
+    pub fn check_get_ratified(&self, repo: &str, main_seq: u64) -> VcsResult<Value> {
+        let (tip_seq, checks) = self.ratified_checks(repo)?;
+        let tc = self.tip_config(repo)?;
+        Ok(json!({
+            "main_seq": tip_seq,
+            "requested_main_seq": main_seq,
+            "stale_request": main_seq != 0 && main_seq != tip_seq,
+            "checks": checks,
+            "landing_mode": tc.owners.config.checks.landing_mode,
+            "registry_allowlist": tc.owners.config.checks.registry_allowlist,
+        }))
+    }
+}
+
+// ─────────────────────────────── `api_call` JSON dispatch ───────────────────────────────
+
+fn req_str<'a>(args: &'a Value, key: &str) -> VcsResult<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| VcsError::invalid(format!("missing string field `{key}`")))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn req_from<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> VcsResult<T> {
+    let v = args
+        .get(key)
+        .ok_or_else(|| VcsError::invalid(format!("missing field `{key}`")))?;
+    Ok(serde_json::from_value(v.clone())?)
+}
+
+fn opt_from<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> VcsResult<Option<T>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => Ok(Some(serde_json::from_value(v.clone())?)),
+    }
+}
+
+fn parse_verdict(s: &str) -> VcsResult<Verdict> {
+    match s {
+        "approve" => Ok(Verdict::Approve),
+        "reject" => Ok(Verdict::Reject),
+        "request_changes" => Ok(Verdict::RequestChanges),
+        other => Err(VcsError::invalid(format!("invalid verdict `{other}`"))),
+    }
+}
+
+fn parse_commit_edits(raw: &Value, payload: &[u8]) -> VcsResult<Vec<Edit>> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| VcsError::invalid("commit `edits` must be an array"))?;
+    let mut edits = Vec::with_capacity(arr.len());
+    let mut offset = 0usize;
+    let mut used_payload = false;
+
+    for item in arr {
+        let kind = req_str(item, "kind")?;
+        match kind {
+            "write_bytes" => {
+                if item.get("data_b64").is_some() || item.get("content_b64").is_some() {
+                    return Err(VcsError::invalid(
+                        "commit `write_bytes` must pass bytes via RawPayload or `upload_id`, never base64",
+                    ));
+                }
+                let path = req_str(item, "path")?.to_owned();
+                let executable = opt_from(item, "executable")?;
+                let content = if let Some(uid) = opt_str(item, "upload_id") {
+                    Content::Upload(uid.to_owned())
+                } else {
+                    let len = match item.get("total_bytes").and_then(Value::as_u64) {
+                        Some(n) => usize::try_from(n).map_err(|_| {
+                            VcsError::new(WireErrorCode::SizeLimitExceeded, "total_bytes too large")
+                        })?,
+                        None if arr.len() == 1 => payload.len(),
+                        None => return Err(VcsError::invalid("write_bytes requires `total_bytes` or `upload_id`")),
+                    };
+                    let end = offset.checked_add(len).ok_or_else(|| {
+                        VcsError::new(WireErrorCode::SizeLimitExceeded, "payload slice overflow")
+                    })?;
+                    if end > payload.len() {
+                        return Err(VcsError::new(
+                            WireErrorCode::MissingObject,
+                            format!(
+                                "commit write_bytes for `{path}` expected {len} payload bytes, only {} available",
+                                payload.len().saturating_sub(offset)
+                            ),
+                        ));
+                    }
+                    used_payload = true;
+                    let slice = payload[offset..end].to_vec();
+                    offset = end;
+                    Content::Bytes(slice)
+                };
+                edits.push(Edit::WriteBytes {
+                    path,
+                    content,
+                    executable,
+                });
+            }
+            "chmod" => {
+                let path = req_str(item, "path")?.to_owned();
+                let executable = req_from(item, "executable")?;
+                edits.push(Edit::Chmod { path, executable });
+            }
+            "delete" => {
+                edits.push(Edit::Delete {
+                    path: req_str(item, "path")?.to_owned(),
+                });
+            }
+            "rename" => {
+                edits.push(Edit::Rename {
+                    old_path: req_str(item, "old_path")?.to_owned(),
+                    new_path: req_str(item, "new_path")?.to_owned(),
+                });
+            }
+            "replace_exact" => {
+                edits.push(Edit::ReplaceExact {
+                    path: req_str(item, "path")?.to_owned(),
+                    old_text: req_str(item, "old_text")?.to_owned(),
+                    new_text: req_str(item, "new_text")?.to_owned(),
+                });
+            }
+            other => {
+                return Err(VcsError::invalid(format!("unknown commit edit kind `{other}`")));
+            }
+        }
+    }
+
+    if used_payload && offset != payload.len() {
+        return Err(VcsError::invalid(format!(
+            "commit payload length mismatch: consumed {offset} bytes, received {}",
+            payload.len()
+        )));
+    }
+    Ok(edits)
+}
+
+impl WotVcsEngine<'_> {
+    /// Dispatch a §7 / §21.2 method from `wotd → wot-engine` `api_call` (`args` JSON + `payload`).
+    pub fn api_call(
+        &self,
+        method: &str,
+        c: &SessionContext,
+        args: Value,
+        payload: &[u8],
+    ) -> VcsResult<ApiReply> {
+        self.ensure_active(c)?;
+        if let Some(allow) = &c.grant.cli_allow
+            && !allow.contains(method)
+        {
+            return Err(VcsError::new(
+                WireErrorCode::GrantDenied,
+                format!("method `{method}` is not in this session's cli_allow grant"),
+            ));
+        }
+        match method {
+            "read" => {
+                let repo = req_str(&args, "repo")?;
+                let path = req_str(&args, "path")?;
+                let at: At = req_from(&args, "at")?;
+                self.read_streamed(repo, path, &at, c)
+            }
+            "list" => {
+                let repo = req_str(&args, "repo")?;
+                let dir = opt_str(&args, "dir").unwrap_or("");
+                let at: At = req_from(&args, "at")?;
+                Ok(ApiReply::json(json!({"entries": self.list(repo, dir, &at, c)?})))
+            }
+            "stat" => {
+                let repo = req_str(&args, "repo")?;
+                let path = req_str(&args, "path")?;
+                let at: At = req_from(&args, "at")?;
+                Ok(ApiReply::json(serde_json::to_value(self.stat(repo, path, &at, c)?)?))
+            }
+            "diff" => {
+                let repo = req_str(&args, "repo")?;
+                let a: At = req_from(&args, "a")?;
+                let b: At = req_from(&args, "b")?;
+                let paths: Option<Vec<String>> = opt_from(&args, "paths")?;
+                Ok(ApiReply::json(json!({"changes": self.diff(repo, &a, &b, paths.as_deref(), c)?})))
+            }
+            "show" => {
+                let repo = req_str(&args, "repo")?;
+                let rev: ObjectId = req_from(&args, "rev")?;
+                Ok(ApiReply::json(serde_json::to_value(self.show(repo, &rev, c)?)?))
+            }
+            "log" => {
+                let repo = req_str(&args, "repo")?;
+                let target = opt_str(&args, "revset_or_path")
+                    .or_else(|| opt_str(&args, "revset"))
+                    .or_else(|| opt_str(&args, "path"))
+                    .ok_or_else(|| VcsError::invalid("missing `revset_or_path`"))?;
+                let range: Option<String> = opt_from(&args, "range")?;
+                Ok(ApiReply::json(json!({"entries": self.log(repo, target, range.as_deref(), c)?})))
+            }
+            "blame" => {
+                let repo = req_str(&args, "repo")?;
+                let path = req_str(&args, "path")?;
+                let at: At = req_from(&args, "at")?;
+                Ok(ApiReply::json(json!({"lines": self.blame(repo, path, &at, c)?})))
+            }
+            "merge_base" => {
+                let repo = req_str(&args, "repo")?;
+                let a: At = req_from(&args, "a")?;
+                let b: At = req_from(&args, "b")?;
+                Ok(ApiReply::json(json!({"merge_base": self.merge_base(repo, &a, &b, c)?})))
+            }
+            "resolve_prefix" => {
+                let repo = req_str(&args, "repo")?;
+                let prefix = opt_str(&args, "k_to_z_prefix")
+                    .or_else(|| opt_str(&args, "prefix"))
+                    .ok_or_else(|| VcsError::invalid("missing `k_to_z_prefix`"))?;
+                Ok(ApiReply::json(json!({"change_ids": self.resolve_prefix(repo, prefix, c)?})))
+            }
+            "search" => {
+                let repo = req_str(&args, "repo")?;
+                let regex = req_str(&args, "regex")?;
+                let at: At = req_from(&args, "at")?;
+                let paths: Option<Vec<String>> = opt_from(&args, "paths")?;
+                Ok(ApiReply::json(json!({"hits": self.search(repo, regex, &at, paths.as_deref(), c)?})))
+            }
+            "findings" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let rev: Option<ObjectId> = opt_from(&args, "rev")?;
+                Ok(ApiReply::json(json!({"findings": self.findings(repo, &cid, rev, c)?})))
+            }
+            "symbols" => {
+                let repo = req_str(&args, "repo")?;
+                let name = req_str(&args, "name")?;
+                let at: At = req_from(&args, "at")?;
+                Ok(ApiReply::json(json!({"symbols": self.symbols(repo, name, &at, c)?})))
+            }
+            "commit" => {
+                let repo = req_str(&args, "repo")?.to_owned();
+                let base_rev: Option<ObjectId> = opt_from(&args, "base_rev")?;
+                let change_id = opt_str(&args, "change_id")
+                    .map(|s| self.parse_change(&repo, s))
+                    .transpose()?;
+                let expected_change_rev: Option<ObjectId> = opt_from(&args, "expected_change_rev")?;
+                let edits_val = args
+                    .get("edits")
+                    .ok_or_else(|| VcsError::invalid("missing `edits`"))?;
+                let edits = parse_commit_edits(edits_val, payload)?;
+                let description = opt_str(&args, "description").unwrap_or("").to_owned();
+                let provenance: Provenance = opt_from(&args, "provenance")?.unwrap_or_default();
+                let res = self.commit(
+                    c,
+                    &CommitRequest {
+                        repo,
+                        base_rev,
+                        change_id,
+                        expected_change_rev,
+                        edits,
+                        description,
+                        provenance,
+                    },
+                )?;
+                Ok(ApiReply::json(serde_json::to_value(res)?))
+            }
+            "change_create" => {
+                let repo = req_str(&args, "repo")?;
+                let ws_id = opt_str(&args, "ws_id").unwrap_or("");
+                let desc = opt_str(&args, "description").unwrap_or("");
+                let base: Option<At> = opt_from(&args, "base")?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.change_create(c, repo, ws_id, desc, base.as_ref())?,
+                )?))
+            }
+            "change_amend" => {
+                let repo = req_str(&args, "repo")?;
+                let ws_id = req_str(&args, "ws_id")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let expected_rev: ObjectId = req_from(&args, "expected_rev")?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.change_amend(c, repo, ws_id, &cid, &expected_rev)?,
+                )?))
+            }
+            "move_change" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let onto: ObjectId = if let Some(v) = args.get("onto_rev") {
+                    if let Some(s) = v.as_str()
+                        && let Ok(at) = At::from_str(s)
+                    {
+                        self.resolve_at(repo, &at, c)?
+                            .rev
+                            .ok_or_else(|| VcsError::not_found("target revision does not exist"))?
+                    } else {
+                        serde_json::from_value(v.clone())?
+                    }
+                } else if let Some(at) = opt_from::<At>(&args, "onto")? {
+                    self.resolve_at(repo, &at, c)?
+                        .rev
+                        .ok_or_else(|| VcsError::not_found("target revision does not exist"))?
+                } else {
+                    return Err(VcsError::invalid("missing `onto_rev`"));
+                };
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.move_change(c, repo, &cid, &onto)?,
+                )?))
+            }
+            "split_change" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let raw = args
+                    .get("paths_or_hunks")
+                    .or_else(|| args.get("paths"))
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| VcsError::invalid("missing `paths_or_hunks` array"))?;
+                let mut paths = Vec::with_capacity(raw.len());
+                for item in raw {
+                    if let Some(s) = item.as_str() {
+                        paths.push(s.to_owned());
+                    } else if let Some(p) = item.get("path").and_then(Value::as_str) {
+                        paths.push(p.to_owned());
+                    } else {
+                        return Err(VcsError::invalid("split selector must be a path string"));
+                    }
+                }
+                Ok(ApiReply::json(self.split_change(c, repo, &cid, &paths)?))
+            }
+            "split_by_owner" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                Ok(ApiReply::json(self.split_by_owner(c, repo, &cid)?))
+            }
+            "fold_change" => {
+                let repo = req_str(&args, "repo")?;
+                let dst = self.parse_change(repo, req_str(&args, "dst")?)?;
+                let src = self.parse_change(repo, req_str(&args, "src")?)?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.fold_change(c, repo, &dst, &src)?,
+                )?))
+            }
+            "describe" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let text = req_str(&args, "text")?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.describe(c, repo, &cid, text)?,
+                )?))
+            }
+            "undo_change" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let target: Option<ObjectId> = opt_from(&args, "target_rev")?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.undo_change(c, repo, &cid, target)?,
+                )?))
+            }
+            "resolve_conflict" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let path = req_str(&args, "path")?;
+                let res_val = args
+                    .get("resolution")
+                    .ok_or_else(|| VcsError::invalid("missing `resolution`"))?;
+                let wire: wot_proto::ConflictChoice = serde_json::from_value(res_val.clone())?;
+                let choice = ResolveChoice::from_wire(&wire, (!payload.is_empty()).then_some(payload))?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.resolve_conflict(c, repo, &cid, path, choice)?,
+                )?))
+            }
+            "drop_change" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                Ok(ApiReply::json(self.drop_change(c, repo, &cid)?))
+            }
+            "export_name_set" => {
+                let repo = req_str(&args, "repo")?;
+                let name = req_str(&args, "name")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                Ok(ApiReply::json(self.export_name_set(c, repo, name, &cid)?))
+            }
+            "export_name_list" => {
+                let repo = req_str(&args, "repo")?;
+                Ok(ApiReply::json(json!({"export_names": self.export_name_list(c, repo)?})))
+            }
+            "export_name_delete" => {
+                let repo = req_str(&args, "repo")?;
+                let name = req_str(&args, "name")?;
+                Ok(ApiReply::json(self.export_name_delete(c, repo, name)?))
+            }
+            "handoff" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let target = opt_str(&args, "target")
+                    .or_else(|| opt_str(&args, "target_principal"))
+                    .ok_or_else(|| VcsError::invalid("missing `target`"))?;
+                let note: Option<String> = opt_from(&args, "note")?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.handoff(c, repo, &cid, target, note.as_deref())?,
+                )?))
+            }
+            "approve" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let rev: ObjectId = req_from(&args, "revision_id")?;
+                let verdict = parse_verdict(req_str(&args, "verdict")?)?;
+                Ok(ApiReply::json(self.approve(c, repo, &cid, &rev, verdict)?))
+            }
+            "comment" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let rev: ObjectId = req_from(&args, "revision_id")?;
+                let path: Option<String> = opt_from(&args, "path")?;
+                let line: Option<u32> = opt_from(&args, "line")?;
+                let body = req_str(&args, "body")?;
+                let thread: Option<Uuid> = opt_from(&args, "thread_id")?;
+                Ok(ApiReply::json(self.comment(
+                    c,
+                    repo,
+                    &cid,
+                    &rev,
+                    path.as_deref(),
+                    line,
+                    body,
+                    thread,
+                )?))
+            }
+            "comments" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                Ok(ApiReply::json(json!({"threads": self.comments(c, repo, &cid)?})))
+            }
+            "check" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let affected = opt_from(&args, "affected")?.unwrap_or(true);
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.check(c, repo, &cid, affected)?,
+                )?))
+            }
+            "submit" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let exp: ObjectId = req_from(&args, "expected_revision_id")?;
+                let stack = opt_from(&args, "stack")?.unwrap_or(false);
+                Ok(ApiReply::json(self.submit(c, repo, &cid, &exp, stack)?))
+            }
+            "land" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let exp: Option<ObjectId> = opt_from(&args, "expected_revision_id")?;
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.land(c, repo, &cid, exp.as_ref())?,
+                )?))
+            }
+            "status" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                Ok(ApiReply::json(serde_json::to_value(self.status(c, repo, &cid)?)?))
+            }
+            "radar" => {
+                let repo = req_str(&args, "repo")?;
+                let paths: Vec<String> = opt_from(&args, "paths")?.unwrap_or_default();
+                Ok(ApiReply::json(json!({"active": self.radar(c, repo, &paths)?})))
+            }
+            "pin" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                let targets: Vec<ObjectId> = req_from(&args, "target_ids")?;
+                Ok(ApiReply::json(self.pin(c, goal_id, &targets)?))
+            }
+            "unpin" => {
+                let goal_id = req_str(&args, "goal_id")?;
+                Ok(ApiReply::json(self.unpin(c, goal_id)?))
+            }
+            "release_create" => {
+                let repo = req_str(&args, "repo")?;
+                let name = req_str(&args, "release_name")?;
+                let main_seq: u64 = req_from(&args, "main_seq")?;
+                Ok(ApiReply::json(self.release_create(c, repo, name, main_seq)?))
+            }
+            "release_cherry_pick" => {
+                let repo = req_str(&args, "repo")?;
+                let name = req_str(&args, "release_name")?;
+                let main_seq: u64 = req_from(&args, "main_seq")?;
+                Ok(ApiReply::json(self.release_cherry_pick(c, repo, name, main_seq)?))
+            }
+            "sync_pull" => {
+                let repo = req_str(&args, "repo")?;
+                let since: u64 = opt_from(&args, "since_main_seq")?.unwrap_or(0);
+                let cids: Vec<Uuid> = opt_from(&args, "change_ids")?.unwrap_or_default();
+                let cids: Vec<ChangeId> = cids.into_iter().map(ChangeId::from).collect();
+                let resp = crate::sync::sync_pull(self, c, repo, since, &cids)?;
+                let pack = resp.pack_stream.clone();
+                let val = serde_json::to_value(resp)?;
+                Ok(ApiReply {
+                    data: val,
+                    payload_frames: if pack.is_empty() { Vec::new() } else { vec![pack] },
+                })
+            }
+            "sync_push" => {
+                let mut req: crate::sync::SyncPushRequest = serde_json::from_value(args)?;
+                if req.pack_stream.is_empty() && !payload.is_empty() {
+                    req.pack_stream = payload.to_vec();
+                }
+                Ok(ApiReply::json(serde_json::to_value(
+                    crate::sync::sync_push(self, c, &req)?,
+                )?))
+            }
+            "bundle_import" => {
+                let repo = req_str(&args, "repo")?;
+                let res = crate::sync::bundle_import_changes(self, c, repo, payload)?;
+                Ok(ApiReply::json(json!({"changes": res})))
+            }
+            other => Err(VcsError::not_found(format!("unknown server API method `{other}`"))),
+        }
+    }
+}

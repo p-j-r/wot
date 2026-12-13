@@ -1,0 +1,514 @@
+//! §4.3 path validation, DOS `.git~N` / `.wot-ws` rejection, symlink containment,
+//! Windows-unsafe path flagging, and protected-path matching.
+
+use std::collections::BTreeSet;
+
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use thiserror::Error;
+use wot_proto::WireErrorCode;
+
+use crate::casefold::{CaseCollision, detect_case_collisions};
+
+/// Maximum entries permitted in a repository tree snapshot (§4.3, §22.1).
+pub const MAX_TREE_ENTRIES: usize = 250_000;
+
+/// Sentinel directory name reserved for workstation metadata (§4.3).
+pub const SENTINEL_WOT_WS: &str = ".wot-ws";
+
+/// Reserved DOS device base names (§4.3).
+const RESERVED_DOS_DEVICES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// Errors returned by §4.3 path, symlink, or tree-limit validation.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PathValidationError {
+    /// Empty path, empty component, `.`, `..`, `/`, or NUL byte inside component.
+    #[error("invalid path `{path}`: {reason}")]
+    InvalidPath { path: String, reason: String },
+
+    /// Non-UTF-8 path during strict Wot tree write.
+    #[error("path is not valid UTF-8")]
+    NonUtf8Path,
+
+    /// `.git`, DOS `.git~N` alias, or `.wot-ws` component forbidden in Wot trees.
+    #[error("forbidden repository sentinel component `{component}` in path `{path}`")]
+    ForbiddenComponent { path: String, component: String },
+
+    /// Symlink target is absolute or traverses above tree root.
+    #[error("escaping symlink at `{path}` -> `{target}`")]
+    EscapingSymlink { path: String, target: String },
+
+    /// Tree exceeded `max_tree_entries = 250,000`.
+    #[error("tree entry count {count} exceeds maximum {MAX_TREE_ENTRIES}")]
+    TooManyTreeEntries { count: usize },
+
+    /// Blob exceeded `max_blob_bytes = 256 MiB`.
+    #[error("blob size {size} exceeds maximum {}", crate::fastcdc::MAX_BLOB_BYTES)]
+    BlobTooLarge { size: usize },
+
+    /// Path is unsafe for Windows hosts when strict Windows checking is enabled.
+    #[error("path `{path}` is unsafe on Windows: {reason}")]
+    WindowsUnsafe { path: String, reason: String },
+
+    /// Invalid glob pattern in `protected_paths`.
+    #[error("invalid protected_paths glob `{pattern}`: {err}")]
+    InvalidGlob { pattern: String, err: String },
+}
+
+impl PathValidationError {
+    /// Map to §21.2 `WireErrorCode`.
+    #[must_use]
+    pub const fn wire_error_code(&self) -> WireErrorCode {
+        match self {
+            Self::TooManyTreeEntries { .. } | Self::BlobTooLarge { .. } => {
+                WireErrorCode::SizeLimitExceeded
+            }
+            Self::WindowsUnsafe { .. } => WireErrorCode::WindowsUnsafePath,
+            _ => WireErrorCode::PathInvalid,
+        }
+    }
+}
+
+/// Non-blocking Windows safety warning for a path (§4.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowsUnsafePath {
+    /// Full normalized path.
+    pub path: String,
+    /// Human-readable reason (e.g. reserved DOS name, forbidden char, trailing `.` / space).
+    pub reason: String,
+}
+
+/// Non-blocking import/tree scan report combining `case_collisions` and `windows_unsafe` (§4.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeAuditWarnings {
+    pub case_collisions: Vec<CaseCollision>,
+    pub windows_unsafe: Vec<WindowsUnsafePath>,
+}
+
+/// Check if a single path component is `.git` (case-insensitively) or a DOS `.git` alias (`.git~1`, `GIT~1`, etc.).
+#[must_use]
+pub fn is_forbidden_git_component(component: &str) -> bool {
+    let trimmed = component.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    // Match `.git~<digits>` or `git~<digits>` (optionally followed by `.ext` in 8.3 SFN).
+    if let Some(rest) = lower
+        .strip_prefix(".git~")
+        .or_else(|| lower.strip_prefix("git~"))
+    {
+        let digits = rest.split('.').next().unwrap_or("");
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Validate a single Wot path component (name inside a `Tree`).
+pub fn validate_component_str(full_path: &str, comp: &str) -> Result<(), PathValidationError> {
+    if comp.is_empty() {
+        return Err(PathValidationError::InvalidPath {
+            path: full_path.to_owned(),
+            reason: "empty path component".to_owned(),
+        });
+    }
+    if comp == "." || comp == ".." {
+        return Err(PathValidationError::InvalidPath {
+            path: full_path.to_owned(),
+            reason: format!("dot component `{comp}` is forbidden"),
+        });
+    }
+    if comp.contains('/') || comp.contains('\0') {
+        return Err(PathValidationError::InvalidPath {
+            path: full_path.to_owned(),
+            reason: "component contains `/` or NUL".to_owned(),
+        });
+    }
+    if is_forbidden_git_component(comp) || comp == SENTINEL_WOT_WS {
+        return Err(PathValidationError::ForbiddenComponent {
+            path: full_path.to_owned(),
+            component: comp.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a full UTF-8 relative repository path on Wot tree writes (§4.3).
+///
+/// Rejects empty paths, leading/trailing/consecutive `/`, `.`, `..`, NUL, `.git`
+/// (case-insensitively and DOS `.git~N` aliases), and `.wot-ws`.
+pub fn validate_repo_path(path: &str) -> Result<Vec<&str>, PathValidationError> {
+    if path.is_empty() {
+        return Err(PathValidationError::InvalidPath {
+            path: String::new(),
+            reason: "empty path".to_owned(),
+        });
+    }
+    if path.contains('\0') {
+        return Err(PathValidationError::InvalidPath {
+            path: path.to_owned(),
+            reason: "NUL byte in path".to_owned(),
+        });
+    }
+    if path.starts_with('/') || path.ends_with('/') {
+        return Err(PathValidationError::InvalidPath {
+            path: path.to_owned(),
+            reason: "leading or trailing `/` is forbidden".to_owned(),
+        });
+    }
+    let mut parts = Vec::new();
+    for comp in path.split('/') {
+        validate_component_str(path, comp)?;
+        parts.push(comp);
+    }
+    Ok(parts)
+}
+
+/// Validate raw path bytes (allowing non-UTF-8 on git import while still enforcing
+/// NUL, `.`, `..`, empty components, `.git*`, and `.wot-ws`).
+pub fn validate_raw_repo_path_bytes(raw_path: &[u8]) -> Result<(), PathValidationError> {
+    if raw_path.is_empty() {
+        return Err(PathValidationError::InvalidPath {
+            path: String::new(),
+            reason: "empty path".to_owned(),
+        });
+    }
+    if raw_path.contains(&0) {
+        return Err(PathValidationError::InvalidPath {
+            path: String::from_utf8_lossy(raw_path).into_owned(),
+            reason: "NUL byte in path".to_owned(),
+        });
+    }
+    if raw_path.starts_with(b"/") || raw_path.ends_with(b"/") {
+        return Err(PathValidationError::InvalidPath {
+            path: String::from_utf8_lossy(raw_path).into_owned(),
+            reason: "leading or trailing `/` is forbidden".to_owned(),
+        });
+    }
+    for comp in raw_path.split(|&b| b == b'/') {
+        if comp.is_empty() || comp == b"." || comp == b".." {
+            return Err(PathValidationError::InvalidPath {
+                path: String::from_utf8_lossy(raw_path).into_owned(),
+                reason: "empty or `.` / `..` component".to_owned(),
+            });
+        }
+        let lossy = String::from_utf8_lossy(comp);
+        if is_forbidden_git_component(&lossy) || comp == SENTINEL_WOT_WS.as_bytes() {
+            return Err(PathValidationError::ForbiddenComponent {
+                path: String::from_utf8_lossy(raw_path).into_owned(),
+                component: lossy.into_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validate that a symlink at `symlink_path` with `target` bytes does not escape the repository root (§4.3).
+pub fn validate_symlink_target(
+    symlink_path: &str,
+    target_bytes: &[u8],
+) -> Result<(), PathValidationError> {
+    let parts = validate_repo_path(symlink_path)?;
+    let dir_depth = parts.len() - 1;
+
+    if target_bytes.is_empty() || target_bytes.contains(&0) {
+        return Err(PathValidationError::EscapingSymlink {
+            path: symlink_path.to_owned(),
+            target: String::from_utf8_lossy(target_bytes).into_owned(),
+        });
+    }
+
+    let target = std::str::from_utf8(target_bytes).map_err(|_| PathValidationError::NonUtf8Path)?;
+
+    // Reject absolute POSIX paths, UNC/backslash roots, or Windows drive letters (e.g. `C:`).
+    if target.starts_with('/') || target.starts_with('\\') || has_windows_drive_prefix(target) {
+        return Err(PathValidationError::EscapingSymlink {
+            path: symlink_path.to_owned(),
+            target: target.to_owned(),
+        });
+    }
+
+    let mut depth: isize = dir_depth as isize;
+    for comp in target.split(['/', '\\']) {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(PathValidationError::EscapingSymlink {
+                        path: symlink_path.to_owned(),
+                        target: target.to_owned(),
+                    });
+                }
+            }
+            _ => {
+                if is_forbidden_git_component(comp) || comp == SENTINEL_WOT_WS {
+                    return Err(PathValidationError::ForbiddenComponent {
+                        path: symlink_path.to_owned(),
+                        component: comp.to_owned(),
+                    });
+                }
+                depth += 1;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Check if a path is unsafe on Windows hosts (§4.3), returning the reason if unsafe.
+#[must_use]
+pub fn check_windows_unsafe(path: &str) -> Option<String> {
+    for comp in path.split('/') {
+        if comp.ends_with('.') || comp.ends_with(' ') {
+            return Some(format!("component `{comp}` ends with `.` or space"));
+        }
+        for ch in comp.chars() {
+            if matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\') {
+                return Some(format!(
+                    "component `{comp}` contains forbidden Windows character `{ch}`"
+                ));
+            }
+            if (ch as u32) < 0x20 || ch == '\x7f' {
+                return Some(format!(
+                    "component `{comp}` contains Windows-forbidden control character"
+                ));
+            }
+        }
+        // Check reserved DOS device names with or without an extension (and ignoring trailing spaces/dots).
+        let stem = comp.split('.').next().unwrap_or("");
+        if RESERVED_DOS_DEVICES
+            .iter()
+            .any(|dev| stem.eq_ignore_ascii_case(dev))
+        {
+            return Some(format!(
+                "component `{comp}` uses reserved DOS device name `{stem}`"
+            ));
+        }
+    }
+    None
+}
+
+/// Validate a tree write (`entries <= 250,000`, valid paths, optional strict Windows refusal)
+/// and collect non-blocking `case_collisions` and `windows_unsafe` audit warnings (§4.3).
+pub fn audit_tree_paths<'a, I>(
+    raw_paths: I,
+    enforce_windows_safe: bool,
+) -> Result<TreeAuditWarnings, PathValidationError>
+where
+    I: IntoIterator<Item = &'a [u8]>,
+{
+    let collected: Vec<&'a [u8]> = raw_paths.into_iter().collect();
+    if collected.len() > MAX_TREE_ENTRIES {
+        return Err(PathValidationError::TooManyTreeEntries {
+            count: collected.len(),
+        });
+    }
+
+    let mut windows_unsafe = Vec::new();
+    let mut seen_windows_paths = BTreeSet::new();
+
+    for &raw in &collected {
+        validate_raw_repo_path_bytes(raw)?;
+        if let Ok(path_str) = std::str::from_utf8(raw)
+            && let Some(reason) = check_windows_unsafe(path_str)
+        {
+            if enforce_windows_safe {
+                return Err(PathValidationError::WindowsUnsafe {
+                    path: path_str.to_owned(),
+                    reason,
+                });
+            }
+            if seen_windows_paths.insert(path_str) {
+                windows_unsafe.push(WindowsUnsafePath {
+                    path: path_str.to_owned(),
+                    reason,
+                });
+            }
+        }
+    }
+
+    let case_collisions = detect_case_collisions(collected);
+    Ok(TreeAuditWarnings {
+        case_collisions,
+        windows_unsafe,
+    })
+}
+
+/// Protected-path matcher (§4.3, §9.2):
+/// Matches `(^|.*/)OWNERS$`, `.eh/**`, `.wot/**`, plus configurable `protected_paths` globs.
+#[derive(Debug, Clone)]
+pub struct ProtectedPathMatcher {
+    extra_globs: GlobSet,
+}
+
+impl Default for ProtectedPathMatcher {
+    fn default() -> Self {
+        Self::new(std::iter::empty::<&str>()).expect("empty globset always builds")
+    }
+}
+
+impl ProtectedPathMatcher {
+    /// Compile a matcher combining the built-in protected paths with custom `protected_paths` globs.
+    pub fn new<I, S>(extra_patterns: I) -> Result<Self, PathValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut builder = GlobSetBuilder::new();
+        for pat in extra_patterns {
+            let pat_str = pat.as_ref();
+            let glob = Glob::new(pat_str).map_err(|e| PathValidationError::InvalidGlob {
+                pattern: pat_str.to_owned(),
+                err: e.to_string(),
+            })?;
+            builder.add(glob);
+        }
+        let extra_globs = builder.build().map_err(|e| PathValidationError::InvalidGlob {
+            pattern: "<globset>".to_owned(),
+            err: e.to_string(),
+        })?;
+        Ok(Self { extra_globs })
+    }
+
+    /// Returns `true` if `path` is protected (agent sessions can only read it;
+    /// landing requires an owner's own-session approval).
+    #[must_use]
+    pub fn is_protected(&self, path: &str) -> bool {
+        if is_builtin_protected_path(path) {
+            return true;
+        }
+        self.extra_globs.is_match(path)
+    }
+}
+
+/// Check built-in protected path rules: `(^|.*/)OWNERS$`, `.eh/**`, `.wot/**`.
+#[must_use]
+pub fn is_builtin_protected_path(path: &str) -> bool {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed == "OWNERS" || trimmed.ends_with("/OWNERS") {
+        return true;
+    }
+    if trimmed == ".eh" || trimmed.starts_with(".eh/") {
+        return true;
+    }
+    if trimmed == ".wot" || trimmed.starts_with(".wot/") {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_git_and_sentinel_paths() {
+        for bad in [
+            "",
+            "/",
+            "a/",
+            "/a",
+            "a//b",
+            ".",
+            "..",
+            "a/./b",
+            "a/../b",
+            "a\0b",
+            ".git",
+            ".GIT",
+            ".GiT/config",
+            ".git~1",
+            ".GIT~12/HEAD",
+            "GIT~1",
+            "sub/git~2/hooks",
+            ".git.",
+            ".git ",
+            ".wot-ws",
+            "sub/.wot-ws/meta",
+        ] {
+            assert!(
+                validate_repo_path(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+
+        for good in ["src/lib.rs", ".github/workflows/ci.yml", "mygit~1", "docs/OWNERS"] {
+            assert!(
+                validate_repo_path(good).is_ok(),
+                "expected `{good}` to be valid"
+            );
+        }
+    }
+
+    #[test]
+    fn symlink_escape_detection() {
+        assert!(validate_symlink_target("a/b/link", b"../c/file").is_ok());
+        assert!(validate_symlink_target("a/b/link", b"../../root_file").is_ok());
+        assert!(validate_symlink_target("a/b/link", b"../../../escape").is_err());
+        assert!(validate_symlink_target("link", b"../escape").is_err());
+        assert!(validate_symlink_target("a/link", b"/etc/passwd").is_err());
+        assert!(validate_symlink_target("a/link", b"C:\\Windows\\System32").is_err());
+        assert!(validate_symlink_target("a/link", b".git/config").is_err());
+    }
+
+    #[test]
+    fn windows_unsafe_detection_and_enforcement() {
+        for bad in [
+            "CON",
+            "src/nul.txt",
+            "COM1",
+            "lpt9.rs",
+            "foo.",
+            "foo ",
+            "a<b.txt",
+            "a:b",
+            "bad|pipe",
+            "ctrl\x07char",
+        ] {
+            assert!(
+                check_windows_unsafe(bad).is_some(),
+                "expected `{bad}` to be windows_unsafe"
+            );
+        }
+        assert!(check_windows_unsafe("src/console.rs").is_none());
+        assert!(check_windows_unsafe("com10.txt").is_none());
+
+        // Non-blocking audit returns warnings without failing; strict mode refuses
+        let warnings = audit_tree_paths([b"src/CON.rs".as_slice(), b"src/ok.rs"], false).unwrap();
+        assert_eq!(warnings.windows_unsafe.len(), 1);
+        assert!(matches!(
+            audit_tree_paths([b"src/CON.rs".as_slice()], true),
+            Err(PathValidationError::WindowsUnsafe { .. })
+        ));
+    }
+
+    #[test]
+    fn protected_path_matcher_covers_builtin_and_custom_globs() {
+        let matcher = ProtectedPathMatcher::new(["infra/**", "*.pem"]).unwrap();
+        assert!(matcher.is_protected("OWNERS"));
+        assert!(matcher.is_protected("apps/wot_core/OWNERS"));
+        assert!(!matcher.is_protected("apps/OWNERS_GUIDE.md"));
+        assert!(matcher.is_protected(".eh/project.toml"));
+        assert!(matcher.is_protected(".wot/checks/cargo-test.toml"));
+        assert!(matcher.is_protected("infra/prod/main.tf"));
+        assert!(matcher.is_protected("certs/key.pem"));
+        assert!(!matcher.is_protected("src/lib.rs"));
+    }
+
+    #[test]
+    fn rejects_over_250k_tree_entries() {
+        let entries: Vec<&[u8]> = vec![b"a"; MAX_TREE_ENTRIES + 1];
+        assert!(matches!(
+            audit_tree_paths(entries, false),
+            Err(PathValidationError::TooManyTreeEntries { .. })
+        ));
+    }
+}

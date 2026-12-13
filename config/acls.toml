@@ -1,0 +1,7 @@
+[groups]
+core = ["alice", "bob"]
+
+[[repos.example.rules]]
+path_prefix = "secrets/"
+read = ["alice"]
+write = ["alice"]

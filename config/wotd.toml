@@ -1,0 +1,55 @@
+[server]
+api_socket_path = "/var/run/wotd/api.sock"
+listen_tls_addr = "0.0.0.0:9443"
+brain_ed25519_key_path = "/etc/wotd/brain.key"
+data_dir = "/var/lib/wotd"
+audit_dir = "/var/lib/wotd/audit"
+tokens_file = "/var/lib/wotd/tokens"
+initial_brain_owners = []
+trusted_bundle_brains = []
+
+[login]
+hardware_key_for_owner_actions = false
+hardware_login_fresh_secs = 900
+
+[store]
+chunk_min_bytes = 4194304
+fastcdc_min_bytes = 1048576
+fastcdc_avg_bytes = 4194304
+fastcdc_max_bytes = 8388608
+max_blob_bytes = 268435456
+max_tree_entries = 250000
+pack_segment_max_bytes = 67108864
+log_retention_days = 90
+open_change_rev_cap = 100
+min_gc_age_secs = 900
+upload_lease_secs = 600
+
+[refs]
+shard_count = 64
+ref_idle_ttl_ms = 60000
+group_commit_window_ms = 2
+
+[cache]
+action_cache_max_bytes = 53687091200
+sccache_max_bytes = 21474836480
+derive_fence_timeout_ms = 250
+
+[disk]
+low_watermark_pct = 15
+critical_watermark_pct = 5
+reserve_bytes = 10737418240
+
+[landing]
+default_mode = "train"
+train_collect_ms = 500
+max_batch_size = 16
+max_parallel_batches = 4
+full_every_landings = 50
+full_max_interval_hours = 24
+max_consecutive_red_batches = 3
+radar_window_secs = 3600
+
+[git_bridge]
+import_poll_secs = 30
+default_push_policy = "protected_main"

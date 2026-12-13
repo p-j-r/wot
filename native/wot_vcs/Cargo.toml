@@ -1,0 +1,32 @@
+[package]
+name = "wot_vcs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+wot_proto.workspace = true
+wot_model.workspace = true
+wot_store.workspace = true
+wot_merge.workspace = true
+wot_revset.workspace = true
+wot_search.workspace = true
+wot_derived.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+rand.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+similar.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

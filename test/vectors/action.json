@@ -1,0 +1,48 @@
+{
+  "cbor_hex": "8205a90001018365636172676f64746573746b2d2d776f726b73706163650282a20070434152474f5f5445524d5f434f4c4f5201656e65766572a20068525553545f4c4f470164696e666f03666e61746976650458209019986765fa7a94837038457a606680a1472e6a54f9006cda65bff2236a82a70558204ede6861677fe44b02822f3cc82f954c5f02d060aeb0c29a488007d982450c27066c6c696e75782d7838365f36340781707461726765742f6a756e69742e786d6c08817168747470733a2f2f6372617465732e696f",
+  "input": {
+    "argv": [
+      "cargo",
+      "test",
+      "--workspace"
+    ],
+    "declared_outputs": [
+      "target/junit.xml"
+    ],
+    "env": [
+      {
+        "name": "CARGO_TERM_COLOR",
+        "value": "never"
+      },
+      {
+        "name": "RUST_LOG",
+        "value": "info"
+      }
+    ],
+    "input_root": "blake3:9019986765fa7a94837038457a606680a1472e6a54f9006cda65bff2236a82a7",
+    "kind": 1,
+    "platform": "linux-x86_64",
+    "registry_allowlist": [
+      "https://crates.io"
+    ],
+    "relative_cwd": "native",
+    "toolchain_id": "blake3:4ede6861677fe44b02822f3cc82f954c5f02d060aeb0c29a488007d982450c27"
+  },
+  "object_id": "blake3:377a5e84c9b9ff5c69b81b16754197a90fb1da3eb161e53736df1588efa3c4fa",
+  "object_type": "action",
+  "schema_version": 1,
+  "tag": 5,
+  "toolchain": {
+    "platform": "linux-x86_64",
+    "tools": [
+      {
+        "bin_blake3": "blake3:44ac1051fbc30889fcd4939c1aa854eb657eb4aa31b2ac6c5a743d64132584ca",
+        "tool_name": "cargo"
+      },
+      {
+        "bin_blake3": "blake3:1d888698ac119a4852632eb4448705d2ebae788fb542e7325b2462f90f4f3374",
+        "tool_name": "rustc"
+      }
+    ]
+  }
+}

@@ -1,0 +1,49 @@
+[package]
+name = "wot_node"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "wot-node"
+path = "src/main.rs"
+
+[[bin]]
+name = "wot-sandbox-exec"
+path = "src/bin/wot_sandbox_exec.rs"
+
+[dependencies]
+wot_proto.workspace = true
+wot_model.workspace = true
+wot_store.workspace = true
+wot_cache_mount.workspace = true
+bao-tree.workspace = true
+base64.workspace = true
+blake3.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+hyper.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tracing.workspace = true
+x509-parser.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+nix.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock.workspace = true
+seccompiler.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

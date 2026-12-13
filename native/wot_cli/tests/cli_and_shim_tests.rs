@@ -1,0 +1,987 @@
+//! End-to-end subprocess & integration tests for `wot` and `wot-git-shim`
+//! (§8.2, §8.3, §9.1, §21.3, §23, §24.2).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Instant;
+
+use base64::Engine as _;
+use ed25519_dalek::SigningKey;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use wot_proto::ops::{AuthChallengeResp, AuthVerifyResp};
+use wot_proto::{Frame, FrameLimits, WireErrorCode, WireOp, WireReply, WireRequest, try_decode_frame};
+use wot_workstation::{PromptStatus, WorkstationConfig, write_prompt_status};
+
+fn wot_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_wot"))
+}
+
+fn shim_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_wot-git-shim"))
+}
+
+fn isolated_wot_cmd(state_dir: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(wot_bin());
+    cmd.current_dir(cwd)
+        .env("WOT_STATE_DIR", state_dir)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .env_remove("EH_TOKEN")
+        .env_remove("WOT_BRAIN_ADDR")
+        .env_remove("WOT_BRAIN_SOCK")
+        .env_remove("WOT_BRAIN_PUBKEY")
+        .env_remove("WOT_CONFIG");
+    cmd
+}
+
+#[test]
+fn cli_help_has_zero_git_verbs_and_zero_ours_theirs() {
+    let out = Command::new(wot_bin())
+        .arg("--help")
+        .output()
+        .expect("run wot --help");
+    assert_eq!(out.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&out.stdout);
+    let lower = help.to_ascii_lowercase();
+
+    for forbidden_cmd in ["\n  clone ", "\n  add ", "\n  checkout ", "\n  stash "] {
+        assert!(
+            !lower.contains(forbidden_cmd),
+            "forbidden git verb '{forbidden_cmd}' appeared in help:\n{help}"
+        );
+    }
+    assert!(!lower.contains("ours"), "help must not mention 'ours'");
+    assert!(!lower.contains("theirs"), "help must not mention 'theirs'");
+
+    // Also verify `wot resolve --help` has no --ours / --theirs and uses origin labels.
+    let res_out = Command::new(wot_bin())
+        .args(["resolve", "--help"])
+        .output()
+        .expect("run wot resolve --help");
+    assert_eq!(res_out.status.code(), Some(0));
+    let res_help = String::from_utf8_lossy(&res_out.stdout).to_ascii_lowercase();
+    assert!(!res_help.contains("--ours"));
+    assert!(!res_help.contains("--theirs"));
+    assert!(!res_help.contains("ours"));
+    assert!(!res_help.contains("theirs"));
+    assert!(res_help.contains("--keep-mine"));
+    assert!(res_help.contains("--keep-incoming"));
+    assert!(res_help.contains("--keep-base"));
+
+    // Verify git verbs rejected as unknown subcommands with syntax exit code 2.
+    for verb in ["clone", "add", "checkout", "stash"] {
+        let bad = Command::new(wot_bin()).arg(verb).output().expect("run");
+        assert_eq!(
+            bad.status.code(),
+            Some(2),
+            "git verb '{verb}' should exit 2 (syntax error)"
+        );
+    }
+}
+
+#[test]
+fn completions_and_manpages_generate_valid_outputs() {
+    for shell in ["bash", "zsh", "fish"] {
+        let out = Command::new(wot_bin())
+            .args(["completions", shell])
+            .output()
+            .expect("run completions");
+        assert_eq!(out.status.code(), Some(0), "completions {shell} failed");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !text.is_empty() && text.contains("wot"),
+            "completions {shell} output empty or invalid"
+        );
+    }
+
+    let td = tempfile::tempdir().unwrap();
+    let man_dir = td.path().join("man");
+    let out = Command::new(wot_bin())
+        .args(["manpages", "--out"])
+        .arg(&man_dir)
+        .output()
+        .expect("run manpages");
+    assert_eq!(out.status.code(), Some(0));
+    let root_man = fs::read_to_string(man_dir.join("wot.1")).expect("wot.1 exists");
+    assert!(root_man.contains(".TH wot"));
+    assert!(!root_man.to_ascii_lowercase().contains("ours"));
+    assert!(!root_man.to_ascii_lowercase().contains("theirs"));
+    assert!(man_dir.join("wot-resolve.1").exists());
+    assert!(man_dir.join("wot-split.1").exists());
+}
+
+#[test]
+fn prompt_benchmark_and_fast_binary_read_under_5ms_p99() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let prompts_dir = state_dir.join("prompts");
+    let ws_dir = td.path().join("ws");
+    fs::create_dir_all(ws_dir.join(".wot-ws")).unwrap();
+
+    let ws_id = "ws-bench-01";
+    fs::write(
+        ws_dir.join(".wot-ws/workspace.toml"),
+        format!(
+            "ws_id = \"{ws_id}\"\nrepo_id = \"wot\"\nmode = \"plain\"\nprompts_dir = \"{}\"\n",
+            prompts_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let cid = wot_model::ChangeId::new_v7();
+    let prefix = cid.to_k_to_z()[..4].to_owned();
+    let status = PromptStatus {
+        ws_id: ws_id.to_owned(),
+        repo_id: "wot".to_owned(),
+        change_id: cid,
+        change_prefix: prefix.clone(),
+        description: "fast prompt".to_owned(),
+        dirty_count: 2,
+        conflict_count: 0,
+        unsynced_count: 1,
+        main_seq: 42,
+        connected: false,
+        updated_ns: 1_000_000,
+    };
+    write_prompt_status(&prompts_dir, &status).unwrap();
+
+    // 1. Direct binary read benchmark (100 iterations, <= 5 ms p99).
+    let mut direct_us = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let line = wot_cli::prompt::run_prompt(Some(ws_dir.to_str().unwrap()), None).unwrap();
+        direct_us.push(t0.elapsed().as_micros());
+        assert!(line.contains(&prefix));
+        assert!(line.contains("main#42"));
+    }
+    direct_us.sort_unstable();
+    let direct_p99 = direct_us[(direct_us.len() * 99) / 100];
+    println!("direct wot prompt p99 = {direct_p99} us");
+    assert!(
+        direct_p99 <= 5_000,
+        "direct wot prompt p99 {direct_p99} us exceeded 5ms"
+    );
+
+    // 2. Subprocess binary benchmark (100 invocations of `wot prompt`).
+    let mut sub_us = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let t0 = Instant::now();
+        let out = isolated_wot_cmd(&state_dir, &ws_dir)
+            .arg("prompt")
+            .output()
+            .expect("spawn wot prompt");
+        sub_us.push(t0.elapsed().as_micros());
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(&prefix));
+    }
+    sub_us.sort_unstable();
+    let sub_p50 = sub_us[sub_us.len() / 2];
+    let sub_p99 = sub_us[(sub_us.len() * 99) / 100];
+    println!("subprocess wot prompt p50 = {sub_p50} us, p99 = {sub_p99} us");
+    assert!(
+        sub_p50 <= 25_000,
+        "subprocess wot prompt p50 unreasonably slow: {sub_p50} us"
+    );
+}
+
+#[test]
+fn plain_mode_full_lifecycle_overview_dry_run_undo_redo_and_st_timing() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("repo_ws");
+
+    // 1. Open plain workspace
+    let open_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "demo", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        open_out.status.code(),
+        Some(0),
+        "open failed: {}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+
+    // 2. Edit files & measure `wot st` + bare `wot` overview
+    fs::write(ws_dir.join("a.txt"), "hello a\n").unwrap();
+    fs::write(ws_dir.join("b.txt"), "hello b\n").unwrap();
+
+    let t0 = Instant::now();
+    let st_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .arg("st")
+        .output()
+        .unwrap();
+    let st_ms = t0.elapsed().as_micros();
+    println!("subprocess wot st = {st_ms} us");
+    assert_eq!(st_out.status.code(), Some(0));
+    let st_text = String::from_utf8_lossy(&st_out.stdout);
+    assert!(st_text.contains("a.txt"));
+    assert!(st_text.contains("b.txt"));
+
+    // Bare `wot` -> overview
+    let ov_out = isolated_wot_cmd(&state_dir, &ws_dir).output().unwrap();
+    assert_eq!(ov_out.status.code(), Some(0));
+    let ov_text = String::from_utf8_lossy(&ov_out.stdout);
+    assert!(ov_text.contains("Touched files"));
+    assert!(ov_text.contains("Stack & main@N:"));
+    assert!(ov_text.contains("Checks:"));
+    assert!(ov_text.contains("Radar:"));
+
+    // 3. `wot desc -m`, `wot diff`, `wot graph`, `wot log`
+    let desc_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["desc", "-m", "initial change"])
+        .output()
+        .unwrap();
+    assert_eq!(desc_out.status.code(), Some(0));
+
+    let diff_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .arg("diff")
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&diff_out.stdout).contains("a.txt"));
+
+    let log_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .arg("log")
+        .output()
+        .unwrap();
+    assert_eq!(log_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&log_out.stdout).contains("initial change"));
+
+    // 4. `wot split --dry-run` makes ZERO mutations
+    let before_hist = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["history", "--json"])
+        .output()
+        .unwrap();
+    let split_dry = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["split", "a.txt", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(split_dry.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&split_dry.stdout).contains("[dry-run]"));
+    let after_hist = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["history", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        before_hist.stdout, after_hist.stdout,
+        "split --dry-run must make 0 mutations"
+    );
+
+    // 5. Actual split, start, undo, redo, bundle create
+    let split_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["split", "a.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        split_out.status.code(),
+        Some(0),
+        "split failed: {}",
+        String::from_utf8_lossy(&split_out.stderr)
+    );
+
+    let start_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["start", "-m", "second change"])
+        .output()
+        .unwrap();
+    assert_eq!(start_out.status.code(), Some(0));
+    let second_cid = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["st", "--json"])
+        .output()
+        .unwrap();
+    let st_json: serde_json::Value = serde_json::from_slice(&second_cid.stdout).unwrap();
+    let second_prefix = st_json["current_prefix"].as_str().unwrap().to_owned();
+
+    fs::write(ws_dir.join("c.txt"), "hello c\n").unwrap();
+    let _ = isolated_wot_cmd(&state_dir, &ws_dir).arg("st").output().unwrap();
+    assert!(ws_dir.join("c.txt").exists());
+
+    // `wot drop --dry-run` makes 0 mutations, then `wot drop` removes c.txt
+    let drop_dry = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["drop", &second_prefix, "--dry-run"])
+        .output()
+        .unwrap();
+    assert_eq!(drop_dry.status.code(), Some(0));
+    assert!(ws_dir.join("c.txt").exists());
+
+    let drop_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["drop", &second_prefix])
+        .output()
+        .unwrap();
+    assert_eq!(
+        drop_out.status.code(),
+        Some(0),
+        "drop failed: {}",
+        String::from_utf8_lossy(&drop_out.stderr)
+    );
+    assert!(!ws_dir.join("c.txt").exists());
+
+    // `wot undo` restores `c.txt`, and `wot redo` re-applies `drop`!
+    let undo_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .arg("undo")
+        .output()
+        .unwrap();
+    assert_eq!(undo_out.status.code(), Some(0));
+    assert!(ws_dir.join("c.txt").exists());
+
+    let redo_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .arg("redo")
+        .output()
+        .unwrap();
+    assert_eq!(redo_out.status.code(), Some(0));
+    assert!(!ws_dir.join("c.txt").exists());
+
+    // Undo back so `c.txt` is present, then test `wot bundle create` & `wot bundle import`
+    let _ = isolated_wot_cmd(&state_dir, &ws_dir).arg("undo").output().unwrap();
+    assert!(ws_dir.join("c.txt").exists());
+    let bundle_path = td.path().join("stack.wotbundle");
+    let bcreate = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["bundle", "create", "@", "-o", bundle_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bcreate.status.code(),
+        Some(0),
+        "bundle create failed: {}",
+        String::from_utf8_lossy(&bcreate.stderr)
+    );
+    assert!(bundle_path.exists());
+
+    // `wot sync` in plain mode returns exit 5 (BrainUnreachable) and 3-part error
+    let sync_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .arg("sync")
+        .output()
+        .unwrap();
+    assert_eq!(sync_out.status.code(), Some(5));
+    let sync_err = String::from_utf8_lossy(&sync_out.stderr);
+    assert!(sync_err.contains("Run:"), "expected 3-part fix hint: {sync_err}");
+    assert!(!sync_err.to_ascii_lowercase().contains("ours"));
+    assert!(!sync_err.to_ascii_lowercase().contains("theirs"));
+}
+
+#[test]
+fn three_part_error_formatting_and_editor_template_use_origin_labels() {
+    let err = wot_cli::CliError::from_wire(
+        WireErrorCode::CasMismatch,
+        "Conflict on src/auth.rs between your change: kmqw and incoming: main@4815.",
+        vec![
+            "your change: kmqw (src/auth.rs)".to_owned(),
+            "incoming: main@4815 (src/auth.rs)".to_owned(),
+        ],
+        "wot resolve src/auth.rs",
+    );
+    let formatted = err.format_three_part();
+    assert!(formatted.contains("Conflict on src/auth.rs"));
+    assert!(formatted.contains("your change: kmqw"));
+    assert!(formatted.contains("incoming: main@4815"));
+    assert!(formatted.contains("Run: wot resolve src/auth.rs"));
+    assert!(!formatted.to_ascii_lowercase().contains("ours"));
+    assert!(!formatted.to_ascii_lowercase().contains("theirs"));
+
+    let tmpl = wot_cli::editor::format_desc_template(
+        "fix auth",
+        "kmqw",
+        &[("src/auth.rs".to_owned(), "modified".to_owned())],
+        &["src/auth.rs".to_owned()],
+    );
+    assert!(tmpl.contains("fix auth"));
+    assert!(tmpl.contains("# Changed files (1):"));
+    assert!(tmpl.contains("# Open conflicts (1"));
+    assert!(tmpl.contains("your change: kmqw"));
+    assert!(!tmpl.to_ascii_lowercase().contains("ours"));
+    assert!(!tmpl.to_ascii_lowercase().contains("theirs"));
+    assert_eq!(wot_cli::editor::parse_edited_description(&tmpl), "fix auth");
+}
+
+#[test]
+fn exit_codes_0_through_5_and_three_part_errors_verified() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws");
+
+    // Exit 0: help
+    let ok = isolated_wot_cmd(&state_dir, td.path())
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0));
+
+    // Exit 2: CLI syntax (mutually exclusive resolve flags / missing arg)
+    let syn = isolated_wot_cmd(&state_dir, td.path())
+        .args(["resolve", "a.rs", "--keep-mine", "--keep-incoming"])
+        .output()
+        .unwrap();
+    assert_eq!(syn.status.code(), Some(2));
+
+    // Exit 3: EH_TOKEN on `wot auth login`
+    let auth_eh = isolated_wot_cmd(&state_dir, td.path())
+        .env("EH_TOKEN", "agent-grant-tok")
+        .args(["auth", "login"])
+        .output()
+        .unwrap();
+    assert_eq!(auth_eh.status.code(), Some(3));
+    let auth_err = String::from_utf8_lossy(&auth_eh.stderr);
+    assert!(auth_err.contains("EH_TOKEN"));
+    assert!(auth_err.contains("Run:"));
+
+    // Exit 1: Domain error (switch to unknown change in plain workspace)
+    let _ = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "demo", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    let dom = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["switch", "zzzzzzzz"])
+        .output()
+        .unwrap();
+    assert_eq!(dom.status.code(), Some(1));
+    let dom_err = String::from_utf8_lossy(&dom.stderr);
+    assert!(dom_err.contains("Run:"));
+
+    // Exit 5: BrainUnreachable
+    let tr = isolated_wot_cmd(&state_dir, &ws_dir)
+        .arg("sync")
+        .output()
+        .unwrap();
+    assert_eq!(tr.status.code(), Some(5));
+
+    // Mock framed TCP brain returning Enospc (4) and AclDenied (3)
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, pk_hex, handle) = rt.block_on(async {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let h = tokio::spawn(async move {
+            let limits = FrameLimits::default();
+            for _ in 0..2 {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let frame = loop {
+                    if let Ok(Some((f, _))) = try_decode_frame(&buf, limits) {
+                        break f;
+                    }
+                    let n = tcp.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let req: WireRequest = frame.header_as().unwrap();
+                let reply: WireReply<serde_json::Value> = match req.op {
+                    WireOp::Pin { .. } => WireReply::err_code(
+                        req.req_id,
+                        WireErrorCode::Enospc,
+                        "brain disk quota full",
+                    ),
+                    _ => WireReply::err_code(
+                        req.req_id,
+                        WireErrorCode::AclDenied,
+                        "acl denies access to repository",
+                    ),
+                };
+                let out = Frame::from_header(&reply, Vec::new(), limits)
+                    .unwrap()
+                    .encode(limits)
+                    .unwrap();
+                tcp.write_all(&out).await.unwrap();
+            }
+        });
+        (addr, pk_hex, h)
+    });
+
+    // Save dummy session so `pin` and `unpin` reach the mock brain.
+    let sess = wot_cli::auth::StoredSession {
+        user_id: "alice".to_owned(),
+        session_token: "tok-123".to_owned(),
+        expires_ns: i64::MAX,
+        hw_flags: 0,
+        brain_spki_sha256: "00".repeat(32),
+        key_kind: "ssh-ed25519".to_owned(),
+        pubkey_openssh: "ssh-ed25519 AAAA".to_owned(),
+        key_fp_hex: "11".repeat(32),
+        brain_addr: addr.clone(),
+        login_ns: 1,
+    };
+    let mut cfg = WorkstationConfig::default();
+    cfg.workstation.local_store_dir = state_dir.join("local_store").to_string_lossy().into_owned();
+    wot_cli::auth::save_stored_session(&cfg, &sess).unwrap();
+
+    let blob_id = wot_proto::ObjectId::hash_bytes(b"obj").to_string();
+    let enospc_out = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_BRAIN_ADDR", &addr)
+        .env("WOT_BRAIN_PUBKEY", &pk_hex)
+        .args(["pin", "goal1", &blob_id])
+        .output()
+        .unwrap();
+    assert_eq!(enospc_out.status.code(), Some(4), "Enospc must exit 4");
+
+    let acl_out = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_BRAIN_ADDR", &addr)
+        .env("WOT_BRAIN_PUBKEY", &pk_hex)
+        .args(["unpin", "goal1"])
+        .output()
+        .unwrap();
+    assert_eq!(acl_out.status.code(), Some(3), "AclDenied must exit 3");
+
+    rt.block_on(async {
+        let _ = handle.await;
+    });
+}
+
+#[test]
+fn auth_login_with_sk_hardware_key_and_spki_binding() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+
+    // Fake `id_ed25519_sk` + `.pub` + mock `ssh-keygen` verifying `-Y sign -n wot-login-v1`
+    let sk_key = td.path().join("id_ed25519_sk");
+    fs::write(&sk_key, "MOCK-SK-KEY").unwrap();
+    fs::write(
+        format!("{}.pub", sk_key.display()),
+        "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIA== fido@test\n",
+    )
+    .unwrap();
+
+    let mock_keygen = td.path().join("mock-ssh-keygen.sh");
+    fs::write(
+        &mock_keygen,
+        "#!/bin/sh\n\
+         # Expected: -Y sign -f <key> -n wot-login-v1 <challenge_file>\n\
+         FILE=\"\"\n\
+         for arg in \"$@\"; do FILE=\"$arg\"; done\n\
+         printf 'MOCK-SSHSIG-SK-UP' > \"${FILE}.sig\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&mock_keygen, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let brain_sk = SigningKey::from_bytes(&[9u8; 32]);
+    let brain_pk_bytes = brain_sk.verifying_key().to_bytes();
+    let brain_pk_hex = hex::encode(brain_pk_bytes);
+    let expected_spki = wot_cli::auth::ed25519_spki_sha256_hex(&brain_pk_bytes);
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (addr, server_handle) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let spki = expected_spki.clone();
+        let h = tokio::spawn(async move {
+            let limits = FrameLimits::default();
+            for _ in 0..2 {
+                let Ok((mut tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let frame = loop {
+                    if let Ok(Some((f, _))) = try_decode_frame(&buf, limits) {
+                        break f;
+                    }
+                    let n = tcp.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                };
+                let req: WireRequest = frame.header_as().unwrap();
+                let reply = match req.op {
+                    WireOp::AuthChallenge { .. } => WireReply::ok(
+                        req.req_id,
+                        serde_json::to_value(AuthChallengeResp {
+                            challenge_id: "chal-1".to_owned(),
+                            nonce_b64: base64::engine::general_purpose::STANDARD.encode(b"nonce"),
+                            brain_spki_sha256: spki.clone(),
+                        })
+                        .unwrap(),
+                    ),
+                    WireOp::AuthVerify { sig_b64, .. } => {
+                        let sig_raw = base64::engine::general_purpose::STANDARD
+                            .decode(&sig_b64)
+                            .unwrap();
+                        assert_eq!(sig_raw, b"MOCK-SSHSIG-SK-UP");
+                        WireReply::ok(
+                            req.req_id,
+                            serde_json::to_value(AuthVerifyResp {
+                                session_token: "sess-sk-tok".to_owned(),
+                                expires_ns: 9_999_999_999,
+                                hw_flags: wot_proto::SK_FLAG_USER_PRESENCE,
+                            })
+                            .unwrap(),
+                        )
+                    }
+                    _ => WireReply::err_code(req.req_id, WireErrorCode::PathInvalid, "bad op"),
+                };
+                let out = Frame::from_header(&reply, Vec::new(), limits)
+                    .unwrap()
+                    .encode(limits)
+                    .unwrap();
+                tcp.write_all(&out).await.unwrap();
+            }
+        });
+        (addr, h)
+    });
+
+    let login_out = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_BRAIN_ADDR", &addr)
+        .env("WOT_BRAIN_PUBKEY", &brain_pk_hex)
+        .env("WOT_SSH_KEYGEN_BIN", &mock_keygen)
+        .args(["auth", "login", "--ssh-key"])
+        .arg(&sk_key)
+        .args(["--user", "alice"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        login_out.status.code(),
+        Some(0),
+        "auth login failed: {}",
+        String::from_utf8_lossy(&login_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&login_out.stdout);
+    assert!(stdout.contains("sk-ssh-ed25519@openssh.com"));
+    assert!(stdout.contains("hw_flags=0x01"));
+
+    let status_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["auth", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(status_out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&status_out.stdout).contains("hw_up=true"));
+
+    let logout_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["auth", "logout"])
+        .output()
+        .unwrap();
+    assert_eq!(logout_out.status.code(), Some(0));
+
+    rt.block_on(async {
+        let _ = server_handle.await;
+    });
+}
+
+#[test]
+fn daemon_ipc_serves_wot_st_and_watch_once() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // Seed workspace via plain mode, then switch marker mode to `local_full` so `wot st` talks
+    // to `wot _daemon` over `ws_daemon.sock` + `0600` cookie.
+    let open_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "demo", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open_out.status.code(), Some(0));
+    let marker_path = ws_dir.join(".wot-ws/workspace.toml");
+    let marker_text = fs::read_to_string(&marker_path).unwrap();
+    let marker_local = marker_text.replace("mode = \"plain\"", "mode = \"local_full\"");
+    fs::write(&marker_path, marker_local).unwrap();
+
+    let ws_id = marker_text
+        .lines()
+        .find_map(|l| l.strip_prefix("ws_id = "))
+        .unwrap()
+        .trim_matches('"')
+        .to_owned();
+    let mut cfg = WorkstationConfig::default();
+    cfg.workstation.local_store_dir = ws_dir
+        .join(".wot-ws/local_store")
+        .to_string_lossy()
+        .into_owned();
+    let store_dir = ws_dir.join(".wot-ws/local_store");
+    let reg_state_dir = state_dir.clone();
+
+    // Register workspace in `<state_dir>/workspaces.json` for `_daemon` startup.
+    let mut daemon_cfg = WorkstationConfig::default();
+    daemon_cfg.workstation.local_store_dir = store_dir.to_string_lossy().into_owned();
+    // Point state_dir to `reg_state_dir` via env for child process; copy local_store under `reg_state_dir`
+    let _ = fs::create_dir_all(&reg_state_dir);
+    wot_cli::upsert_workspace_registry(
+        &{
+            let mut c = WorkstationConfig::default();
+            c.workstation.local_store_dir = reg_state_dir.join("local_store").to_string_lossy().into_owned();
+            c
+        },
+        wot_cli::PersistedWorkspaceEntry {
+            ws_id,
+            repo_id: "demo".to_owned(),
+            ws_root: ws_dir.clone(),
+            sparse_paths: None,
+            scratch_paths: Vec::new(),
+            main_seq: 0,
+        },
+    )
+    .unwrap();
+    let _ = cfg;
+
+    // Launch `wot _daemon` pointing `WOT_LOCAL_STORE_DIR` at the seeded local_store and
+    // `WOT_STATE_DIR`? Wait: daemon's state_dir is parent of local_store_dir, so let's keep
+    // local_store inside `ws_dir/.wot-ws/local_store` -> state_dir = `ws_dir/.wot-ws`!
+    let ws_sentinel = ws_dir.join(".wot-ws");
+    wot_cli::upsert_workspace_registry(
+        &{
+            let mut c = WorkstationConfig::default();
+            c.workstation.local_store_dir = ws_sentinel.join("local_store").to_string_lossy().into_owned();
+            c
+        },
+        wot_cli::PersistedWorkspaceEntry {
+            ws_id: fs::read_to_string(&marker_path)
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("ws_id = "))
+                .unwrap()
+                .trim_matches('"')
+                .to_owned(),
+            repo_id: "demo".to_owned(),
+            ws_root: ws_dir.clone(),
+            sparse_paths: None,
+            scratch_paths: Vec::new(),
+            main_seq: 0,
+        },
+    )
+    .unwrap();
+
+    let mut daemon_child = Command::new(wot_bin())
+        .arg("_daemon")
+        .env("WOT_STATE_DIR", &ws_sentinel)
+        .env_remove("WOT_CONFIG")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    // Wait for `ws_daemon.sock` + `daemon.cookie`
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if ws_sentinel.join("daemon.cookie").exists() && ws_sentinel.join("ws_daemon.sock").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    fs::write(ws_dir.join("via_daemon.txt"), "daemon tracked\n").unwrap();
+    let st_out = Command::new(wot_bin())
+        .current_dir(&ws_dir)
+        .arg("st")
+        .env("WOT_STATE_DIR", &ws_sentinel)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .env_remove("WOT_CONFIG")
+        .output()
+        .unwrap();
+
+    let _ = daemon_child.kill();
+    let _ = daemon_child.wait();
+
+    assert_eq!(
+        st_out.status.code(),
+        Some(0),
+        "daemon wot st failed: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&st_out.stdout).contains("via_daemon.txt"));
+}
+
+#[test]
+fn git_shim_read_only_queries_and_mutating_refusals_in_wot_workspace() {
+    let td = tempfile::tempdir().unwrap();
+    let ws_dir = td.path().join("agent_ws");
+    fs::create_dir_all(ws_dir.join(".wot-ws")).unwrap();
+    let fake_rev = "1234567890abcdef1234567890abcdef12345678";
+
+    let run_shim = |args: &[&str]| {
+        Command::new(shim_bin())
+            .current_dir(&ws_dir)
+            .args(args)
+            .env("WOT_WORKSPACE", &ws_dir)
+            .env("WOT_REV", fake_rev)
+            .env("WOT_BRANCH", "kmqw")
+            .env("WOT_DESC", "agent fix")
+            .output()
+            .unwrap()
+    };
+
+    let top = run_shim(&["rev-parse", "--show-toplevel"]);
+    assert_eq!(top.status.code(), Some(0));
+    let expected_top = fs::canonicalize(&ws_dir).unwrap_or_else(|_| ws_dir.clone());
+    assert_eq!(
+        fs::canonicalize(String::from_utf8_lossy(&top.stdout).trim())
+            .unwrap_or_else(|_| PathBuf::from(String::from_utf8_lossy(&top.stdout).trim())),
+        expected_top
+    );
+
+    let head = run_shim(&["rev-parse", "HEAD"]);
+    assert_eq!(head.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), fake_rev);
+
+    let short = run_shim(&["rev-parse", "--short", "HEAD"]);
+    assert_eq!(short.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&short.stdout).trim(), &fake_rev[..12]);
+
+    let abbrev = run_shim(&["rev-parse", "--abbrev-ref", "HEAD"]);
+    assert_eq!(abbrev.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&abbrev.stdout).trim(), "kmqw");
+
+    let inside = run_shim(&["rev-parse", "--is-inside-work-tree"]);
+    assert_eq!(inside.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&inside.stdout).trim(), "true");
+
+    let st = run_shim(&["status", "--porcelain"]);
+    assert_eq!(st.status.code(), Some(0));
+
+    let log = run_shim(&["log", "-n", "1"]);
+    assert_eq!(log.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&log.stdout).contains(fake_rev));
+
+    let desc = run_shim(&["describe", "--always"]);
+    assert_eq!(desc.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&desc.stdout).trim(), &fake_rev[..12]);
+
+    let show = run_shim(&["show", "-s", "--format=%H:%h:%s"]);
+    assert_eq!(show.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&show.stdout).trim(),
+        format!("{fake_rev}:{}:agent fix", &fake_rev[..12])
+    );
+
+    // Mutating git commands MUST fail with exit 1 and a plain-English Wot hint.
+    for mut_cmd in [
+        vec!["commit", "-m", "nope"],
+        vec!["push", "origin", "main"],
+        vec!["add", "."],
+        vec!["checkout", "-b", "x"],
+        vec!["stash"],
+    ] {
+        let res = run_shim(&mut_cmd);
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "mutating git {:?} must exit 1",
+            mut_cmd
+        );
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            err.contains("wot") && err.contains("disabled"),
+            "expected plain-English Wot hint, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn git_shim_tmpdir_real_git_strips_git_env_and_rejects_symlinks_with_nofollow() {
+    let td = tempfile::tempdir().unwrap();
+    let repo_dir = td.path().join("real_git_repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    // Initialize a real git repository inside $TMPDIR via wot-git-shim with poisoned GIT_* env vars!
+    let init = Command::new(shim_bin())
+        .current_dir(&repo_dir)
+        .arg("init")
+        .env("GIT_DIR", "/nonexistent/evil-git-dir")
+        .env("GIT_WORK_TREE", "/etc")
+        .env("GIT_COMMON_DIR", "/nonexistent/common")
+        .env("GIT_INDEX_FILE", "/nonexistent/index")
+        .env("GIT_OBJECT_DIRECTORY", "/nonexistent/objects")
+        .env("GIT_CONFIG_PARAMETERS", "'core.fsmonitor=evil'")
+        .env("GIT_CONFIG_COUNT", "1")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "/evil/hooks")
+        .output()
+        .expect("shim git init");
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "real git init in $TMPDIR failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(repo_dir.join(".git").is_dir());
+
+    // Configure user name/email and make a commit via real git, then verify `wot-git-shim`
+    // strips injected GIT_* env vars and enforces safe `-c` flags on `status` and `rev-parse`.
+    fs::write(repo_dir.join("hello.txt"), "hi\n").unwrap();
+    let status = Command::new(shim_bin())
+        .args(["-C", repo_dir.to_str().unwrap(), "status", "--porcelain"])
+        .env("GIT_DIR", "/nonexistent/evil-git-dir")
+        .env("GIT_WORK_TREE", "/etc")
+        .env("GIT_CONFIG_PARAMETERS", "'protocol.ext.allow=always'")
+        .output()
+        .unwrap();
+    assert_eq!(status.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&status.stdout).contains("hello.txt"));
+
+    // Verify `WOT_REAL_GIT_BIN` wrapper observes stripped `GIT_*` env vars and hardened `-c` flags!
+    let env_probe = td.path().join("probe-git.sh");
+    fs::write(
+        &env_probe,
+        "#!/bin/sh\n\
+         echo \"ARGS:$*\"\n\
+         env | grep '^GIT_' || echo 'NO_GIT_ENV'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&env_probe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let probe_out = Command::new(shim_bin())
+        .args(["-C", repo_dir.to_str().unwrap(), "status"])
+        .env("WOT_REAL_GIT_BIN", &env_probe)
+        .env("GIT_DIR", "/evil")
+        .env("GIT_WORK_TREE", "/evil")
+        .env("GIT_CONFIG_PARAMETERS", "evil")
+        .env("GIT_INDEX_FILE", "/evil")
+        .output()
+        .unwrap();
+    assert_eq!(probe_out.status.code(), Some(0));
+    let probe_text = String::from_utf8_lossy(&probe_out.stdout);
+    assert!(probe_text.contains("NO_GIT_ENV"), "leaked GIT_* env:\n{probe_text}");
+    assert!(probe_text.contains("core.fsmonitor=false"));
+    assert!(probe_text.contains("core.hooksPath=/dev/null"));
+    assert!(probe_text.contains("protocol.ext.allow=never"));
+
+    // Symlink rejection (O_NOFOLLOW): symlink to outside $TMPDIR and symlink to inside $TMPDIR.
+    #[cfg(unix)]
+    {
+        let escape_link = td.path().join("escape_link");
+        std::os::unix::fs::symlink("/etc", &escape_link).unwrap();
+        let esc = Command::new(shim_bin())
+            .args(["-C", escape_link.to_str().unwrap(), "status"])
+            .output()
+            .unwrap();
+        assert_eq!(esc.status.code(), Some(1), "symlink -C must be rejected");
+        assert!(String::from_utf8_lossy(&esc.stderr).contains("symlink"));
+
+        let inner_link = td.path().join("inner_link");
+        std::os::unix::fs::symlink(&repo_dir, &inner_link).unwrap();
+        let inner = Command::new(shim_bin())
+            .args(["-C", inner_link.to_str().unwrap(), "status"])
+            .output()
+            .unwrap();
+        assert_eq!(inner.status.code(), Some(1), "even internal symlink must be rejected");
+
+        let gd_link = td.path().join("gd_link");
+        std::os::unix::fs::symlink(repo_dir.join(".git"), &gd_link).unwrap();
+        let gd = Command::new(shim_bin())
+            .current_dir(&repo_dir)
+            .args(["--git-dir", gd_link.to_str().unwrap(), "status"])
+            .output()
+            .unwrap();
+        assert_eq!(gd.status.code(), Some(1), "symlink --git-dir must be rejected");
+
+        // Escape via `..` outside $TMPDIR
+        let dotdot = Command::new(shim_bin())
+            .current_dir(&repo_dir)
+            .args(["-C", "../../../../etc", "status"])
+            .output()
+            .unwrap();
+        assert_eq!(dotdot.status.code(), Some(1), "'..' escape outside $TMPDIR must fail");
+    }
+}

@@ -1,0 +1,11 @@
+/target/
+native/target/
+_build/
+*.beam
+*.plt
+erl_crash.dump
+apps/wot_core/priv/bin/*
+!apps/wot_core/priv/bin/.gitkeep
+.DS_Store
+*.swp
+tmp/

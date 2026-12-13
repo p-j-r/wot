@@ -1,0 +1,764 @@
+//! `wot-git-shim` — Read-only `git` stand-in for build scripts and agent sandboxes
+//! (§8.2, §23 G4a, §24.2).
+//!
+//! * Inside a Wot workspace (detected via `.wot-ws`, `WOT_WORKSPACE`, or `WOT_REV`):
+//!   - Answers read-only git queries (`rev-parse`, `status --porcelain`, `log -n 1`,
+//!     `describe --always`, `show -s --format=...`).
+//!   - Refuses all mutating git commands with exit `1` and a plain-English Wot hint.
+//! * For real git repositories under `$TMPDIR`:
+//!   - Verifies EVERY path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` without
+//!     following symlinks (`O_NOFOLLOW` on Unix) and rejects symlink escapes or paths outside
+//!     `$TMPDIR`.
+//!   - Strips ALL `GIT_*` override environment variables.
+//!   - Spawns `real_git_bin` (`/usr/bin/git` or `WOT_REAL_GIT_BIN`) with
+//!     `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use wot_model::SENTINEL_WOT_WS;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match run_shim(&args) {
+        Ok(code) => ExitCode::from(code),
+        Err(msg) => {
+            eprintln!("wot-git-shim: {msg}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ParsedGitArgs {
+    c_dirs: Vec<String>,
+    git_dir: Option<String>,
+    work_tree: Option<String>,
+    subcommand: Option<String>,
+    sub_args: Vec<String>,
+    sub_arg_positions_in_passthrough: Vec<String>,
+}
+
+fn parse_git_args(args: &[String]) -> ParsedGitArgs {
+    let mut c_dirs = Vec::new();
+    let mut git_dir = None;
+    let mut work_tree = None;
+    let mut passthrough_global = Vec::new();
+    let mut subcommand = None;
+    let mut sub_args = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if subcommand.is_some() {
+            sub_args.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "-C" {
+            if i + 1 < args.len() {
+                c_dirs.push(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("-C")
+            && !rest.is_empty()
+        {
+            c_dirs.push(rest.to_owned());
+            i += 1;
+            continue;
+        } else if a == "--git-dir" {
+            if i + 1 < args.len() {
+                git_dir = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("--git-dir=") {
+            git_dir = Some(rest.to_owned());
+            i += 1;
+            continue;
+        } else if a == "--work-tree" {
+            if i + 1 < args.len() {
+                work_tree = Some(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(rest) = a.strip_prefix("--work-tree=") {
+            work_tree = Some(rest.to_owned());
+            i += 1;
+            continue;
+        } else if a == "-c" || a == "--config-env" {
+            passthrough_global.push(a.clone());
+            if i + 1 < args.len() {
+                passthrough_global.push(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+        } else if a.starts_with('-') {
+            passthrough_global.push(a.clone());
+            i += 1;
+            continue;
+        } else {
+            subcommand = Some(a.clone());
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    ParsedGitArgs {
+        c_dirs,
+        git_dir,
+        work_tree,
+        subcommand,
+        sub_args,
+        sub_arg_positions_in_passthrough: passthrough_global,
+    }
+}
+
+fn run_shim(args: &[String]) -> Result<u8, String> {
+    if args.is_empty() || args.iter().any(|a| a == "--version") {
+        if args.iter().any(|a| a == "--version") {
+            println!("git version 2.45.0 (wot-git-shim)");
+            return Ok(0);
+        }
+        return Err("missing git subcommand; inside a Wot workspace use 'wot' commands instead.".to_owned());
+    }
+
+    let parsed = parse_git_args(args);
+    let cwd = env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?;
+
+    // Compute lexical effective directory for workspace detection.
+    let mut effective_dir = cwd.clone();
+    for c in &parsed.c_dirs {
+        let p = Path::new(c);
+        if p.is_absolute() {
+            effective_dir = p.to_path_buf();
+        } else {
+            effective_dir = effective_dir.join(p);
+        }
+    }
+
+    let has_wot_marker = find_wot_ws_marker(&effective_dir).is_some();
+    let has_git_dir = find_git_dir_marker(&effective_dir).is_some()
+        || parsed.git_dir.is_some()
+        || matches!(parsed.subcommand.as_deref(), Some("init" | "clone"));
+    let has_wot_env = env::var_os("WOT_WORKSPACE").is_some_and(|v| !v.is_empty())
+        || env::var_os("WOT_REV").is_some_and(|v| !v.is_empty());
+
+    // Route real git repositories under $TMPDIR (when no .wot-ws marker is present and it's
+    // targeting a real git repo or init/clone).
+    if !has_wot_marker && is_candidate_in_tmpdir(&effective_dir, &parsed) && (has_git_dir || !has_wot_env) {
+        return run_tmpdir_real_git(&cwd, &parsed);
+    }
+
+    // If inside a Wot workspace (via .wot-ws marker or WOT_WORKSPACE / WOT_REV), handle read-only queries.
+    if has_wot_marker || has_wot_env {
+        let ws_root = find_wot_ws_marker(&effective_dir)
+            .or_else(|| {
+                env::var_os("WOT_WORKSPACE")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| effective_dir.clone());
+        return handle_wot_workspace_query(&ws_root, &parsed);
+    }
+
+    // Reject anything else (neither a Wot workspace nor a verified $TMPDIR real git repo).
+    if is_candidate_in_tmpdir(&effective_dir, &parsed) {
+        return run_tmpdir_real_git(&cwd, &parsed);
+    }
+
+    Err(format!(
+        "refusing to run git in '{}' (outside a Wot workspace and outside $TMPDIR).",
+        effective_dir.display()
+    ))
+}
+
+fn find_wot_ws_marker(start: &Path) -> Option<PathBuf> {
+    let mut cur = start.to_path_buf();
+    loop {
+        if cur.join(SENTINEL_WOT_WS).is_dir() {
+            return Some(cur);
+        }
+        if cur.join(".git").exists() {
+            return None;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn find_git_dir_marker(start: &Path) -> Option<PathBuf> {
+    let mut cur = start.to_path_buf();
+    loop {
+        if cur.join(".git").exists()
+            || (cur.join("HEAD").is_file() && cur.join("objects").is_dir() && cur.join("refs").is_dir())
+        {
+            return Some(cur);
+        }
+        if cur.join(SENTINEL_WOT_WS).exists() {
+            return None;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+fn is_candidate_in_tmpdir(effective_dir: &Path, parsed: &ParsedGitArgs) -> bool {
+    let Some((raw_tmp, canon_tmp)) = get_tmpdir_roots() else {
+        return false;
+    };
+    let check_under = |p: &Path| -> bool {
+        let norm = normalize_lexical(p);
+        norm.starts_with(&raw_tmp) || norm.starts_with(&canon_tmp)
+    };
+    if check_under(effective_dir) {
+        return true;
+    }
+    if let Some(ref gd) = parsed.git_dir {
+        let p = if Path::new(gd).is_absolute() {
+            PathBuf::from(gd)
+        } else {
+            effective_dir.join(gd)
+        };
+        if check_under(&p) {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+// ─────────────────────────────── Wot Workspace Read-Only Queries ───────────────────────────────
+
+fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
+    let sub = parsed.subcommand.as_deref().unwrap_or("");
+    let rev = env::var("WOT_REV")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
+    let short_rev: String = rev.chars().take(12).collect();
+    let branch = env::var("WOT_BRANCH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var("WOT_CHANGE_PREFIX").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "main".to_owned());
+    let desc = env::var("WOT_DESC")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wot workspace change".to_owned());
+    let author_name = env::var("WOT_AUTHOR_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Wot User".to_owned());
+    let author_email = env::var("WOT_AUTHOR_EMAIL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "wot@example.com".to_owned());
+
+    match sub {
+        "rev-parse" => {
+            let mut short_mode = false;
+            let mut abbrev_ref = false;
+            let mut handled_any = false;
+            for arg in &parsed.sub_args {
+                match arg.as_str() {
+                    "--show-toplevel" => {
+                        println!("{}", ws_root.display());
+                        handled_any = true;
+                    }
+                    "--is-inside-work-tree" => {
+                        println!("true");
+                        handled_any = true;
+                    }
+                    "--is-bare-repository" => {
+                        println!("false");
+                        handled_any = true;
+                    }
+                    "--git-dir" => {
+                        println!("{}", ws_root.join(SENTINEL_WOT_WS).display());
+                        handled_any = true;
+                    }
+                    "--abbrev-ref" => {
+                        abbrev_ref = true;
+                    }
+                    s if s == "--short" || s.starts_with("--short=") => {
+                        short_mode = true;
+                    }
+                    "--verify" | "-q" | "--quiet" => {}
+                    "HEAD" | "@" => {
+                        if abbrev_ref {
+                            println!("{branch}");
+                        } else if short_mode {
+                            println!("{short_rev}");
+                        } else {
+                            println!("{rev}");
+                        }
+                        handled_any = true;
+                    }
+                    other if !other.starts_with('-') => {
+                        return Err(format!(
+                            "unsupported ref '{other}' in Wot workspace; use 'wot graph' or 'wot st'."
+                        ));
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported 'git rev-parse {other}' flag in Wot workspace; use 'wot st'."
+                        ));
+                    }
+                }
+            }
+            if !handled_any {
+                println!("{rev}");
+            }
+            Ok(0)
+        }
+        "status" => {
+            let porcelain = parsed
+                .sub_args
+                .iter()
+                .any(|a| a == "--porcelain" || a == "-s" || a == "--short" || a.starts_with("--porcelain="));
+            if porcelain {
+                // Clean or env-provided status lines (never mutate).
+                if let Ok(lines) = env::var("WOT_GIT_STATUS_PORCELAIN")
+                    && !lines.is_empty()
+                {
+                    print!("{lines}");
+                    if !lines.ends_with('\n') {
+                        println!();
+                    }
+                }
+            } else {
+                println!("On Wot workspace {} (rev {short_rev})", ws_root.display());
+                println!("Run 'wot st' for detailed Wot change status.");
+            }
+            Ok(0)
+        }
+        "log" => {
+            let fmt = parsed
+                .sub_args
+                .iter()
+                .find_map(|a| a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty=format:")));
+            if let Some(f) = fmt {
+                println!(
+                    "{}",
+                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email)
+                );
+            } else if parsed.sub_args.iter().any(|a| a == "--oneline") {
+                println!("{short_rev} {desc}");
+            } else {
+                println!("commit {rev}");
+                println!("Author: {author_name} <{author_email}>");
+                println!();
+                println!("    {desc}");
+            }
+            Ok(0)
+        }
+        "describe" => {
+            if let Ok(tag) = env::var("WOT_TAG")
+                && !tag.is_empty()
+            {
+                println!("{tag}");
+            } else {
+                println!("{short_rev}");
+            }
+            Ok(0)
+        }
+        "show" => {
+            let fmt = parsed
+                .sub_args
+                .iter()
+                .find_map(|a| a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty=format:")))
+                .or_else(|| {
+                    parsed
+                        .sub_args
+                        .windows(2)
+                        .find(|w| w[0] == "--format" || w[0] == "--pretty")
+                        .map(|w| w[1].as_str())
+                });
+            if let Some(f) = fmt {
+                println!(
+                    "{}",
+                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email)
+                );
+            } else {
+                println!("commit {rev}");
+                println!("Author: {author_name} <{author_email}>");
+                println!();
+                println!("    {desc}");
+            }
+            Ok(0)
+        }
+        // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint (§8.2).
+        "commit" | "push" | "pull" | "fetch" | "merge" | "rebase" | "checkout" | "switch"
+        | "reset" | "revert" | "cherry-pick" | "add" | "rm" | "mv" | "stash" | "tag"
+        | "init" | "clone" | "am" | "apply" | "clean" | "gc" | "prune" | "remote"
+        | "config" | "branch" => Err(format!(
+            "mutating git command '{sub}' is disabled inside a Wot workspace. Use 'wot' commands instead (e.g. 'wot st', 'wot start', 'wot sync', 'wot submit')."
+        )),
+        other => Err(format!(
+            "git command '{other}' is not supported inside a Wot workspace; use 'wot' commands instead (run 'wot --help')."
+        )),
+    }
+}
+
+fn format_git_placeholders(
+    fmt: &str,
+    rev: &str,
+    short_rev: &str,
+    desc: &str,
+    author_name: &str,
+    author_email: &str,
+) -> String {
+    let subject = desc.lines().next().unwrap_or("");
+    fmt.replace("%H", rev)
+        .replace("%h", short_rev)
+        .replace("%s", subject)
+        .replace("%B", desc)
+        .replace("%an", author_name)
+        .replace("%cn", author_name)
+        .replace("%ae", author_email)
+        .replace("%ce", author_email)
+        .replace("%ci", "1970-01-01 00:00:00 +0000")
+        .replace("%cI", "1970-01-01T00:00:00+00:00")
+}
+
+// ─────────────────────────────── $TMPDIR Real Git Execution ───────────────────────────────
+
+fn get_tmpdir_roots() -> Option<(PathBuf, PathBuf)> {
+    let raw = env::var_os("TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir);
+    let trimmed = strip_trailing_sep(&raw);
+    let meta = fs::symlink_metadata(&trimmed).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    let canon = fs::canonicalize(&trimmed).ok()?;
+    Some((trimmed, canon))
+}
+
+fn strip_trailing_sep(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    let trimmed = s.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        PathBuf::from("/")
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
+    let (raw_tmp, canon_tmp) =
+        get_tmpdir_roots().ok_or_else(|| "$TMPDIR is unavailable or is a symlink".to_owned())?;
+
+    // Resolve cwd without following symlinks (unless outside $TMPDIR and -C overrides? Wait:
+    // if -C is provided, what if cwd itself is outside $TMPDIR? Wait: verify cwd if no -C, or
+    // verify cwd if -C is relative!).
+    let mut active_dir = if parsed.c_dirs.is_empty()
+        || parsed
+            .c_dirs
+            .first()
+            .is_some_and(|c| !Path::new(c).is_absolute())
+    {
+        verify_path_under_tmpdir_nofollow(
+            &canon_tmp,
+            cwd,
+            &raw_tmp,
+            &canon_tmp,
+            false,
+            true,
+        )?
+    } else {
+        canon_tmp.clone()
+    };
+
+    let mut verified_c_dirs = Vec::new();
+    for c in &parsed.c_dirs {
+        let verified = verify_path_under_tmpdir_nofollow(
+            &active_dir,
+            Path::new(c),
+            &raw_tmp,
+            &canon_tmp,
+            false,
+            true,
+        )?;
+        active_dir = verified.clone();
+        verified_c_dirs.push(verified);
+    }
+
+    let is_init_or_clone = matches!(parsed.subcommand.as_deref(), Some("init" | "clone"));
+    let verified_git_dir = match parsed.git_dir.as_deref() {
+        Some(gd) => Some(verify_path_under_tmpdir_nofollow(
+            &active_dir,
+            Path::new(gd),
+            &raw_tmp,
+            &canon_tmp,
+            is_init_or_clone,
+            true,
+        )?),
+        None => None,
+    };
+
+    let verified_work_tree = match parsed.work_tree.as_deref() {
+        Some(wt) => Some(verify_path_under_tmpdir_nofollow(
+            &active_dir,
+            Path::new(wt),
+            &raw_tmp,
+            &canon_tmp,
+            is_init_or_clone,
+            true,
+        )?),
+        None => None,
+    };
+
+    // For `git init <dir>`, verify positional target dir without following symlinks too.
+    if parsed.subcommand.as_deref() == Some("init") {
+        for arg in &parsed.sub_args {
+            if !arg.starts_with('-') {
+                let _ = verify_path_under_tmpdir_nofollow(
+                    &active_dir,
+                    Path::new(arg),
+                    &raw_tmp,
+                    &canon_tmp,
+                    true,
+                    true,
+                )?;
+            }
+        }
+    }
+
+    let real_git_bin = env::var_os("WOT_REAL_GIT_BIN")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| OsString::from("/usr/bin/git"));
+
+    let mut cmd = Command::new(&real_git_bin);
+    cmd.current_dir(&active_dir);
+
+    // Strip ALL GIT_* override environment variables (§8.2, §24.2).
+    for (k, _) in env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+            cmd.env_remove(&k);
+        }
+    }
+
+    // Hardened git configuration flags (§8.2).
+    cmd.arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg("core.hooksPath=/dev/null")
+        .arg("-c")
+        .arg("protocol.ext.allow=never");
+
+    for c in &verified_c_dirs {
+        cmd.arg("-C").arg(c);
+    }
+    if let Some(ref gd) = verified_git_dir {
+        cmd.arg("--git-dir").arg(gd);
+    }
+    if let Some(ref wt) = verified_work_tree {
+        cmd.arg("--work-tree").arg(wt);
+    }
+    for g in &parsed.sub_arg_positions_in_passthrough {
+        cmd.arg(g);
+    }
+    if let Some(ref sub) = parsed.subcommand {
+        cmd.arg(sub);
+    }
+    for a in &parsed.sub_args {
+        cmd.arg(a);
+    }
+
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to execute '{}': {e}", real_git_bin.to_string_lossy()))?;
+    Ok(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
+}
+
+/// Verify every component of `input` (relative to `base_dir`) lies strictly under `$TMPDIR`
+/// without following ANY symlinks (`O_NOFOLLOW` on Unix).
+fn verify_path_under_tmpdir_nofollow(
+    base_dir: &Path,
+    input: &Path,
+    raw_tmp: &Path,
+    canon_tmp: &Path,
+    allow_missing_leaf: bool,
+    require_dir: bool,
+) -> Result<PathBuf, String> {
+    let joined = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        base_dir.join(input)
+    };
+
+    // Match initial prefix against `canon_tmp` or `raw_tmp` (allowing macOS `/var -> /private/var`
+    // for $TMPDIR itself, while verifying every single component INSIDE $TMPDIR with O_NOFOLLOW).
+    let rel_after_tmp: Vec<Component<'_>> = if let Ok(rel) = joined.strip_prefix(canon_tmp) {
+        rel.components().collect()
+    } else if let Ok(rel) = joined.strip_prefix(raw_tmp) {
+        rel.components().collect()
+    } else {
+        return Err(format!(
+            "refusing git path '{}' outside $TMPDIR ('{}')",
+            joined.display(),
+            canon_tmp.display()
+        ));
+    };
+
+    #[cfg(unix)]
+    {
+        use nix::errno::Errno;
+        use nix::fcntl::{OFlag, open, openat};
+        use nix::sys::stat::{Mode, fstat};
+        use std::os::fd::OwnedFd;
+
+        let mut cur_path = canon_tmp.to_path_buf();
+        let mut cur_fd: OwnedFd = open(
+            canon_tmp,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("cannot open $TMPDIR '{}' with O_NOFOLLOW: {e}", canon_tmp.display()))?;
+
+        let total = rel_after_tmp.len();
+        for (idx, comp) in rel_after_tmp.into_iter().enumerate() {
+            let is_last = idx + 1 == total;
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur_path == canon_tmp {
+                        return Err(format!(
+                            "refusing path '{}' that escapes $TMPDIR via '..'",
+                            joined.display()
+                        ));
+                    }
+                    cur_path.pop();
+                    cur_fd = open(
+                        &cur_path,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| {
+                        format!(
+                            "cannot reopen parent '{}' with O_NOFOLLOW: {e}",
+                            cur_path.display()
+                        )
+                    })?;
+                }
+                Component::Normal(name) => {
+                    // Do not pass O_DIRECTORY to openat(..., O_NOFOLLOW) so macOS/BSD returns
+                    // ELOOP on symlinks to directories rather than masking them as ENOTDIR.
+                    let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+                    match openat(&cur_fd, name, flags, Mode::empty()) {
+                        Ok(child_fd) => {
+                            let st = fstat(&child_fd)
+                                .map_err(|e| format!("fstat failed for '{}': {e}", name.to_string_lossy()))?;
+                            let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+                            if (!is_last || require_dir) && !is_dir {
+                                return Err(format!(
+                                    "refusing non-directory path component '{}' in '{}'",
+                                    name.to_string_lossy(),
+                                    joined.display()
+                                ));
+                            }
+                            cur_path.push(name);
+                            cur_fd = child_fd;
+                        }
+                        Err(Errno::ELOOP) => {
+                            return Err(format!(
+                                "refusing symlink path component '{}' in '{}' (O_NOFOLLOW)",
+                                name.to_string_lossy(),
+                                joined.display()
+                            ));
+                        }
+                        Err(Errno::ENOENT) if allow_missing_leaf && is_last => {
+                            cur_path.push(name);
+                        }
+                        Err(Errno::ENOTDIR) => {
+                            return Err(format!(
+                                "refusing non-directory component '{}' in '{}'",
+                                name.to_string_lossy(),
+                                joined.display()
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "cannot access '{}' under $TMPDIR (O_NOFOLLOW): {e}",
+                                joined.display()
+                            ));
+                        }
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("invalid path component in '{}'", joined.display()));
+                }
+            }
+        }
+        Ok(cur_path)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let mut cur_path = canon_tmp.to_path_buf();
+        let total = rel_after_tmp.len();
+        for (idx, comp) in rel_after_tmp.into_iter().enumerate() {
+            let is_last = idx + 1 == total;
+            match comp {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur_path == canon_tmp {
+                        return Err("path escapes $TMPDIR".to_owned());
+                    }
+                    cur_path.pop();
+                }
+                Component::Normal(name) => {
+                    cur_path.push(name);
+                    match fs::symlink_metadata(&cur_path) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(format!(
+                                    "refusing symlink component '{}'",
+                                    cur_path.display()
+                                ));
+                            }
+                            if (!is_last || require_dir) && !meta.is_dir() {
+                                return Err(format!(
+                                    "expected directory at '{}'",
+                                    cur_path.display()
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing_leaf && is_last => {}
+                        Err(e) => return Err(format!("cannot access '{}': {e}", cur_path.display())),
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err("invalid path component".to_owned());
+                }
+            }
+        }
+        Ok(cur_path)
+    }
+}

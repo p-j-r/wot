@@ -1,0 +1,18 @@
+[package]
+name = "wot_revset"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+wot_proto.workspace = true
+wot_model.workspace = true
+wot_store.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rand.workspace = true
+tempfile.workspace = true

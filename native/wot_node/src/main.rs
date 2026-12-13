@@ -1,0 +1,239 @@
+//! `wot-node` — the trusted compute-host daemon (§5.1, §13, §14.1–14.2, §22.1).
+//!
+//! Reads `config/node.toml`, loads the machine device key + optional `exec_signing_key`,
+//! connects to the brain over TLS 1.3 mTLS pinned to `brain_ed25519_pubkey`, performs the
+//! `machine_hello` (`purge_epoch` scrub), starts the quota poller and local `sccache` proxy,
+//! and services framed control requests on stdin/stdout (`eh` §2.2 port protocol) until EOF.
+
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::Parser;
+use wot_cache_mount::WorkspaceMode;
+use wot_cache_mount::sccache_proxy::{BuildContext, MemorySharedSccache, SccacheProxy};
+use wot_model::DelegationGrant;
+use wot_proto::{
+    Frame, FrameLimits, MachineCapability, ObjectId, WireErrorCode, WireOp, WireReply,
+    WireRequest, read_frame,
+};
+use wot_node::{MtlsBrainClient, NodeConfig, WotNode, WsOpenParams};
+
+#[derive(Debug, Parser)]
+#[command(name = "wot-node", about = "Wot compute-host cache, workspace, and sandbox daemon")]
+struct Cli {
+    /// Path to `config/node.toml`.
+    #[arg(long, default_value = "/etc/eh-hand/node.toml")]
+    config: PathBuf,
+
+    /// Machine capabilities granted at pairing (`host`, `sign_results`).
+    #[arg(long = "cap", value_delimiter = ',')]
+    caps: Vec<String>,
+
+    /// Perform `machine_hello` (`purge_epoch` sync), print `disk_stat`, and exit.
+    #[arg(long)]
+    hello_only: bool,
+}
+
+fn parse_caps(raw: &[String], has_exec_key: bool) -> Vec<MachineCapability> {
+    if raw.is_empty() {
+        let mut v = vec![MachineCapability::Host];
+        if has_exec_key {
+            v.push(MachineCapability::SignResults);
+        }
+        return v;
+    }
+    raw.iter()
+        .filter_map(|s| match s.trim() {
+            "host" => Some(MachineCapability::Host),
+            "sign_results" => Some(MachineCapability::SignResults),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let cfg = NodeConfig::from_toml_file(&cli.config)?;
+    let device_key = wot_node::signer::load_signing_key(&cfg.device_key_path)?;
+    let brain_pubkey = cfg.pinned_brain_pubkey()?;
+    let caps = parse_caps(&cli.caps, cfg.exec_signing_key_path.is_some());
+
+    let client = Arc::new(MtlsBrainClient::new(
+        &cfg.brain_addr,
+        &device_key,
+        &cfg.machine_id,
+        brain_pubkey,
+    )?);
+    let node = Arc::new(WotNode::open(cfg.clone(), caps.clone(), client)?);
+    let scrub = node.machine_hello().await?;
+
+    if cli.hello_only {
+        let stat = node.disk_stat()?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "machine_id": stat.machine,
+                "local_purge_epoch": stat.local_purge_epoch,
+                "cache_bytes": stat.cache_bytes,
+                "bytes_free": stat.bytes_free,
+                "scrubbed": scrub.purged_ids.len(),
+            }))?
+        );
+        return Ok(());
+    }
+
+    let _poller = node.quota().spawn_poller(|_| {});
+
+    #[cfg(unix)]
+    let _sccache_srv = {
+        if let Some(parent) = cfg.sccache_sock.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let proxy = Arc::new(SccacheProxy::new(
+            cfg.scratch_dir.join("sccache"),
+            Arc::new(MemorySharedSccache::new()),
+            caps,
+            ObjectId::ZERO,
+            BuildContext::AGENT,
+        )?);
+        wot_cache_mount::serve_unix(proxy, &cfg.sccache_sock)?
+    };
+
+    let mut stdin = io::stdin().lock();
+    let mut stdout = BufWriter::new(io::stdout().lock());
+    let limits = FrameLimits::default();
+
+    while let Some(frame) = read_frame(&mut stdin, limits)? {
+        let req: WireRequest = match frame.header_as() {
+            Ok(r) => r,
+            Err(e) => {
+                let err = e.to_wire_error();
+                let reply: WireReply<serde_json::Value> = WireReply::err("", err);
+                Frame::from_header(&reply, Vec::new(), limits)?.write_to(&mut stdout, limits)?;
+                stdout.flush()?;
+                continue;
+            }
+        };
+        let req_id = req.req_id.clone();
+        let reply_frame = dispatch_op(&node, req, limits).await;
+        match reply_frame {
+            Ok(f) => f.write_to(&mut stdout, limits)?,
+            Err(e) => {
+                let reply: WireReply<serde_json::Value> =
+                    WireReply::err_code(&req_id, e.wire_code(), e.to_string());
+                Frame::from_header(&reply, Vec::new(), limits)?.write_to(&mut stdout, limits)?;
+            }
+        }
+        stdout.flush()?;
+    }
+
+    Ok(())
+}
+
+async fn dispatch_op(
+    node: &WotNode,
+    req: WireRequest,
+    limits: FrameLimits,
+) -> Result<Frame, wot_node::NodeError> {
+    let req_id = req.req_id.clone();
+    let val = match req.op {
+        WireOp::MachineHello { .. } => {
+            let rep = node.machine_hello().await?;
+            serde_json::json!({
+                "local_purge_epoch": rep.new_epoch,
+                "purged_ids": rep.purged_ids.len(),
+            })
+        }
+        WireOp::WsOpen {
+            repo,
+            base_rev,
+            paths,
+            grant,
+        } => {
+            let grant: DelegationGrant = serde_json::from_value(grant)
+                .unwrap_or_else(|_| DelegationGrant::full_user_grant());
+            let res = node
+                .ws_open(WsOpenParams {
+                    repo,
+                    base_rev,
+                    paths,
+                    grant,
+                    mode: WorkspaceMode::AgentManaged,
+                    ..WsOpenParams::default()
+                })
+                .await?;
+            serde_json::to_value(res).map_err(|e| wot_node::NodeError::Object(e.to_string()))?
+        }
+        WireOp::WsSnapshot { ws_id } => {
+            let res = node.ws_snapshot(&ws_id)?;
+            serde_json::to_value(res).map_err(|e| wot_node::NodeError::Object(e.to_string()))?
+        }
+        WireOp::WsUsage { ws_id } => {
+            let r = node.ws_usage(&ws_id)?;
+            serde_json::json!({
+                "overlay_bytes": r.overlay_bytes,
+                "scratch_bytes": r.scratch_bytes,
+                "soft_exceeded": r.soft_exceeded,
+            })
+        }
+        WireOp::WsSleep { ws_id } => {
+            node.ws_sleep(&ws_id)?;
+            serde_json::json!({ "ok": true })
+        }
+        WireOp::WsWake { ws_id } => {
+            let mount_path = node.ws_wake(&ws_id).await?;
+            serde_json::json!({ "mount_path": mount_path })
+        }
+        WireOp::WsSync { ws_id, target_rev } => {
+            let res = node.ws_sync(&ws_id, target_rev, None).await?;
+            serde_json::to_value(res).map_err(|e| wot_node::NodeError::Object(e.to_string()))?
+        }
+        WireOp::WsClose { ws_id, discard } => {
+            node.ws_close(&ws_id, discard)?;
+            serde_json::json!({ "ok": true })
+        }
+        WireOp::DiskStat { .. } => {
+            let st = node.disk_stat()?;
+            serde_json::to_value(st).map_err(|e| wot_node::NodeError::Object(e.to_string()))?
+        }
+        WireOp::EvictCache { target_bytes, .. } => {
+            let freed = node.evict_cache(target_bytes)?;
+            serde_json::json!({ "freed_bytes": freed })
+        }
+        WireOp::ExecRun {
+            action_cbor,
+            timeout_s,
+            ..
+        } => {
+            use base64::Engine as _;
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(action_cbor.as_bytes())
+                .map_err(|e| wot_node::NodeError::Object(format!("bad base64 action_cbor: {e}")))?;
+            let wot_model::WotObject::Action(action) =
+                wot_model::WotObject::from_cbor_bytes(&raw)
+                    .map_err(|e| wot_node::NodeError::Object(e.to_string()))?
+            else {
+                return Err(wot_node::NodeError::Object("expected Action CBOR object".into()));
+            };
+            let res = node.exec_run(&action, timeout_s, true).await?;
+            let cbor = res
+                .to_cbor_value()
+                .encode()
+                .map_err(|e| wot_node::NodeError::Object(e.to_string()))?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&cbor);
+            serde_json::json!({ "signed_action_result_cbor_b64": b64 })
+        }
+        other => {
+            let reply: WireReply<serde_json::Value> = WireReply::err_code(
+                &req_id,
+                WireErrorCode::NotFound,
+                format!("unsupported node op: {other:?}"),
+            );
+            return Ok(Frame::from_header(&reply, Vec::new(), limits)?);
+        }
+    };
+    let reply = WireReply::ok(&req_id, val);
+    Ok(Frame::from_header(&reply, Vec::new(), limits)?)
+}

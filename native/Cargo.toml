@@ -1,0 +1,105 @@
+[workspace]
+resolver = "3"
+members = [
+    "wot_proto",
+    "wot_model",
+    "wot_store",
+    "wot_merge",
+    "wot_revset",
+    "wot_git",
+    "wot_search",
+    "wot_derived",
+    "wot_vcs",
+    "wot_engine",
+    "wot_cache_mount",
+    "wot_node",
+    "wot_workstation",
+    "wot_tui",
+    "wot_reapi",
+    "wot_cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["Wot Contributors"]
+
+[workspace.dependencies]
+wot_proto = { path = "wot_proto" }
+wot_model = { path = "wot_model" }
+wot_store = { path = "wot_store" }
+wot_merge = { path = "wot_merge" }
+wot_search = { path = "wot_search" }
+wot_revset = { path = "wot_revset" }
+wot_vcs = { path = "wot_vcs" }
+wot_derived = { path = "wot_derived" }
+wot_reapi = { path = "wot_reapi" }
+wot_cache_mount = { path = "wot_cache_mount" }
+wot_workstation = { path = "wot_workstation" }
+wot_tui = { path = "wot_tui" }
+wot_node = { path = "wot_node" }
+
+# Core hashing, serialization, and chunking
+blake3 = "1.8.9"
+bao-tree = "0.17.0"
+ciborium = "0.2.2"
+fastcdc = "5.0.0"
+fjall = "3.1.13"
+zstd = "0.14.5"
+crc32c = "0.6.9"
+
+# Cryptography and identifiers
+ed25519-dalek = { version = "3.0.0", features = ["rand_core", "pkcs8"] }
+sha2 = "0.11.3"
+ssh-key = { version = "0.7.0", features = ["ed25519", "alloc", "std"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+rand = "0.10.5"
+hex = "0.4.3"
+base64 = "0.23.1"
+
+# Git, regex, diff, globbing
+gix = { version = "0.90.0", features = ["blocking-network-client", "revision", "index", "worktree-mutation"] }
+regex = "1.13.2"
+similar = "3.3.0"
+globset = "0.4.22"
+
+# Async, networking, TLS, HTTP, gRPC
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+tokio-rustls = "0.26.6"
+hyper = { version = "1.13.1", features = ["full"] }
+rustls = { version = "0.23.49", features = ["ring"] }
+rcgen = "0.14.12"
+x509-parser = "0.18.1"
+tonic = "0.14.10"
+tonic-prost = "0.14.10"
+tonic-prost-build = "0.14.10"
+prost = "0.14.6"
+
+# Serialization, CLI, TUI, filesystem, IPC
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tracing = "0.1.44"
+toml = "1.2.3"
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+clap_mangen = "0.3.4"
+ratatui = "0.30.2"
+crossterm = "0.29.0"
+notify = "9.0.0"
+unicode-normalization = "0.1.26"
+interprocess = { version = "2.4.11", features = ["tokio"] }
+walkdir = "3.1.1"
+
+# Platform-specific
+nix = { version = "0.32.0", features = ["fs", "process", "socket", "user"] }
+landlock = "0.4.8"
+seccompiler = "0.5.0"
+libc = "0.2"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_Security"] }
+
+# Testing
+proptest = "1.12.0"
+tempfile = "3.27.0"

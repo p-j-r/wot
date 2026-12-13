@@ -1,0 +1,297 @@
+syntax = "proto3";
+
+package build.bazel.remote.execution.v2;
+
+import public "google_bytestream.proto";
+
+// Remote Execution API v2 (REAPI v2) protocol definitions for Bazel and Buck2
+// cache & CAS conformance (`wot_reapi`, Plan v7 §§10, 18.1, 20.1, 22.2, 23 G8).
+
+service Capabilities {
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (ServerCapabilities);
+}
+
+service ContentAddressableStorage {
+  rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
+  rpc BatchUpdateBlobs(BatchUpdateBlobsRequest) returns (BatchUpdateBlobsResponse);
+  rpc BatchReadBlobs(BatchReadBlobsRequest) returns (BatchReadBlobsResponse);
+  rpc GetTree(GetTreeRequest) returns (stream GetTreeResponse);
+}
+
+service ActionCache {
+  rpc GetActionResult(GetActionResultRequest) returns (ActionResult);
+  rpc UpdateActionResult(UpdateActionResultRequest) returns (ActionResult);
+}
+
+// Wire-compatible `google.rpc.Status` embedded in batch responses.
+message RpcStatus {
+  int32 code = 1;
+  string message = 2;
+}
+
+// Wire-compatible `google.protobuf.Duration` for Action timeouts.
+message Duration {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+
+// Wire-compatible `build.bazel.semver.SemVer` for Capabilities version bounds.
+message SemVer {
+  int32 major = 1;
+  int32 minor = 2;
+  int32 patch = 3;
+  string prerelease = 4;
+}
+
+message Digest {
+  string hash = 1;
+  int64 size_bytes = 2;
+}
+
+message NodeProperty {
+  string name = 1;
+  string value = 2;
+}
+
+message NodeProperties {
+  repeated NodeProperty properties = 1;
+  uint32 unix_mode = 3;
+}
+
+message FileNode {
+  string name = 1;
+  Digest digest = 2;
+  bool is_executable = 4;
+  NodeProperties node_properties = 5;
+}
+
+message DirectoryNode {
+  string name = 1;
+  Digest digest = 2;
+}
+
+message SymlinkNode {
+  string name = 1;
+  string target = 2;
+  NodeProperties node_properties = 3;
+}
+
+message Directory {
+  repeated FileNode files = 1;
+  repeated DirectoryNode directories = 2;
+  repeated SymlinkNode symlinks = 3;
+  NodeProperties node_properties = 5;
+}
+
+message Tree {
+  Directory root = 1;
+  repeated Directory children = 2;
+}
+
+message Platform {
+  message Property {
+    string name = 1;
+    string value = 2;
+  }
+  repeated Property properties = 1;
+}
+
+message Command {
+  message EnvironmentVariable {
+    string name = 1;
+    string value = 2;
+  }
+  repeated string arguments = 1;
+  repeated EnvironmentVariable environment_variables = 2;
+  repeated string output_files = 3;
+  repeated string output_directories = 4;
+  Platform platform = 5;
+  string working_directory = 6;
+  repeated string output_paths = 7;
+}
+
+message Action {
+  Digest command_digest = 1;
+  Digest input_root_digest = 2;
+  Duration timeout = 6;
+  bool do_not_cache = 7;
+  bytes salt = 9;
+  Platform platform = 10;
+}
+
+message OutputFile {
+  string path = 1;
+  Digest digest = 2;
+  bool is_executable = 4;
+  bytes contents = 5;
+  NodeProperties node_properties = 7;
+}
+
+message OutputSymlink {
+  string path = 1;
+  string target = 2;
+  NodeProperties node_properties = 3;
+}
+
+message OutputDirectory {
+  string path = 1;
+  Digest tree_digest = 3;
+  bool is_topologically_sorted = 4;
+  Digest root_directory_digest = 5;
+}
+
+message ExecutedActionMetadata {
+  string worker = 1;
+}
+
+message ActionResult {
+  repeated OutputFile output_files = 2;
+  repeated OutputDirectory output_directories = 3;
+  int32 exit_code = 4;
+  bytes stdout_raw = 5;
+  Digest stdout_digest = 6;
+  bytes stderr_raw = 7;
+  Digest stderr_digest = 8;
+  ExecutedActionMetadata execution_metadata = 9;
+  repeated OutputSymlink output_file_symlinks = 10;
+  repeated OutputSymlink output_directory_symlinks = 11;
+  repeated OutputSymlink output_symlinks = 12;
+}
+
+message DigestFunction {
+  enum Value {
+    UNKNOWN = 0;
+    SHA256 = 1;
+    SHA1 = 2;
+    MD5 = 3;
+    VSO = 4;
+    SHA384 = 5;
+    SHA512 = 6;
+    MURMUR3 = 7;
+    SHA256TREE = 8;
+    BLAKE3 = 9;
+  }
+}
+
+message Compressor {
+  enum Value {
+    IDENTITY = 0;
+    ZSTD = 1;
+    DEFLATE = 2;
+    BROTLI = 3;
+  }
+}
+
+message SymlinkAbsolutePathStrategy {
+  enum Value {
+    UNKNOWN = 0;
+    DISALLOWED = 1;
+    ALLOWED = 2;
+  }
+}
+
+message ActionCacheUpdateCapabilities {
+  bool update_enabled = 1;
+}
+
+message CacheCapabilities {
+  repeated DigestFunction.Value digest_functions = 1;
+  ActionCacheUpdateCapabilities action_cache_update_capabilities = 2;
+  int64 max_batch_total_size_bytes = 4;
+  SymlinkAbsolutePathStrategy.Value symlink_absolute_path_strategy = 5;
+  repeated Compressor.Value supported_compressors = 6;
+  repeated Compressor.Value supported_batch_update_compressors = 7;
+}
+
+message ExecutionCapabilities {
+  DigestFunction.Value digest_function = 1;
+  bool exec_enabled = 2;
+  repeated DigestFunction.Value digest_functions = 5;
+}
+
+message GetCapabilitiesRequest {
+  string instance_name = 1;
+}
+
+message ServerCapabilities {
+  CacheCapabilities cache_capabilities = 1;
+  ExecutionCapabilities execution_capabilities = 2;
+  SemVer deprecated_api_version = 3;
+  SemVer low_api_version = 4;
+  SemVer high_api_version = 5;
+}
+
+message FindMissingBlobsRequest {
+  string instance_name = 1;
+  repeated Digest blob_digests = 2;
+  DigestFunction.Value digest_function = 3;
+}
+
+message FindMissingBlobsResponse {
+  repeated Digest missing_blob_digests = 2;
+}
+
+message BatchUpdateBlobsRequest {
+  message Request {
+    Digest digest = 1;
+    bytes data = 2;
+    Compressor.Value compressor = 3;
+  }
+  string instance_name = 1;
+  repeated Request requests = 2;
+  DigestFunction.Value digest_function = 5;
+}
+
+message BatchUpdateBlobsResponse {
+  message Response {
+    Digest digest = 1;
+    RpcStatus status = 2;
+  }
+  repeated Response responses = 1;
+}
+
+message BatchReadBlobsRequest {
+  string instance_name = 1;
+  repeated Digest digests = 2;
+  repeated Compressor.Value acceptable_compressors = 3;
+  DigestFunction.Value digest_function = 4;
+}
+
+message BatchReadBlobsResponse {
+  message Response {
+    Digest digest = 1;
+    bytes data = 2;
+    RpcStatus status = 3;
+    Compressor.Value compressor = 4;
+  }
+  repeated Response responses = 1;
+}
+
+message GetTreeRequest {
+  string instance_name = 1;
+  Digest root_digest = 2;
+  int32 page_size = 3;
+  string page_token = 4;
+  DigestFunction.Value digest_function = 5;
+}
+
+message GetTreeResponse {
+  repeated Directory directories = 1;
+  string next_page_token = 2;
+}
+
+message GetActionResultRequest {
+  string instance_name = 1;
+  Digest action_digest = 2;
+  bool inline_stdout = 3;
+  bool inline_stderr = 4;
+  repeated string inline_output_files = 5;
+  DigestFunction.Value digest_function = 6;
+}
+
+message UpdateActionResultRequest {
+  string instance_name = 1;
+  Digest action_digest = 2;
+  ActionResult action_result = 3;
+  DigestFunction.Value digest_function = 5;
+}

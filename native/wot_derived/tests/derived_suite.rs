@@ -1,0 +1,1436 @@
+//! Comprehensive verification suite for `wot_derived`:
+//! 1. Ancestry (`kind = 0`): generation numbers, $O(\log N)$ binary lifting, diamond/octopus/criss-cross
+//!    merge DAGs, and brute-force equivalence over random merge DAGs.
+//! 2. Path history (`kind = 1`): single-parent `Revision.changed`, renames, AND 2-parent merge landings
+//!    (including `allow_direct_push` `[external_H, prev_main]` parent order!).
+//! 3. Blame (`kind = 2`): lazy `--first-parent` line attribution (multi-author, agent `ByChain` `via`,
+//!    renames, merge landings), caching in `Derived`, and `purge_blame_cache`.
+//! 4. `OWNERS` (`kind = 5`) + `.eh/project.toml` over `.wot/config.toml` key-by-key precedence +
+//!    `config/acls.toml` longest-prefix, default-deny, and `acl_domain_hash`.
+//! 5. Package graph (`kind = 4`): G3 root manifests (`Cargo.toml`, `pnpm-workspace.yaml`, `package.json`,
+//!    `go.work`, `pyproject.toml`) + G5 lockfiles (`Cargo.lock`, `pnpm-lock.yaml`, `package-lock.json`,
+//!    `yarn.lock`, `go.mod`/`go.sum`, `uv.lock`), `--affected` zero-false-negative verification, and
+//!    minimal `Action.input_root` subtree pruning.
+//! 6. SCIP symbol index (`kind = 6`, G8): Rust & TypeScript AST/lexical symbol indexer + standard
+//!    `.scip` binary protobuf wire-format ingestion + `symbols(repo, name, at)`.
+//! 7. Atomic `derive_step` across 105 landings (crossing `main@100` trigram checkpoint) +
+//!    `wait_for_derived_seq` (`derive_fence_timeout_ms = 250`).
+
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
+
+use tempfile::tempdir;
+use wot_derived::{
+    AclConfig, AutoApprovePolicy, DERIVE_FENCE_TIMEOUT_MS, DERIVED_KIND_TRIGRAM, DeriveFenceStatus,
+    OwnersMap, PackageAdapter, PackageGraph, ScipRevIndex, SymbolKind, SymbolRecord, SymbolRole,
+    blame_at_main_seq, blame_cache_key, compute_affected_checks, compute_minimal_input_root,
+    derive_step, derived_key, encode_scip_protobuf_bytes, get_derived_seq, get_path_history,
+    index_revision_ancestry, ingest_scip_binary_for_rev, is_ancestor, merge_base, merge_bases,
+    parse_check_toml, purge_blame_cache, put_main_seq_entry, read_ancestry_record, read_owners_map,
+    read_pkg_graph, read_ratified_checks_at_main_tip, symbols, symbols_with_acl,
+    wait_for_derived_seq,
+};
+use wot_model::{
+    BlobObject, ByChain, ChangeId, ChangedEntry, ChangedOp, DelegationGrant, EntryId, EntryKind,
+    PrincipalKind, ProtectedPathMatcher, Provenance, RevisionObject, SessionContext, Timestamps,
+    TreeEntry, TreeObject, ViaEntry, WotObject,
+};
+use wot_proto::{AtSelector, ObjectId};
+use wot_store::{KvPartition, LooseStore, StoreBackend};
+
+// ── Test Tree & Revision Helpers ────────────────────────────────────────────
+
+fn store_tree(store: &dyn StoreBackend, files: &BTreeMap<String, Vec<u8>>) -> ObjectId {
+    enum Node {
+        File(Vec<u8>),
+        Dir(BTreeMap<String, Node>),
+    }
+
+    fn insert(dir: &mut BTreeMap<String, Node>, parts: &[&str], bytes: Vec<u8>) {
+        if parts.len() == 1 {
+            dir.insert(parts[0].to_owned(), Node::File(bytes));
+        } else {
+            let sub = dir
+                .entry(parts[0].to_owned())
+                .or_insert_with(|| Node::Dir(BTreeMap::new()));
+            if let Node::Dir(m) = sub {
+                insert(m, &parts[1..], bytes);
+            }
+        }
+    }
+
+    fn persist(store: &dyn StoreBackend, dir: BTreeMap<String, Node>) -> (ObjectId, u64) {
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        for (name, node) in dir {
+            match node {
+                Node::File(data) => {
+                    let sz = data.len() as u64;
+                    let bid = store
+                        .put_model_object(&WotObject::Blob(BlobObject::Inline(data)))
+                        .unwrap();
+                    entries.push(TreeEntry {
+                        name: name.into_bytes(),
+                        kind: EntryKind::File,
+                        id: EntryId::Wot(bid),
+                        size: sz,
+                    });
+                    total += sz;
+                }
+                Node::Dir(sub) => {
+                    let (sid, ssz) = persist(store, sub);
+                    entries.push(TreeEntry {
+                        name: name.into_bytes(),
+                        kind: EntryKind::Tree,
+                        id: EntryId::Wot(sid),
+                        size: ssz,
+                    });
+                    total += ssz;
+                }
+            }
+        }
+        let t = TreeObject::new(entries, None).unwrap();
+        (store.put_model_object(&WotObject::Tree(t)).unwrap(), total)
+    }
+
+    let mut root = BTreeMap::new();
+    for (p, b) in files {
+        let parts: Vec<&str> = p.split('/').collect();
+        insert(&mut root, &parts, b.clone());
+    }
+    persist(store, root).0
+}
+
+fn store_rev(
+    store: &dyn StoreBackend,
+    tree: ObjectId,
+    parents: Vec<ObjectId>,
+    changed: Vec<ChangedEntry>,
+    by: ByChain,
+    desc: &str,
+) -> ObjectId {
+    let rev = RevisionObject {
+        tree,
+        parents,
+        changed,
+        change_id: ChangeId::new_v7(),
+        description: desc.to_owned(),
+        by,
+        provenance: Provenance::default(),
+        timestamps: Timestamps {
+            author_ns: 1_700_000_000_000_000_000,
+            author_tz_min: 0,
+            commit_ns: 1_700_000_000_000_000_000,
+            commit_tz_min: 0,
+        },
+        git_meta_hash: None,
+        co_authors: Vec::new(),
+        predecessors: Vec::new(),
+        git_author: None,
+    };
+    store.put_model_object(&WotObject::Revision(rev)).unwrap()
+}
+
+fn empty_tree(store: &dyn StoreBackend) -> ObjectId {
+    store_tree(store, &BTreeMap::new())
+}
+
+// ── 1. Ancestry & Merge-Base Across Linear Chains & Merge DAGs ──────────────
+
+#[test]
+fn ancestry_binary_lifting_and_criss_cross_merge_dag_equivalence() {
+    let tmp = tempdir().unwrap();
+    let store = LooseStore::open(tmp.path()).unwrap();
+    let repo = "dag_repo";
+    let et = empty_tree(&store);
+    let alice = ByChain::user("alice", "Alice", "alice@example.com");
+
+    // 1. 600-commit pure linear spine to exercise deep power-of-2 skip pointers (`2^0 .. 2^9 = 512`)
+    let mut spine = Vec::with_capacity(600);
+    for i in 0..600usize {
+        let parents = if i == 0 {
+            vec![]
+        } else {
+            vec![spine[i - 1]]
+        };
+        let r = store_rev(&store, et, parents, vec![], alice.clone(), &format!("c{i}"));
+        spine.push(r);
+    }
+    let tip_rec = index_revision_ancestry(&store, repo, spine[599], Some(600)).unwrap();
+    assert_eq!(tip_rec.generation, 600);
+    assert!(tip_rec.first_parent_skips.len() >= 10); // 2^9 = 512 <= 599
+    assert!(is_ancestor(&store, repo, &spine[0], &spine[599]).unwrap());
+    assert!(is_ancestor(&store, repo, &spine[321], &spine[599]).unwrap());
+    assert!(!is_ancestor(&store, repo, &spine[599], &spine[321]).unwrap());
+    assert_eq!(
+        merge_base(&store, repo, &spine[150], &spine[450]).unwrap(),
+        Some(spine[150])
+    );
+
+    // Branch off `spine[250]` and verify pure-linear `merge_base` against `spine[599]`
+    let mut side = spine[250];
+    for k in 0..45 {
+        side = store_rev(&store, et, vec![side], vec![], alice.clone(), &format!("s{k}"));
+    }
+    index_revision_ancestry(&store, repo, side, None).unwrap();
+    assert_eq!(
+        merge_base(&store, repo, &side, &spine[599]).unwrap(),
+        Some(spine[250])
+    );
+
+    // 2. Criss-cross merge DAG:
+    //    R -> A1, R -> B1
+    //    M1 = merge(A1, B1), M2 = merge(B1, A1)
+    //    Maximal LCAs of (M1, M2) MUST be `{A1, B1}` (dominated `R` MUST be pruned!)
+    let root = spine[100];
+    let a1 = store_rev(&store, et, vec![root], vec![], alice.clone(), "A1");
+    let b1 = store_rev(&store, et, vec![root], vec![], alice.clone(), "B1");
+    let m1 = store_rev(&store, et, vec![a1, b1], vec![], alice.clone(), "M1");
+    let m2 = store_rev(&store, et, vec![b1, a1], vec![], alice.clone(), "M2");
+    index_revision_ancestry(&store, repo, m1, None).unwrap();
+    index_revision_ancestry(&store, repo, m2, None).unwrap();
+
+    let lcas = merge_bases(&store, repo, &m1, &m2).unwrap();
+    let lca_set: BTreeSet<ObjectId> = lcas.into_iter().collect();
+    assert_eq!(lca_set, BTreeSet::from([a1, b1]));
+    assert!(!lca_set.contains(&root));
+
+    // 3. Random DAG brute-force equivalence across 60 random DAG topologies (1..3 parents per node)
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+
+    for dag_idx in 0..60usize {
+        let sub_repo = format!("rand_dag_{dag_idx}");
+        let n_nodes = 28usize;
+        let mut nodes: Vec<ObjectId> = Vec::with_capacity(n_nodes);
+        let mut parent_map: BTreeMap<ObjectId, Vec<ObjectId>> = BTreeMap::new();
+
+        for idx in 0..n_nodes {
+            let p_count = if idx == 0 {
+                0
+            } else {
+                ((next_u64() % 3) + 1) as usize
+            };
+            let mut ps = Vec::new();
+            for _ in 0..p_count {
+                let cand = nodes[(next_u64() as usize) % idx];
+                if !ps.contains(&cand) {
+                    ps.push(cand);
+                }
+            }
+            let id = store_rev(
+                &store,
+                et,
+                ps.clone(),
+                vec![],
+                alice.clone(),
+                &format!("d{dag_idx}_n{idx}"),
+            );
+            parent_map.insert(id, ps);
+            nodes.push(id);
+            index_revision_ancestry(&store, &sub_repo, id, None).unwrap();
+        }
+
+        // Brute-force ancestor closures
+        let mut anc_sets: BTreeMap<ObjectId, HashSet<ObjectId>> = BTreeMap::new();
+        for &u in &nodes {
+            let mut vis = HashSet::new();
+            let mut q = VecDeque::from([u]);
+            vis.insert(u);
+            while let Some(cur) = q.pop_front() {
+                for &p in &parent_map[&cur] {
+                    if vis.insert(p) {
+                        q.push_back(p);
+                    }
+                }
+            }
+            anc_sets.insert(u, vis);
+        }
+
+        // Verify `is_ancestor` & `merge_bases` on sampled pairs
+        for _ in 0..25 {
+            let x = nodes[(next_u64() as usize) % n_nodes];
+            let y = nodes[(next_u64() as usize) % n_nodes];
+
+            let expected_anc = anc_sets[&y].contains(&x);
+            assert_eq!(
+                is_ancestor(&store, &sub_repo, &x, &y).unwrap(),
+                expected_anc
+            );
+
+            // Brute-force maximal common ancestors: common ancestors C such that no other common ancestor D != C has C in anc(D)
+            let common: Vec<ObjectId> = anc_sets[&x]
+                .intersection(&anc_sets[&y])
+                .copied()
+                .collect();
+            let mut expected_maximal: BTreeSet<ObjectId> = BTreeSet::new();
+            for &c in &common {
+                let dominated = common.iter().any(|&d| d != c && anc_sets[&d].contains(&c));
+                if !dominated {
+                    expected_maximal.insert(c);
+                }
+            }
+
+            let actual_maximal: BTreeSet<ObjectId> = merge_bases(&store, &sub_repo, &x, &y)
+                .unwrap()
+                .into_iter()
+                .collect();
+            assert_eq!(
+                actual_maximal, expected_maximal,
+                "LCA mismatch on {sub_repo}"
+            );
+        }
+    }
+}
+
+// ── 2. Path History (2-Parent Merges) & 3. Blame (`--first-parent`) ─────────
+
+#[test]
+fn path_history_two_parent_merges_and_blame_first_parent_attribution() {
+    let tmp = tempdir().unwrap();
+    let store = LooseStore::open(tmp.path()).unwrap();
+    let repo = "hist_blame";
+
+    let alice = ByChain::user("alice", "Alice", "alice@example.com");
+    let bob_agent = ByChain {
+        user_id: "bob".into(),
+        via: vec![ViaEntry {
+            kind: PrincipalKind::AgentSession,
+            id: "sess-99".into(),
+        }],
+        name: "Bob".into(),
+        email: "bob@example.com".into(),
+    };
+    let carol = ByChain::user("carol", "Carol", "carol@example.com");
+
+    // `main@1` (Alice): initializes `src/calc.rs` (3 lines) and `src/stable.rs`
+    let mut f1 = BTreeMap::new();
+    f1.insert(
+        "src/calc.rs".into(),
+        b"fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n".to_vec(),
+    );
+    f1.insert("src/stable.rs".into(), b"pub const V: u32 = 1;\n".to_vec());
+    let t1 = store_tree(&store, &f1);
+    let r1 = store_rev(
+        &store,
+        t1,
+        vec![],
+        vec![
+            ChangedEntry {
+                path: b"src/calc.rs".to_vec(),
+                op: ChangedOp::Add,
+                new_kind: None,
+                new_id: None,
+                old_kind: None,
+                old_path: None,
+            },
+            ChangedEntry {
+                path: b"src/stable.rs".to_vec(),
+                op: ChangedOp::Add,
+                new_kind: None,
+                new_id: None,
+                old_kind: None,
+                old_path: None,
+            },
+        ],
+        alice.clone(),
+        "main@1",
+    );
+    put_main_seq_entry(&store, repo, 1, &r1, &t1, 100).unwrap();
+
+    // `main@2` (Bob's agent `sess-99`): modifies line 2 of `src/calc.rs` and appends `sub`
+    let mut f2 = f1.clone();
+    f2.insert(
+        "src/calc.rs".into(),
+        b"fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\nfn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n"
+            .to_vec(),
+    );
+    let t2 = store_tree(&store, &f2);
+    let r2 = store_rev(
+        &store,
+        t2,
+        vec![r1],
+        vec![ChangedEntry {
+            path: b"src/calc.rs".to_vec(),
+            op: ChangedOp::Mod,
+            new_kind: None,
+            new_id: None,
+            old_kind: None,
+            old_path: None,
+        }],
+        bob_agent.clone(),
+        "main@2",
+    );
+    put_main_seq_entry(&store, repo, 2, &r2, &t2, 200).unwrap();
+
+    // `main@3` (Carol): renames `src/calc.rs` -> `src/math.rs` and edits line 5 (`a.saturating_sub(b)`)
+    let mut f3 = f2.clone();
+    f3.remove("src/calc.rs");
+    f3.insert(
+        "src/math.rs".into(),
+        b"fn add(a: i32, b: i32) -> i32 {\n    a.saturating_add(b)\n}\nfn sub(a: i32, b: i32) -> i32 {\n    a.saturating_sub(b)\n}\n"
+            .to_vec(),
+    );
+    let t3 = store_tree(&store, &f3);
+    let r3 = store_rev(
+        &store,
+        t3,
+        vec![r2],
+        vec![ChangedEntry {
+            path: b"src/math.rs".to_vec(),
+            op: ChangedOp::Rename,
+            new_kind: None,
+            new_id: None,
+            old_kind: None,
+            old_path: Some(b"src/calc.rs".to_vec()),
+        }],
+        carol.clone(),
+        "main@3",
+    );
+    put_main_seq_entry(&store, repo, 3, &r3, &t3, 300).unwrap();
+
+    // External direct push commit `H` (off `r1`, NOT on `main_seq`) adds `src/from_direct_push.rs`!
+    // Per §12 line 631 (`allow_direct_push`), `main@4` is a 2-parent merge with `parents = [H, r3]`
+    // where `Revision.changed` (relative to `parents[0] = H`) only listed `src/math.rs`!
+    // Diffing against BOTH parents MUST record BOTH `src/from_direct_push.rs` AND `src/math.rs`
+    // at `main@4`, while `src/stable.rs` (identical in `H`, `r3`, and `r4`) stays `[1]`!
+    let mut fh = f1.clone();
+    fh.insert(
+        "src/from_direct_push.rs".into(),
+        b"pub fn external_host_push() {}\n".to_vec(),
+    );
+    let th = store_tree(&store, &fh);
+    let rh = store_rev(&store, th, vec![r1], vec![], alice.clone(), "host push H");
+
+    let mut f4 = f3.clone();
+    f4.insert(
+        "src/from_direct_push.rs".into(),
+        b"pub fn external_host_push() {}\n".to_vec(),
+    );
+    let t4 = store_tree(&store, &f4);
+    let r4 = store_rev(
+        &store,
+        t4,
+        vec![r3, rh], // parent 1 = `r3` (`main@3`, for `--first-parent` linear main), parent 2 = `rh`
+        vec![],       // intentionally empty `changed` to prove merge tree-diff against BOTH parents!
+        carol.clone(),
+        "main@4 merge",
+    );
+    put_main_seq_entry(&store, repo, 4, &r4, &t4, 400).unwrap();
+
+    derive_step(&store, repo, 4).unwrap();
+    assert_eq!(get_derived_seq(&store, repo).unwrap(), 4);
+
+    // Verify 2-parent merge path history
+    assert_eq!(get_path_history(&store, repo, "src/stable.rs").unwrap(), vec![1]);
+    assert_eq!(get_path_history(&store, repo, "src/calc.rs").unwrap(), vec![1, 2, 3, 4]);
+    assert_eq!(get_path_history(&store, repo, "src/math.rs").unwrap(), vec![3, 4]);
+    assert_eq!(
+        get_path_history(&store, repo, "src/from_direct_push.rs").unwrap(),
+        vec![4]
+    );
+
+    // Verify `--first-parent` line blame on `src/math.rs` at `main@4` (following rename `src/calc.rs -> src/math.rs`!)
+    let blame = blame_at_main_seq(&store, repo, "src/math.rs", 4).unwrap();
+    assert_eq!(blame.len(), 6);
+    // Line 1 (`fn add...`) & Line 3 (`}`) came from Alice at `main@1`!
+    assert_eq!(blame[0].line_no, 1);
+    assert_eq!(blame[0].main_seq, 1);
+    assert_eq!(blame[0].rev_id, r1);
+    assert_eq!(blame[0].by_chain, alice);
+    assert_eq!(blame[2].main_seq, 1);
+
+    // Line 2 (`a.saturating_add(b)`), Line 4 (`fn sub...`), Line 6 (`}`) came from Bob's agent at `main@2`!
+    assert_eq!(blame[1].main_seq, 2);
+    assert_eq!(blame[1].rev_id, r2);
+    assert_eq!(blame[1].by_chain, bob_agent);
+    assert_eq!(blame[3].main_seq, 2);
+    assert_eq!(blame[5].main_seq, 2);
+
+    // Line 5 (`a.saturating_sub(b)`) came from Carol at `main@3`!
+    assert_eq!(blame[4].main_seq, 3);
+    assert_eq!(blame[4].rev_id, r3);
+    assert_eq!(blame[4].by_chain, carol);
+
+    // Verify `src/from_direct_push.rs` brought in by 2-parent merge `main@4` (first parent `r3` lacked it)
+    // is attributed under `--first-parent` to `main@4`!
+    let merge_file_blame =
+        blame_at_main_seq(&store, repo, "src/from_direct_push.rs", 4).unwrap();
+    assert_eq!(merge_file_blame.len(), 1);
+    assert_eq!(merge_file_blame[0].main_seq, 4);
+    assert_eq!(merge_file_blame[0].rev_id, r4);
+
+    // Verify blame was cached in `KvPartition::Derived` (`kind = 2`) and `purge_blame_cache` deletes it!
+    assert!(
+        store
+            .kv_get(
+                KvPartition::Derived,
+                &blame_cache_key(repo, "src/math.rs", 4)
+            )
+            .unwrap()
+            .is_some()
+    );
+    let cached_again = blame_at_main_seq(&store, repo, "src/math.rs", 4).unwrap();
+    assert_eq!(cached_again, blame);
+    assert_eq!(purge_blame_cache(&store, repo, Some("src/math.rs")).unwrap(), 1);
+    assert!(
+        store
+            .kv_get(
+                KvPartition::Derived,
+                &blame_cache_key(repo, "src/math.rs", 4)
+            )
+            .unwrap()
+            .is_none()
+    );
+}
+
+// ── 4. `OWNERS`, `.eh/project.toml` Key-by-Key Precedence, and `acls.toml` ──
+
+#[test]
+fn owners_prefix_tree_eh_project_precedence_and_acl_domain_hash() {
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    files.insert(
+        ".wot/config.toml".into(),
+        r#"
+[workspace]
+scratch_paths = ["target/", "node_modules/"]
+keep_ignored = [".env.example"]
+protected_paths = ["infra/prod/**"]
+warm_seed = "cargo check"
+
+[access]
+auto_approve_if = "checks_pass"
+self_approve = true
+hardware_key_for_owner_actions = false
+
+[checks]
+landing_mode = "train"
+registry_allowlist = ["https://crates.io"]
+"#
+        .into(),
+    );
+
+    // `.eh/project.toml` overrides ONLY `warm_seed` (at root level), `protected_paths`, and `[access].self_approve`,
+    // while `.wot/config.toml`'s `scratch_paths`, `keep_ignored`, `auto_approve_if = "checks_pass"`,
+    // and `[checks]` MUST remain intact (key-by-key precedence)!
+    files.insert(
+        ".eh/project.toml".into(),
+        r#"
+warm_seed = "cargo build --locked"
+protected_paths = ["certs/*.pem"]
+disk_budget = "16GiB"
+
+[access]
+self_approve = false
+"#
+        .into(),
+    );
+
+    files.insert(
+        "OWNERS".into(),
+        r#"
+inherit = true
+owners = ["alice", "group:leads"]
+"#
+        .into(),
+    );
+    files.insert(
+        "apps/OWNERS".into(),
+        r#"
+inherit = true
+owners = ["bob"]
+auto_approve_if = "coordinator"
+"#
+        .into(),
+    );
+    files.insert(
+        "apps/vault/OWNERS".into(),
+        r#"
+inherit = false
+owners = ["dave"]
+auto_approve_if = "none"
+self_approve = true
+"#
+        .into(),
+    );
+
+    let owners_map = OwnersMap::build_from_file_map(&files).unwrap();
+
+    // Key-by-key precedence assertions
+    assert_eq!(
+        owners_map.config.workspace.scratch_paths,
+        vec!["target/", "node_modules/"]
+    );
+    assert_eq!(owners_map.config.workspace.keep_ignored, vec![".env.example"]);
+    assert_eq!(
+        owners_map.config.workspace.warm_seed.as_deref(),
+        Some("cargo build --locked")
+    );
+    assert_eq!(
+        owners_map.config.workspace.protected_paths,
+        vec!["certs/*.pem"]
+    );
+    assert_eq!(
+        owners_map.config.workspace.disk_budget.as_deref(),
+        Some("16GiB")
+    );
+    assert_eq!(
+        owners_map.config.access.auto_approve_if,
+        AutoApprovePolicy::ChecksPass
+    );
+    assert!(!owners_map.config.access.self_approve);
+    assert_eq!(owners_map.config.checks.landing_mode, "train");
+
+    let mut groups = BTreeMap::new();
+    groups.insert("leads".into(), BTreeSet::from(["carol".into()]));
+
+    // Root owner check (`alice` + `carol` via `group:leads`)
+    assert!(owners_map.is_root_owner("alice", Some(&groups), &[]));
+    assert!(owners_map.is_root_owner("carol", Some(&groups), &[]));
+    assert!(!owners_map.is_root_owner("bob", Some(&groups), &[]));
+
+    // Inherited directory `apps/api/lib.rs` -> `{alice, carol, bob}`, `auto_approve_if = Coordinator`, `self_approve = false`
+    let api_dec = owners_map
+        .resolve("apps/api/lib.rs", Some(&groups), &[])
+        .unwrap();
+    assert_eq!(
+        api_dec.required_approvers,
+        BTreeSet::from(["alice".into(), "bob".into(), "carol".into()])
+    );
+    assert_eq!(api_dec.auto_approve_if, AutoApprovePolicy::Coordinator);
+    assert!(!api_dec.self_approve);
+    assert!(!api_dec.is_protected);
+
+    // Non-inherited directory `apps/vault/key.rs` (`inherit = false`) -> `{dave}` ONLY!
+    let vault_dec = owners_map
+        .resolve("apps/vault/key.rs", Some(&groups), &[])
+        .unwrap();
+    assert_eq!(
+        vault_dec.required_approvers,
+        BTreeSet::from(["dave".into()])
+    );
+    assert_eq!(vault_dec.auto_approve_if, AutoApprovePolicy::None);
+    assert!(vault_dec.self_approve);
+
+    // Protected files (`.wot/checks/test.toml`, `certs/prod.pem`) ALWAYS force `auto_approve_if = None`!
+    let chk_dec = owners_map
+        .resolve(".wot/checks/test.toml", Some(&groups), &[])
+        .unwrap();
+    assert!(chk_dec.is_protected);
+    assert!(chk_dec.requires_root_owner);
+    assert_eq!(chk_dec.auto_approve_if, AutoApprovePolicy::None);
+    assert_eq!(
+        chk_dec.required_approvers,
+        BTreeSet::from(["alice".into(), "carol".into()])
+    );
+
+    let cert_dec = owners_map
+        .resolve("certs/prod.pem", Some(&groups), &[])
+        .unwrap();
+    assert!(cert_dec.is_protected);
+    assert_eq!(cert_dec.auto_approve_if, AutoApprovePolicy::None);
+
+    // Brain-owner fallback when a repository has NO root `OWNERS` file (§9.1)
+    let empty_owners = OwnersMap::build_from_file_map(&BTreeMap::new()).unwrap();
+    assert!(empty_owners.is_root_owner("brain_admin", None, &["brain_admin".into()]));
+
+    // `config/acls.toml`: longest matching `path_prefix`, default-deny when rules exist, `acl_domain_hash`
+    let acl_toml = r#"
+[groups]
+core = ["alice", "bob"]
+
+[[repos.wot.rules]]
+path_prefix = "src/"
+read = ["group:core", "charlie"]
+write = ["group:core"]
+
+[[repos.wot.rules]]
+path_prefix = "src/secrets/"
+read = ["alice"]
+write = ["alice"]
+"#;
+    let acls = AclConfig::parse_toml(acl_toml).unwrap();
+
+    // Longest-prefix wins: `src/secrets/token.rs` matches `src/secrets/` (`alice` only), NOT `src/`!
+    assert!(acls.can_read("wot", "alice", "src/secrets/token.rs"));
+    assert!(!acls.can_read("wot", "bob", "src/secrets/token.rs"));
+    assert!(acls.can_read("wot", "bob", "src/lib.rs"));
+    assert!(acls.can_read("wot", "charlie", "src/lib.rs"));
+    assert!(!acls.can_write("wot", "charlie", "src/lib.rs"));
+    // Component boundary check: `src_other/file.rs` does NOT match `src/` -> default-deny (`false`)!
+    assert!(!acls.can_read("wot", "alice", "src_other/file.rs"));
+    assert!(!acls.can_read("wot", "alice", "README.md"));
+    // Repo with NO configured rules defaults to allow
+    assert!(acls.can_read("open_repo", "charlie", "README.md"));
+
+    // Agent session protected-path write denial even when root user `alice` has write ACL
+    let alice_sess = SessionContext {
+        principal_kind: PrincipalKind::User,
+        user_id: "alice".into(),
+        user_name: "Alice".into(),
+        user_email: "alice@example.com".into(),
+        via: Vec::new(),
+        grant: DelegationGrant::full_user_grant(),
+        expires_ns: 9_000_000_000_000,
+        revoked: false,
+        login_key_fp: [0; 32],
+        login_ns: 1_000_000_000_000,
+        hw_flags: 0,
+    };
+    let agent_sess = alice_sess
+        .delegate(
+            "s1",
+            &DelegationGrant {
+                allow_owners_approval: false,
+                ..DelegationGrant::full_user_grant()
+            },
+            300,
+            1_000_000_000_000,
+        )
+        .unwrap();
+    let matcher = ProtectedPathMatcher::default();
+    assert!(!acls.can_session_write("wot", &agent_sess, "src/OWNERS", &matcher));
+    assert!(acls.can_session_write("wot", &alice_sess, "src/OWNERS", &matcher));
+
+    // `acl_domain_hash` properties
+    let h_epoch1 = acls.acl_domain_hash("wot", 1, "src");
+    let h_epoch2 = acls.acl_domain_hash("wot", 2, "src");
+    assert_ne!(h_epoch1, h_epoch2);
+
+    // Adding an unrelated rule outside `"docs/"` does not perturb `"docs/"`'s domain hash,
+    // while changing `[groups].core` DOES change `"src"`'s domain hash!
+    let mut acls_mod = acls.clone();
+    acls_mod
+        .groups
+        .get_mut("core")
+        .unwrap()
+        .insert("dave".into());
+    assert_ne!(acls_mod.acl_domain_hash("wot", 1, "src"), h_epoch1);
+}
+
+// ── 5. Package Graph (G3 Manifests + G5 Lockfiles, `--affected` 0 False Negatives, Minimal `input_root`) ─
+
+#[test]
+fn pkg_graph_all_ecosystems_lockfiles_zero_false_negatives_and_minimal_input_root() {
+    let mut base_files: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Cargo workspace (`core -> mid -> app`, plus independent `cli`) + `Cargo.lock`
+    base_files.insert(
+        "Cargo.toml".into(),
+        r#"
+[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+core_lib = { path = "crates/core_lib" }
+mid_lib = { path = "crates/mid_lib" }
+serde = "1.0"
+ratatui = "0.30"
+"#
+        .into(),
+    );
+    base_files.insert(
+        "crates/core_lib/Cargo.toml".into(),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde.workspace = true\n".into(),
+    );
+    base_files.insert("crates/core_lib/src/lib.rs".into(), "pub fn core() {}\n".into());
+    base_files.insert(
+        "crates/mid_lib/Cargo.toml".into(),
+        "[package]\nname = \"mid_lib\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore_lib.workspace = true\n".into(),
+    );
+    base_files.insert("crates/mid_lib/src/lib.rs".into(), "pub fn mid() {}\n".into());
+    base_files.insert(
+        "crates/app_srv/Cargo.toml".into(),
+        "[package]\nname = \"app_srv\"\nversion = \"0.1.0\"\n\n[dependencies]\nmid_lib.workspace = true\n".into(),
+    );
+    base_files.insert("crates/app_srv/src/main.rs".into(), "fn main() {}\n".into());
+    base_files.insert(
+        "crates/tui_only/Cargo.toml".into(),
+        "[package]\nname = \"tui_only\"\nversion = \"0.1.0\"\n\n[dependencies]\nratatui.workspace = true\n".into(),
+    );
+    base_files.insert("crates/tui_only/src/lib.rs".into(), "pub fn ui() {}\n".into());
+    base_files.insert(
+        "Cargo.lock".into(),
+        r#"
+[[package]]
+name = "core_lib"
+version = "0.1.0"
+dependencies = ["serde"]
+
+[[package]]
+name = "mid_lib"
+version = "0.1.0"
+dependencies = ["core_lib"]
+
+[[package]]
+name = "app_srv"
+version = "0.1.0"
+dependencies = ["mid_lib"]
+
+[[package]]
+name = "tui_only"
+version = "0.1.0"
+dependencies = ["ratatui"]
+
+[[package]]
+name = "serde"
+version = "1.0.200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aaa111"
+dependencies = ["serde_derive"]
+
+[[package]]
+name = "serde_derive"
+version = "1.0.200"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbb222"
+
+[[package]]
+name = "ratatui"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ccc333"
+"#
+        .into(),
+    );
+
+    // 2. pnpm workspace (`pnpm-workspace.yaml` + `package.json` + `pnpm-lock.yaml`)
+    base_files.insert(
+        "pnpm-workspace.yaml".into(),
+        "packages:\n  - 'web/*'\n".into(),
+    );
+    base_files.insert(
+        "web/ui/package.json".into(),
+        r#"{"name": "@wot/ui", "version": "1.0.0", "dependencies": {"zod": "^3.22.0"}}"#.into(),
+    );
+    base_files.insert(
+        "web/portal/package.json".into(),
+        r#"{"name": "@wot/portal", "version": "1.0.0", "dependencies": {"@wot/ui": "workspace:*"}}"#.into(),
+    );
+    base_files.insert(
+        "pnpm-lock.yaml".into(),
+        r#"
+lockfileVersion: '9.0'
+importers:
+  web/ui:
+    dependencies:
+      zod:
+        specifier: ^3.22.0
+        version: 3.22.4
+  web/portal:
+    dependencies:
+      '@wot/ui':
+        specifier: workspace:*
+        version: link:../ui
+packages:
+  zod@3.22.4:
+    resolution: {integrity: sha512-zodOld}
+"#
+        .into(),
+    );
+
+    // 3. Go workspace (`go.work` + `go.mod` + `go.sum`)
+    base_files.insert("go.work".into(), "go 1.23\nuse (\n    ./go/pkg_a\n    ./go/svc_b\n)\n".into());
+    base_files.insert(
+        "go/pkg_a/go.mod".into(),
+        "module example.com/pkg_a\ngo 1.23\nrequire golang.org/x/sys v0.20.0\n".into(),
+    );
+    base_files.insert(
+        "go/svc_b/go.mod".into(),
+        "module example.com/svc_b\ngo 1.23\nrequire example.com/pkg_a v0.0.0\nreplace example.com/pkg_a => ../pkg_a\n".into(),
+    );
+    base_files.insert(
+        "go.sum".into(),
+        "golang.org/x/sys v0.20.0 h1:oldhash=\n".into(),
+    );
+
+    // 4. Python / `uv` workspace (`pyproject.toml` + `uv.lock`)
+    base_files.insert(
+        "pyproject.toml".into(),
+        "[tool.uv.workspace]\nmembers = [\"py/*\"]\n".into(),
+    );
+    base_files.insert(
+        "py/common_py/pyproject.toml".into(),
+        "[project]\nname = \"common_py\"\nversion = \"0.1.0\"\ndependencies = [\"pydantic>=2.0\"]\n".into(),
+    );
+    base_files.insert(
+        "py/worker_py/pyproject.toml".into(),
+        "[project]\nname = \"worker-py\"\nversion = \"0.1.0\"\ndependencies = [\"common-py\"]\n\n[tool.uv.sources]\ncommon-py = { workspace = true }\n".into(),
+    );
+    base_files.insert(
+        "uv.lock".into(),
+        r#"
+version = 1
+
+[[package]]
+name = "common-py"
+version = "0.1.0"
+source = { editable = "py/common_py" }
+dependencies = [{ name = "pydantic" }]
+
+[[package]]
+name = "worker-py"
+version = "0.1.0"
+source = { editable = "py/worker_py" }
+dependencies = [{ name = "common-py" }]
+
+[[package]]
+name = "pydantic"
+version = "2.7.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { hash = "sha256:pydanticOld" }
+"#
+        .into(),
+    );
+
+    let base_graph = PackageGraph::build_from_file_map(&base_files).unwrap();
+
+    // Also test npm `package-lock.json` and Yarn `yarn.lock` parsers independently!
+    let mut npm_files = BTreeMap::new();
+    npm_files.insert(
+        "package.json".into(),
+        r#"{"name": "root", "workspaces": ["pkgs/*"]}"#.into(),
+    );
+    npm_files.insert(
+        "pkgs/lib/package.json".into(),
+        r#"{"name": "@n/lib", "dependencies": {"chalk": "^5.0.0"}}"#.into(),
+    );
+    npm_files.insert(
+        "pkgs/cli/package.json".into(),
+        r#"{"name": "@n/cli", "dependencies": {"@n/lib": "1.0.0"}}"#.into(),
+    );
+    npm_files.insert(
+        "package-lock.json".into(),
+        r#"{
+          "name": "root",
+          "lockfileVersion": 3,
+          "packages": {
+            "pkgs/lib": { "name": "@n/lib", "dependencies": { "chalk": "^5.0.0" } },
+            "pkgs/cli": { "name": "@n/cli", "dependencies": { "@n/lib": "1.0.0" } },
+            "node_modules/@n/lib": { "resolved": "pkgs/lib", "link": true },
+            "node_modules/chalk": { "version": "5.3.0", "integrity": "sha512-chalk1" }
+          }
+        }"#
+        .into(),
+    );
+    let npm_graph = PackageGraph::build_from_file_map(&npm_files).unwrap();
+    assert_eq!(npm_graph.packages["js:@n/cli@pkgs/cli"].adapter, PackageAdapter::Npm);
+    assert!(
+        npm_graph.packages["js:@n/cli@pkgs/cli"]
+            .workspace_deps
+            .contains("js:@n/lib@pkgs/lib")
+    );
+    assert!(
+        npm_graph.packages["js:@n/cli@pkgs/cli"]
+            .external_deps
+            .contains("js:chalk")
+    );
+
+    let mut yarn_files = BTreeMap::new();
+    yarn_files.insert(
+        "package.json".into(),
+        r#"{"name": "yroot", "workspaces": {"packages": ["packages/*"]}}"#.into(),
+    );
+    yarn_files.insert(
+        "packages/a/package.json".into(),
+        r#"{"name": "@y/a", "dependencies": {"lodash": "^4.17.0"}}"#.into(),
+    );
+    yarn_files.insert(
+        "packages/b/package.json".into(),
+        r#"{"name": "@y/b", "dependencies": {"@y/a": "workspace:*"}}"#.into(),
+    );
+    yarn_files.insert(
+        "yarn.lock".into(),
+        "\"@y/b@workspace:packages/b\":\n  version: 0.0.0-use.local\n  dependencies:\n    \"@y/a\": \"workspace:*\"\n\n\"lodash@^4.17.0\":\n  version \"4.17.21\"\n  integrity sha512-lodash\n"
+            .into(),
+    );
+    let yarn_graph = PackageGraph::build_from_file_map(&yarn_files).unwrap();
+    assert_eq!(yarn_graph.packages["js:@y/b@packages/b"].adapter, PackageAdapter::Yarn);
+    assert!(
+        yarn_graph.packages["js:@y/b@packages/b"]
+            .workspace_deps
+            .contains("js:@y/a@packages/a")
+    );
+
+    // Declare ratified checks across ALL 4 ecosystems!
+    let checks = vec![
+        parse_check_toml(
+            r#"
+name = "cargo-app"
+kind = "test"
+cmd = ["cargo", "test", "-p", "app_srv"]
+inputs = ["crates/app_srv/**", "Cargo.lock"]
+package_adapter = "cargo"
+"#,
+        )
+        .unwrap(),
+        parse_check_toml(
+            r#"
+name = "cargo-tui"
+kind = "test"
+cmd = ["cargo", "test", "-p", "tui_only"]
+inputs = ["crates/tui_only/**", "Cargo.lock"]
+package_adapter = "cargo"
+"#,
+        )
+        .unwrap(),
+        parse_check_toml(
+            r#"
+name = "pnpm-portal"
+kind = "build"
+cmd = ["pnpm", "--filter", "@wot/portal", "build"]
+inputs = ["web/portal/**", "pnpm-lock.yaml"]
+package_adapter = "pnpm"
+"#,
+        )
+        .unwrap(),
+        parse_check_toml(
+            r#"
+name = "go-svc-b"
+kind = "test"
+cmd = ["go", "test", "./go/svc_b/..."]
+inputs = ["go/svc_b/**", "go.sum"]
+package_adapter = "go"
+"#,
+        )
+        .unwrap(),
+        parse_check_toml(
+            r#"
+name = "uv-worker"
+kind = "test"
+cmd = ["uv", "run", "--package", "worker-py", "pytest"]
+inputs = ["py/worker_py/**", "uv.lock"]
+package_adapter = "uv"
+"#,
+        )
+        .unwrap(),
+    ];
+
+    // Scenario A: Edit `crates/core_lib/src/lib.rs` (2 hops below `app_srv` via `mid_lib`)
+    // MUST trigger `cargo-app` (0 false negatives!), and NOT `cargo-tui` / `pnpm-portal` / `go-svc-b` / `uv-worker`!
+    let plan_a = compute_affected_checks(
+        Some(&base_graph),
+        &base_graph,
+        &checks,
+        &["crates/core_lib/src/lib.rs".into()],
+    )
+    .unwrap();
+    let names_a: Vec<&str> = plan_a.affected_checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names_a, vec!["cargo-app"]);
+
+    // Scenario B: Transitive external lockfile bump (`serde_derive` checksum changes in `Cargo.lock`,
+    // where `app_srv -> mid_lib -> core_lib -> serde -> serde_derive`, while `tui_only -> ratatui` is untouched!)
+    let mut bumped_files = base_files.clone();
+    bumped_files.insert(
+        "Cargo.lock".into(),
+        base_files["Cargo.lock"].replace("bbb222", "bbb999_updated"),
+    );
+    let bumped_graph = PackageGraph::build_from_file_map(&bumped_files).unwrap();
+    let plan_b = compute_affected_checks(
+        Some(&base_graph),
+        &bumped_graph,
+        &checks,
+        &["Cargo.lock".into()],
+    )
+    .unwrap();
+    let names_b: Vec<&str> = plan_b.affected_checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names_b, vec!["cargo-app"]);
+
+    // Scenario C: Edit `web/ui/index.ts`, `go/pkg_a/a.go`, and `uv.lock` (`pydantic` hash bump)
+    let mut multi_files = base_files.clone();
+    multi_files.insert(
+        "uv.lock".into(),
+        base_files["uv.lock"].replace("pydanticOld", "pydanticNew"),
+    );
+    let multi_graph = PackageGraph::build_from_file_map(&multi_files).unwrap();
+    let plan_c = compute_affected_checks(
+        Some(&base_graph),
+        &multi_graph,
+        &checks,
+        &[
+            "web/ui/index.ts".into(),
+            "go/pkg_a/a.go".into(),
+            "uv.lock".into(),
+        ],
+    )
+    .unwrap();
+    let names_c: BTreeSet<&str> = plan_c.affected_checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        names_c,
+        BTreeSet::from(["pnpm-portal", "go-svc-b", "uv-worker"])
+    );
+
+    // Scenario D: Exhaustive zero-false-negative check across every single package file & lockfile!
+    // Ground-truth oracle: if package P is edited, every check whose transitive forward closure contains P MUST be in `affected_checks`!
+    let check_closures: Vec<(&str, BTreeSet<String>)> = vec![
+        (
+            "cargo-app",
+            base_graph.transitive_forward_workspace_deps(&BTreeSet::from([
+                "cargo:app_srv@crates/app_srv".into(),
+            ])),
+        ),
+        (
+            "cargo-tui",
+            base_graph.transitive_forward_workspace_deps(&BTreeSet::from([
+                "cargo:tui_only@crates/tui_only".into(),
+            ])),
+        ),
+        (
+            "pnpm-portal",
+            base_graph.transitive_forward_workspace_deps(&BTreeSet::from([
+                "js:@wot/portal@web/portal".into(),
+            ])),
+        ),
+        (
+            "go-svc-b",
+            base_graph.transitive_forward_workspace_deps(&BTreeSet::from([
+                "go:example.com/svc_b@go/svc_b".into(),
+            ])),
+        ),
+        (
+            "uv-worker",
+            base_graph.transitive_forward_workspace_deps(&BTreeSet::from([
+                "uv:worker-py@py/worker_py".into(),
+            ])),
+        ),
+    ];
+    for pkg in base_graph.packages.values() {
+        let probe_edit = format!("{}/edited_file.txt", pkg.dir);
+        let plan = compute_affected_checks(
+            Some(&base_graph),
+            &base_graph,
+            &checks,
+            std::slice::from_ref(&probe_edit),
+        )
+        .unwrap();
+        let got: BTreeSet<&str> = plan.affected_checks.iter().map(|c| c.name.as_str()).collect();
+        for (chk_name, closure) in &check_closures {
+            if closure.contains(&pkg.id) {
+                assert!(
+                    got.contains(chk_name),
+                    "FALSE NEGATIVE: editing `{probe_edit}` ({}) failed to trigger `{chk_name}`!",
+                    pkg.id
+                );
+            }
+        }
+    }
+
+    // Scenario E: Minimal `Action.input_root` subtree invariance to unrelated package edits!
+    let tmp = tempdir().unwrap();
+    let store = LooseStore::open(tmp.path()).unwrap();
+    let byte_map_1: BTreeMap<String, Vec<u8>> = base_files
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
+        .collect();
+    let full_tree_1 = store_tree(&store, &byte_map_1);
+    let min_root_1 =
+        compute_minimal_input_root(&store, &full_tree_1, &base_graph, &checks[0]).unwrap();
+
+    // Edit `crates/tui_only/src/lib.rs` AND `web/portal/app.ts` (unrelated to `cargo-app`!)
+    let mut byte_map_2 = byte_map_1.clone();
+    byte_map_2.insert(
+        "crates/tui_only/src/lib.rs".into(),
+        b"pub fn completely_rewritten_tui() {}\n".to_vec(),
+    );
+    byte_map_2.insert("web/portal/app.ts".into(), b"export const x = 42;\n".to_vec());
+    let full_tree_2 = store_tree(&store, &byte_map_2);
+    assert_ne!(full_tree_1, full_tree_2);
+    let min_root_2 =
+        compute_minimal_input_root(&store, &full_tree_2, &base_graph, &checks[0]).unwrap();
+    assert_eq!(
+        min_root_1, min_root_2,
+        "minimal input_root for `cargo-app` MUST stay identical when unrelated sibling packages change!"
+    );
+
+    // Edit `crates/core_lib/src/lib.rs` (transitive dependency of `cargo-app`!) -> `input_root` MUST change!
+    let mut byte_map_3 = byte_map_2.clone();
+    byte_map_3.insert(
+        "crates/core_lib/src/lib.rs".into(),
+        b"pub fn core_modified() {}\n".to_vec(),
+    );
+    let full_tree_3 = store_tree(&store, &byte_map_3);
+    let min_root_3 =
+        compute_minimal_input_root(&store, &full_tree_3, &base_graph, &checks[0]).unwrap();
+    assert_ne!(min_root_1, min_root_3);
+}
+
+// ── 6. SCIP Symbol Index (`kind = 6`, G8: Rust, TypeScript & `.scip` Binary) ─
+
+#[test]
+fn scip_rust_typescript_and_protobuf_binary_symbol_lookup() {
+    let tmp = tempdir().unwrap();
+    let store = LooseStore::open(tmp.path()).unwrap();
+    let repo = "scip_repo";
+
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "src/engine.rs".into(),
+        br##"
+/* Nested /* struct IgnoredCommentStruct {} */ block comment */
+const FAKE_RAW: &str = r#"struct IgnoredRawStringStruct {}"#;
+
+pub struct QueryEngine<'a> {
+    pub label: &'a str,
+}
+
+impl<'a> QueryEngine<'a> {
+    pub fn execute_plan(&self) -> bool {
+        true
+    }
+}
+"##
+        .to_vec(),
+    );
+    files.insert(
+        "src/caller.rs".into(),
+        br#"
+use crate::engine::QueryEngine;
+
+pub fn run_caller() {
+    let eng = QueryEngine { label: "ok" };
+    let _ = eng.execute_plan();
+}
+"#
+        .to_vec(),
+    );
+    files.insert(
+        "web/client.ts".into(),
+        br#"
+// interface FakeCommentInterface {}
+export interface SearchClient {
+    runQuery(q: string): Promise<number>;
+}
+
+export class HttpSearchClient implements SearchClient {
+    async runQuery(q: string): Promise<number> {
+        return q.length;
+    }
+}
+
+export function createClient(): SearchClient {
+    return new HttpSearchClient();
+}
+"#
+        .to_vec(),
+    );
+    files.insert(
+        "secrets/hidden.rs".into(),
+        b"pub struct QueryEngine {}\n".to_vec(),
+    );
+
+    let tree_id = store_tree(&store, &files);
+    let rev_id = store_rev(
+        &store,
+        tree_id,
+        vec![],
+        vec![],
+        ByChain::user("alice", "Alice", "alice@example.com"),
+        "scip test",
+    );
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 100).unwrap();
+
+    // 1. Rust `QueryEngine` definition + cross-file references (ignoring comments, lifetimes `'a`, and raw strings!)
+    let qe_hits = symbols(&store, repo, "QueryEngine", &AtSelector::Main(1)).unwrap();
+    assert!(
+        qe_hits
+            .iter()
+            .any(|r| r.role == SymbolRole::Definition
+                && r.kind == SymbolKind::Struct
+                && r.path == "src/engine.rs")
+    );
+    assert!(
+        qe_hits
+            .iter()
+            .any(|r| r.role == SymbolRole::Reference && r.path == "src/caller.rs")
+    );
+    assert!(
+        symbols(&store, repo, "IgnoredCommentStruct", &AtSelector::Main(1))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        symbols(&store, repo, "IgnoredRawStringStruct", &AtSelector::Main(1))
+            .unwrap()
+            .is_empty()
+    );
+
+    // 2. TypeScript `SearchClient` interface & `HttpSearchClient` class + references
+    let ts_hits = symbols(&store, repo, "SearchClient", &AtSelector::Main(1)).unwrap();
+    assert_eq!(ts_hits[0].role, SymbolRole::Definition);
+    assert_eq!(ts_hits[0].kind, SymbolKind::Interface);
+    assert!(ts_hits.iter().filter(|r| r.role == SymbolRole::Reference).count() >= 2);
+
+    // 3. ACL-filtered `symbols_with_acl` hides `secrets/hidden.rs`!
+    let acls = AclConfig::parse_toml(
+        r#"
+[[repos.scip_repo.rules]]
+path_prefix = "src/"
+read = ["bob"]
+write = ["bob"]
+
+[[repos.scip_repo.rules]]
+path_prefix = "secrets/"
+read = ["alice"]
+write = ["alice"]
+"#,
+    )
+    .unwrap();
+    let bob_qe =
+        symbols_with_acl(&store, Some(&acls), "bob", repo, "QueryEngine", &AtSelector::Main(1))
+            .unwrap();
+    assert!(bob_qe.iter().all(|r| !r.path.starts_with("secrets/")));
+
+    // 4. Standard `.scip` binary protobuf ingestion (`scip.proto` wire format)
+    let external_scip = ScipRevIndex {
+        records: vec![
+            SymbolRecord {
+                name: "ExternalProtoSym".into(),
+                symbol: "rust-analyzer cargo ext 1.0.0 ExternalProtoSym#".into(),
+                role: SymbolRole::Definition,
+                kind: SymbolKind::Struct,
+                path: "src/proto_gen.rs".into(),
+                line: 10,
+                column: 5,
+                end_line: 10,
+                end_column: 21,
+                language: "rust".into(),
+            },
+            SymbolRecord {
+                name: "ExternalProtoSym".into(),
+                symbol: "rust-analyzer cargo ext 1.0.0 ExternalProtoSym#".into(),
+                role: SymbolRole::Reference,
+                kind: SymbolKind::Struct,
+                path: "src/caller.rs".into(),
+                line: 4,
+                column: 9,
+                end_line: 4,
+                end_column: 25,
+                language: "rust".into(),
+            },
+        ],
+    };
+    let scip_proto_bytes = encode_scip_protobuf_bytes(&external_scip);
+    ingest_scip_binary_for_rev(&store, repo, &rev_id, &scip_proto_bytes).unwrap();
+
+    let proto_hits = symbols(&store, repo, "ExternalProtoSym", &AtSelector::Rev(rev_id)).unwrap();
+    assert_eq!(proto_hits.len(), 2);
+    assert_eq!(proto_hits[0].role, SymbolRole::Definition);
+    assert_eq!(proto_hits[0].line, 10);
+    assert_eq!(proto_hits[1].role, SymbolRole::Reference);
+}
+
+// ── 7. End-to-End `derive_step` (105 Landings + Checkpoint) & `wait_for_derived_seq` Fence ─
+
+#[test]
+fn atomic_derive_step_105_landings_ratified_checks_and_fence_helper() {
+    let tmp = tempdir().unwrap();
+    let store = Arc::new(LooseStore::open(tmp.path()).unwrap());
+    let repo = "e2e_derive";
+    let alice = ByChain::user("alice", "Alice", "alice@example.com");
+
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "OWNERS".into(),
+        b"owners = [\"alice\"]\nself_approve = true\n".to_vec(),
+    );
+    files.insert(
+        "Cargo.toml".into(),
+        b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_vec(),
+    );
+    files.insert(
+        ".wot/checks/demo-test.toml".into(),
+        b"name = \"demo-test\"\nkind = \"test\"\ncmd = [\"cargo\", \"test\"]\ninputs = [\"src/**\"]\npackage_adapter = \"cargo\"\n"
+            .to_vec(),
+    );
+
+    let mut prev_rev = None;
+    for seq in 1..=105u64 {
+        let path = format!("src/mod_{:03}.rs", seq % 20);
+        files.insert(
+            path.clone(),
+            format!("pub fn step_{seq}() {{ println!(\"step {seq}\"); }}\n").into_bytes(),
+        );
+        let tree_id = store_tree(store.as_ref(), &files);
+        let rev_id = store_rev(
+            store.as_ref(),
+            tree_id,
+            prev_rev.into_iter().collect(),
+            vec![ChangedEntry {
+                path: path.into_bytes(),
+                op: ChangedOp::Mod,
+                new_kind: None,
+                new_id: None,
+                old_kind: None,
+                old_path: None,
+            }],
+            alice.clone(),
+            &format!("land {seq}"),
+        );
+        put_main_seq_entry(store.as_ref(), repo, seq, &rev_id, &tree_id, seq as i64).unwrap();
+        prev_rev = Some(rev_id);
+    }
+
+    // Before `derive_step`, fence times out cleanly when `derived_seq == 0 < 5`
+    assert_eq!(
+        wait_for_derived_seq(store.as_ref(), repo, 5, 10).unwrap(),
+        DeriveFenceStatus::TimedOut {
+            current_seq: 0,
+            target_seq: 5
+        }
+    );
+
+    // Spawn background thread advancing `derive_step` while foreground waits on `DERIVE_FENCE_TIMEOUT_MS = 250`
+    let bg_store = Arc::clone(&store);
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        derive_step(bg_store.as_ref(), repo, 105).unwrap()
+    });
+
+    let fence = wait_for_derived_seq(store.as_ref(), repo, 105, DERIVE_FENCE_TIMEOUT_MS).unwrap();
+    assert_eq!(handle.join().unwrap(), 105);
+    assert_eq!(fence, DeriveFenceStatus::Ready { derived_seq: 105 });
+
+    // Verify all derived kinds were populated atomically:
+    // - `kind = 0` ancestry at `main@105` has `generation == 105`
+    let tip_rev = prev_rev.unwrap();
+    let anc = read_ancestry_record(store.as_ref(), repo, &tip_rev)
+        .unwrap()
+        .unwrap();
+    assert_eq!(anc.generation, 105);
+    assert_eq!(anc.main_seq, Some(105));
+
+    // - `kind = 3` trigram checkpoint at `main@100` (`0x00`) + deltas `101..=105` (`0x03|*`) exist,
+    //   and stale deltas `1..=100` were pruned at checkpoint `main@100`!
+    assert!(
+        store
+            .kv_get(
+                KvPartition::Derived,
+                &derived_key(repo, DERIVED_KIND_TRIGRAM, &[0x00])
+            )
+            .unwrap()
+            .is_some()
+    );
+    let delta_entries = store
+        .kv_prefix_scan(
+            KvPartition::Derived,
+            &derived_key(repo, DERIVED_KIND_TRIGRAM, &[0x03]),
+        )
+        .unwrap();
+    assert_eq!(delta_entries.len(), 5); // exact deltas 101, 102, 103, 104, 105!
+
+    // - `kind = 4` `pkg_graph` & ratified `main@tip` checks
+    let pg = read_pkg_graph(store.as_ref(), repo).unwrap().unwrap();
+    assert!(pg.packages.contains_key("cargo:demo@"));
+    let ratified = read_ratified_checks_at_main_tip(store.as_ref(), repo).unwrap();
+    assert_eq!(ratified.len(), 1);
+    assert_eq!(ratified[0].name, "demo-test");
+
+    // - `kind = 5` `owners_map`
+    let om = read_owners_map(store.as_ref(), repo).unwrap().unwrap();
+    assert!(om.is_root_owner("alice", None, &[]));
+}

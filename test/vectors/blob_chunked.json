@@ -1,0 +1,22 @@
+{
+  "cbor_hex": "8200a30001011a009000000282a2005820c73ad9e874c36ad688d8f37c31df98843976dfe96bb70817de1ede28fef98d6e011a00505da1a20058208164bde4c7d13ed1357a4397dd4744727552c58286a76ccd768edba3d0ec20bc011a003fa25f",
+  "deterministic_input_spec": "xorshift64_seed_0x776f745f67303236_byte_msb32_len_9437184",
+  "input": {
+    "chunks": [
+      {
+        "chunk_id": "blake3:c73ad9e874c36ad688d8f37c31df98843976dfe96bb70817de1ede28fef98d6e",
+        "chunk_len": 5266849
+      },
+      {
+        "chunk_id": "blake3:8164bde4c7d13ed1357a4397dd4744727552c58286a76ccd768edba3d0ec20bc",
+        "chunk_len": 4170335
+      }
+    ],
+    "mode": 1,
+    "total_size": 9437184
+  },
+  "object_id": "blake3:e3b100bc8c51f8b3d4bd866b345fdf224075f4b8f792d8981671de78948822bd",
+  "object_type": "blob_chunked",
+  "schema_version": 1,
+  "tag": 0
+}

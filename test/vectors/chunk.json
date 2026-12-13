@@ -1,0 +1,11 @@
+{
+  "cbor_hex": "82015824776f7420676f6c64656e2066617374636463206368756e6b207061796c6f61642076370a",
+  "input": {
+    "data_hex": "776f7420676f6c64656e2066617374636463206368756e6b207061796c6f61642076370a",
+    "data_utf8": "wot golden fastcdc chunk payload v7\n"
+  },
+  "object_id": "blake3:d72d88f1130c3f6ec9a4b541f594ccb505ff494136003c69cd57fcb7effb12eb",
+  "object_type": "chunk",
+  "schema_version": 1,
+  "tag": 1
+}

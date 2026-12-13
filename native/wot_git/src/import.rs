@@ -1,0 +1,626 @@
+//! Import from a local repository, bare repository or `git bundle` into the Wot store.
+//!
+//! Order of operations (so that a rejected import has **no side effects**):
+//!
+//! 1. discover the not-yet-imported commits (parents first),
+//! 2. run the §4.3 sanitizer over every one of their trees (reads only),
+//! 3. convert blobs → trees → revisions and write them (objects before `git_map`/`main_seq`),
+//! 4. append the first-parent line of the new commits to `main_seq`.
+//!
+//! Imported revisions are stamped with `by = root owner via machine wot-git`, carry the git author
+//! text in `git_author`, and the metadata Wot does not model (GPG headers, extra headers, committer
+//! identity, unusual modes, empty directories, non-UTF-8 messages) in `git_meta_hash` +
+//! `git_map`, so [`crate::export`] reproduces the original SHA-1.
+
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::rc::Rc;
+
+use serde_json::{Value, json};
+use wot_model::{
+    BlobObject, CHUNK_MIN_BYTES, ChunkObject, EntryId, EntryKind, GitUnusualMode, Provenance,
+    RevisionObject, Timestamps, TreeEntry, TreeObject, WotObject, chunk_blob_bytes,
+};
+use wot_proto::ObjectId;
+use wot_store::{KvPartition, StoreBackend, WriteBatch};
+
+use crate::changes::{TreeCache, diff_trees};
+use crate::meta::{
+    GIT_KIND_COMMIT, GIT_MAP_REVERSE_PRESENCE, GitMapEntry, ImportIdentity, ObjKind,
+    canonical_extra_for_commit, classify_mode, derive_change_id, encode_commit, git_hash,
+    git_map_forward_key, git_map_reverse_key, is_lfs_pointer, main_seq_key, main_seq_prefix,
+    main_seq_value, parse_commit, parse_ident, parse_main_seq_value, parse_tree,
+};
+use crate::sanitize::{Mode, Sanitizer, Warnings};
+use crate::source::{GitSource, ObjectSource};
+use crate::{GitError, GitOid, Result, oid_hex, parse_oid};
+
+/// Import parameters.
+#[derive(Debug, Clone)]
+pub struct ImportOptions {
+    /// Wot repository ID (`git_map` / `main_seq` are keyed by it).
+    pub repo_id: String,
+    /// Branch / ref to import (short or full name); default `HEAD`, `main`, `master`.
+    pub branch: Option<String>,
+    /// Skip commits already present in `git_map` (and anything below them).
+    pub incremental: bool,
+    /// Import only up to this commit (hex), instead of the branch tip.
+    pub until: Option<String>,
+    /// Attribution of imported revisions.
+    pub identity: ImportIdentity,
+    /// Fixed `landed_ns` for every `main_seq` row (default: each commit's committer time).
+    pub landed_ns_override: Option<i64>,
+    /// Append the first-parent line to `main_seq` (default `true`).
+    pub assign_main_seq: bool,
+}
+
+impl ImportOptions {
+    /// Defaults for `repo_id`.
+    #[must_use]
+    pub fn new(repo_id: impl Into<String>) -> Self {
+        Self {
+            repo_id: repo_id.into(),
+            branch: None,
+            incremental: true,
+            until: None,
+            identity: ImportIdentity::default(),
+            landed_ns_override: None,
+            assign_main_seq: true,
+        }
+    }
+}
+
+/// The host history no longer extends Wot's `main` (a direct push overtook an export).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Divergence {
+    /// Revision of the host tip (imported, but **not** appended to `main_seq`).
+    pub host_tip_rev: ObjectId,
+    /// `main_seq` of the last revision both histories share, if any.
+    pub base_main_seq: Option<u64>,
+    /// Current `main@tip` sequence and revision.
+    pub main_tip_seq: u64,
+    pub main_tip_rev: ObjectId,
+}
+
+/// What an import did.
+#[derive(Debug, Clone)]
+pub struct ImportReport {
+    pub source_ref: String,
+    pub tip_git_oid: GitOid,
+    pub tip_rev: ObjectId,
+    /// Commits converted by this run.
+    pub imported: usize,
+    /// Commits skipped because `git_map` already knew them (incremental mode).
+    pub already_known: usize,
+    /// New `main_seq` rows `(seq, revision)`.
+    pub main_entries: Vec<(u64, ObjectId)>,
+    /// `(git oid, revision)` for every commit converted by this run, parents first.
+    pub commits: Vec<(GitOid, ObjectId)>,
+    /// Non-blocking `case_collisions` / `windows_unsafe` findings.
+    pub warnings: Warnings,
+    /// Number of LFS pointer files kept verbatim (never fetched).
+    pub lfs_pointers: usize,
+    /// Commits carrying unusual modes / empty directories.
+    pub commits_with_unusual_modes: usize,
+    pub diverged: Option<Divergence>,
+}
+
+impl ImportReport {
+    /// JSON form for the wire.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({
+            "source_ref": self.source_ref,
+            "tip_git_oid": oid_hex(&self.tip_git_oid),
+            "tip_rev": self.tip_rev.to_prefixed_string(),
+            "imported": self.imported,
+            "already_known": self.already_known,
+            "main_seq_first": self.main_entries.first().map(|e| e.0),
+            "main_seq_last": self.main_entries.last().map(|e| e.0),
+            "main_entries": self.main_entries.iter().map(|(s, r)| json!({"seq": s, "rev": r.to_prefixed_string()})).collect::<Vec<_>>(),
+            "commits": self.commits.iter().map(|(g, r)| json!({"git": oid_hex(g), "rev": r.to_prefixed_string()})).collect::<Vec<_>>(),
+            "warnings": self.warnings.to_json(),
+            "lfs_pointers": self.lfs_pointers,
+            "commits_with_unusual_modes": self.commits_with_unusual_modes,
+            "diverged": self.diverged.as_ref().map(|d| json!({
+                "host_tip_rev": d.host_tip_rev.to_prefixed_string(),
+                "base_main_seq": d.base_main_seq,
+                "main_tip_seq": d.main_tip_seq,
+                "main_tip_rev": d.main_tip_rev.to_prefixed_string(),
+            })),
+        })
+    }
+}
+
+// ── git_map helpers ─────────────────────────────────────────────────────────
+
+/// Look up the forward `git_map` entry of a git commit.
+pub fn read_map_entry(
+    store: &dyn StoreBackend,
+    repo: &str,
+    oid: &GitOid,
+) -> Result<Option<GitMapEntry>> {
+    match store.kv_get(KvPartition::GitMap, &git_map_forward_key(repo, oid)?)? {
+        Some(v) => Ok(Some(GitMapEntry::from_cbor_bytes(&v)?)),
+        None => Ok(None),
+    }
+}
+
+/// Queue the forward + reverse `git_map` rows for `oid` in `batch`.
+pub fn queue_map_entry(
+    batch: &mut WriteBatch,
+    repo: &str,
+    oid: &GitOid,
+    entry: &GitMapEntry,
+) -> Result<()> {
+    batch.put(
+        KvPartition::GitMap,
+        git_map_forward_key(repo, oid)?,
+        entry.to_cbor_bytes()?,
+    );
+    batch.put(
+        KvPartition::GitMap,
+        git_map_reverse_key(repo, &entry.wot_id, oid)?,
+        GIT_MAP_REVERSE_PRESENCE.to_vec(),
+    );
+    Ok(())
+}
+
+/// All `main_seq` rows of `repo`, ascending: `(seq, revision, tree, landed_ns)`.
+pub fn read_main_seq(
+    store: &dyn StoreBackend,
+    repo: &str,
+) -> Result<Vec<(u64, ObjectId, ObjectId, i64)>> {
+    let prefix = main_seq_prefix(repo)?;
+    let mut out = Vec::new();
+    for (k, v) in store.kv_prefix_scan(KvPartition::MainSeq, &prefix)? {
+        let Some(seq_bytes) = k.get(prefix.len()..).filter(|s| s.len() == 8) else {
+            continue;
+        };
+        let mut b = [0u8; 8];
+        b.copy_from_slice(seq_bytes);
+        let (rev, tree, ns) = parse_main_seq_value(&v)?;
+        out.push((u64::from_be_bytes(b), rev, tree, ns));
+    }
+    out.sort_by_key(|e| e.0);
+    Ok(out)
+}
+
+// ── blob / tree conversion ──────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct TreeConv {
+    id: ObjectId,
+    size: u64,
+    is_empty: bool,
+    /// Unusual modes below this tree, paths relative to it.
+    unusual: Rc<Vec<(Vec<u8>, u32)>>,
+    /// Empty directories below this tree, paths relative to it.
+    empties: Rc<Vec<Vec<u8>>>,
+}
+
+struct Converter<'a> {
+    store: &'a dyn StoreBackend,
+    src: &'a dyn ObjectSource,
+    blobs: HashMap<GitOid, (ObjectId, u64)>,
+    trees: HashMap<GitOid, TreeConv>,
+    lfs_pointers: usize,
+}
+
+fn prefixed(prefix: &[u8], rel: &[u8]) -> Vec<u8> {
+    let mut p = Vec::with_capacity(prefix.len() + 1 + rel.len());
+    p.extend_from_slice(prefix);
+    p.push(b'/');
+    p.extend_from_slice(rel);
+    p
+}
+
+impl<'a> Converter<'a> {
+    fn blob(&mut self, oid: &GitOid, count_lfs: bool) -> Result<(ObjectId, u64)> {
+        if let Some(x) = self.blobs.get(oid) {
+            return Ok(*x);
+        }
+        let (kind, data) = self.src.read(oid)?;
+        if kind != ObjKind::Blob {
+            return Err(GitError::Repo(format!("{} is not a blob", oid_hex(oid))));
+        }
+        if count_lfs && is_lfs_pointer(&data) {
+            self.lfs_pointers += 1;
+        }
+        let size = data.len() as u64;
+        let id = if data.len() <= CHUNK_MIN_BYTES {
+            self.store
+                .put_model_object(&WotObject::Blob(BlobObject::Inline(data)))?
+        } else {
+            let cb = chunk_blob_bytes(&data)
+                .map_err(|e| GitError::Invalid(format!("chunking {}: {e}", oid_hex(oid))))?;
+            for c in cb.chunks {
+                self.store
+                    .put_model_object(&WotObject::Chunk(ChunkObject { data: c.data }))?;
+            }
+            self.store.put_model_object(&WotObject::Blob(cb.blob))?
+        };
+        self.blobs.insert(*oid, (id, size));
+        Ok((id, size))
+    }
+
+    fn tree(&mut self, oid: &GitOid) -> Result<TreeConv> {
+        if let Some(t) = self.trees.get(oid) {
+            return Ok(t.clone());
+        }
+        let (kind, data) = self.src.read(oid)?;
+        if kind != ObjKind::Tree {
+            return Err(GitError::Repo(format!("{} is not a tree", oid_hex(oid))));
+        }
+        let raw = parse_tree(&data)?;
+        let mut entries = Vec::with_capacity(raw.len());
+        let mut unusual: Vec<(Vec<u8>, u32)> = Vec::new();
+        let mut empties: Vec<Vec<u8>> = Vec::new();
+        let mut total = 0u64;
+        for e in &raw {
+            let (ek, is_unusual) = classify_mode(e.mode)
+                .ok_or_else(|| GitError::Repo(format!("unsupported tree mode {:o}", e.mode)))?;
+            if is_unusual {
+                unusual.push((e.name.clone(), e.mode));
+            }
+            let (id, size) = match ek {
+                EntryKind::Tree => {
+                    let sub = self.tree(&e.oid)?;
+                    if sub.is_empty {
+                        empties.push(e.name.clone());
+                    }
+                    for (p, m) in sub.unusual.iter() {
+                        unusual.push((prefixed(&e.name, p), *m));
+                    }
+                    for p in sub.empties.iter() {
+                        empties.push(prefixed(&e.name, p));
+                    }
+                    (EntryId::Wot(sub.id), sub.size)
+                }
+                EntryKind::File | EntryKind::Exec => {
+                    let (id, size) = self.blob(&e.oid, true)?;
+                    (EntryId::Wot(id), size)
+                }
+                EntryKind::Symlink => {
+                    let (id, size) = self.blob(&e.oid, false)?;
+                    (EntryId::Wot(id), size)
+                }
+                EntryKind::Gitlink => (EntryId::GitOid(e.oid), 20),
+                EntryKind::Conflict => {
+                    return Err(GitError::Repo("conflict entry in git tree".into()));
+                }
+            };
+            total += size;
+            entries.push(TreeEntry {
+                name: e.name.clone(),
+                kind: ek,
+                id,
+                size,
+            });
+        }
+        let is_empty = entries.is_empty();
+        let tree = TreeObject::new(entries, None)?;
+        let id = self.store.put_model_object(&WotObject::Tree(tree))?;
+        let conv = TreeConv {
+            id,
+            size: total,
+            is_empty,
+            unusual: Rc::new(unusual),
+            empties: Rc::new(empties),
+        };
+        self.trees.insert(*oid, conv.clone());
+        Ok(conv)
+    }
+}
+
+struct Discovered {
+    oid: GitOid,
+    tree: GitOid,
+    first_parent: Option<GitOid>,
+}
+
+fn secs_to_ns(secs: i64) -> i64 {
+    secs.saturating_mul(1_000_000_000)
+}
+
+// ── the import ──────────────────────────────────────────────────────────────
+
+/// Import `path` (work tree, bare repository, or bundle file).
+pub fn import_path(
+    store: &dyn StoreBackend,
+    path: &Path,
+    opts: &ImportOptions,
+) -> Result<ImportReport> {
+    let src = GitSource::open(path)?;
+    import(store, &src, opts)
+}
+
+/// Import from an opened [`GitSource`].
+#[allow(clippy::too_many_lines)]
+pub fn import(
+    store: &dyn StoreBackend,
+    src: &GitSource,
+    opts: &ImportOptions,
+) -> Result<ImportReport> {
+    let repo = opts.repo_id.as_str();
+    let (source_ref, tip) = match &opts.until {
+        Some(u) => (format!("until:{u}"), src.peel_to_commit(parse_oid(u)?)?),
+        None => src.pick_tip(opts.branch.as_deref())?,
+    };
+
+    // 1. discover (parents first) ------------------------------------------------------------
+    let mut known: HashMap<GitOid, ObjectId> = HashMap::new();
+    let lookup_known = |oid: &GitOid| -> Result<Option<ObjectId>> {
+        Ok(read_map_entry(store, repo, oid)?.map(|e| e.wot_id))
+    };
+    let mut order: Vec<Discovered> = Vec::new();
+    let mut visited: HashSet<GitOid> = HashSet::new();
+    visited.insert(tip);
+    let tip_known = if opts.incremental {
+        lookup_known(&tip)?
+    } else {
+        None
+    };
+    if let Some(rev) = tip_known {
+        known.insert(tip, rev);
+    } else {
+        struct Frame {
+            oid: GitOid,
+            tree: GitOid,
+            parents: Vec<GitOid>,
+            next: usize,
+        }
+        let load = |oid: &GitOid| -> Result<Frame> {
+            let (kind, data) = src.read(oid)?;
+            if kind != ObjKind::Commit {
+                return Err(GitError::Repo(format!("{} is not a commit", oid_hex(oid))));
+            }
+            let pc = parse_commit(&data).map_err(|e| GitError::RoundTrip {
+                oid: oid_hex(oid),
+                why: e.to_string(),
+            })?;
+            Ok(Frame {
+                oid: *oid,
+                tree: pc.tree,
+                parents: pc.parents,
+                next: 0,
+            })
+        };
+        let mut stack = vec![load(&tip)?];
+        while let Some(top) = stack.last_mut() {
+            if top.next < top.parents.len() {
+                let p = top.parents[top.next];
+                top.next += 1;
+                if !visited.insert(p) {
+                    continue;
+                }
+                if opts.incremental
+                    && let Some(rev) = lookup_known(&p)?
+                {
+                    known.insert(p, rev);
+                    continue;
+                }
+                stack.push(load(&p)?);
+            } else {
+                let f = stack.pop().unwrap_or_else(|| unreachable!());
+                order.push(Discovered {
+                    oid: f.oid,
+                    tree: f.tree,
+                    first_parent: f.parents.first().copied(),
+                });
+            }
+        }
+    }
+    let already_known = known.len();
+
+    // 2. sanitize everything before the first write ------------------------------------------
+    let mut san = Sanitizer::new(src, Mode::FailFast);
+    for d in &order {
+        san.scan_commit(&d.oid, &d.tree)?;
+    }
+    let warnings = san.warnings.clone();
+    drop(san);
+
+    // 3. convert + write ---------------------------------------------------------------------
+    let mut conv = Converter {
+        store,
+        src,
+        blobs: HashMap::new(),
+        trees: HashMap::new(),
+        lfs_pointers: 0,
+    };
+    let mut trees = TreeCache::new(store);
+    let by = opts.identity.by_chain();
+    let mut done: HashMap<GitOid, (ObjectId, ObjectId, i64)> = HashMap::new(); // rev, tree, landed_ns
+    let mut commits = Vec::with_capacity(order.len());
+    let mut commits_with_unusual = 0usize;
+    for d in &order {
+        let (_, raw) = src.read(&d.oid)?;
+        let pc = parse_commit(&raw)?;
+        let tree = conv.tree(&pc.tree)?;
+
+        let unusual: Vec<GitUnusualMode> = tree
+            .unusual
+            .iter()
+            .map(|(p, m)| GitUnusualMode {
+                path: p.clone(),
+                mode: *m,
+            })
+            .collect();
+        let extra = canonical_extra_for_commit(&pc, &unusual, &tree.empties);
+        if !extra.unusual_modes.is_empty() || !extra.empty_dir_paths.is_empty() {
+            commits_with_unusual += 1;
+        }
+        let git_meta_hash = extra.git_meta_hash()?;
+
+        let mut parents = Vec::with_capacity(pc.parents.len());
+        for p in &pc.parents {
+            let rev = done
+                .get(p)
+                .map(|x| x.0)
+                .or_else(|| known.get(p).copied())
+                .map_or_else(|| lookup_known(p), |r| Ok(Some(r)))?
+                .ok_or_else(|| GitError::NotFound(format!("parent {} not imported", oid_hex(p))))?;
+            parents.push(rev);
+        }
+
+        let author = pc.header(b"author").map(parse_ident).unwrap_or_default();
+        let committer = pc.header(b"committer").map(parse_ident);
+        let (cs, ctz) = committer
+            .as_ref()
+            .filter(|c| c.ok)
+            .map_or((author.secs, author.tz_min), |c| (c.secs, c.tz_min));
+        let timestamps = Timestamps {
+            author_ns: secs_to_ns(author.secs),
+            author_tz_min: author.tz_min,
+            commit_ns: secs_to_ns(cs),
+            commit_tz_min: ctz,
+        };
+        let (description, raw_message) = match String::from_utf8(pc.message.clone()) {
+            Ok(s) => (s, None),
+            Err(_) => (
+                String::from_utf8_lossy(&pc.message).into_owned(),
+                Some(pc.message.clone()),
+            ),
+        };
+        let git_author = {
+            let s = String::from_utf8_lossy(&author.name_email).into_owned();
+            (!s.is_empty()).then_some(s)
+        };
+
+        let parent_tree = match parents.first() {
+            Some(pr) => match store.get_model_object(pr)? {
+                WotObject::Revision(r) => Some(r.tree),
+                _ => return Err(GitError::Invalid(format!("{pr} is not a revision"))),
+            },
+            None => None,
+        };
+        let changed = diff_trees(&mut trees, parent_tree.as_ref(), &tree.id)?;
+
+        let revision = RevisionObject {
+            tree: tree.id,
+            parents,
+            changed,
+            change_id: derive_change_id(repo, &d.oid, cs),
+            description,
+            by: by.clone(),
+            provenance: Provenance::default(),
+            timestamps,
+            git_meta_hash,
+            co_authors: Vec::new(),
+            predecessors: Vec::new(),
+            git_author,
+        };
+        let rev_id = store.put_model_object(&WotObject::Revision(revision))?;
+
+        let entry = GitMapEntry {
+            wot_id: rev_id,
+            git_kind: GIT_KIND_COMMIT,
+            raw_headers: pc.raw_headers.clone(),
+            unusual_modes: extra.unusual_modes.clone(),
+            empty_dirs: extra.empty_dir_paths.clone(),
+            raw_message,
+        };
+        // Exactness guard: the bytes we can rebuild must hash to the commit's own SHA-1.
+        let msg: &[u8] = entry
+            .raw_message
+            .as_deref()
+            .unwrap_or(pc.message.as_slice());
+        let rebuilt = encode_commit(&pc.tree, &pc.parents, &entry.raw_headers, msg);
+        if git_hash(ObjKind::Commit, &rebuilt)? != d.oid {
+            return Err(GitError::RoundTrip {
+                oid: oid_hex(&d.oid),
+                why: "rebuilt commit does not hash to the original SHA-1".into(),
+            });
+        }
+        let mut batch = WriteBatch::new();
+        queue_map_entry(&mut batch, repo, &d.oid, &entry)?;
+        store.kv_write_batch(batch)?;
+
+        let landed = opts.landed_ns_override.unwrap_or_else(|| secs_to_ns(cs));
+        done.insert(d.oid, (rev_id, tree.id, landed));
+        commits.push((d.oid, rev_id));
+    }
+
+    // 4. main_seq: the first-parent line of the new commits ----------------------------------
+    let tip_rev = done
+        .get(&tip)
+        .map(|x| x.0)
+        .or_else(|| known.get(&tip).copied())
+        .ok_or_else(|| GitError::NotFound("tip commit was not imported".into()))?;
+    let mut main_entries: Vec<(u64, ObjectId)> = Vec::new();
+    let mut diverged = None;
+    if opts.assign_main_seq && !done.is_empty() {
+        let first_parent_of: HashMap<GitOid, Option<GitOid>> =
+            order.iter().map(|d| (d.oid, d.first_parent)).collect();
+        let mut chain: Vec<GitOid> = Vec::new();
+        let mut base: Option<GitOid> = None;
+        let mut cur = Some(tip);
+        while let Some(c) = cur {
+            if let Some(fp) = first_parent_of.get(&c) {
+                chain.push(c);
+                cur = *fp;
+            } else {
+                base = Some(c);
+                break;
+            }
+        }
+        chain.reverse();
+        let base_rev =
+            base.and_then(|b| known.get(&b).copied().or_else(|| done.get(&b).map(|x| x.0)));
+        let existing = read_main_seq(store, repo)?;
+        let chain_revs: Vec<(GitOid, ObjectId)> = chain.iter().map(|g| (*g, done[g].0)).collect();
+        let mut assign_from: Option<(usize, u64)> = None; // (index into chain_revs, first seq)
+        match existing.last() {
+            None => assign_from = Some((0, 1)),
+            Some((seq, rev, _, _)) => {
+                if let Some(pos) = chain_revs.iter().position(|(_, r)| r == rev) {
+                    assign_from = Some((pos + 1, seq + 1));
+                } else if base_rev == Some(*rev) {
+                    assign_from = Some((0, seq + 1));
+                } else if tip_rev != *rev {
+                    let base_seq = base_rev
+                        .and_then(|b| existing.iter().find(|e| e.1 == b))
+                        .map(|e| e.0);
+                    diverged = Some(Divergence {
+                        host_tip_rev: tip_rev,
+                        base_main_seq: base_seq,
+                        main_tip_seq: *seq,
+                        main_tip_rev: *rev,
+                    });
+                }
+            }
+        }
+        if let Some((idx, first_seq)) = assign_from {
+            let mut batch = WriteBatch::new();
+            let mut seq = first_seq;
+            for (g, rev) in chain_revs.iter().skip(idx) {
+                let (_, tree, landed) = done[g];
+                batch.put(
+                    KvPartition::MainSeq,
+                    main_seq_key(repo, seq)?,
+                    main_seq_value(rev, &tree, landed),
+                );
+                main_entries.push((seq, *rev));
+                seq += 1;
+            }
+            if !batch.is_empty() {
+                store.kv_write_batch(batch)?;
+            }
+        }
+    }
+
+    Ok(ImportReport {
+        source_ref,
+        tip_git_oid: tip,
+        tip_rev,
+        imported: done.len(),
+        already_known,
+        main_entries,
+        commits,
+        warnings,
+        lfs_pointers: conv.lfs_pointers,
+        commits_with_unusual_modes: commits_with_unusual,
+        diverged,
+    })
+}

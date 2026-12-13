@@ -1,0 +1,21 @@
+[package]
+name = "wot_derived"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+wot_proto.workspace = true
+wot_model.workspace = true
+wot_store.workspace = true
+blake3.workspace = true
+globset.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

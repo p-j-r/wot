@@ -1,0 +1,143 @@
+{
+  "name": "vscodium-wot",
+  "displayName": "Wot Source Control",
+  "description": "Native Wot version-control, quick-diff hunks, hunk revert, line blame, and wot_radar collision warnings over scm-server (zero .git dependency).",
+  "version": "0.1.0",
+  "publisher": "wot",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "SCM Providers"
+  ],
+  "keywords": [
+    "wot",
+    "scm",
+    "version-control",
+    "vscodium",
+    "open-vsx"
+  ],
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "workspaceContains:.wot-ws",
+    "workspaceContains:**/.wot-ws",
+    "workspaceContains:.wot/config.toml",
+    "onCommand:wot.refresh",
+    "onCommand:wot.revertHunk",
+    "onCommand:wot.toggleBlame",
+    "onCommand:wot.showRadar"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "wot.refresh",
+        "title": "Refresh Status",
+        "category": "Wot"
+      },
+      {
+        "command": "wot.openDiff",
+        "title": "Open Diff Against Base",
+        "category": "Wot"
+      },
+      {
+        "command": "wot.openFile",
+        "title": "Open Working File",
+        "category": "Wot"
+      },
+      {
+        "command": "wot.revertHunk",
+        "title": "Revert Hunk at Cursor",
+        "category": "Wot"
+      },
+      {
+        "command": "wot.revertFile",
+        "title": "Revert All Hunks in File",
+        "category": "Wot"
+      },
+      {
+        "command": "wot.toggleBlame",
+        "title": "Toggle Inline Line Blame",
+        "category": "Wot"
+      },
+      {
+        "command": "wot.showRadar",
+        "title": "Show Radar Collision Warnings",
+        "category": "Wot"
+      }
+    ],
+    "menus": {
+      "scm/title": [
+        {
+          "command": "wot.refresh",
+          "when": "scmProvider == wot",
+          "group": "navigation"
+        },
+        {
+          "command": "wot.showRadar",
+          "when": "scmProvider == wot",
+          "group": "navigation"
+        }
+      ],
+      "scm/resourceState/context": [
+        {
+          "command": "wot.openDiff",
+          "when": "scmProvider == wot && scmResourceGroup == changed",
+          "group": "inline"
+        },
+        {
+          "command": "wot.openFile",
+          "when": "scmProvider == wot",
+          "group": "navigation"
+        },
+        {
+          "command": "wot.revertFile",
+          "when": "scmProvider == wot && scmResourceGroup == changed"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "wot.revertHunk",
+          "when": "editorTextFocus",
+          "group": "z_wot@1"
+        },
+        {
+          "command": "wot.toggleBlame",
+          "when": "editorTextFocus",
+          "group": "z_wot@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Wot",
+      "properties": {
+        "wot.scmSocketPath": {
+          "type": "string",
+          "default": "",
+          "description": "Override path to wot _daemon scm-server socket (~/.local/state/wot/scm.sock or \\\\.\\pipe\\wot-<user>-scm)."
+        },
+        "wot.cookiePath": {
+          "type": "string",
+          "default": "",
+          "description": "Override path to the local scm-server authentication cookie token file."
+        },
+        "wot.protocol": {
+          "type": "string",
+          "enum": ["auto", "frame", "jsonl"],
+          "default": "auto",
+          "description": "Wire framing mode for scm-server (eh §2.2 length-prefixed binary frames or newline-delimited JSON)."
+        },
+        "wot.inlineBlame": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline blame annotation on the active cursor line."
+        },
+        "wot.pollIntervalMs": {
+          "type": "number",
+          "default": 2000,
+          "description": "Background status and wot_radar polling interval in milliseconds."
+        }
+      }
+    }
+  }
+}

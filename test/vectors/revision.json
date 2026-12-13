@@ -1,0 +1,80 @@
+{
+  "cbor_hex": "8203aa0058209019986765fa7a94837038457a606680a1472e6a54f9006cda65bff2236a82a7018158204d128e7a73f07bc0d769ccba4f8b7f449542310cd240752480da3701e1029c950283a40047666f6f2d62617201000200035820a344f3f656bc560ee671379d403a40f433cd9d32538e61c277687c87cb5a5db2a6004e736372697074732f72756e2e736801040201035820e3b100bc8c51f8b3d4bd866b345fdf224075f4b8f792d8981671de78948822bd0400054a6f6c642f72756e2e7368a3004c6f62736f6c6574652e7478740102040003500193a8b2111172228333444455556666047827496d706c656d656e742047302064657465726d696e69737469632043424f5220766563746f727305a40065616c6963650182a20001016473313233a200020169776f726b65722d3031026e416c69636520456e67696e6565720371616c696365406578616d706c652e636f6d06a30067676f616c2d6730016473313233020307a4001b181067d018870000013901df021b181067d1428cf20003000981a300000163626f62026872657669657765720b815820bf348b73fd14ce5e7a05c40267b4f5eb0cdc8c2211408df79a3303122ad63d73",
+  "change_id_k_to_z": "kwwxllllpppptttssstyssssoxlpwtsk",
+  "input": {
+    "by": {
+      "email": "alice@example.com",
+      "name": "Alice Engineer",
+      "user_id": "alice",
+      "via": [
+        {
+          "id": "s123",
+          "kind": 1
+        },
+        {
+          "id": "worker-01",
+          "kind": 2
+        }
+      ]
+    },
+    "change_id": "0193a8b2-1111-7222-8333-444455556666",
+    "changed": [
+      {
+        "new_id": "blake3:a344f3f656bc560ee671379d403a40f433cd9d32538e61c277687c87cb5a5db2",
+        "new_kind": 0,
+        "old_kind": null,
+        "old_path": null,
+        "op": 0,
+        "path": "foo-bar"
+      },
+      {
+        "new_id": "blake3:e3b100bc8c51f8b3d4bd866b345fdf224075f4b8f792d8981671de78948822bd",
+        "new_kind": 1,
+        "old_kind": 0,
+        "old_path": "old/run.sh",
+        "op": 4,
+        "path": "scripts/run.sh"
+      },
+      {
+        "new_id": null,
+        "new_kind": null,
+        "old_kind": 0,
+        "old_path": null,
+        "op": 2,
+        "path": "obsolete.txt"
+      }
+    ],
+    "co_authors": [
+      {
+        "id": "bob",
+        "kind": 0,
+        "role": "reviewer"
+      }
+    ],
+    "description": "Implement G0 deterministic CBOR vectors",
+    "git_author": null,
+    "git_meta_hash": null,
+    "parents": [
+      "blake3:4d128e7a73f07bc0d769ccba4f8b7f449542310cd240752480da3701e1029c95"
+    ],
+    "predecessors": [
+      "blake3:bf348b73fd14ce5e7a05c40267b4f5eb0cdc8c2211408df79a3303122ad63d73"
+    ],
+    "provenance": {
+      "goal_id": "goal-g0",
+      "session_id": "s123",
+      "turn": 3
+    },
+    "timestamps": {
+      "author_ns": 1734000000000000000,
+      "author_tz_min": -480,
+      "commit_ns": 1734000005000000000,
+      "commit_tz_min": 0
+    },
+    "tree": "blake3:9019986765fa7a94837038457a606680a1472e6a54f9006cda65bff2236a82a7"
+  },
+  "object_id": "blake3:14d10c061e19cacb3f839ecf3653419cab69eb2e0afc8ac6f5fa8d68306e43cc",
+  "object_type": "revision",
+  "schema_version": 1,
+  "tag": 3
+}

@@ -1,0 +1,27 @@
+[package]
+name = "wot_store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+wot_proto.workspace = true
+wot_model.workspace = true
+bao-tree.workspace = true
+blake3.workspace = true
+crc32c.workspace = true
+fjall.workspace = true
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+proptest.workspace = true
+tempfile.workspace = true

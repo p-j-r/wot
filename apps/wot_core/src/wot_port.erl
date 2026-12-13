@@ -1,0 +1,753 @@
+%%%-------------------------------------------------------------------
+%%% @doc Port manager speaking `eh` §2.2 binary-framed JSON+payload protocol
+%%% to `wot-engine` and `wot-git`.
+%%%
+%%% Wire layout:
+%%% `<<FrameLen:32/big, JsonLen:32/big, JsonHeader:JsonLen/binary, RawPayload/binary>>`
+%%% where `FrameLen = 4 + JsonLen + byte_size(RawPayload)`.
+%%%
+%%% Enforces `MAX_CONTROL = 4 MiB` and `MAX_STREAM_CHUNK = 1 MiB`,
+%%% immediately rejects Erlang External Term Format (`<<131, ...>>`) and
+%%% oversized length prefixes prior to copying, and safely closes and
+%%% respawns (`port_reset`) on malformed/truncated/ETF output.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(wot_port).
+-behaviour(gen_server).
+
+-export([
+    start_link/3,
+    start_link/4,
+    start_engine/0,
+    start_engine/1,
+    start_engine/2,
+    start_git/0,
+    start_git/1,
+    start_git/2,
+    stop/1,
+    reset/1,
+    call/4,
+    call_stream/5,
+    encode_frame/2,
+    decode_frame_prefix/1,
+    engine_bin/0,
+    git_bin/0,
+    resolve_data_dir/0,
+    read_wotd_config/0
+]).
+
+-export([
+    init/1,
+    handle_call/3,
+    handle_cast/2,
+    handle_info/2,
+    terminate/2
+]).
+
+-define(MAX_CONTROL, 4194304).       %% 4 MiB
+-define(MAX_STREAM_CHUNK, 1048576).  %% 1 MiB
+-define(ETF_VERSION, 131).
+-define(FAST_CRASH_WINDOW_MS, 200).
+-define(MAX_FAST_RESPAWNS, 2).
+
+-record(active_req, {
+    req_id :: binary(),
+    from :: gen_server:from(),
+    op :: binary(),
+    method :: binary() | undefined,
+    direction :: binary() | undefined,
+    start_mono :: integer(),
+    timer_ref :: reference(),
+    first_reply :: {map(), binary()} | undefined,
+    expected_extra = 0 :: non_neg_integer(),
+    extra_rev = [] :: [{map(), binary()}]
+}).
+
+-record(queued_req, {
+    req_id :: binary(),
+    from :: gen_server:from(),
+    op :: binary(),
+    method :: binary() | undefined,
+    direction :: binary() | undefined,
+    encoded :: iodata(),
+    timeout_ms :: non_neg_integer(),
+    start_mono :: integer(),
+    timer_ref :: reference()
+}).
+
+-record(state, {
+    name :: atom(),
+    cmd :: string(),
+    args :: [string()],
+    port :: port() | undefined,
+    buf = <<>> :: binary(),
+    active :: #active_req{} | undefined,
+    queue = queue:new() :: queue:queue(#queued_req{}),
+    last_spawn_mono = 0 :: integer(),
+    fast_crashes = 0 :: non_neg_integer()
+}).
+
+%%--------------------------------------------------------------------
+%% Public API
+%%--------------------------------------------------------------------
+
+-spec start_link(atom(), string(), [string()]) -> {ok, pid()} | {error, term()}.
+start_link(Name, Cmd, Args) ->
+    start_link(Name, Cmd, Args, #{}).
+
+-spec start_link(atom(), string(), [string()], map()) -> {ok, pid()} | {error, term()}.
+start_link(Name, Cmd, Args, Opts) when is_atom(Name), is_list(Cmd), is_list(Args), is_map(Opts) ->
+    gen_server:start_link({local, Name}, ?MODULE, {Name, Cmd, Args, Opts}, []).
+
+-spec start_engine() -> {ok, pid()} | {error, term()}.
+start_engine() ->
+    start_engine(#{}).
+
+-spec start_engine(atom() | string() | binary() | list() | map()) -> {ok, pid()} | {error, term()}.
+start_engine(Arg) when is_map(Arg) ->
+    Name = maps:get(name, Arg, wot_engine_port),
+    DataDir = to_string(maps:get(data_dir, Arg, maps:get(store_dir, Arg, resolve_data_dir()))),
+    Bin = to_string(maps:get(engine_bin, Arg, maps:get(bin, Arg, engine_bin()))),
+    ok = ensure_dir(DataDir),
+    start_link(Name, Bin, ["--store", DataDir]);
+start_engine(Name) when is_atom(Name) ->
+    start_engine(#{name => Name});
+start_engine(DataDir) when is_binary(DataDir) ->
+    start_engine(#{data_dir => DataDir});
+start_engine(Arg) when is_list(Arg) ->
+    case io_lib:printable_unicode_list(Arg) of
+        true -> start_engine(#{data_dir => Arg});
+        false -> start_engine(maps:from_list(Arg))
+    end.
+
+-spec start_engine(atom(), string() | binary()) -> {ok, pid()} | {error, term()}.
+start_engine(Name, DataDir) when is_atom(Name) ->
+    start_engine(#{name => Name, data_dir => DataDir}).
+
+-spec start_git() -> {ok, pid()} | {error, term()}.
+start_git() ->
+    start_git(#{}).
+
+-spec start_git(atom() | string() | binary() | list() | map()) -> {ok, pid()} | {error, term()}.
+start_git(Arg) when is_map(Arg) ->
+    Name = maps:get(name, Arg, wot_git_port),
+    DefaultGitDir = filename:join(resolve_data_dir(), "git_store"),
+    DataDir = to_string(maps:get(git_data_dir, Arg,
+        maps:get(data_dir, Arg, maps:get(store_dir, Arg, DefaultGitDir)))),
+    Bin = to_string(maps:get(git_bin, Arg, maps:get(bin, Arg, git_bin()))),
+    ok = ensure_dir(DataDir),
+    start_link(Name, Bin, ["serve", "--store", DataDir]);
+start_git(Name) when is_atom(Name) ->
+    start_git(#{name => Name});
+start_git(DataDir) when is_binary(DataDir) ->
+    start_git(#{data_dir => DataDir});
+start_git(Arg) when is_list(Arg) ->
+    case io_lib:printable_unicode_list(Arg) of
+        true -> start_git(#{data_dir => Arg});
+        false -> start_git(maps:from_list(Arg))
+    end.
+
+-spec start_git(atom(), string() | binary()) -> {ok, pid()} | {error, term()}.
+start_git(Name, DataDir) when is_atom(Name) ->
+    start_git(#{name => Name, data_dir => DataDir}).
+
+-spec stop(atom() | pid()) -> ok.
+stop(PortRef) ->
+    try
+        gen_server:stop(PortRef, normal, 5000)
+    catch
+        exit:noproc -> ok;
+        exit:{noproc, _} -> ok
+    end.
+
+-spec reset(atom() | pid()) -> ok | {error, term()}.
+reset(PortRef) ->
+    try
+        gen_server:call(PortRef, reset, 5000)
+    catch
+        exit:Reason -> {error, Reason}
+    end.
+
+-spec call(atom() | pid(), map(), binary(), non_neg_integer()) ->
+    {ok, map(), binary(), [{map(), binary()}]} | {error, term()}.
+call(PortNameOrPid, ReqMap, RawPayload, TimeoutMs)
+  when is_map(ReqMap), is_binary(RawPayload), is_integer(TimeoutMs), TimeoutMs >= 0 ->
+    call_stream(PortNameOrPid, ReqMap, RawPayload, [], TimeoutMs).
+
+-spec call_stream(atom() | pid(), map(), binary(), [{map(), binary()}], non_neg_integer()) ->
+    {ok, map(), binary(), [{map(), binary()}]} | {error, term()}.
+call_stream(PortNameOrPid, ReqMap, RawPayload, OutFrames, TimeoutMs)
+  when is_map(ReqMap), is_binary(RawPayload), is_list(OutFrames),
+       is_integer(TimeoutMs), TimeoutMs >= 0 ->
+    try
+        {NormReq, ReqId, Op, Method, Direction} = normalize_request(ReqMap),
+        FirstFrame = encode_frame(NormReq, RawPayload),
+        ExtraEncoded = [encode_frame(H, P) || {H, P} <- OutFrames],
+        AllEncoded = [FirstFrame | ExtraEncoded],
+        CallTimeout = TimeoutMs + 5000,
+        gen_server:call(
+            PortNameOrPid,
+            {port_call, ReqId, Op, Method, Direction, AllEncoded, TimeoutMs},
+            CallTimeout
+        )
+    catch
+        error:Reason -> {error, Reason};
+        exit:Reason -> {error, Reason}
+    end.
+
+-spec encode_frame(map(), binary()) -> binary().
+encode_frame(JsonMap, RawPayload) when is_map(JsonMap), is_binary(RawPayload) ->
+    RawLen = byte_size(RawPayload),
+    if
+        RawLen > ?MAX_STREAM_CHUNK ->
+            erlang:error({frame_too_large, stream_chunk, RawLen});
+        true ->
+            JsonBin = iolist_to_binary(json:encode(JsonMap)),
+            JsonLen = byte_size(JsonBin),
+            FrameLen = 4 + JsonLen + RawLen,
+            if
+                JsonLen =:= 0 ->
+                    erlang:error({invalid_frame, empty_json});
+                FrameLen > ?MAX_CONTROL ->
+                    erlang:error({frame_too_large, control_frame, FrameLen});
+                true ->
+                    <<FrameLen:32/big, JsonLen:32/big, JsonBin/binary, RawPayload/binary>>
+            end
+    end.
+
+-spec decode_frame_prefix(binary()) ->
+    {ok, {map(), binary()}, binary()} |
+    {more, non_neg_integer()} |
+    {error, frame_too_large | erlang_etf | invalid_frame}.
+decode_frame_prefix(<<?ETF_VERSION, _/binary>>) ->
+    {error, erlang_etf};
+decode_frame_prefix(Bin) when byte_size(Bin) < 4 ->
+    {more, 4 - byte_size(Bin)};
+decode_frame_prefix(<<FrameLen:32/big, Rest4/binary>>) ->
+    if
+        FrameLen > ?MAX_CONTROL ->
+            {error, frame_too_large};
+        FrameLen < 4 ->
+            {error, invalid_frame};
+        true ->
+            decode_after_frame_len(FrameLen, Rest4)
+    end.
+
+decode_after_frame_len(_FrameLen, <<?ETF_VERSION, _/binary>>) ->
+    {error, erlang_etf};
+decode_after_frame_len(_FrameLen, Rest4) when byte_size(Rest4) < 4 ->
+    {more, 4 - byte_size(Rest4)};
+decode_after_frame_len(FrameLen, <<JsonLen:32/big, Rest8/binary>>) ->
+    if
+        JsonLen =:= 0 orelse (4 + JsonLen) > FrameLen ->
+            {error, invalid_frame};
+        true ->
+            RawLen = FrameLen - 4 - JsonLen,
+            if
+                RawLen > ?MAX_STREAM_CHUNK ->
+                    {error, frame_too_large};
+                true ->
+                    decode_payload_body(JsonLen, RawLen, FrameLen - 4, Rest8)
+            end
+    end.
+
+decode_payload_body(_JsonLen, _RawLen, _BodyNeed, <<?ETF_VERSION, _/binary>>) ->
+    {error, erlang_etf};
+decode_payload_body(_JsonLen, _RawLen, BodyNeed, Rest8) when byte_size(Rest8) < BodyNeed ->
+    {more, BodyNeed - byte_size(Rest8)};
+decode_payload_body(JsonLen, RawLen, _BodyNeed, Rest8) ->
+    <<JsonBin:JsonLen/binary, RawPayload:RawLen/binary, Tail/binary>> = Rest8,
+    try json:decode(JsonBin) of
+        JsonMap when is_map(JsonMap) ->
+            {ok, {JsonMap, RawPayload}, Tail};
+        _ ->
+            {error, invalid_frame}
+    catch
+        _:_ ->
+            {error, invalid_frame}
+    end.
+
+-spec engine_bin() -> string().
+engine_bin() ->
+    find_priv_bin(engine_bin, "wot-engine").
+
+-spec git_bin() -> string().
+git_bin() ->
+    find_priv_bin(git_bin, "wot-git").
+
+-spec resolve_data_dir() -> string().
+resolve_data_dir() ->
+    case application:get_env(wot_core, data_dir) of
+        {ok, Dir} when Dir =/= undefined ->
+            to_string(Dir);
+        _ ->
+            Cfg = read_wotd_config(),
+            case maps:get(<<"server">>, Cfg, #{}) of
+                #{<<"data_dir">> := Dir} -> to_string(Dir);
+                _ -> "/var/lib/wotd"
+            end
+    end.
+
+-spec read_wotd_config() -> map().
+read_wotd_config() ->
+    Path = case application:get_env(wot_core, config_path) of
+        {ok, P} when P =/= undefined -> to_string(P);
+        _ -> "config/wotd.toml"
+    end,
+    case tomerl:read_file(Path) of
+        {ok, Map} when is_map(Map) -> Map;
+        _ -> #{}
+    end.
+
+%%--------------------------------------------------------------------
+%% gen_server callbacks
+%%--------------------------------------------------------------------
+
+init({Name, Cmd, Args, _Opts}) ->
+    process_flag(trap_exit, true),
+    case open_child_port(Cmd, Args) of
+        {ok, Port} ->
+            {ok, #state{
+                name = Name,
+                cmd = Cmd,
+                args = Args,
+                port = Port,
+                last_spawn_mono = erlang:monotonic_time(millisecond)
+            }};
+        {error, Reason} ->
+            {stop, Reason}
+    end.
+
+handle_call({port_call, ReqId, Op, Method, Direction, Encoded, TimeoutMs}, From, State0) ->
+    State = ensure_port_open(State0),
+    StartMono = erlang:monotonic_time(microsecond),
+    TimerRef = erlang:send_after(TimeoutMs, self(), {call_timeout, ReqId}),
+    case State#state.port of
+        undefined ->
+            _ = erlang:cancel_timer(TimerRef),
+            emit_telemetry(State#state.name, Op, 0, {error, port_unavailable}),
+            {reply, {error, port_unavailable}, State};
+        Port when State#state.active =:= undefined ->
+            case send_to_port(Port, Encoded) of
+                ok ->
+                    Active = #active_req{
+                        req_id = ReqId,
+                        from = From,
+                        op = Op,
+                        method = Method,
+                        direction = Direction,
+                        start_mono = StartMono,
+                        timer_ref = TimerRef
+                    },
+                    {noreply, State#state{active = Active}};
+                {error, Reason} ->
+                    _ = erlang:cancel_timer(TimerRef),
+                    emit_telemetry(State#state.name, Op, 0, {error, Reason}),
+                    State1 = respawn_port(Reason, State),
+                    {reply, {error, Reason}, State1}
+            end;
+        _Port ->
+            QItem = #queued_req{
+                req_id = ReqId,
+                from = From,
+                op = Op,
+                method = Method,
+                direction = Direction,
+                encoded = Encoded,
+                timeout_ms = TimeoutMs,
+                start_mono = StartMono,
+                timer_ref = TimerRef
+            },
+            Q1 = queue:in(QItem, State#state.queue),
+            {noreply, State#state{queue = Q1}}
+    end;
+handle_call(reset, _From, State) ->
+    State1 = fail_active({port_reset, manual}, State),
+    State2 = respawn_port(manual_reset, State1),
+    {reply, ok, State2};
+handle_call(_Req, _From, State) ->
+    {reply, {error, unsupported}, State}.
+
+handle_cast(_Msg, State) ->
+    {noreply, State}.
+
+handle_info({Port, {data, Chunk}}, #state{port = Port} = State) ->
+    Buf1 = case State#state.buf of
+        <<>> -> Chunk;
+        Prev -> <<Prev/binary, Chunk/binary>>
+    end,
+    drain_frames(State#state{buf = Buf1});
+handle_info({Port, {exit_status, Status}}, #state{port = Port} = State) ->
+    State1 = fail_active({port_exit, Status}, State#state{port = undefined, buf = <<>>}),
+    State2 = maybe_respawn_after_exit(Status, State1),
+    {noreply, dispatch_next(State2)};
+handle_info({'EXIT', Port, Reason}, #state{port = Port} = State) ->
+    State1 = fail_active({port_exit, Reason}, State#state{port = undefined, buf = <<>>}),
+    State2 = maybe_respawn_after_exit(Reason, State1),
+    {noreply, dispatch_next(State2)};
+handle_info({call_timeout, ReqId}, #state{active = #active_req{req_id = ReqId} = Act} = State) ->
+    DurUs = erlang:monotonic_time(microsecond) - Act#active_req.start_mono,
+    emit_telemetry(State#state.name, Act#active_req.op, DurUs, {error, timeout}),
+    gen_server:reply(Act#active_req.from, {error, timeout}),
+    State1 = respawn_port(timeout, State#state{active = undefined}),
+    {noreply, dispatch_next(State1)};
+handle_info({call_timeout, ReqId}, State) ->
+    {Found, Q1} = remove_queued(ReqId, State#state.queue),
+    case Found of
+        {ok, #queued_req{from = From, op = Op, start_mono = StartMono}} ->
+            DurUs = erlang:monotonic_time(microsecond) - StartMono,
+            emit_telemetry(State#state.name, Op, DurUs, {error, timeout}),
+            gen_server:reply(From, {error, timeout});
+        not_found ->
+            ok
+    end,
+    {noreply, State#state{queue = Q1}};
+handle_info(_Msg, State) ->
+    {noreply, State}.
+
+terminate(_Reason, State) ->
+    State1 = fail_active(port_closed, State),
+    drain_queue_error(port_closed, State1),
+    close_port_safe(State#state.port),
+    ok.
+
+%%--------------------------------------------------------------------
+%% Internal Helpers
+%%--------------------------------------------------------------------
+
+drain_frames(#state{buf = Buf} = State) ->
+    case decode_frame_prefix(Buf) of
+        {ok, {HdrMap, Payload}, Rest} ->
+            State1 = handle_decoded_frame(HdrMap, Payload, State#state{buf = Rest}),
+            drain_frames(State1);
+        {more, _Needed} ->
+            {noreply, State};
+        {error, Reason} ->
+            emit_telemetry(State#state.name, <<"frame_error">>, 0, {error, {port_reset, Reason}}),
+            State1 = fail_active({port_reset, Reason}, State),
+            State2 = respawn_port(Reason, State1),
+            {noreply, dispatch_next(State2)}
+    end.
+
+handle_decoded_frame(HdrMap, Payload, #state{active = undefined} = State) ->
+    %% Unsolicited frame from child (e.g. unexpected data when idle)
+    _ = {HdrMap, Payload},
+    State;
+handle_decoded_frame(HdrMap, Payload, #state{active = Act} = State) ->
+    case Act#active_req.first_reply of
+        undefined ->
+            ExtraCount = expected_extra_frames(Act, HdrMap),
+            case ExtraCount of
+                0 ->
+                    finish_active(Act, HdrMap, Payload, [], State);
+                N when N > 0 ->
+                    Act1 = Act#active_req{
+                        first_reply = {HdrMap, Payload},
+                        expected_extra = N,
+                        extra_rev = []
+                    },
+                    State#state{active = Act1}
+            end;
+        {FirstHdr, FirstPayload} ->
+            NewRev = [{HdrMap, Payload} | Act#active_req.extra_rev],
+            case length(NewRev) >= Act#active_req.expected_extra of
+                true ->
+                    finish_active(Act, FirstHdr, FirstPayload, lists:reverse(NewRev), State);
+                false ->
+                    Act1 = Act#active_req{extra_rev = NewRev},
+                    State#state{active = Act1}
+            end
+    end.
+
+finish_active(Act, FirstHdr, FirstPayload, ExtraFrames, State) ->
+    _ = erlang:cancel_timer(Act#active_req.timer_ref),
+    DurUs = erlang:monotonic_time(microsecond) - Act#active_req.start_mono,
+    OkFlag = maps:get(<<"ok">>, FirstHdr, false),
+    emit_telemetry(State#state.name, Act#active_req.op, DurUs, {ok, OkFlag}),
+    gen_server:reply(Act#active_req.from, {ok, FirstHdr, FirstPayload, ExtraFrames}),
+    dispatch_next(State#state{active = undefined, fast_crashes = 0}).
+
+expected_extra_frames(#active_req{op = <<"api_call">>, method = <<"read">>}, #{<<"ok">> := true, <<"data">> := Data})
+  when is_map(Data) ->
+    case maps:get(<<"chunks">>, Data, 0) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> 0
+    end;
+expected_extra_frames(#active_req{op = <<"api_call">>, method = <<"sync_pull">>}, #{<<"ok">> := true, <<"data">> := Data})
+  when is_map(Data) ->
+    case maps:get(<<"pack_stream">>, Data, []) of
+        [_ | _] -> 1;
+        Bin when is_binary(Bin), byte_size(Bin) > 0 -> 1;
+        _ -> 0
+    end;
+expected_extra_frames(#active_req{op = <<"git_obj_stream">>, direction = <<"from_git">>}, #{<<"ok">> := true, <<"data">> := Data})
+  when is_map(Data) ->
+    case maps:get(<<"chunks">>, Data, 0) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> 0
+    end;
+expected_extra_frames(_Act, _HdrMap) ->
+    0.
+
+fail_active(_Reason, #state{active = undefined} = State) ->
+    State;
+fail_active(Reason, #state{active = Act} = State) ->
+    _ = erlang:cancel_timer(Act#active_req.timer_ref),
+    DurUs = erlang:monotonic_time(microsecond) - Act#active_req.start_mono,
+    emit_telemetry(State#state.name, Act#active_req.op, DurUs, {error, Reason}),
+    gen_server:reply(Act#active_req.from, {error, Reason}),
+    State#state{active = undefined}.
+
+drain_queue_error(Reason, #state{queue = Q} = State) ->
+    case queue:out(Q) of
+        {empty, _} ->
+            State#state{queue = queue:new()};
+        {{value, Item}, Q1} ->
+            _ = erlang:cancel_timer(Item#queued_req.timer_ref),
+            gen_server:reply(Item#queued_req.from, {error, Reason}),
+            drain_queue_error(Reason, State#state{queue = Q1})
+    end.
+
+dispatch_next(#state{active = undefined, port = Port, queue = Q} = State) when Port =/= undefined ->
+    case queue:out(Q) of
+        {empty, _} ->
+            State;
+        {{value, Item}, Q1} ->
+            case send_to_port(Port, Item#queued_req.encoded) of
+                ok ->
+                    Act = #active_req{
+                        req_id = Item#queued_req.req_id,
+                        from = Item#queued_req.from,
+                        op = Item#queued_req.op,
+                        method = Item#queued_req.method,
+                        direction = Item#queued_req.direction,
+                        start_mono = Item#queued_req.start_mono,
+                        timer_ref = Item#queued_req.timer_ref
+                    },
+                    State#state{active = Act, queue = Q1};
+                {error, Reason} ->
+                    _ = erlang:cancel_timer(Item#queued_req.timer_ref),
+                    gen_server:reply(Item#queued_req.from, {error, Reason}),
+                    State1 = respawn_port(Reason, State#state{queue = Q1}),
+                    dispatch_next(State1)
+            end
+    end;
+dispatch_next(State) ->
+    State.
+
+ensure_port_open(#state{port = Port} = State) when Port =/= undefined ->
+    State;
+ensure_port_open(#state{cmd = Cmd, args = Args} = State) ->
+    case open_child_port(Cmd, Args) of
+        {ok, Port} ->
+            State#state{
+                port = Port,
+                buf = <<>>,
+                last_spawn_mono = erlang:monotonic_time(millisecond),
+                fast_crashes = 0
+            };
+        {error, _} ->
+            State
+    end.
+
+respawn_port(_Reason, #state{port = OldPort, cmd = Cmd, args = Args} = State) ->
+    close_port_safe(OldPort),
+    Now = erlang:monotonic_time(millisecond),
+    FastCrashes = case Now - State#state.last_spawn_mono < ?FAST_CRASH_WINDOW_MS of
+        true -> State#state.fast_crashes + 1;
+        false -> 0
+    end,
+    if
+        FastCrashes > ?MAX_FAST_RESPAWNS ->
+            State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes};
+        true ->
+            case open_child_port(Cmd, Args) of
+                {ok, NewPort} ->
+                    State#state{
+                        port = NewPort,
+                        buf = <<>>,
+                        last_spawn_mono = Now,
+                        fast_crashes = FastCrashes
+                    };
+                {error, _} ->
+                    State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes}
+            end
+    end.
+
+maybe_respawn_after_exit(_Status, #state{cmd = Cmd, args = Args} = State) ->
+    Now = erlang:monotonic_time(millisecond),
+    FastCrashes = case Now - State#state.last_spawn_mono < ?FAST_CRASH_WINDOW_MS of
+        true -> State#state.fast_crashes + 1;
+        false -> 0
+    end,
+    HasPending = not queue:is_empty(State#state.queue),
+    if
+        FastCrashes > ?MAX_FAST_RESPAWNS andalso not HasPending ->
+            State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes};
+        true ->
+            case open_child_port(Cmd, Args) of
+                {ok, NewPort} ->
+                    State#state{
+                        port = NewPort,
+                        buf = <<>>,
+                        last_spawn_mono = Now,
+                        fast_crashes = FastCrashes
+                    };
+                {error, _} ->
+                    State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes}
+            end
+    end.
+
+open_child_port(Cmd, Args) ->
+    case resolve_executable(Cmd) of
+        {ok, ExecPath} ->
+            try
+                Port = open_port(
+                    {spawn_executable, ExecPath},
+                    [{args, Args}, binary, stream, exit_status, use_stdio, hide]
+                ),
+                {ok, Port}
+            catch
+                error:Reason -> {error, {spawn_failed, Reason}}
+            end;
+        Error ->
+            Error
+    end.
+
+resolve_executable(Cmd) ->
+    case filelib:is_file(Cmd) of
+        true ->
+            {ok, filename:absname(Cmd)};
+        false ->
+            case os:find_executable(Cmd) of
+                false -> {error, {enoent, Cmd}};
+                Path -> {ok, Path}
+            end
+    end.
+
+send_to_port(Port, EncodedList) ->
+    try
+        lists:foreach(
+            fun(Bytes) ->
+                true = port_command(Port, Bytes)
+            end,
+            EncodedList
+        ),
+        ok
+    catch
+        error:Reason -> {error, Reason}
+    end.
+
+close_port_safe(undefined) ->
+    ok;
+close_port_safe(Port) ->
+    try
+        port_close(Port)
+    catch
+        _:_ -> ok
+    end,
+    ok.
+
+remove_queued(ReqId, Q) ->
+    Items = queue:to_list(Q),
+    case lists:keytake(ReqId, #queued_req.req_id, Items) of
+        {value, Found, Rest} ->
+            {{ok, Found}, queue:from_list(Rest)};
+        false ->
+            {not_found, Q}
+    end.
+
+normalize_request(ReqMap) ->
+    ReqId = case get_key(ReqMap, <<"req_id">>, req_id) of
+        undefined -> new_req_id();
+        V when is_binary(V) -> V;
+        V when is_list(V) -> list_to_binary(V);
+        V when is_integer(V) -> integer_to_binary(V);
+        V when is_atom(V) -> atom_to_binary(V, utf8)
+    end,
+    Op = to_binary(get_key(ReqMap, <<"op">>, op, <<"">>)),
+    Args = get_key(ReqMap, <<"args">>, args, #{}),
+    MethodFromReq = get_key(ReqMap, <<"method">>, method, undefined),
+    Method = case {MethodFromReq, is_map(Args)} of
+        {undefined, true} ->
+            maybe_to_binary(get_key(Args, <<"method">>, method, undefined));
+        {M, _} ->
+            maybe_to_binary(M)
+    end,
+    Direction = maybe_to_binary(get_key(ReqMap, <<"direction">>, direction, undefined)),
+    Base = case maps:is_key(<<"v">>, ReqMap) orelse maps:is_key(v, ReqMap) of
+        true -> ReqMap;
+        false -> ReqMap#{<<"v">> => 1}
+    end,
+    NormReq = case maps:is_key(<<"req_id">>, Base) orelse maps:is_key(req_id, Base) of
+        true -> Base;
+        false -> Base#{<<"req_id">> => ReqId}
+    end,
+    {NormReq, ReqId, Op, Method, Direction}.
+
+new_req_id() ->
+    U = erlang:unique_integer([positive, monotonic]),
+    T = erlang:system_time(microsecond),
+    iolist_to_binary(io_lib:format("req-~b-~b", [T, U])).
+
+get_key(Map, BinKey, AtomKey) ->
+    get_key(Map, BinKey, AtomKey, undefined).
+
+get_key(Map, BinKey, AtomKey, Default) ->
+    case maps:find(BinKey, Map) of
+        {ok, Val} -> Val;
+        error -> maps:get(AtomKey, Map, Default)
+    end.
+
+maybe_to_binary(undefined) -> undefined;
+maybe_to_binary(V) -> to_binary(V).
+
+to_binary(V) when is_binary(V) -> V;
+to_binary(V) when is_list(V) -> unicode:characters_to_binary(V);
+to_binary(V) when is_atom(V) -> atom_to_binary(V, utf8);
+to_binary(V) when is_integer(V) -> integer_to_binary(V).
+
+to_string(V) when is_list(V) -> V;
+to_string(V) when is_binary(V) -> unicode:characters_to_list(V);
+to_string(V) when is_atom(V) -> atom_to_list(V).
+
+find_priv_bin(EnvKey, BinName) ->
+    case application:get_env(wot_core, EnvKey) of
+        {ok, Path} when Path =/= undefined ->
+            to_string(Path);
+        _ ->
+            PrivCandidate = case code:priv_dir(wot_core) of
+                {error, bad_name} -> undefined;
+                PrivDir -> filename:join([PrivDir, "bin", BinName])
+            end,
+            case PrivCandidate of
+                P when is_list(P) ->
+                    case filelib:is_file(P) of
+                        true -> P;
+                        false -> fallback_bin(BinName, P)
+                    end;
+                undefined ->
+                    fallback_bin(BinName, filename:join(["apps", "wot_core", "priv", "bin", BinName]))
+            end
+    end.
+
+fallback_bin(BinName, Default) ->
+    RepoLocal = filename:join(["apps", "wot_core", "priv", "bin", BinName]),
+    case filelib:is_file(RepoLocal) of
+        true -> RepoLocal;
+        false -> Default
+    end.
+
+ensure_dir(Dir) ->
+    filelib:ensure_dir(filename:join(Dir, ".keep")).
+
+emit_telemetry(Name, Op, DurUs, Status) ->
+    try
+        telemetry:execute(
+            [wot, port, call],
+            #{duration_us => DurUs},
+            #{port => Name, op => Op, status => Status}
+        )
+    catch
+        _:_ -> ok
+    end.

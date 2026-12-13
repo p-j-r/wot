@@ -1,0 +1,451 @@
+//! Integration tests for `wot_node`:
+//! * `config/node.toml` parsing + device key loading
+//! * real TLS 1.3 mTLS (`tokio-rustls`) pinned to `brain_ed25519_pubkey` (valid + wrong pin + unpaired client)
+//! * `machine_hello` (`purge_epoch` scrub across cache & workspaces)
+//! * `ws_open`, `ws_snapshot`, `ws_usage`, `ws_sleep` (0 local bytes), `ws_wake`, `ws_sync` (jj-style
+//!   origin-labeled markers + `.wot-conflict.<name>` sidecars), `ws_close`, `disk_stat`, `evict_cache`
+//! * 1,000 agent `ws_snapshot` latency benchmark verifying `p99 <= 50 ms`!
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use ed25519_dalek::SigningKey;
+use wot_cache_mount::WorkspaceMode;
+use wot_cache_mount::cache::PURGED_STUB;
+use wot_model::{
+    BlobObject, ByChain, ChangeId, DelegationGrant, EntryId, EntryKind, Provenance,
+    RevisionObject, Timestamps, TreeEntry, TreeObject, WotObject,
+};
+use wot_node::{
+    BrainNodeClient, InProcessBrainClient, LoopbackBrain, MtlsBrainClient, NodeConfig, NodeError,
+    SyncConflictKind, WotNode, WsOpenParams, spawn_mtls_loopback_brain,
+};
+use wot_proto::{MachineCapability, ObjectId};
+
+fn write_key(path: &Path, key: &SigningKey) {
+    fs::write(path, key.to_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn make_cfg(td: &Path, brain_addr: &str, brain_pub: [u8; 32], dev_key: &Path) -> NodeConfig {
+    NodeConfig {
+        machine_id: "worker-test-01".into(),
+        brain_addr: brain_addr.into(),
+        brain_ed25519_pubkey: hex::encode(brain_pub),
+        device_key_path: dev_key.to_path_buf(),
+        exec_signing_key_path: None,
+        staging_dir: td.join("staging"),
+        scratch_dir: td.join("scratch"),
+        cache_dir: td.join("cache"),
+        sccache_sock: td.join("sccache.sock"),
+        cache_max_bytes: 256 << 20,
+        workspace_soft_bytes: 4 << 30,
+        workspace_hard_bytes: 16 << 30,
+        quota_poll_ms: 1000,
+        real_git_bin: PathBuf::from("/usr/bin/git"),
+        workspaces_dir: Some(td.join("workspaces")),
+    }
+}
+
+fn build_tree_recursive(
+    brain: &LoopbackBrain,
+    all_files: &[(String, &[u8], bool)],
+    prefix: &str,
+) -> ObjectId {
+    let mut files_here = Vec::new();
+    let mut subdirs = std::collections::BTreeSet::new();
+    for (path, bytes, exec) in all_files {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if let Some((first, _)) = rest.split_once('/') {
+                subdirs.insert(first.to_owned());
+            } else {
+                files_here.push((rest.to_owned(), *bytes, *exec));
+            }
+        }
+    }
+    let mut entries = Vec::new();
+    for (name, bytes, exec) in files_here {
+        let blob_id = brain
+            .put_object(&WotObject::Blob(BlobObject::Inline(bytes.to_vec())))
+            .unwrap();
+        entries.push(TreeEntry {
+            name: name.into_bytes(),
+            kind: if exec { EntryKind::Exec } else { EntryKind::File },
+            id: EntryId::Wot(blob_id),
+            size: bytes.len() as u64,
+        });
+    }
+    for sub in subdirs {
+        let sub_prefix = format!("{prefix}{sub}/");
+        let sub_id = build_tree_recursive(brain, all_files, &sub_prefix);
+        entries.push(TreeEntry {
+            name: sub.into_bytes(),
+            kind: EntryKind::Tree,
+            id: EntryId::Wot(sub_id),
+            size: 0,
+        });
+    }
+    let tree = TreeObject::new(entries, None).unwrap();
+    brain.put_object(&WotObject::Tree(tree)).unwrap()
+}
+
+fn store_rev(brain: &LoopbackBrain, files: Vec<(&str, &[u8], bool)>) -> (ObjectId, Vec<ObjectId>) {
+    let mut blob_ids = Vec::new();
+    let mut all = Vec::with_capacity(files.len());
+    for (path, bytes, exec) in files {
+        let blob_id = brain
+            .put_object(&WotObject::Blob(BlobObject::Inline(bytes.to_vec())))
+            .unwrap();
+        blob_ids.push(blob_id);
+        all.push((path.to_owned(), bytes, exec));
+    }
+    let tree_id = build_tree_recursive(brain, &all, "");
+    let rev = RevisionObject {
+        tree: tree_id,
+        parents: vec![],
+        changed: vec![],
+        change_id: ChangeId::new_v7(),
+        description: "test rev".into(),
+        by: ByChain::user("alice", "Alice", "alice@example.com"),
+        provenance: Provenance::default(),
+        timestamps: Timestamps {
+            author_ns: 1_700_000_000_000_000_000,
+            author_tz_min: 0,
+            commit_ns: 1_700_000_000_000_000_000,
+            commit_tz_min: 0,
+        },
+        git_meta_hash: None,
+        co_authors: vec![],
+        predecessors: vec![],
+        git_author: None,
+    };
+    let rev_id = brain.put_object(&WotObject::Revision(rev)).unwrap();
+    (rev_id, blob_ids)
+}
+
+#[test]
+fn node_toml_parses_plan_22_1_schema() {
+    let toml_str = r#"
+[node]
+machine_id = "worker-linux-01"
+brain_addr = "127.0.0.1:9443"
+brain_ed25519_pubkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+device_key_path = "/etc/eh-hand/node.key"
+exec_signing_key_path = "/etc/eh-hand/exec.key"
+staging_dir = "/var/lib/eh-hand/staging"
+scratch_dir = "/var/lib/eh-hand/scratch"
+cache_dir = "/var/cache/eh-hand"
+sccache_sock = "/var/run/eh-hand/sccache.sock"
+cache_max_bytes = 21474836480
+workspace_soft_bytes = 4294967296
+workspace_hard_bytes = 17179869184
+quota_poll_ms = 1000
+real_git_bin = "/usr/bin/git"
+"#;
+    let cfg = NodeConfig::from_toml_str(toml_str).unwrap();
+    assert_eq!(cfg.machine_id, "worker-linux-01");
+    assert_eq!(cfg.workspace_soft_bytes, 4 * 1024 * 1024 * 1024);
+    assert_eq!(cfg.workspace_hard_bytes, 16 * 1024 * 1024 * 1024);
+    assert_eq!(cfg.quota_poll_ms, 1000);
+}
+
+#[tokio::test]
+async fn mtls_13_pinning_bao_stream_and_purge_handshake() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_key = SigningKey::from_bytes(&[31u8; 32]);
+    let dev_key = SigningKey::from_bytes(&[41u8; 32]);
+    let rogue_dev_key = SigningKey::from_bytes(&[99u8; 32]);
+    let wrong_brain_key = SigningKey::from_bytes(&[77u8; 32]);
+
+    let dev_path = td.path().join("node.key");
+    write_key(&dev_path, &dev_key);
+
+    let brain = Arc::new(LoopbackBrain::new());
+    // Put a >128 KiB blob so fetch_obj streams multi-chunk bao_chunk frames over mTLS!
+    let big_bytes: Vec<u8> = (0..(150 * 1024)).map(|i| ((i * 19 + 3) & 0xff) as u8).collect();
+    let (rev_id, blobs) = store_rev(&brain, vec![("big.bin", &big_bytes, false), ("small.txt", b"hi\n", false)]);
+    brain.seed_sccache("deadbeef00112233", b"cached_obj".to_vec());
+
+    let srv = spawn_mtls_loopback_brain(
+        Arc::clone(&brain),
+        &brain_key,
+        vec![dev_key.verifying_key().to_bytes()],
+    )
+    .await
+    .unwrap();
+
+    let cfg = make_cfg(td.path(), &srv.addr.to_string(), srv.brain_pubkey, &dev_path);
+
+    // 1. Wrong pinned brain pubkey MUST fail TLS handshake.
+    let bad_pin_client = MtlsBrainClient::new(
+        srv.addr.to_string(),
+        &dev_key,
+        &cfg.machine_id,
+        wrong_brain_key.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let err = bad_pin_client
+        .machine_hello(&cfg.machine_id, 0, 1024)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, NodeError::Tls(_)), "expected TLS pinning error, got {err:?}");
+
+    // 2. Unpaired machine key MUST be rejected by server mTLS verifier.
+    let rogue_client = MtlsBrainClient::new(
+        srv.addr.to_string(),
+        &rogue_dev_key,
+        "rogue-node",
+        srv.brain_pubkey,
+    )
+    .unwrap();
+    let err = rogue_client.machine_hello("rogue-node", 0, 1024).await.unwrap_err();
+    assert!(
+        matches!(err, NodeError::Tls(_) | NodeError::BrainUnreachable(_) | NodeError::Io(_)),
+        "expected rogue client rejection, got {err:?}"
+    );
+
+    // 3. Valid mTLS client: machine_hello + bao-verified fetch_obj + sccache_get + ws_open + purge.
+    let good_client = Arc::new(
+        MtlsBrainClient::new(
+            srv.addr.to_string(),
+            &dev_key,
+            &cfg.machine_id,
+            srv.brain_pubkey,
+        )
+        .unwrap(),
+    );
+    let hit = good_client
+        .sccache_get("deadbeef00112233", ObjectId::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(hit.as_deref(), Some(b"cached_obj".as_slice()));
+
+    let node = WotNode::open(cfg, [MachineCapability::Host], good_client).unwrap();
+    node.machine_hello().await.unwrap();
+
+    let opened = node
+        .ws_open(WsOpenParams {
+            ws_id: Some("ws-mtls-1".into()),
+            repo: "repo".into(),
+            base_rev: rev_id,
+            ..WsOpenParams::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fs::read(opened.mount_path.join("big.bin")).unwrap(), big_bytes);
+    assert_eq!(fs::read(opened.mount_path.join("small.txt")).unwrap(), b"hi\n");
+
+    // Purge small.txt on the brain -> machine_hello scrubs cache + materialized checkout!
+    let epoch = brain.record_purge(blobs[1], vec![]);
+    let scrub = node.machine_hello().await.unwrap();
+    assert_eq!(scrub.new_epoch, epoch);
+    assert_eq!(fs::read(opened.mount_path.join("small.txt")).unwrap(), PURGED_STUB);
+    assert_eq!(fs::read(opened.mount_path.join("big.bin")).unwrap(), big_bytes);
+
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn workspace_lifecycle_sleep_wake_and_sync_conflicts_with_origin_labels() {
+    let td = tempfile::tempdir().unwrap();
+    let brain = Arc::new(LoopbackBrain::new());
+    let dev_key = SigningKey::from_bytes(&[55u8; 32]);
+    let dev_path = td.path().join("node.key");
+    write_key(&dev_path, &dev_key);
+
+    // Base revision main@4812
+    let (base_rev, _) = store_rev(
+        &brain,
+        vec![
+            ("src/lib.rs", b"line1\nbase_mid\nline3\n", false),
+            ("clean.txt", b"old\n", false),
+            ("bin.dat", b"\x00\x01\x02\x03", false),
+        ],
+    );
+    // Target revision main@4815
+    let (target_rev, _) = store_rev(
+        &brain,
+        vec![
+            ("src/lib.rs", b"line1\nincoming_mid\nline3\n", false),
+            ("clean.txt", b"new_from_main\n", false),
+            ("bin.dat", b"\x00\xff\xfe\xfd", false),
+        ],
+    );
+
+    let cfg = make_cfg(
+        td.path(),
+        "127.0.0.1:9443",
+        dev_key.verifying_key().to_bytes(),
+        &dev_path,
+    );
+    let node = WotNode::open(
+        cfg,
+        [MachineCapability::Host],
+        Arc::new(InProcessBrainClient::new(brain)),
+    )
+    .unwrap();
+
+    let opened = node
+        .ws_open(WsOpenParams {
+            ws_id: Some("ws-sync-1".into()),
+            repo: "repo".into(),
+            base_rev,
+            mode: WorkspaceMode::UserWorkstation,
+            change_label: "kmqw".into(),
+            base_label: "main@4812".into(),
+            ..WsOpenParams::default()
+        })
+        .await
+        .unwrap();
+
+    // Local edits: conflict in src/lib.rs + binary conflict in bin.dat; leave clean.txt untouched.
+    fs::write(opened.mount_path.join("src/lib.rs"), b"line1\nmy_mid\nline3\n").unwrap();
+    fs::write(opened.mount_path.join("bin.dat"), b"\x00\xaa\xbb").unwrap();
+
+    // Usage check.
+    let usage = node.ws_usage("ws-sync-1").unwrap();
+    assert!(!usage.soft_exceeded);
+
+    // Sleep -> 0 local bytes in work & scratch; wake -> preserves local edits and mtimes!
+    node.ws_sleep("ws-sync-1").unwrap();
+    assert!(!opened.mount_path.exists(), "sleeping workspace uses 0 bytes");
+    let woken = node.ws_wake("ws-sync-1").await.unwrap();
+    assert_eq!(woken, opened.mount_path);
+    assert_eq!(
+        fs::read(woken.join("src/lib.rs")).unwrap(),
+        b"line1\nmy_mid\nline3\n"
+    );
+
+    // Sync onto main@4815.
+    let sync = node
+        .ws_sync("ws-sync-1", target_rev, Some("main@4815"))
+        .await
+        .unwrap();
+    assert_eq!(fs::read(woken.join("clean.txt")).unwrap(), b"new_from_main\n");
+
+    let text_conflict = sync
+        .conflicts
+        .iter()
+        .find(|c| c.path == "src/lib.rs")
+        .unwrap();
+    assert_eq!(text_conflict.kind, SyncConflictKind::InlineText);
+    let merged_text = fs::read_to_string(woken.join("src/lib.rs")).unwrap();
+    assert!(merged_text.contains("<<<<<<< your change: kmqw"), "{merged_text}");
+    assert!(merged_text.contains("||||||| base: main@4812"), "{merged_text}");
+    assert!(merged_text.contains(">>>>>>> incoming: main@4815"), "{merged_text}");
+
+    let bin_conflict = sync
+        .conflicts
+        .iter()
+        .find(|c| c.path == "bin.dat")
+        .unwrap();
+    assert_eq!(bin_conflict.kind, SyncConflictKind::Binary);
+    let sidecar = bin_conflict.sidecar_path.as_ref().unwrap();
+    assert_eq!(sidecar, ".wot-conflict.bin.dat");
+    let sidecar_text = fs::read_to_string(woken.join(sidecar)).unwrap();
+    assert!(sidecar_text.contains("your change: kmqw"));
+    assert!(sidecar_text.contains("base: main@4812"));
+    assert!(sidecar_text.contains("incoming: main@4815"));
+
+    // disk_stat + evict_cache + ws_close.
+    let stat = node.disk_stat().unwrap();
+    assert!(stat.cache_bytes > 0);
+    let freed = node.evict_cache(1024).unwrap();
+    assert!(freed > 0);
+    node.ws_close("ws-sync-1", true).unwrap();
+    assert!(!woken.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn benchmark_1000_agent_ws_snapshots_p99_under_50ms() {
+    let td = tempfile::tempdir().unwrap();
+    let brain = Arc::new(LoopbackBrain::new());
+    let dev_key = SigningKey::from_bytes(&[66u8; 32]);
+    let dev_path = td.path().join("node.key");
+    write_key(&dev_path, &dev_key);
+
+    // 10-file repository per workspace (10,000 materialized files across 1,000 workspaces).
+    let files: Vec<(String, Vec<u8>)> = (0..10)
+        .map(|i| (format!("src/mod_{i}.rs"), format!("pub fn f_{i}() -> u32 {{ {i} }}\n").into_bytes()))
+        .collect();
+    let file_refs: Vec<(&str, &[u8], bool)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice(), false))
+        .collect();
+    let (base_rev, _) = store_rev(&brain, file_refs);
+
+    let cfg = make_cfg(
+        td.path(),
+        "127.0.0.1:9443",
+        dev_key.verifying_key().to_bytes(),
+        &dev_path,
+    );
+    let node = WotNode::open(
+        cfg,
+        [MachineCapability::Host],
+        Arc::new(InProcessBrainClient::new(brain)),
+    )
+    .unwrap();
+
+    const N: usize = 1000;
+    let open_start = Instant::now();
+    for i in 0..N {
+        let ws_id = format!("agent-ws-{i:04}");
+        let res = node
+            .ws_open(WsOpenParams {
+                ws_id: Some(ws_id),
+                repo: "bench-repo".into(),
+                base_rev,
+                grant: DelegationGrant::full_user_grant(),
+                mode: WorkspaceMode::AgentManaged,
+                ..WsOpenParams::default()
+            })
+            .await
+            .unwrap();
+        // Modify 1 file in every 5th workspace to mix changed + unchanged snapshots.
+        if i % 5 == 0 {
+            fs::write(
+                res.mount_path.join("src/mod_0.rs"),
+                format!("pub fn f_0() -> u32 {{ {} }}\n", i + 1000),
+            )
+            .unwrap();
+        }
+    }
+    let open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
+
+    let mut latencies_us = Vec::with_capacity(N);
+    let bench_start = Instant::now();
+    for i in 0..N {
+        let ws_id = format!("agent-ws-{i:04}");
+        let t0 = Instant::now();
+        let snap = node.ws_snapshot(&ws_id).unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1_000_000.0;
+        latencies_us.push(us);
+        if i % 5 == 0 {
+            assert_eq!(snap.entries.len(), 1, "expected 1 modified entry for {ws_id}");
+        } else {
+            assert!(snap.entries.is_empty());
+        }
+    }
+    let total_ms = bench_start.elapsed().as_secs_f64() * 1000.0;
+
+    latencies_us.sort_by(|a, b| a.total_cmp(b));
+    let p50_ms = latencies_us[N / 2] / 1000.0;
+    let p95_ms = latencies_us[(N * 95) / 100] / 1000.0;
+    let p99_ms = latencies_us[(N * 99) / 100] / 1000.0;
+    let max_ms = latencies_us[N - 1] / 1000.0;
+
+    println!(
+        "1000 agent ws_open: {open_ms:.1} ms | 1000 ws_snapshot total: {total_ms:.2} ms | p50={p50_ms:.3} ms, p95={p95_ms:.3} ms, p99={p99_ms:.3} ms, max={max_ms:.3} ms"
+    );
+    assert!(
+        p99_ms <= 50.0,
+        "1,000 agent ws_snapshot p99 {p99_ms:.3} ms exceeded 50 ms SLA"
+    );
+}

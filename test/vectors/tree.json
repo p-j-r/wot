@@ -1,0 +1,68 @@
+{
+  "canonical_git_extra_cbor_hex": "a30281a20048656e636f64696e6701455554462d380381a2004e736372697074732f72756e2e7368011981b4048149656d7074795f646972",
+  "cbor_hex": "8202a20086a40047666f6f2d6261720100025820a344f3f656bc560ee671379d403a40f433cd9d32538e61c277687c87cb5a5db2031829a40043666f6f0103025820c89e85ddff5f52306f1a2206411157c765160f946107fe1ecaf8db2ae9adbd8d0300a400446c696e6b01020258206c50c3c731402cf2a131a18e06a592f264d84ec95688e36b71a82d6357c76579030ea4004672756e2e73680101025820e3b100bc8c51f8b3d4bd866b345fdf224075f4b8f792d8981671de78948822bd031a00900000a400467375626d6f6401040254abababababababababababababababababababab0314a4004e7a5f636f6e666c6963742e7478740105025820873edd2f55c68a9ce02e55eaebfbc18070ae458348af19ed7e1cab5281eebd120300015820e45701da67d29039d2b54b90165f0861604993f6d7869a357d782cb7ef825ea7",
+  "input": {
+    "canonical_git_extra": {
+      "empty_dir_paths": [
+        "empty_dir"
+      ],
+      "extra_headers": [
+        {
+          "key": "encoding",
+          "value": "UTF-8"
+        }
+      ],
+      "non_utf8_encoding": null,
+      "raw_gpg_headers_hex": null,
+      "unusual_modes": [
+        {
+          "mode": 33204,
+          "path": "scripts/run.sh"
+        }
+      ]
+    },
+    "entries": [
+      {
+        "id": "blake3:a344f3f656bc560ee671379d403a40f433cd9d32538e61c277687c87cb5a5db2",
+        "kind": 0,
+        "name": "foo-bar",
+        "size": 41
+      },
+      {
+        "id": "blake3:c89e85ddff5f52306f1a2206411157c765160f946107fe1ecaf8db2ae9adbd8d",
+        "kind": 3,
+        "name": "foo",
+        "size": 0
+      },
+      {
+        "id": "blake3:6c50c3c731402cf2a131a18e06a592f264d84ec95688e36b71a82d6357c76579",
+        "kind": 2,
+        "name": "link",
+        "size": 14
+      },
+      {
+        "id": "blake3:e3b100bc8c51f8b3d4bd866b345fdf224075f4b8f792d8981671de78948822bd",
+        "kind": 1,
+        "name": "run.sh",
+        "size": 9437184
+      },
+      {
+        "id": "abababababababababababababababababababab",
+        "kind": 4,
+        "name": "submod",
+        "size": 20
+      },
+      {
+        "id": "blake3:873edd2f55c68a9ce02e55eaebfbc18070ae458348af19ed7e1cab5281eebd12",
+        "kind": 5,
+        "name": "z_conflict.txt",
+        "size": 0
+      }
+    ],
+    "git_meta_hash": "blake3:e45701da67d29039d2b54b90165f0861604993f6d7869a357d782cb7ef825ea7"
+  },
+  "object_id": "blake3:9019986765fa7a94837038457a606680a1472e6a54f9006cda65bff2236a82a7",
+  "object_type": "tree",
+  "schema_version": 1,
+  "tag": 2
+}

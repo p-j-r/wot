@@ -1,0 +1,940 @@
+//! Wire protocol envelopes, `AtSelector`, and §21.2 operations.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::digest::ObjectId;
+use crate::errors::{WireError, WireErrorCode};
+
+/// Protocol envelope version (`1`).
+pub const WIRE_PROTOCOL_VERSION: u8 = 1;
+
+/// Domain separation label for user auth challenge tuple (§21.1).
+pub const AUTH_CHALLENGE_DOMAIN: &str = "wot-auth-v1";
+
+/// Errors returned while parsing or validating wire operations / selectors.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum OpsError {
+    /// Unknown or malformed `at` selector.
+    #[error("invalid `at` selector `{0}`")]
+    InvalidAtSelector(String),
+
+    /// Unsupported envelope version (expected `1`).
+    #[error("unsupported wire envelope version {0}, expected {WIRE_PROTOCOL_VERSION}")]
+    UnsupportedVersion(u8),
+
+    /// Reply invariant violated (`ok == true` with `err`, or `ok == false` without `err`).
+    #[error("invalid wire reply state")]
+    InvalidReplyState,
+}
+
+/// Target revision/tree selector (§21.2):
+/// `"main@<u64>" | "rev:<blake3>" | "change:<uuid>" | "k_to_z:<prefix>" | "ws:<ws_id>"`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AtSelector {
+    /// Permanent main sequence entry `main@<u64>`.
+    Main(u64),
+    /// Immutable revision `rev:blake3:<64-lowercase-hex>`.
+    Rev(ObjectId),
+    /// Change UUID `change:<uuid>`.
+    Change(Uuid),
+    /// Change `k..z` prefix `k_to_z:<prefix>`.
+    KToZ(String),
+    /// Workspace snapshot/working copy `ws:<ws_id>`.
+    Ws(String),
+}
+
+impl fmt::Display for AtSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Main(seq) => write!(f, "main@{seq}"),
+            Self::Rev(id) => write!(f, "rev:{id}"),
+            Self::Change(uuid) => write!(f, "change:{uuid}"),
+            Self::KToZ(prefix) => write!(f, "k_to_z:{prefix}"),
+            Self::Ws(ws_id) => write!(f, "ws:{ws_id}"),
+        }
+    }
+}
+
+impl FromStr for AtSelector {
+    type Err = OpsError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if let Some(seq_str) = s.strip_prefix("main@") {
+            if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(OpsError::InvalidAtSelector(s.to_owned()));
+            }
+            let seq = seq_str
+                .parse::<u64>()
+                .map_err(|_| OpsError::InvalidAtSelector(s.to_owned()))?;
+            return Ok(Self::Main(seq));
+        }
+        if let Some(rev_str) = s.strip_prefix("rev:") {
+            let id = ObjectId::from_str(rev_str)
+                .map_err(|_| OpsError::InvalidAtSelector(s.to_owned()))?;
+            return Ok(Self::Rev(id));
+        }
+        if let Some(uuid_str) = s.strip_prefix("change:") {
+            let uuid = Uuid::parse_str(uuid_str)
+                .map_err(|_| OpsError::InvalidAtSelector(s.to_owned()))?;
+            return Ok(Self::Change(uuid));
+        }
+        if let Some(prefix) = s.strip_prefix("k_to_z:") {
+            if prefix.is_empty()
+                || prefix.len() > 32
+                || !prefix.bytes().all(|b| (b'k'..=b'z').contains(&b))
+            {
+                return Err(OpsError::InvalidAtSelector(s.to_owned()));
+            }
+            return Ok(Self::KToZ(prefix.to_owned()));
+        }
+        if let Some(ws_id) = s.strip_prefix("ws:") {
+            if ws_id.is_empty() || ws_id.contains('\0') {
+                return Err(OpsError::InvalidAtSelector(s.to_owned()));
+            }
+            return Ok(Self::Ws(ws_id.to_owned()));
+        }
+        Err(OpsError::InvalidAtSelector(s.to_owned()))
+    }
+}
+
+impl Serialize for AtSelector {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for AtSelector {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::from_str(&s).map_err(de::Error::custom)
+    }
+}
+
+/// Control-plane JSON request envelope (§21.1):
+/// `{ "v": 1, "req_id": "<uuid>", "op": "<op>", "token"?: "<tok>", ... }`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WireRequest {
+    /// Protocol version (always `1`).
+    pub v: u8,
+    /// Client-assigned request correlation ID (typically UUID).
+    pub req_id: String,
+    /// Optional bearer session token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    /// Operation tag (`"op"`) and flattened operation arguments.
+    #[serde(flatten)]
+    pub op: WireOp,
+}
+
+impl WireRequest {
+    /// Construct a `v = 1` request.
+    #[must_use]
+    pub fn new(req_id: impl Into<String>, token: Option<String>, op: WireOp) -> Self {
+        Self {
+            v: WIRE_PROTOCOL_VERSION,
+            req_id: req_id.into(),
+            token,
+            op,
+        }
+    }
+
+    /// Validate envelope invariants (`v == 1`).
+    pub fn validate(&self) -> Result<(), OpsError> {
+        if self.v != WIRE_PROTOCOL_VERSION {
+            return Err(OpsError::UnsupportedVersion(self.v));
+        }
+        Ok(())
+    }
+}
+
+/// Control-plane JSON reply envelope (§21.1):
+/// `{ "v": 1, "req_id": "<uuid>", "ok": true|false, "data"?: ..., "err"?: { "code": "<enum>", "msg": "..." } }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireReply<T = serde_json::Value> {
+    /// Protocol version (always `1`).
+    pub v: u8,
+    /// Request correlation ID echoed from the request.
+    pub req_id: String,
+    /// Whether the request succeeded.
+    pub ok: bool,
+    /// Response payload when `ok == true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<T>,
+    /// Error payload when `ok == false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err: Option<WireError>,
+}
+
+impl<T> WireReply<T> {
+    /// Build a successful reply (`ok: true`, `data: Some(...)`, `err: None`).
+    #[must_use]
+    pub fn ok(req_id: impl Into<String>, data: T) -> Self {
+        Self {
+            v: WIRE_PROTOCOL_VERSION,
+            req_id: req_id.into(),
+            ok: true,
+            data: Some(data),
+            err: None,
+        }
+    }
+
+    /// Build an error reply (`ok: false`, `data: None`, `err: Some(...)`).
+    #[must_use]
+    pub fn err(req_id: impl Into<String>, err: WireError) -> Self {
+        Self {
+            v: WIRE_PROTOCOL_VERSION,
+            req_id: req_id.into(),
+            ok: false,
+            data: None,
+            err: Some(err),
+        }
+    }
+
+    /// Build an error reply from code + message.
+    #[must_use]
+    pub fn err_code(req_id: impl Into<String>, code: WireErrorCode, msg: impl Into<String>) -> Self {
+        Self::err(req_id, WireError::new(code, msg))
+    }
+
+    /// Validate envelope invariants (`v == 1` and consistent `ok`/`err`).
+    pub fn validate(&self) -> Result<(), OpsError> {
+        if self.v != WIRE_PROTOCOL_VERSION {
+            return Err(OpsError::UnsupportedVersion(self.v));
+        }
+        if self.ok && self.err.is_some() {
+            return Err(OpsError::InvalidReplyState);
+        }
+        if !self.ok && self.err.is_none() {
+            return Err(OpsError::InvalidReplyState);
+        }
+        Ok(())
+    }
+}
+
+/// One ref compare-and-swap update inside `cas_batch_ref_commit` (§21.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefCommitUpdate {
+    /// Repository ID.
+    pub repo: String,
+    /// Ref name (e.g. `"main"`, `"change/<uuid>"`, `"release/v1"`).
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    /// Expected current ref log sequence (`0` for genesis).
+    pub expected_seq: u64,
+    /// Expected current head revision (omitted or all-zero at genesis).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<ObjectId>,
+    /// New revision ID.
+    pub new_rev: ObjectId,
+    /// Principal string (`"user:alice"` or `"session:s123<user:alice"`).
+    pub who: String,
+    /// Timestamp in nanoseconds since Unix epoch.
+    pub when_ns: i64,
+    /// Human/audit reason for the ref move.
+    pub reason: String,
+}
+
+/// Optional `main_seq` append descriptor for `cas_batch_ref_commit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainAppendSpec {
+    /// Repository ID.
+    pub repo: String,
+    /// Expected next `main_seq`.
+    pub main_seq: u64,
+    /// Landed revision ID.
+    pub revision_id: ObjectId,
+    /// Root tree ID of the landed revision.
+    pub tree_id: ObjectId,
+    /// Landing timestamp in nanoseconds.
+    pub landed_ns: i64,
+}
+
+/// Timestamp tuple used in `merge_rebase` (§19.2, §21.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireTimestamps {
+    pub author_ns: i64,
+    pub author_tz_min: i32,
+    pub commit_ns: i64,
+    pub commit_tz_min: i32,
+}
+
+/// Machine capability strings (§9.1, §21.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineCapability {
+    Host,
+    SignResults,
+}
+
+/// Local workstation daemon `ws_cmd` subactions (§21.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WsCmdAction {
+    Bundle,
+    St,
+    Diff,
+    Graph,
+    Start,
+    Switch,
+    Desc,
+    Split,
+    Fold,
+    Move,
+    Drop,
+    Resolve,
+    Undo,
+    Redo,
+    History,
+    Sync,
+    Inspect,
+}
+
+/// Review verdict string for §7 `approve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireVerdict {
+    Approve,
+    Reject,
+    RequestChanges,
+}
+
+/// File edit operations for §7 `commit` (§7, §21.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommitEdit {
+    /// Write file bytes (large payloads streamed separately via `bao_chunk`).
+    WriteBytes {
+        path: String,
+        total_bytes: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executable: Option<bool>,
+    },
+    /// Change executable bit on an existing file.
+    Chmod { path: String, executable: bool },
+    /// Delete a path.
+    Delete { path: String },
+    /// Rename/move a path.
+    Rename { old_path: String, new_path: String },
+    /// Replace an exact substring in an existing UTF-8 file.
+    ReplaceExact {
+        path: String,
+        old_text: String,
+        new_text: String,
+    },
+}
+
+/// Conflict resolution choices for §7 `resolve_conflict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "choice", rename_all = "snake_case")]
+pub enum ConflictChoice {
+    KeepMine,
+    KeepIncoming,
+    KeepBase,
+    ResolvedBytes {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content_b64: Option<String>,
+    },
+}
+
+/// Sync change head entry for `sync_pull` / `sync_push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncChangeHead {
+    pub change_id: Uuid,
+    pub rev_id: ObjectId,
+}
+
+/// All §21.2 and §7 wire operations, tagged by `"op"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WireOp {
+    // ── wotd ⇄ wot-engine: Objects & Bao streaming ────────────────────────
+    PutObjStart {
+        id: ObjectId,
+        total_len: u64,
+    },
+    PutObjChunk {
+        id: ObjectId,
+        chunk_idx: u64,
+    },
+    PutObjEnd {
+        id: ObjectId,
+    },
+    GetObjStart {
+        id: ObjectId,
+    },
+    GetObjChunk {
+        id: ObjectId,
+        chunk_idx: u64,
+    },
+    GetObjEnd {
+        id: ObjectId,
+    },
+
+    // ── wotd ⇄ wot-engine: Refs & Merges ──────────────────────────────────
+    CasBatchRefCommit {
+        shard: u8,
+        updates: Vec<RefCommitUpdate>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        main_append: Option<MainAppendSpec>,
+    },
+    ApiCall {
+        method: String,
+        caller_principal: String,
+        args: serde_json::Value,
+    },
+    MergeRebase {
+        repo: String,
+        base_rev: ObjectId,
+        head_rev: ObjectId,
+        onto_rev: ObjectId,
+        change_id: Uuid,
+        by: serde_json::Value,
+        description: String,
+        provenance: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        co_authors: Option<Vec<serde_json::Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        predecessors: Option<Vec<ObjectId>>,
+        timestamps: WireTimestamps,
+    },
+    DeriveStep {
+        repo: String,
+        main_seq: u64,
+    },
+    GcSweep {
+        roots: Vec<ObjectId>,
+        lease_ids: Vec<ObjectId>,
+        min_gc_age_secs: u64,
+    },
+    PurgeBlob {
+        repo: String,
+        blob_id: ObjectId,
+        epoch: u64,
+        purged_ns: i64,
+    },
+
+    // ── wotd ⇄ wot-engine: Key-value, checks, action cache, sshsig ────────
+    KvGet {
+        part: String,
+        key_b64: String,
+    },
+    KvPut {
+        part: String,
+        key_b64: String,
+        val_b64: String,
+    },
+    KvCas {
+        part: String,
+        key_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_b64: Option<String>,
+        new_b64: String,
+    },
+    CheckGetRatified {
+        repo: String,
+        main_seq: u64,
+    },
+    ActionCacheLookup {
+        action_id: ObjectId,
+        acl_domain_hash: ObjectId,
+    },
+    ActionCacheStore {
+        action_id: ObjectId,
+        acl_domain_hash: ObjectId,
+        result_id: ObjectId,
+    },
+    SshsigVerify {
+        pubkey: String,
+        namespace: String,
+        message: String,
+        sig: String,
+    },
+
+    // ── wotd ⇄ wot-git ────────────────────────────────────────────────────
+    GitImport {
+        repo: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        incremental: bool,
+    },
+    GitExport {
+        repo: String,
+        target: String,
+        force_with_lease: bool,
+    },
+    GitReadMap {
+        repo: String,
+        git_oid: String,
+    },
+    GitWriteMap {
+        repo: String,
+        git_oid: String,
+        map_cbor_b64: String,
+    },
+    GitObjStream {
+        repo: String,
+        direction: String,
+    },
+
+    // ── Machines & eh_space ───────────────────────────────────────────────
+    MachineHello {
+        machine_id: String,
+        purge_epoch: u64,
+        cache_free_bytes: u64,
+    },
+    FetchObj {
+        id: ObjectId,
+    },
+    WsOpen {
+        repo: String,
+        base_rev: ObjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+        grant: serde_json::Value,
+    },
+    WsSnapshot {
+        ws_id: String,
+    },
+    WsUsage {
+        ws_id: String,
+    },
+    WsSleep {
+        ws_id: String,
+    },
+    WsWake {
+        ws_id: String,
+    },
+    WsSync {
+        ws_id: String,
+        target_rev: ObjectId,
+    },
+    WsClose {
+        ws_id: String,
+        discard: bool,
+    },
+    ExecRun {
+        action_cbor: String,
+        input_root: ObjectId,
+        timeout_s: u64,
+    },
+    SccacheGet {
+        key_hex: String,
+        input_root: ObjectId,
+    },
+    DiskStat {
+        machine: String,
+    },
+    EvictCache {
+        machine: String,
+        target_bytes: u64,
+    },
+
+    // ── Auth, sessions, users, machines ───────────────────────────────────
+    AuthChallenge {
+        user_id: String,
+        pubkey: String,
+    },
+    AuthVerify {
+        challenge_id: String,
+        pubkey: String,
+        sig_b64: String,
+    },
+    SessionDelegate {
+        grant_cbor: String,
+        ttl_secs: u64,
+    },
+    UserAdd {
+        user_id: String,
+        display_name: String,
+        email: String,
+        login_key: String,
+    },
+    UserSetLoginKey {
+        user_id: String,
+        login_key: String,
+    },
+    UserDisable {
+        user_id: String,
+    },
+    MachinePair {
+        machine_id: String,
+        device_pubkey: String,
+        capabilities: Vec<MachineCapability>,
+    },
+    MachineRevoke {
+        machine_id: String,
+    },
+    MachineList {},
+
+    // ── Changes, export names, sync, bundles ──────────────────────────────
+    ResolvePrefix {
+        repo: String,
+        k_to_z_prefix: String,
+    },
+    ExportNameSet {
+        repo: String,
+        name: String,
+        change_id: Uuid,
+    },
+    ExportNameList {
+        repo: String,
+    },
+    ExportNameDelete {
+        repo: String,
+        name: String,
+    },
+    Comment {
+        repo: String,
+        change_id: Uuid,
+        revision_id: ObjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<Uuid>,
+    },
+    Comments {
+        repo: String,
+        change_id: Uuid,
+    },
+    Handoff {
+        repo: String,
+        change_id: Uuid,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    SyncPull {
+        repo: String,
+        since_main_seq: u64,
+        change_ids: Vec<Uuid>,
+    },
+    SyncPush {
+        repo: String,
+        base_heads: Vec<SyncChangeHead>,
+        changes: Vec<serde_json::Value>,
+        pack_stream: bool,
+    },
+    BundleImport {
+        repo: String,
+        bundle_stream: bool,
+    },
+
+    // ── Workstation daemon (ws_daemon.sock / scm.sock) ────────────────────
+    WsCmd {
+        action: WsCmdAction,
+        args: serde_json::Value,
+    },
+    ScmStatus {
+        ws_root: String,
+    },
+    ScmHunkDiff {
+        ws_root: String,
+        path: String,
+    },
+    ScmRevertHunk {
+        ws_root: String,
+        path: String,
+        hunk_idx: usize,
+    },
+    ScmBlame {
+        ws_root: String,
+        path: String,
+    },
+
+    // ── §7 Server API ─────────────────────────────────────────────────────
+    Read {
+        repo: String,
+        path: String,
+        at: AtSelector,
+    },
+    List {
+        repo: String,
+        dir: String,
+        at: AtSelector,
+    },
+    Stat {
+        repo: String,
+        path: String,
+        at: AtSelector,
+    },
+    Diff {
+        repo: String,
+        a: AtSelector,
+        b: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+    },
+    Show {
+        repo: String,
+        rev: ObjectId,
+    },
+    Log {
+        repo: String,
+        revset_or_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        range: Option<String>,
+    },
+    Blame {
+        repo: String,
+        path: String,
+        at: AtSelector,
+    },
+    MergeBase {
+        repo: String,
+        a: AtSelector,
+        b: AtSelector,
+    },
+    Search {
+        repo: String,
+        regex: String,
+        at: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+    },
+    Findings {
+        repo: String,
+        change_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<ObjectId>,
+    },
+    Symbols {
+        repo: String,
+        name: String,
+        at: AtSelector,
+    },
+    Commit {
+        repo: String,
+        base_rev: ObjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_change_rev: Option<ObjectId>,
+        edits: Vec<CommitEdit>,
+        description: String,
+    },
+    ChangeCreate {
+        repo: String,
+        ws_id: String,
+        description: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base: Option<AtSelector>,
+    },
+    ChangeAmend {
+        repo: String,
+        ws_id: String,
+        change_id: Uuid,
+        expected_rev: ObjectId,
+    },
+    MoveChange {
+        repo: String,
+        change_id: Uuid,
+        onto_rev: ObjectId,
+    },
+    SplitChange {
+        repo: String,
+        change_id: Uuid,
+        paths_or_hunks: Vec<serde_json::Value>,
+    },
+    SplitByOwner {
+        repo: String,
+        change_id: Uuid,
+    },
+    FoldChange {
+        repo: String,
+        dst: Uuid,
+        src: Uuid,
+    },
+    Describe {
+        repo: String,
+        change_id: Uuid,
+        text: String,
+    },
+    UndoChange {
+        repo: String,
+        change_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_rev: Option<ObjectId>,
+    },
+    ResolveConflict {
+        repo: String,
+        change_id: Uuid,
+        path: String,
+        resolution: ConflictChoice,
+    },
+    DropChange {
+        repo: String,
+        change_id: Uuid,
+    },
+    Approve {
+        repo: String,
+        change_id: Uuid,
+        revision_id: ObjectId,
+        verdict: WireVerdict,
+    },
+    Check {
+        repo: String,
+        change_id: Uuid,
+        affected: bool,
+    },
+    Submit {
+        repo: String,
+        change_id: Uuid,
+        expected_revision_id: ObjectId,
+        stack: bool,
+    },
+    Status {
+        repo: String,
+        change_id: Uuid,
+    },
+    Radar {
+        repo: String,
+        paths: Vec<String>,
+    },
+    Pin {
+        goal_id: String,
+        target_ids: Vec<ObjectId>,
+    },
+    Unpin {
+        goal_id: String,
+    },
+    ReleaseCherryPick {
+        repo: String,
+        release_name: String,
+        main_seq: u64,
+    },
+}
+
+// ── Structured responses (§21.2) ────────────────────────────────────────────
+
+/// Response to `auth_challenge`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthChallengeResp {
+    pub challenge_id: String,
+    pub nonce_b64: String,
+    pub brain_spki_sha256: String,
+}
+
+/// Response to `auth_verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthVerifyResp {
+    pub session_token: String,
+    pub expires_ns: i64,
+    pub hw_flags: u8,
+}
+
+/// Response to `sshsig_verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSigVerifyResp {
+    pub ok: bool,
+    pub flags: u8,
+}
+
+/// Response to `session_delegate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDelegateResp {
+    pub session_token: String,
+    pub session_id: String,
+}
+
+/// Purged blob tombstone entry sent during `machine_hello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissedTomb {
+    pub epoch: u64,
+    pub blob_id: ObjectId,
+    pub scrubbed_chunks: Vec<ObjectId>,
+}
+
+/// Response to `machine_hello`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineHelloResp {
+    pub brain_purge_epoch: u64,
+    pub missed_tombs: Vec<MissedTomb>,
+}
+
+/// Response to `resolve_prefix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvePrefixResp {
+    pub change_ids: Vec<Uuid>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn at_selector_roundtrips_all_variants() {
+        let rev = ObjectId::hash_bytes(b"rev1");
+        let uuid = Uuid::parse_str("0193a8b2-1111-7222-8333-444455556666").unwrap();
+
+        let cases = [
+            (AtSelector::Main(4812), "main@4812"),
+            (AtSelector::Rev(rev), &format!("rev:{rev}")),
+            (AtSelector::Change(uuid), "change:0193a8b2-1111-7222-8333-444455556666"),
+            (AtSelector::KToZ("kmqw".to_owned()), "k_to_z:kmqw"),
+            (AtSelector::Ws("ws-dev-01".to_owned()), "ws:ws-dev-01"),
+        ];
+
+        for (sel, text) in cases {
+            assert_eq!(sel.to_string(), text);
+            assert_eq!(AtSelector::from_str(text).unwrap(), sel);
+            let json = serde_json::to_string(&sel).unwrap();
+            let decoded: AtSelector = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, sel);
+        }
+
+        assert!(AtSelector::from_str("main@abc").is_err());
+        assert!(AtSelector::from_str("k_to_z:abcd").is_err());
+        assert!(AtSelector::from_str("k_to_z:").is_err());
+        assert!(AtSelector::from_str("ws:").is_err());
+        assert!(AtSelector::from_str("branch:main").is_err());
+    }
+
+    #[test]
+    fn wire_request_and_reply_roundtrip_exact_json_shape() {
+        let req = WireRequest::new(
+            "req-123",
+            Some("tok-abc".to_owned()),
+            WireOp::Read {
+                repo: "wot".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                at: AtSelector::Main(42),
+            },
+        );
+        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["v"], 1);
+        assert_eq!(json["req_id"], "req-123");
+        assert_eq!(json["op"], "read");
+        assert_eq!(json["token"], "tok-abc");
+        assert_eq!(json["at"], "main@42");
+
+        let parsed: WireRequest = serde_json::from_value(json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed, req);
+
+        // Unit-like struct variant MachineList {}
+        let ml = WireRequest::new("req-2", None, WireOp::MachineList {});
+        let ml_json = serde_json::to_string(&ml).unwrap();
+        assert!(!ml_json.contains("\"token\""));
+        let ml_back: WireRequest = serde_json::from_str(&ml_json).unwrap();
+        assert_eq!(ml_back, ml);
+
+        // Reply ok / err
+        let ok_reply = WireReply::ok("req-123", serde_json::json!({"size": 100}));
+        ok_reply.validate().unwrap();
+        let err_reply: WireReply<serde_json::Value> =
+            WireReply::err_code("req-123", WireErrorCode::HardwareKeyRequired, "touch key");
+        err_reply.validate().unwrap();
+        let err_json: serde_json::Value = serde_json::to_value(&err_reply).unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["err"]["code"], "hardware_key_required");
+    }
+}

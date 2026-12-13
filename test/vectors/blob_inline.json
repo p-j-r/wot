@@ -1,0 +1,13 @@
+{
+  "cbor_hex": "8200a30000011829025829666e206d61696e2829207b0a202020207072696e746c6e21282268656c6c6f20776f7422293b0a7d0a",
+  "input": {
+    "data_hex": "666e206d61696e2829207b0a202020207072696e746c6e21282268656c6c6f20776f7422293b0a7d0a",
+    "data_utf8": "fn main() {\n    println!(\"hello wot\");\n}\n",
+    "mode": 0,
+    "total_size": 41
+  },
+  "object_id": "blake3:a344f3f656bc560ee671379d403a40f433cd9d32538e61c277687c87cb5a5db2",
+  "object_type": "blob_inline",
+  "schema_version": 1,
+  "tag": 0
+}
