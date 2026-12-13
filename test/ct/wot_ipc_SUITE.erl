@@ -358,7 +358,8 @@ verify_engine_kv_roundtrip(Pid, Key) ->
 
 verify_raw_engine_split_and_bad_frames(DataDir, SplitStep, OversizeExtra, Term, Tag) ->
     EngineBin = wot_port:engine_bin(),
-    RawDir = filename:join(filename:dirname(DataDir), "engine_raw_probe"),
+    Unique = "run_" ++ integer_to_list(erlang:unique_integer([positive, monotonic])),
+    RawDir = filename:join([filename:dirname(DataDir), "engine_raw_probe", Unique]),
     ok = filelib:ensure_dir(filename:join(RawDir, ".keep")),
     Args = ["--store", RawDir],
     P = open_port({spawn_executable, EngineBin}, [{args, Args}, binary, stream, exit_status, use_stdio, hide]),
