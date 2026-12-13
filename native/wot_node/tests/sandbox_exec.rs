@@ -107,6 +107,7 @@ echo "KEEP_OK=$KEEP_VAR"
     ];
     spec.fs_deny = default_fs_deny(&fake_home, std::slice::from_ref(&exec_key));
     spec.require_enforcement = require_enforcement;
+    spec.read_only_extra = vec![watch_dir.clone()];
     spec.audit_watch = vec![watch_dir.clone()];
 
     let sbx = SingleUseSandbox::new(spec.clone())

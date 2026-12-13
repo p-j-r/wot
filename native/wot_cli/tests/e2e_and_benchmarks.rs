@@ -44,9 +44,11 @@ use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use wot_cache_mount::cache::{CacheConfig, ObjectCache};
+#[cfg(target_os = "macos")]
+use wot_cache_mount::cow::CloneMethod;
 use wot_cache_mount::cow::{
-    AclMask, CloneMethod, ClonePolicy, HostFs, MaterializeOptions, MountEntry, MountEntryKind,
-    SymlinkMode, clone_file, materialize_tree,
+    AclMask, ClonePolicy, HostFs, MaterializeOptions, MountEntry, MountEntryKind, SymlinkMode,
+    clone_file, materialize_tree,
 };
 use wot_cache_mount::plain::{BaseEntry, ScanOptions, scan_workspace_changes};
 use wot_cache_mount::staging::FsyncMode;
@@ -2711,9 +2713,9 @@ fn clone_dir_recursive_apfs(src: &Path, dst: &Path, skip_dot_git: bool) {
         if meta.is_dir() {
             clone_dir_recursive_apfs(&sp, &dp, skip_dot_git);
         } else if meta.is_file() {
-            let method = clone_file(&sp, &dp).expect("clone_file");
+            let _method = clone_file(&sp, &dp).expect("clone_file");
             #[cfg(target_os = "macos")]
-            assert_eq!(method, CloneMethod::Clonefile);
+            assert_eq!(_method, CloneMethod::Clonefile);
         }
     }
 }

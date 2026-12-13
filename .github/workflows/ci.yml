@@ -1,0 +1,139 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf compiler (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install protobuf compiler (macOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Clippy
+        working-directory: native
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binaries
+        working-directory: native
+        run: cargo build --release --bins
+
+      - name: Run Rust workspace tests
+        working-directory: native
+        run: cargo test --workspace --release
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: wot-native-bins-${{ matrix.os }}
+          retention-days: 1
+          path: |
+            native/target/release/wot
+            native/target/release/wot-engine
+            native/target/release/wot-git
+            native/target/release/wot-git-shim
+            native/target/release/wot-node
+            native/target/release/wot-sandbox-exec
+
+  erlang:
+    name: Erlang/OTP (${{ matrix.os }})
+    needs: rust
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download staged native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: wot-native-bins-${{ matrix.os }}
+          path: apps/wot_core/priv/bin
+
+      - name: Mark native binaries executable
+        run: chmod +x apps/wot_core/priv/bin/wot apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git apps/wot_core/priv/bin/wot-git-shim apps/wot_core/priv/bin/wot-node apps/wot_core/priv/bin/wot-sandbox-exec
+
+      - name: Setup Erlang/OTP and rebar3
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
+          rebar3-version: '3'
+
+      - name: Cache rebar3 and Dialyzer PLTs
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/rebar3
+            _build/default/rebar3_*_plt
+          key: ${{ runner.os }}-beam-27-${{ hashFiles('rebar.lock', 'rebar.config') }}
+          restore-keys: |
+            ${{ runner.os }}-beam-27-
+
+      - name: Compile Erlang/OTP applications
+        run: rebar3 compile
+
+      - name: Run Dialyzer
+        run: rebar3 dialyzer
+
+      - name: Run Common Test suites
+        run: rebar3 ct --verbose
+
+      - name: Assemble wotd release
+        run: rebar3 release
+
+  ide:
+    name: IDE extensions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Lua 5.1
+        run: sudo apt-get update && sudo apt-get install -y lua5.1
+
+      - name: Type-check VSCodium extension
+        run: npx --yes -p typescript@5 tsc --noEmit -p ide/vscodium-wot/tsconfig.json
+
+      - name: Syntax-check Neovim plugin
+        run: luac5.1 -p ide/neovim-wot/lua/wot/init.lua

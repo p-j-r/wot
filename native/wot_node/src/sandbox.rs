@@ -794,12 +794,13 @@ fn policy_from_spec(spec: &SandboxSpec) -> linux::LinuxPolicy {
         match rule {
             DenyRule::Subpath(p) | DenyRule::Literal(p) => deny.push(canon(p)),
             DenyRule::Prefix(p) => {
-                if let (Some(parent), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) {
-                    if let Ok(rd) = fs::read_dir(parent) {
-                        for e in rd.flatten() {
-                            if e.file_name().to_string_lossy().starts_with(name) {
-                                deny.push(canon(&e.path()));
-                            }
+                if let (Some(parent), Some(name)) =
+                    (p.parent(), p.file_name().and_then(|n| n.to_str()))
+                    && let Ok(rd) = fs::read_dir(parent)
+                {
+                    for e in rd.flatten() {
+                        if e.file_name().to_string_lossy().starts_with(name) {
+                            deny.push(canon(&e.path()));
                         }
                     }
                 }
@@ -850,9 +851,12 @@ pub fn helper_main(args: &[String]) -> i32 {
     helper_run(&spec, Path::new(&status_path))
 }
 
-fn write_status(path: &Path, st: &HelperStatus) {
-    if let Ok(b) = serde_json::to_vec(st) {
-        let _ = fs::write(path, b);
+fn write_status_file(file: Option<fs::File>, st: &HelperStatus) {
+    use std::io::Write;
+    if let Some(mut f) = file
+        && let Ok(b) = serde_json::to_vec(st)
+    {
+        let _ = f.write_all(&b);
     }
 }
 
@@ -905,6 +909,7 @@ fn helper_run(spec: &SandboxSpec, status_path: &Path) -> i32 {
         let _ = fs::create_dir_all(d);
     }
     let env = target_env(spec);
+    let status_file = fs::File::create(status_path).ok();
     let mut notes = Vec::new();
 
     let mut cmd: Command;
@@ -957,8 +962,8 @@ fn helper_run(spec: &SandboxSpec, status_path: &Path) -> i32 {
         }
     }
     cmd.env_clear().envs(env).current_dir(&spec.cwd);
-    write_status(
-        status_path,
+    write_status_file(
+        status_file,
         &HelperStatus {
             backend,
             enforced: backend.enforces_fs_deny(),
@@ -976,13 +981,14 @@ fn helper_run(spec: &SandboxSpec, status_path: &Path) -> i32 {
     if spec.require_enforcement {
         return helper_fail("no kernel sandbox backend on this platform");
     }
+    let status_file = fs::File::create(status_path).ok();
     let mut cmd = Command::new(&spec.argv[0]);
     cmd.args(&spec.argv[1..])
         .env_clear()
         .envs(target_env(spec))
         .current_dir(&spec.cwd);
-    write_status(
-        status_path,
+    write_status_file(
+        status_file,
         &HelperStatus {
             backend: SandboxBackend::LocalSandbox,
             enforced: false,
