@@ -41,13 +41,57 @@ const SYSTEM_RO: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/proc", "/sys", "/run/systemd/resolve",
 ];
 
-/// Find `bwrap` on `PATH`.
+/// Find `bwrap` on `PATH` or in standard system binary directories (safe under `env_clear()`).
 #[must_use]
 pub fn bwrap_path() -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join("bwrap"))
-        .find(|p| p.is_file())
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&path)
+            .map(|d| d.join("bwrap"))
+            .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+    for candidate in ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"] {
+        let p = PathBuf::from(candidate);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Probe whether `bwrap` can create user/pid/ipc/uts/net namespaces in this environment.
+#[must_use]
+pub fn bwrap_usable() -> bool {
+    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USABLE.get_or_init(|| {
+        let Some(bwrap) = bwrap_path() else {
+            return false;
+        };
+        std::process::Command::new(bwrap)
+            .args([
+                "--die-with-parent",
+                "--new-session",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--unshare-net",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev",
+                "/dev",
+                "--proc",
+                "/proc",
+                "--",
+                "/bin/true",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    })
 }
 
 fn under_any_deny(p: &Path, denies: &[PathBuf]) -> bool {
@@ -87,26 +131,68 @@ pub fn allow_roots_excluding(root: &Path, denies: &[PathBuf]) -> Vec<PathBuf> {
 #[must_use]
 pub fn bwrap_args(p: &LinuxPolicy, argv: &[String]) -> Vec<String> {
     let s = |x: &Path| x.to_string_lossy().into_owned();
-    let mut a: Vec<String> = ["--die-with-parent", "--new-session", "--unshare-pid", "--unshare-ipc", "--unshare-uts"]
-        .iter()
-        .map(|x| (*x).to_owned())
-        .collect();
+    let mut a: Vec<String> = [
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+    ]
+    .iter()
+    .map(|x| (*x).to_owned())
+    .collect();
     if !p.network {
         a.push("--unshare-net".into());
     }
-    a.extend(["--ro-bind".into(), "/".into(), "/".into()]);
-    a.extend(["--dev".into(), "/dev".into(), "--proc".into(), "/proc".into()]);
-    a.extend(["--tmpfs".into(), "/tmp".into()]);
-    for extra in &p.ro_extra {
-        a.extend(["--ro-bind".into(), s(extra), s(extra)]);
-    }
-    a.extend(["--bind".into(), s(&p.root), s(&p.root)]);
-    for d in &p.deny_paths {
-        if d.is_dir() {
-            a.extend(["--tmpfs".into(), s(d)]);
-        } else if d.exists() {
-            a.extend(["--ro-bind".into(), "/dev/null".into(), s(d)]);
+    for r in [
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib32",
+        "/lib64",
+        "/etc",
+        "/opt",
+        "/sys",
+        "/run/systemd/resolve",
+    ] {
+        if let Ok(meta) = std::fs::symlink_metadata(r) {
+            if meta.file_type().is_symlink()
+                && let Ok(target) = std::fs::read_link(r)
+            {
+                a.extend([
+                    "--symlink".into(),
+                    target.to_string_lossy().into_owned(),
+                    r.to_owned(),
+                ]);
+            } else if meta.is_dir() {
+                a.extend(["--ro-bind".into(), r.to_owned(), r.to_owned()]);
+            }
         }
+    }
+    a.extend([
+        "--dev".into(),
+        "/dev".into(),
+        "--proc".into(),
+        "/proc".into(),
+        "--tmpfs".into(),
+        "/tmp".into(),
+    ]);
+    for extra in &p.ro_extra {
+        for allowed in allow_roots_excluding(extra, &p.deny_paths) {
+            let p_str = s(&allowed);
+            a.extend(["--ro-bind".into(), p_str.clone(), p_str]);
+        }
+    }
+    let root_str = s(&p.root);
+    a.extend(["--bind".into(), root_str.clone(), root_str]);
+    if !p.home.starts_with(&p.root) {
+        let home_str = s(&p.home);
+        a.extend(["--bind".into(), home_str.clone(), home_str]);
+    }
+    if !p.tmp.starts_with(&p.root) {
+        let tmp_str = s(&p.tmp);
+        a.extend(["--bind".into(), tmp_str.clone(), tmp_str]);
     }
     a.extend(["--chdir".into(), s(&p.cwd), "--".into()]);
     a.extend(argv.iter().cloned());
@@ -151,8 +237,13 @@ pub fn apply_landlock_and_seccomp(p: &LinuxPolicy) -> Result<LinuxStatus, String
     }
     for r in &ro_roots {
         if let Ok(fd) = PathFd::new(r) {
+            let access = if r.is_dir() {
+                AccessFs::from_read(abi)
+            } else {
+                AccessFs::Execute | AccessFs::ReadFile
+            };
             created = created
-                .add_rule(PathBeneath::new(fd, AccessFs::from_read(abi)))
+                .add_rule(PathBeneath::new(fd, access))
                 .map_err(|e| e.to_string())?;
         }
     }

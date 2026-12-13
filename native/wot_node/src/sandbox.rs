@@ -69,7 +69,7 @@ impl SandboxBackend {
         }
         #[cfg(target_os = "linux")]
         {
-            if linux::bwrap_path().is_some() {
+            if linux::bwrap_usable() {
                 return Self::Bwrap;
             }
             if linux::landlock_available() {
