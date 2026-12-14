@@ -69,6 +69,7 @@ jobs:
 
       - name: Build client binaries (wot_cli)
         working-directory: native
+        shell: bash
         run: |
           cargo build --release -p wot_cli --target "${{ matrix.target }}"
           if [ "${{ matrix.cross }}" = "true" ]; then
