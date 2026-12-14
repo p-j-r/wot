@@ -141,24 +141,11 @@ handle_call({disk_stat, Id}, _From, State) ->
             }}, State}
     end;
 handle_call({evict_cache, Id, TargetBytes}, _From, State) ->
-    case maps:get(Id, State#state.machines, undefined) of
-        undefined ->
-            {reply, {error, not_found}, State};
-        M ->
-            CacheBytes = maps:get(cache_bytes, M, 0),
-            FreeBytes = maps:get(bytes_free, M, 0),
-            Freed = min(CacheBytes, TargetBytes),
-            M1 = M#{
-                cache_bytes => CacheBytes - Freed,
-                bytes_free => FreeBytes + Freed
-            },
-            Machines1 = maps:put(Id, M1, State#state.machines),
-            {reply, {ok, #{
-                machine_id => Id,
-                freed_bytes => Freed,
-                cache_bytes => CacheBytes - Freed,
-                bytes_free => FreeBytes + Freed
-            }}, State#state{machines = Machines1}}
+    case application:get_env(wot_core, evict_cache_mock, undefined) of
+        Fun when is_function(Fun, 2) ->
+            {reply, Fun(Id, TargetBytes), State};
+        _ ->
+            {reply, {error, not_implemented}, State}
     end;
 handle_call(list_machines, _From, State) ->
     {reply, {ok, maps:values(State#state.machines)}, State};

@@ -175,7 +175,8 @@ emit(Event0, Payload) when is_map(Payload) ->
     case normalize_event(Event0) of
         {ok, Event} ->
             {ok, Srv} = ensure_started(),
-            gen_server:call(Srv, {emit, Event, Payload});
+            gen_server:cast(Srv, {emit, Event, Payload}),
+            ok;
         {error, _} = Err ->
             Err
     end.
@@ -316,20 +317,9 @@ handle_call({unsubscribe, Pid}, _From, #state{subs = Subs0} = State) when is_pid
         Subs0
     ),
     {reply, ok, State#state{subs = Subs1}};
-handle_call({emit, Event, Payload}, _From, #state{subs = Subs, recent = Recent0} = State) ->
-    NowNs = erlang:system_time(nanosecond),
-    lists:foreach(
-        fun({_, Sub}) ->
-            case filter_matches(Sub#sub.filter, Event) of
-                true -> deliver_event(Sub#sub.target, Event, Payload);
-                false -> ok
-            end
-        end,
-        maps:to_list(Subs)
-    ),
-    emit_telemetry(Event, Payload),
-    Recent1 = lists:sublist([{Event, Payload, NowNs} | Recent0], ?MAX_RECENT_EVENTS),
-    {reply, ok, State#state{recent = Recent1}};
+handle_call({emit, Event, Payload}, _From, State) ->
+    State1 = do_emit(Event, Payload, State),
+    {reply, ok, State1};
 handle_call(recent_events, _From, #state{recent = Recent} = State) ->
     {reply, lists:reverse(Recent), State};
 handle_call(clear_events, _From, State) ->
@@ -349,6 +339,8 @@ handle_call({set_space_handler, H}, _From, State) ->
 handle_call(_Req, _From, State) ->
     {reply, {error, unsupported}, State}.
 
+handle_cast({emit, Event, Payload}, State) ->
+    {noreply, do_emit(Event, Payload, State)};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -434,7 +426,7 @@ run_on_selected_machine(MachineId0, ActionCbor, InputRoot, TimeoutS) ->
     end.
 
 verify_paired_sign_machine(<<>>) ->
-    true;
+    whereis(wot_auth) =:= undefined;
 verify_paired_sign_machine(MachineId) ->
     case whereis(wot_auth) of
         undefined ->
@@ -442,7 +434,7 @@ verify_paired_sign_machine(MachineId) ->
         _ ->
             case call_optional(wot_auth, machine_has_capability, [MachineId, sign_results]) of
                 {handled, Bool} when is_boolean(Bool) -> Bool;
-                _ -> true
+                _ -> false
             end
     end.
 
@@ -488,16 +480,34 @@ filter_matches(all, _Event) ->
 filter_matches(List, Event) when is_list(List) ->
     lists:member(Event, List).
 
+do_emit(Event, Payload, #state{subs = Subs, recent = Recent0} = State) ->
+    NowNs = erlang:system_time(nanosecond),
+    lists:foreach(
+        fun({_, Sub}) ->
+            case filter_matches(Sub#sub.filter, Event) of
+                true -> deliver_event(Sub#sub.target, Event, Payload);
+                false -> ok
+            end
+        end,
+        maps:to_list(Subs)
+    ),
+    emit_telemetry(Event, Payload),
+    Recent1 = lists:sublist([{Event, Payload, NowNs} | Recent0], ?MAX_RECENT_EVENTS),
+    State#state{recent = Recent1}.
+
 deliver_event({pid, Pid}, Event, Payload) ->
     Pid ! {wot_event, Event, Payload},
     ok;
 deliver_event({fun_cb, Fun}, Event, Payload) ->
-    try
-        _ = Fun(Event, Payload),
-        ok
-    catch
-        _:_ -> ok
-    end.
+    _ = spawn(fun() ->
+        try
+            _ = Fun(Event, Payload),
+            ok
+        catch
+            _:_ -> ok
+        end
+    end),
+    ok.
 
 normalize_filter(all) ->
     {ok, all};

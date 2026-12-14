@@ -121,7 +121,7 @@
         "wot.scmSocketPath": {
           "type": "string",
           "default": "",
-          "description": "Override path to wot _daemon scm-server socket (~/.local/state/wot/scm.sock or \\\\.\\pipe\\wot-<user>-scm)."
+          "description": "Override path to wot _daemon scm-server socket (~/.local/state/wot/scm.sock or \\\\.\\pipe\\wot-scm-<user>)."
         },
         "wot.cookiePath": {
           "type": "string",
@@ -132,7 +132,7 @@
           "type": "string",
           "enum": ["auto", "frame", "jsonl"],
           "default": "auto",
-          "description": "Wire framing mode for scm-server (§2.2 length-prefixed binary frames or newline-delimited JSON)."
+          "description": "Wire framing mode for scm-server (8-byte length-prefixed binary frames or newline-delimited JSON)."
         },
         "wot.inlineBlame": {
           "type": "boolean",

@@ -71,8 +71,8 @@ pub enum SshSigError {
     #[error("unsupported SSH key algorithm `{0}`")]
     UnsupportedAlgorithm(String),
 
-    /// Signature `hash_alg` was not `sha256`.
-    #[error("unsupported SSHSIG hash algorithm `{0}`, expected `sha256`")]
+    /// Signature `hash_alg` was not in `{sha256, sha512}`.
+    #[error("unsupported SSHSIG hash algorithm `{0}`, expected `sha256` or `sha512`")]
     UnsupportedHashAlg(String),
 
     /// Signature namespace did not match expected namespace.
@@ -99,7 +99,7 @@ pub fn parse_sshsig(sig_bytes: &[u8]) -> Result<SshSig, SshSigError> {
     decode_sshsig_input(sig_bytes)
 }
 
-/// Verify an SSHSIG login signature using namespace `"wot-login-v1"` and hash algorithm `sha256`.
+/// Verify an SSHSIG login signature using namespace `"wot-login-v1"` and hash algorithm in `{sha256, sha512}`.
 pub fn verify_login_sshsig(
     pubkey_openssh: &str,
     message: &[u8],
@@ -109,7 +109,7 @@ pub fn verify_login_sshsig(
 }
 
 /// Verify an SSHSIG signature against an OpenSSH public key, requiring `expected_namespace`
-/// and `HashAlg::Sha256`, and returning `(key_kind, hw_flags, sk_counter, fingerprint)`.
+/// and `HashAlg::Sha256 | HashAlg::Sha512`, and returning `(key_kind, hw_flags, sk_counter, fingerprint)`.
 pub fn verify_sshsig(
     pubkey_openssh: &str,
     expected_namespace: &str,
@@ -133,7 +133,7 @@ pub fn verify_sshsig(
             actual: ssh_sig.namespace().to_owned(),
         });
     }
-    if ssh_sig.hash_alg() != HashAlg::Sha256 {
+    if !matches!(ssh_sig.hash_alg(), HashAlg::Sha256 | HashAlg::Sha512) {
         return Err(SshSigError::UnsupportedHashAlg(
             ssh_sig.hash_alg().as_str().to_owned(),
         ));
@@ -361,15 +361,18 @@ mod tests {
             Err(SshSigError::NamespaceMismatch { .. })
         ));
 
-        // Wrong hash algorithm (sha512) fails
-        let wrong_hash = priv_key
+        // SHA-512 hash algorithm is also permitted (older OpenSSH default)
+        let sha512_sig = priv_key
             .sign(LOGIN_NAMESPACE, HashAlg::Sha512, msg)
             .unwrap();
-        let wrong_hash_pem = wrong_hash.to_pem(LineEnding::LF).unwrap();
-        assert!(matches!(
-            verify_login_sshsig(&pub_openssh, msg, wrong_hash_pem.as_bytes()),
-            Err(SshSigError::UnsupportedHashAlg(_))
-        ));
+        let sha512_pem = sha512_sig.to_pem(LineEnding::LF).unwrap();
+        assert_eq!(
+            verify_login_sshsig(&pub_openssh, msg, sha512_pem.as_bytes()).unwrap(),
+            verified
+        );
+
+        // Weak/unknown hash algorithm strings fail decoding cleanly
+        assert!(HashAlg::new("sha1").is_err());
 
         // Mismatched public key fails
         let (_, other_pub) = software_keypair([0x22; 32]);

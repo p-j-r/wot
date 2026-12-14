@@ -120,6 +120,17 @@ impl FjallPackStore {
         blob_id: &ObjectId,
         purged_ns: i64,
     ) -> Result<PurgeReport, StoreError> {
+        self.purge_blob_with_chunks_min_epoch(blob_id, purged_ns, None)
+    }
+
+    /// Purge `blob_id` and unreferenced chunks at epoch `>= max(current + 1, min_epoch)`.
+    pub fn purge_blob_with_chunks_min_epoch(
+        &self,
+        blob_id: &ObjectId,
+        purged_ns: i64,
+        min_epoch: Option<u64>,
+    ) -> Result<PurgeReport, StoreError> {
+        let _purge_guard = self.purge_lock.write().expect("purge rwlock poisoned");
         let bytes = self.get_obj(blob_id)?; // NotFound / Purged propagate
         let target = match WotObject::from_cbor_bytes(&bytes)? {
             WotObject::Blob(b) => b,
@@ -138,9 +149,8 @@ impl FjallPackStore {
         // Reference-count chunks across every *other* live blob.
         let mut referenced: HashSet<ObjectId> = HashSet::new();
         if !chunks.is_empty() {
-            for (id, e) in self.kv_prefix_ids()? {
-                // A chunked Blob object is tiny; skip anything that cannot be one.
-                if id == *blob_id || e.raw_len > 1024 * 1024 {
+            for (id, _e) in self.kv_prefix_ids()? {
+                if id == *blob_id {
                     continue;
                 }
                 let Ok(raw) = self.get_obj(&id) else { continue };
@@ -165,14 +175,21 @@ impl FjallPackStore {
             .copied()
             .collect();
 
-        let epoch = self.current_purge_epoch()? + 1;
+        let next = self.current_purge_epoch()? + 1;
+        let epoch = min_epoch.map_or(next, |m| next.max(m));
         let mut all_ids = vec![*blob_id];
         all_ids.extend(scrubbed.iter().copied());
 
         // 1. pending marker
         self.write_pending(&all_ids)?;
         // 2. tombstones + drop index rows (durable)
-        self.purge_object(blob_id, epoch, &scrubbed, purged_ns)?;
+        crate::backend::record_purge_tombstones_and_delete(
+            self,
+            blob_id,
+            epoch,
+            &scrubbed,
+            purged_ns,
+        )?;
         self.kv.persist(PersistMode::SyncAll)?;
         // 3. physical rewrite
         let (shards, segs) = self.scrub_shards(&all_ids)?;
@@ -189,7 +206,7 @@ impl FjallPackStore {
         })
     }
 
-    fn write_pending(&self, ids: &[ObjectId]) -> Result<(), StoreError> {
+    pub(crate) fn write_pending(&self, ids: &[ObjectId]) -> Result<(), StoreError> {
         let tmp = self.root.join("purge.pending.tmp");
         {
             let mut f = fs::File::create(&tmp)?;
@@ -203,7 +220,7 @@ impl FjallPackStore {
         Ok(())
     }
 
-    fn scrub_shards(&self, ids: &[ObjectId]) -> Result<(Vec<u8>, usize), StoreError> {
+    pub(crate) fn scrub_shards(&self, ids: &[ObjectId]) -> Result<(Vec<u8>, usize), StoreError> {
         let shards: BTreeSet<u8> = ids.iter().map(shard_of).collect();
         let mut segs = 0usize;
         for &s in &shards {

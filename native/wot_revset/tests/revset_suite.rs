@@ -1111,3 +1111,74 @@ fn brute_force_equivalence_across_5000_random_dags() {
         "wot_revset brute-force equivalence verified: {NUM_DAGS} random DAGs, {total_evals} full lex+parse+store evaluations matched 100%."
     );
 }
+
+#[test]
+fn revset_handles_deep_linear_history_and_unquoted_by_principal_without_stack_overflow() {
+    let dir = tempdir().unwrap();
+    let store = LooseStore::open(dir.path()).unwrap();
+    let repo = "deep-revset";
+    let empty_tree = store
+        .put_model_object(&WotObject::Tree(TreeObject::new(Vec::new(), None).unwrap()))
+        .unwrap();
+
+    let mut parent: Option<ObjectId> = None;
+    let mut tip = ObjectId::ZERO;
+    let by = ByChain::user("alice", "Alice", "alice@wot.test");
+    for seq in 1..=3000u64 {
+        let cid = ChangeId::new_v7();
+        let rev = RevisionObject {
+            tree: empty_tree,
+            parents: parent.into_iter().collect(),
+            changed: Vec::new(),
+            change_id: cid,
+            description: format!("c{seq}"),
+            by: by.clone(),
+            provenance: Provenance::default(),
+            timestamps: Timestamps {
+                author_ns: seq as i64 * 1_000_000,
+                author_tz_min: 0,
+                commit_ns: seq as i64 * 1_000_000,
+                commit_tz_min: 0,
+            },
+            git_meta_hash: None,
+            co_authors: Vec::new(),
+            predecessors: Vec::new(),
+            git_author: None,
+        };
+        let rev_id = store.put_model_object(&WotObject::Revision(rev)).unwrap();
+        let shard = (seq % 64) as u8;
+        put_main_seq_entry(
+            &store,
+            shard,
+            repo,
+            seq,
+            rev_id,
+            empty_tree,
+            seq as i64 * 1_000_000,
+        )
+        .unwrap();
+        put_change_meta_entry(
+            &store,
+            shard,
+            repo,
+            cid,
+            &ChangeMetaRecord {
+                revisions: vec![rev_id],
+                description: format!("c{seq}"),
+                owner_user_id: by.user_id.clone(),
+                owner_via: by.via.clone(),
+                status: ChangeStatus::Landed,
+            },
+        )
+        .unwrap();
+        tip = rev_id;
+        parent = Some(rev_id);
+    }
+
+    let ctx = EvalContext::new(repo)
+        .with_current_rev(tip)
+        .with_user("alice");
+    let res = eval_revset(&store, &ctx, "by(user:alice) & ancestors(main)").unwrap();
+    assert_eq!(res.len(), 3000);
+    assert_eq!(res[0], tip);
+}

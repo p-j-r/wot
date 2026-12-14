@@ -5,12 +5,12 @@ Native Source Control provider for [Project Wot](https://github.com/p-j-r/wot) (
 ## Highlights
 
 - **Zero `.git` requirement:** Workspace discovery walks upward from the opened folder looking for `.wot-ws` or `.wot` (and activates on `.wot-ws`, `**/.wot-ws`, or `.wot/config.toml`). It never touches or requires `.git`.
-- **Source Control view:** Shows `Changed`, `Conflicts` (labeled `your change / base / incoming`, never `ours`/`theirs`), and `Untracked` resource groups.
+- **Source Control view:** Shows `Changed`, `Conflicts` (labeled `your change / base / incoming`, never legacy Git conflict labels), and `Untracked` resource groups.
 - **Quick-Diff & Base Diff (`wot-base:`):** Provides editor gutter quick-diff decorations and side-by-side `(base ↔ your change)` diffs using `scm_hunk_diff` and base reconstruction.
 - **Hunk & File Revert:** Revert individual hunks at the cursor or all hunks in a modified file via `scm_revert_hunk`.
 - **Inline Line Blame:** Displays active cursor-line attribution (`<by> · <main@N|change_prefix|rev> — <summary>`) via `scm_blame`.
 - **`wot_radar` Collision Warnings:** Polls `scm_status` in the background, publishes `Warning`-level diagnostics (`source = "wot_radar"`) in the Problems panel, and shows deduplicated warning notifications when peers touch overlapping paths.
-- **Status Bar Indicator:** Shows `@ <change_prefix> | main@<N>` along with conflict (`$(alert)`) and radar (`$(broadcast)`) counts (or `$(warning) Wot: daemon offline` when `scm-server` is unreachable).
+- **Status Bar Indicator:** Shows `@ <change_prefix> | main@<N>` (or `main` before `main_seq` is available) along with conflict (`$(alert)`) and radar (`$(broadcast)`) counts (or `$(warning) Wot: daemon offline` when `scm-server` is unreachable).
 
 ## Prerequisites
 
@@ -59,7 +59,7 @@ The extension does not bind global keyboard shortcuts by default (`contributes.k
 | :--- | :--- | :--- | :--- |
 | `wot.scmSocketPath` | `string` | `""` | Override path to `wot _daemon` `scm-server` socket or Windows named pipe. |
 | `wot.cookiePath` | `string` | `""` | Override path to the local `scm-server` authentication cookie token file. |
-| `wot.protocol` | `"auto" \| "frame" \| "jsonl"` | `"auto"` | Wire framing mode: §2.2 length-prefixed binary frames, newline-delimited JSON, or `auto` (tries binary frames first, falling back to `jsonl` on closed/invalid-frame/EPIPE errors; rejects Erlang ETF byte `131`). |
+| `wot.protocol` | `"auto" \| "frame" \| "jsonl"` | `"auto"` | Wire framing mode: 8-byte length-prefixed binary frames, newline-delimited JSON, or `auto` (tries binary frames first, falling back to `jsonl` on closed/invalid-frame/EPIPE errors; rejects Erlang ETF byte `131`). |
 | `wot.inlineBlame` | `boolean` | `true` | Show inline blame annotation on the active cursor line. |
 | `wot.pollIntervalMs` | `number` | `2000` | Background `scm_status` and `wot_radar` polling interval in milliseconds (minimum `500` ms). |
 
@@ -74,7 +74,7 @@ The extension resolves the state directory, socket endpoint, and auth cookie in 
 2. **Socket / pipe path:**
    1. `wot.scmSocketPath` setting
    2. `$WOT_SCM_SOCK` environment variable
-   3. Windows: `\\.\pipe\wot-scm-<user>` if present, otherwise `\\.\pipe\wot-<user>-scm`
+   3. Windows: `\\.\pipe\wot-scm-<user>` (connected directly without probing the pipe path)
    4. Linux / macOS: `<state_dir>/scm.sock` (default `~/.local/state/wot/scm.sock`)
 3. **Authentication cookie token** (sent as `token` in each RPC request):
    1. `wot.cookiePath` setting

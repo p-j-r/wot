@@ -11,8 +11,37 @@ use ed25519_dalek::SigningKey;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wot_proto::ops::{AuthChallengeResp, AuthVerifyResp};
-use wot_proto::{Frame, FrameLimits, WireErrorCode, WireOp, WireReply, WireRequest, try_decode_frame};
-use wot_workstation::{PromptStatus, WorkstationConfig, write_prompt_status};
+use wot_proto::{Frame, FrameLimits, WireErrorCode, WireOp, WireReply, WireRequest, WsCmdAction, try_decode_frame};
+use wot_workstation::{PromptStatus, WorkstationConfig, WorkstationDaemon, write_prompt_status};
+
+#[allow(deprecated)]
+fn build_test_tls_acceptor(brain_key: &SigningKey) -> tokio_rustls::TlsAcceptor {
+    let mut der = vec![
+        0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+        0x04, 0x20,
+    ];
+    der.extend_from_slice(&brain_key.to_bytes());
+    let key_der = rustls::pki_types::PrivatePkcs8KeyDer::from(der);
+    let rcgen_kp = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(&key_der, &rcgen::PKCS_ED25519)
+        .expect("rcgen ed25519 kp");
+    let mut params = rcgen::CertificateParams::new(vec!["wot-brain".to_owned()]).expect("params");
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "wot-brain");
+    let cert = params.self_signed(&rcgen_kp).expect("self_signed");
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let mut cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("tls13")
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(key_der),
+        )
+        .expect("server config");
+    cfg.alpn_protocols = vec![b"wot-v1".to_vec()];
+    tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(cfg))
+}
 
 fn wot_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_wot"))
@@ -459,26 +488,28 @@ fn exit_codes_0_through_5_and_three_part_errors_verified() {
         .unwrap();
     assert_eq!(tr.status.code(), Some(5));
 
-    // Mock framed TCP brain returning Enospc (4) and AclDenied (3)
+    // Mock TLS 1.3 framed brain returning Enospc (4) and AclDenied (3)
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (addr, pk_hex, handle) = rt.block_on(async {
         let sk = SigningKey::from_bytes(&[7u8; 32]);
         let pk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let acceptor = build_test_tls_acceptor(&sk);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let h = tokio::spawn(async move {
             let limits = FrameLimits::default();
             for _ in 0..2 {
-                let Ok((mut tcp, _)) = listener.accept().await else {
+                let Ok((tcp, _)) = listener.accept().await else {
                     break;
                 };
+                let mut tls = acceptor.accept(tcp).await.expect("tls accept");
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let frame = loop {
                     if let Ok(Some((f, _))) = try_decode_frame(&buf, limits) {
                         break f;
                     }
-                    let n = tcp.read(&mut tmp).await.unwrap();
+                    let n = tls.read(&mut tmp).await.unwrap();
                     if n == 0 {
                         return;
                     }
@@ -501,7 +532,9 @@ fn exit_codes_0_through_5_and_three_part_errors_verified() {
                     .unwrap()
                     .encode(limits)
                     .unwrap();
-                tcp.write_all(&out).await.unwrap();
+                tls.write_all(&out).await.unwrap();
+                tls.flush().await.unwrap();
+                let _ = tls.shutdown().await;
             }
         });
         (addr, pk_hex, h)
@@ -564,7 +597,7 @@ fn auth_login_with_sk_hardware_key_and_spki_binding() {
         let p = td.path().join("mock-ssh-keygen.cmd");
         fs::write(
             &p,
-            "@echo off\r\n:loop\r\nif \"%~1\"==\"\" goto :done\r\nset \"LAST=%~1\"\r\nshift\r\ngoto :loop\r\n:done\r\n<nul set /p=\"MOCK-SSHSIG-SK-UP\">\"%LAST%.sig\"\r\nexit /b 0\r\n",
+            "@echo off\r\nfindstr \"^\" >nul 2>&1\r\n<nul set /p=\"MOCK-SSHSIG-SK-UP\"\r\nexit /b 0\r\n",
         )
         .unwrap();
         p
@@ -573,10 +606,9 @@ fn auth_login_with_sk_hardware_key_and_spki_binding() {
         fs::write(
             &p,
             "#!/bin/sh\n\
-             # Expected: -Y sign -f <key> -n wot-login-v1 <challenge_file>\n\
-             FILE=\"\"\n\
-             for arg in \"$@\"; do FILE=\"$arg\"; done\n\
-             printf 'MOCK-SSHSIG-SK-UP' > \"${FILE}.sig\"\n",
+             # Expected: -Y sign -f <key> -n wot-login-v1 [-O hashalg=sha256] (stdin -> stdout)\n\
+             cat >/dev/null\n\
+             printf 'MOCK-SSHSIG-SK-UP'\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -591,6 +623,7 @@ fn auth_login_with_sk_hardware_key_and_spki_binding() {
     let brain_pk_bytes = brain_sk.verifying_key().to_bytes();
     let brain_pk_hex = hex::encode(brain_pk_bytes);
     let expected_spki = wot_cli::auth::ed25519_spki_sha256_hex(&brain_pk_bytes);
+    let acceptor = build_test_tls_acceptor(&brain_sk);
 
     let rt = tokio::runtime::Runtime::new().unwrap();
     let (addr, server_handle) = rt.block_on(async {
@@ -600,16 +633,17 @@ fn auth_login_with_sk_hardware_key_and_spki_binding() {
         let h = tokio::spawn(async move {
             let limits = FrameLimits::default();
             for _ in 0..2 {
-                let Ok((mut tcp, _)) = listener.accept().await else {
+                let Ok((tcp, _)) = listener.accept().await else {
                     break;
                 };
+                let mut tls = acceptor.accept(tcp).await.expect("tls accept");
                 let mut buf = Vec::new();
                 let mut tmp = [0u8; 4096];
                 let frame = loop {
                     if let Ok(Some((f, _))) = try_decode_frame(&buf, limits) {
                         break f;
                     }
-                    let n = tcp.read(&mut tmp).await.unwrap();
+                    let n = tls.read(&mut tmp).await.unwrap();
                     if n == 0 {
                         return;
                     }
@@ -647,7 +681,9 @@ fn auth_login_with_sk_hardware_key_and_spki_binding() {
                     .unwrap()
                     .encode(limits)
                     .unwrap();
-                tcp.write_all(&out).await.unwrap();
+                tls.write_all(&out).await.unwrap();
+                tls.flush().await.unwrap();
+                let _ = tls.shutdown().await;
             }
         });
         (addr, h)
@@ -740,6 +776,9 @@ fn daemon_ipc_serves_wot_st_and_watch_once() {
             ws_root: ws_dir.clone(),
             sparse_paths: None,
             scratch_paths: Vec::new(),
+            unmounted_prefixes: Vec::new(),
+            acl_deny_prefixes: Vec::new(),
+            symlink_fallbacks: Vec::new(),
             main_seq: 0,
         },
     )
@@ -768,6 +807,9 @@ fn daemon_ipc_serves_wot_st_and_watch_once() {
             ws_root: ws_dir.clone(),
             sparse_paths: None,
             scratch_paths: Vec::new(),
+            unmounted_prefixes: Vec::new(),
+            acl_deny_prefixes: Vec::new(),
+            symlink_fallbacks: Vec::new(),
             main_seq: 0,
         },
     )
@@ -1106,4 +1148,411 @@ fn git_shim_live_workspace_reads_shim_state_without_env_and_lists_unignored() {
     assert!(ls_out.contains("src/lib.rs"), "{ls_out}");
     assert!(!ls_out.contains("debug.log"), "{ls_out}");
     assert!(!ls_out.contains(".DS_Store"), "{ls_out}");
+}
+
+#[test]
+fn json_errors_emitted_to_stderr_as_valid_json() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["--json", "st"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "expected empty stdout on --json error, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let err_json: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("stderr must be valid JSON on --json failure");
+    assert_eq!(err_json["ok"], serde_json::json!(false));
+    assert_eq!(err_json["exit_code"], serde_json::json!(1));
+    assert!(
+        err_json["reason"].as_str().is_some_and(|s| !s.is_empty()),
+        "JSON error missing reason: {err_json}"
+    );
+    assert!(
+        err_json["next_cmd"].as_str().is_some_and(|s| !s.is_empty()),
+        "JSON error missing next_cmd: {err_json}"
+    );
+}
+
+#[test]
+fn schema_marks_approve_unsafe_for_agents_and_logout_refuses_agent_token() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+
+    let sch_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["schema"])
+        .output()
+        .unwrap();
+    assert_eq!(sch_out.status.code(), Some(0));
+    let sch: serde_json::Value = serde_json::from_slice(&sch_out.stdout).unwrap();
+    let cmds = sch["commands"].as_array().unwrap();
+    let approve = cmds
+        .iter()
+        .find(|c| c["name"] == "approve")
+        .expect("approve in schema");
+    assert_eq!(approve["safe_for_agents"], serde_json::json!(false));
+    assert_eq!(approve["requires_user_session"], serde_json::json!(true));
+    assert!(
+        approve["agent_restrictions"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "approve missing agent_restrictions: {approve}"
+    );
+    let review = cmds.iter().find(|c| c["name"] == "review").unwrap();
+    assert_eq!(review["mutates_state"], serde_json::json!(true));
+    let history = cmds.iter().find(|c| c["name"] == "history").unwrap();
+    assert_eq!(history["mutates_state"], serde_json::json!(true));
+
+    let agent_sch = isolated_wot_cmd(&state_dir, td.path())
+        .args(["schema", "--audience", "agent-safe"])
+        .output()
+        .unwrap();
+    assert_eq!(agent_sch.status.code(), Some(0));
+    let ag: serde_json::Value = serde_json::from_slice(&agent_sch.stdout).unwrap();
+    let ag_cmds = ag["commands"].as_array().unwrap();
+    assert!(
+        !ag_cmds.iter().any(|c| c["name"] == "approve"),
+        "agent-safe schema must exclude approve"
+    );
+
+    let logout_out = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_AGENT_TOKEN", "agent-secret-tok")
+        .args(["auth", "logout"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        logout_out.status.code(),
+        Some(3),
+        "wot auth logout must refuse WOT_AGENT_TOKEN with exit 3"
+    );
+}
+
+#[test]
+fn editor_tokenize_shell_command_handles_quotes_and_escapes() {
+    let parsed = wot_cli::editor::tokenize_shell_command(
+        r#""/Applications/My Editor/ed" --wait 'single arg' escaped\ space"#,
+    )
+    .expect("tokenize quoted editor command");
+    #[cfg(not(windows))]
+    assert_eq!(
+        parsed,
+        vec![
+            "/Applications/My Editor/ed",
+            "--wait",
+            "single arg",
+            "escaped space"
+        ]
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        parsed,
+        vec![
+            "/Applications/My Editor/ed",
+            "--wait",
+            "single arg",
+            "escaped\\",
+            "space"
+        ]
+    );
+    assert!(wot_cli::editor::tokenize_shell_command("\"unterminated").is_err());
+}
+
+#[test]
+fn git_shim_blocks_dangerous_config_outside_tmpdir_clone_separate_git_dir_and_subcommand_version() {
+    let td = tempfile::tempdir().unwrap();
+    let repo_dir = td.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+
+    let init = Command::new(shim_bin())
+        .current_dir(&repo_dir)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    // Dangerous `-c` and `--config-env` must be refused even inside $TMPDIR.
+    for args in [
+        vec!["-c", "core.hooksPath=/tmp/evil", "status"],
+        vec!["-ccore.fsmonitor=/tmp/evil", "status"],
+        vec!["--config-env=core.sshCommand=EVIL_SSH", "status"],
+        vec!["init", "--separate-git-dir=/var/nonexistent_outside_wot_sep"],
+    ] {
+        let out = Command::new(shim_bin())
+            .current_dir(&repo_dir)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "dangerous shim invocation {:?} must fail",
+            args
+        );
+    }
+
+    // `git clone` from an outside local path must be refused.
+    let outside_src = if cfg!(windows) {
+        r"C:\Windows\System32"
+    } else {
+        "/etc"
+    };
+    let dst = td.path().join("cloned_dst");
+    let clone_out = Command::new(shim_bin())
+        .current_dir(td.path())
+        .args(["clone", outside_src, dst.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        clone_out.status.code(),
+        Some(1),
+        "git clone outside $TMPDIR source must fail"
+    );
+
+    // Top-level `git --version` answers with the shim string.
+    let global_ver = Command::new(shim_bin()).arg("--version").output().unwrap();
+    assert_eq!(global_ver.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&global_ver.stdout).contains("wot-git-shim"),
+        "global --version should report wot-git-shim"
+    );
+
+    // Subcommand `--version` must be forwarded rather than short-circuited to shim version.
+    let probe = if cfg!(windows) {
+        let p = td.path().join("ver-probe.cmd");
+        fs::write(&p, "@echo off\r\necho FORWARDED:%*\r\n").unwrap();
+        p
+    } else {
+        let p = td.path().join("ver-probe.sh");
+        fs::write(&p, "#!/bin/sh\necho \"FORWARDED:$*\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+    let sub_ver = Command::new(shim_bin())
+        .current_dir(&repo_dir)
+        .env("WOT_REAL_GIT_BIN", &probe)
+        .args(["status", "--version"])
+        .output()
+        .unwrap();
+    assert_eq!(sub_ver.status.code(), Some(0));
+    let sub_out = String::from_utf8_lossy(&sub_ver.stdout);
+    assert!(
+        sub_out.contains("FORWARDED:") && sub_out.contains("status --version"),
+        "subcommand --version was unexpectedly hijacked:\n{sub_out}"
+    );
+}
+
+#[test]
+fn plain_ws_cmd_split_hunk_bytes_and_resolve_keep_both() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let open = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "demo", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open.status.code(), Some(0));
+
+    // Seed C1 with base `a.txt`.
+    fs::write(ws_dir.join("a.txt"), "line1\nline2\n").unwrap();
+    assert_eq!(
+        isolated_wot_cmd(&state_dir, &ws_dir)
+            .args(["st"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    let c1_val: serde_json::Value = serde_json::from_slice(
+        &isolated_wot_cmd(&state_dir, &ws_dir)
+            .args(["--json", "st"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let c1_prefix = c1_val["current_prefix"].as_str().unwrap().to_owned();
+
+    // Start C2 on C1 and edit `a.txt` for split + conflict tests.
+    let s2 = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["start", "-m", "c2 work"])
+        .output()
+        .unwrap();
+    assert_eq!(s2.status.code(), Some(0));
+    fs::write(ws_dir.join("a.txt"), "line1\nfrom_c2\nline2\nextra\n").unwrap();
+    assert_eq!(
+        isolated_wot_cmd(&state_dir, &ws_dir)
+            .args(["st"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Split `a.txt` with custom hunk content via `WsCmdAction::Split`.
+    let cfg = wot_cli::load_workstation_config(None).unwrap();
+    let (root, marker) = wot_cli::find_workspace_root(&ws_dir).unwrap();
+    let caller = wot_cli::build_caller_session(&cfg, None);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let split_list = rt
+        .block_on(wot_cli::local_mode::run_plain_ws_cmd(
+            &cfg,
+            &root,
+            &marker,
+            &caller,
+            WsCmdAction::Split,
+            serde_json::json!({ "list_items": true }),
+        ))
+        .unwrap();
+    assert!(
+        split_list["items"].as_array().is_some_and(|a| !a.is_empty()),
+        "expected non-empty split items: {split_list}"
+    );
+    let split_out = rt
+        .block_on(wot_cli::local_mode::run_plain_ws_cmd(
+            &cfg,
+            &root,
+            &marker,
+            &caller,
+            WsCmdAction::Split,
+            serde_json::json!({
+                "first_file_contents": [["a.txt", "line1\nfrom_c2\nline2\n"]],
+                "first_description": "first hunk part",
+            }),
+        ))
+        .unwrap();
+    let first_prefix = split_out["first_prefix"].as_str().unwrap().to_owned();
+
+    // Create a conflicting C3 off C1, move `first_prefix` onto C3, then resolve `keep_both`.
+    assert_eq!(
+        isolated_wot_cmd(&state_dir, &ws_dir)
+            .args(["start", "-r", &c1_prefix, "-m", "c3 branch"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::write(ws_dir.join("a.txt"), "line1\nfrom_c3\nline2\n").unwrap();
+    assert_eq!(
+        isolated_wot_cmd(&state_dir, &ws_dir)
+            .args(["st"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    let c3_val: serde_json::Value = serde_json::from_slice(
+        &isolated_wot_cmd(&state_dir, &ws_dir)
+            .args(["--json", "st"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let c3_prefix = c3_val["current_prefix"].as_str().unwrap().to_owned();
+
+    let mv = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["move", "-r", &first_prefix, "--onto", &c3_prefix])
+        .output()
+        .unwrap();
+    assert_eq!(mv.status.code(), Some(0));
+    assert_eq!(
+        isolated_wot_cmd(&state_dir, &ws_dir)
+            .args(["switch", &first_prefix])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let list_c = rt
+        .block_on(wot_cli::local_mode::run_plain_ws_cmd(
+            &cfg,
+            &root,
+            &marker,
+            &caller,
+            WsCmdAction::Resolve,
+            serde_json::json!({ "list_conflicts": true }),
+        ))
+        .unwrap();
+    assert!(
+        list_c["conflicts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c["path"] == "a.txt")),
+        "expected conflict in a.txt: {list_c}"
+    );
+
+    let res_kb = rt
+        .block_on(wot_cli::local_mode::run_plain_ws_cmd(
+            &cfg,
+            &root,
+            &marker,
+            &caller,
+            WsCmdAction::Resolve,
+            serde_json::json!({
+                "path": "a.txt",
+                "resolution": { "choice": "keep_both" },
+            }),
+        ))
+        .unwrap();
+    assert!(res_kb["change_id"].as_str().is_some());
+    let resolved_text = fs::read_to_string(ws_dir.join("a.txt")).unwrap();
+    assert!(
+        resolved_text.contains("from_c2") && resolved_text.contains("from_c3"),
+        "keep_both should retain both sides:\n{resolved_text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_unix_socket_recovery_unlinks_and_rebinds() {
+    let td = tempfile::tempdir().unwrap();
+    let mut cfg = WorkstationConfig::default();
+    cfg.workstation.local_store_dir = td.path().join("local_store").to_string_lossy().into_owned();
+    let ep = cfg.daemon_endpoint();
+    let wot_workstation::IpcEndpoint::UnixSocket(ref sock_path) = ep else {
+        panic!("expected unix socket endpoint");
+    };
+    if let Some(parent) = sock_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    if let Some(parent) = cfg.cookie_path().parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(cfg.cookie_path(), "00112233").unwrap();
+
+    // Leave a bound-then-dropped stale socket file on disk.
+    let stale_listener = std::os::unix::net::UnixListener::bind(sock_path).unwrap();
+    drop(stale_listener);
+    assert!(sock_path.exists());
+    assert!(
+        !wot_workstation::is_endpoint_reachable(&ep),
+        "stale socket must report unreachable"
+    );
+
+    let daemon = std::sync::Arc::new(WorkstationDaemon::open(cfg.clone()).unwrap());
+    let caller = wot_cli::build_caller_session(&cfg, None);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let handle = daemon
+            .start_daemon_ipc(caller, None)
+            .await
+            .expect("daemon IPC must recover from stale unix socket");
+        assert!(wot_workstation::is_endpoint_reachable(&ep));
+        handle.shutdown().await;
+    });
 }

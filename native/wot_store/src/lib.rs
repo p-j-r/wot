@@ -12,7 +12,7 @@ pub mod verify;
 
 pub use backend::{
     BatchOp, KvEntry, KvPartition, StoreBackend, StoreError, WriteBatch, purge_epoch_tomb_key,
-    purge_tomb_key,
+    purge_tomb_key, record_purge_tombstones_and_delete,
 };
 pub use compact::{CompactOptions, CompactionReport, RewritePolicy};
 pub use fjall_kv::{
@@ -24,6 +24,6 @@ pub use loose::LooseStore;
 pub use pack::{BaoObject, DurabilityEvent, FjallPackStore, PackConfig};
 pub use purge::{PurgeReport, PurgeTomb};
 pub use verify::{
-    CheckSeverity, VerifyCheckId, VerifyFinding, VerifyOptions, VerifyReport, verify_loose_store,
-    verify_pack_store, verify_store_path,
+    CheckSeverity, VerifyCheckId, VerifyFinding, VerifyOptions, VerifyReport, collect_all_gc_roots,
+    verify_loose_store, verify_pack_store, verify_store_path,
 };

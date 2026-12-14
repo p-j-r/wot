@@ -1453,17 +1453,33 @@ pub fn bundle_import_changes_with_opts(
             .last()
             .ok_or_else(|| VcsError::invalid("bundle change entry has no revisions"))?;
         let rev = load_revision(&overlay, &tip)?;
+        if rev.change_id != entry.change_id {
+            return Err(VcsError::invalid(format!(
+                "bundle revision {tip} carries change_id {}, expected {}",
+                rev.change_id.to_k_to_z(),
+                entry.change_id.to_k_to_z()
+            )));
+        }
         // Intentionally skip `verify_attribution` (§9.1 / §22.2 item 5): foreign `by` is preserved.
         verify_revision_tree_and_writes(engine, &overlay, caller, repo, &rev, &tc.protected)?;
 
         let mut meta = match read_change_meta(engine.store, repo, &entry.change_id)? {
             Some(mut existing) => {
-                if existing.status == ChangeStatus::Landing {
+                if !matches!(existing.status, ChangeStatus::Open | ChangeStatus::WaitingOnParent) {
                     return Err(VcsError::new(
                         WireErrorCode::CasMismatch,
-                        format!("change {} is landing", cid_str(&entry.change_id)),
+                        format!(
+                            "change {} has status {:?} and cannot be overwritten by bundle import",
+                            cid_str(&entry.change_id),
+                            existing.status
+                        ),
                     ));
                 }
+                let existing_tip = existing
+                    .tip()
+                    .ok_or_else(|| VcsError::not_found("existing change has no revisions"))?;
+                let existing_tip_rev = load_revision(&overlay, &existing_tip)?;
+                engine.ensure_change_writer(caller, &existing, &existing_tip_rev, &entry.change_id)?;
                 existing.imported_from = Some(imported_from.clone());
                 existing
             }

@@ -16,8 +16,8 @@ use std::time::UNIX_EPOCH;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use wot_model::{
-    MAX_BLOB_BYTES, MAX_TREE_ENTRIES, SENTINEL_WOT_WS, WotObject, is_forbidden_git_component,
-    validate_symlink_target,
+    MAX_BLOB_BYTES, MAX_TREE_ENTRIES, WotObject, is_forbidden_git_component,
+    is_forbidden_wot_ws_component, validate_symlink_target,
 };
 use wot_proto::ObjectId;
 
@@ -28,6 +28,8 @@ use crate::{CacheMountError, Result};
 pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[".DS_Store", "Thumbs.db", "*.swp", "*.swo"];
 
 const MAX_IGNORE_FILE_BYTES: u64 = 1024 * 1024;
+/// Maximum directory nesting depth traversed by [`scan_workspace_changes`].
+pub const MAX_SCAN_DEPTH: usize = 256;
 
 /// Copy `src` to a **new** file `dst` (`O_EXCL`), never linking. Returns bytes copied.
 pub fn copy_file_plain(src: &Path, dst: &Path) -> io::Result<u64> {
@@ -253,13 +255,16 @@ impl IgnoreStack {
 }
 
 fn read_ignore_file_safe(path: &Path) -> Option<String> {
-    let mut f = open_nofollow(path).ok()?;
+    let f = open_nofollow(path).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > MAX_IGNORE_FILE_BYTES {
         return None;
     }
-    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    f.read_to_end(&mut buf).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len().min(MAX_IGNORE_FILE_BYTES)).unwrap_or(0));
+    f.take(MAX_IGNORE_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > MAX_IGNORE_FILE_BYTES {
+        return None;
+    }
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -445,14 +450,20 @@ impl Scanner<'_> {
         });
     }
 
-    fn walk(&mut self, dir: &Path, rel_dir: &str) -> Result<()> {
+    fn walk(&mut self, dir: &Path, rel_dir: &str, depth: usize) -> Result<()> {
+        if depth > MAX_SCAN_DEPTH {
+            return Err(CacheMountError::PathRefused {
+                path: rel_dir.to_owned(),
+                reason: format!("directory nesting depth {depth} exceeds maximum {MAX_SCAN_DEPTH}"),
+            });
+        }
         let pushed = self.ignore.push_dir(dir, rel_dir);
-        let res = self.walk_entries(dir, rel_dir);
+        let res = self.walk_entries(dir, rel_dir, depth);
         self.ignore.pop_layers(pushed);
         res
     }
 
-    fn walk_entries(&mut self, dir: &Path, rel_dir: &str) -> Result<()> {
+    fn walk_entries(&mut self, dir: &Path, rel_dir: &str, depth: usize) -> Result<()> {
         let rd = match fs::read_dir(dir) {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -478,7 +489,7 @@ impl Scanner<'_> {
                     reason: format!("more than {MAX_TREE_ENTRIES} entries"),
                 });
             }
-            if is_forbidden_git_component(name) || name == SENTINEL_WOT_WS {
+            if is_forbidden_git_component(name) || is_forbidden_wot_ws_component(name) {
                 self.reject(&rel, "forbidden component (.git / .wot-ws)");
                 continue;
             }
@@ -501,7 +512,7 @@ impl Scanner<'_> {
                 }
             }
             if is_dir {
-                self.walk(&ent.path(), &rel)?;
+                self.walk(&ent.path(), &rel, depth + 1)?;
             } else if ft.is_symlink() {
                 self.visit_symlink(&ent.path(), &rel);
             } else if ft.is_file() {
@@ -595,7 +606,7 @@ impl Scanner<'_> {
             return Ok(());
         }
         // Read through an O_NOFOLLOW descriptor and re-check it is still a regular file.
-        let mut f = match open_nofollow(path) {
+        let f = match open_nofollow(path) {
             Ok(f) => f,
             Err(e) => {
                 self.seen.remove(rel);
@@ -609,8 +620,18 @@ impl Scanner<'_> {
             self.reject(rel, "not a regular file after open");
             return Ok(());
         }
+        if fmeta.len() > MAX_BLOB_BYTES as u64 {
+            self.seen.remove(rel);
+            self.reject(rel, "blob over max_blob_bytes (256 MiB)");
+            return Ok(());
+        }
         let mut data = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
-        f.read_to_end(&mut data)?;
+        f.take((MAX_BLOB_BYTES as u64) + 1).read_to_end(&mut data)?;
+        if data.len() > MAX_BLOB_BYTES {
+            self.seen.remove(rel);
+            self.reject(rel, "blob over max_blob_bytes (256 MiB)");
+            return Ok(());
+        }
         self.report.hashed += 1;
         let id = content_blob_id(&data)?;
         let kind = match self.base.get(rel) {
@@ -663,7 +684,7 @@ pub fn scan_workspace_changes(
         seen: BTreeSet::new(),
         report: ScanReport::default(),
     };
-    s.walk(root, "")?;
+    s.walk(root, "", 0)?;
     for path in base.keys() {
         if s.seen.contains(path)
             || opts.scratch_paths.iter().any(|p| under(path, p))
@@ -905,5 +926,34 @@ mod tests {
         assert!(listed.contains(&"keep.log".to_owned()));
         assert!(!listed.contains(&".DS_Store".to_owned()));
         assert!(!listed.contains(&"app.log".to_owned()));
+    }
+
+    #[test]
+    fn rejects_hardened_wot_ws_variants_and_excessive_depth_and_oversized_ignore() {
+        let td = tempfile::tempdir().unwrap();
+        let r = td.path();
+        write(r, "ok.txt", b"ok");
+        write(r, ".WOT-WS/meta", b"x");
+        write(r, "sub/.wot-ws./meta", b"x");
+        write(r, "sub2/.\u{200B}wot-ws/meta", b"x");
+        // Oversized .gitignore (> 1 MiB) is safely ignored instead of OOM.
+        write(r, ".gitignore", &vec![b'a'; (MAX_IGNORE_FILE_BYTES as usize) + 64]);
+
+        let rep = scan_workspace_changes(r, &BTreeMap::new(), &ScanOptions::default()).unwrap();
+        let rej: BTreeSet<_> = rep.rejected.iter().map(|x| x.path.as_str()).collect();
+        assert!(rej.contains(".WOT-WS"), "{rej:?}");
+        assert!(rej.contains("sub/.wot-ws."), "{rej:?}");
+        assert!(rej.contains("sub2/.\u{200B}wot-ws"), "{rej:?}");
+
+        // Excessive directory depth fails closed with PathRefused.
+        let deep_td = tempfile::tempdir().unwrap();
+        let mut cur = deep_td.path().to_path_buf();
+        for _ in 0..=(MAX_SCAN_DEPTH + 1) {
+            cur.push("d");
+        }
+        fs::create_dir_all(&cur).unwrap();
+        let err = scan_workspace_changes(deep_td.path(), &BTreeMap::new(), &ScanOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, CacheMountError::PathRefused { .. }), "{err:?}");
     }
 }

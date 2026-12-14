@@ -29,7 +29,7 @@ use wot_proto::bao::create_post_order_outboard;
 use wot_proto::{ObjectId, Sha256Id};
 
 use crate::backend::{KvPartition, StoreBackend, StoreError};
-use crate::fjall_kv::{BaoIdxEntry, MainSeqEntry, ObjIdxEntry, SHARD_COUNT, shard_of};
+use crate::fjall_kv::{BaoIdxEntry, CacheEntry, MainSeqEntry, ObjIdxEntry, SHARD_COUNT, shard_of};
 use crate::gc::object_children;
 use crate::loose::LooseStore;
 use crate::pack::{
@@ -592,6 +592,20 @@ pub fn verify_pack_store(
                         ),
                     );
                 }
+                for brec in &bscan.recs {
+                    if purged_ids.contains(&brec.id) {
+                        report.emit(
+                            opts,
+                            VerifyCheckId::PurgeTombstoneMismatch,
+                            Some(brec.id),
+                            Some(bao_path.display().to_string()),
+                            format!(
+                                "purged object {} still has GBAO record in .bao segment",
+                                brec.id
+                            ),
+                        );
+                    }
+                }
             }
         }
     }
@@ -652,8 +666,13 @@ pub fn verify_pack_store(
                 );
             }
 
-            if entry.has_bao() && (opts.full || opts.strict) {
-                verify_single_bao(store, &id, &entry, objects.get(&id), opts, &mut report)?;
+            if entry.has_bao() {
+                let raw_opt = if opts.full || opts.strict {
+                    objects.get(&id)
+                } else {
+                    None
+                };
+                verify_single_bao(store, &id, &entry, raw_opt, opts, &mut report)?;
             }
         }
     }
@@ -1007,10 +1026,7 @@ fn verify_store_contents(
                 }
                 decoded.insert(*id, obj);
             }
-            Err(ObjectError::InvalidEnumValue {
-                enum_name: "ObjectTag",
-                value,
-            }) => {
+            Err(ObjectError::UnknownObjectTag(value)) => {
                 report.emit(
                     opts,
                     VerifyCheckId::InvalidObjectTag,
@@ -1185,24 +1201,67 @@ fn walk_and_validate_tree(
     report: &mut VerifyReport,
 ) {
     let mut collected_paths: Vec<Vec<u8>> = Vec::new();
-    let mut stack: Vec<(ObjectId, String)> = vec![(*root_tree_id, String::new())];
-    let mut cycle_guard: HashSet<ObjectId> = HashSet::new();
+    let mut active_path: HashSet<ObjectId> = HashSet::new();
+    walk_tree_dfs(
+        *root_tree_id,
+        "",
+        origin,
+        decoded,
+        walked_trees,
+        &mut active_path,
+        &mut collected_paths,
+        0,
+        opts,
+        report,
+    );
 
-    while let Some((tid, prefix)) = stack.pop() {
-        if !cycle_guard.insert(tid) {
-            report.emit(
-                opts,
-                VerifyCheckId::InvalidCbor,
-                Some(tid),
-                Some(origin.to_owned()),
-                format!("cycle detected in tree {tid}"),
-            );
-            continue;
-        }
-        walked_trees.insert(tid);
-        let Some(WotObject::Tree(tree)) = decoded.get(&tid) else {
-            continue;
-        };
+    let raw_refs: Vec<&[u8]> = collected_paths.iter().map(Vec::as_slice).collect();
+    for cc in detect_case_collisions(raw_refs) {
+        report.emit(
+            opts,
+            VerifyCheckId::CaseCollision,
+            Some(*root_tree_id),
+            Some(origin.to_owned()),
+            format!("case/normalization collision in {origin}: {cc:?}"),
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_tree_dfs(
+    tid: ObjectId,
+    prefix: &str,
+    origin: &str,
+    decoded: &BTreeMap<ObjectId, WotObject>,
+    walked_trees: &mut HashSet<ObjectId>,
+    active_path: &mut HashSet<ObjectId>,
+    collected_paths: &mut Vec<Vec<u8>>,
+    depth: usize,
+    opts: &VerifyOptions,
+    report: &mut VerifyReport,
+) {
+    if depth > 1024 {
+        report.emit(
+            opts,
+            VerifyCheckId::InvalidCbor,
+            Some(tid),
+            Some(origin.to_owned()),
+            format!("tree depth exceeded limit at {tid}"),
+        );
+        return;
+    }
+    if !active_path.insert(tid) {
+        report.emit(
+            opts,
+            VerifyCheckId::InvalidCbor,
+            Some(tid),
+            Some(origin.to_owned()),
+            format!("cycle detected in tree {tid}"),
+        );
+        return;
+    }
+    walked_trees.insert(tid);
+    if let Some(WotObject::Tree(tree)) = decoded.get(&tid) {
         for ent in &tree.entries {
             let name_lossy = String::from_utf8_lossy(&ent.name);
             let full_str = if prefix.is_empty() {
@@ -1259,21 +1318,22 @@ fn walk_and_validate_tree(
             if ent.kind == EntryKind::Tree
                 && let EntryId::Wot(sub_id) = ent.id
             {
-                stack.push((sub_id, full_str));
+                walk_tree_dfs(
+                    sub_id,
+                    &full_str,
+                    origin,
+                    decoded,
+                    walked_trees,
+                    active_path,
+                    collected_paths,
+                    depth + 1,
+                    opts,
+                    report,
+                );
             }
         }
     }
-
-    let raw_refs: Vec<&[u8]> = collected_paths.iter().map(Vec::as_slice).collect();
-    for cc in detect_case_collisions(raw_refs) {
-        report.emit(
-            opts,
-            VerifyCheckId::CaseCollision,
-            Some(*root_tree_id),
-            Some(origin.to_owned()),
-            format!("case/normalization collision in {origin}: {cc:?}"),
-        );
-    }
+    active_path.remove(&tid);
 }
 
 fn validate_tree_surface(
@@ -1541,6 +1601,7 @@ fn verify_refs_and_collect_roots(
         }
 
         let mut prev = Sha256Id::ZERO;
+        let mut prev_new_rev: Option<ObjectId> = None;
         for (idx, row) in rows.iter().enumerate() {
             if row.seq != idx as u64 {
                 report.emit(
@@ -1554,6 +1615,18 @@ fn verify_refs_and_collect_roots(
                     ),
                 );
                 break;
+            }
+            if idx > 0 && Some(row.old_rev) != prev_new_rev {
+                report.emit(
+                    opts,
+                    VerifyCheckId::BrokenRefLogChain,
+                    Some(row.new_rev),
+                    loc.clone(),
+                    format!(
+                        "ref_log old_rev discontinuity on {repo}:{ref_name} seq {}: expected {:?}, got {}",
+                        row.seq, prev_new_rev, row.old_rev
+                    ),
+                );
             }
             if row.prev_sha256 != prev {
                 report.emit(
@@ -1593,9 +1666,18 @@ fn verify_refs_and_collect_roots(
                 );
             }
             prev = row.entry_sha256;
+            prev_new_rev = Some(row.new_rev);
         }
 
-        if let Some(h) = head_opt
+        if head_opt.is_none() {
+            report.emit(
+                opts,
+                VerifyCheckId::BrokenRefLogChain,
+                rows.last().map(|r| r.new_rev),
+                loc,
+                format!("orphan ref_logs on {repo}:{ref_name} with missing ref_heads"),
+            );
+        } else if let Some(h) = head_opt
             && let Some(last) = rows.last()
             && (h.seq != last.seq || h.log_tip != last.entry_sha256 || h.head != last.new_rev)
         {
@@ -1741,5 +1823,37 @@ fn verify_refs_and_collect_roots(
         push_ws_snap_roots(&v, "local_ops:cursor", roots);
     }
 
+    // 8. ActionCache & SccacheCache
+    for (_, v) in store.kv_prefix_scan(KvPartition::ActionCache, &[])? {
+        if let Ok(c) = CacheEntry::decode(&v)
+            && c.id != ObjectId::ZERO
+        {
+            roots.push((c.id, "action_cache".into()));
+        }
+    }
+    for (_, v) in store.kv_prefix_scan(KvPartition::SccacheCache, &[])? {
+        if let Ok(c) = CacheEntry::decode(&v)
+            && c.id != ObjectId::ZERO
+        {
+            roots.push((c.id, "sccache_cache".into()));
+        }
+    }
+
     Ok(())
+}
+
+/// Fail-closed enumeration of every live object root in `store` across all repos and partitions
+/// (`RefHeads`, `MainSeq`, `ChangeMeta`, `Pins`, `WsRec`, `WsState`, `LocalOps`, `ActionCache`, `SccacheCache`).
+pub fn collect_all_gc_roots(store: &dyn StoreBackend) -> Result<Vec<ObjectId>, StoreError> {
+    let dummy_opts = VerifyOptions {
+        unreachable: false,
+        ..Default::default()
+    };
+    let mut dummy_report = VerifyReport::new("gc");
+    let mut tagged = Vec::new();
+    verify_refs_and_collect_roots(store, &mut tagged, &dummy_opts, &mut dummy_report)?;
+    let mut out: Vec<ObjectId> = tagged.into_iter().map(|(id, _)| id).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
 }

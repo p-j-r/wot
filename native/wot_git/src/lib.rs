@@ -27,6 +27,7 @@ use wot_proto::WireErrorCode;
 use wot_store::StoreError;
 
 pub use sanitize::{Violation, ViolationKind};
+pub use worker::dispatch_git_op;
 
 /// Errors produced by the git bridge.
 #[derive(Debug, Error)]

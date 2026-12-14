@@ -106,7 +106,7 @@ Buffer-local mappings inside `wot://status` (`filetype = "wotstatus"`):
 
 ## `scm-server` Socket & Cookie Discovery
 
-The plugin uses §2.2 length-prefixed binary framing or newline-delimited JSON (`protocol = "auto"` tries binary frames first, falls back to `jsonl` if the pipe closes, and rejects Erlang ETF byte `131`). Endpoint discovery order:
+The plugin uses 8-byte length-prefixed binary framing or newline-delimited JSON (`protocol = "auto"` tries binary frames first, falls back to `jsonl` if the pipe closes, and rejects Erlang ETF byte `131`). Endpoint discovery order:
 
 1. **State directory (`M.resolve_state_dir()`):**
    - `$WOT_STATE_DIR`
@@ -115,7 +115,7 @@ The plugin uses §2.2 length-prefixed binary framing or newline-delimited JSON (
 2. **Socket / pipe path (`M.resolve_socket_path()`):**
    1. `opts.socket_path`
    2. `$WOT_SCM_SOCK`
-   3. Windows: `\\.\pipe\wot-scm-<user>` if it exists, otherwise `\\.\pipe\wot-<user>-scm`
+   3. Windows: `\\.\pipe\wot-scm-<user>` (connected directly without probing via `fs_stat`)
    4. Linux / macOS: `<state_dir>/scm.sock` (default `~/.local/state/wot/scm.sock`)
 3. **Authentication cookie token (`M.read_cookie()`):**
    1. `opts.cookie_path`

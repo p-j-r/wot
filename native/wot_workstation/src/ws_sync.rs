@@ -20,6 +20,7 @@ use rustls::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use similar::{ChangeTag, TextDiff};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -34,18 +35,19 @@ use wot_cache_mount::cow::{
 use wot_cache_mount::plain::{BaseEntry, ChangeKind, ScanOptions, scan_workspace_changes};
 use wot_merge::{
     MergeBaseSpec, MergeContext, RenderedConflict, ResolveChoice, RevisionOrTree, ViewerContext,
-    compute_changed_entries, load_conflict, load_revision, load_tree, read_blob_bytes,
-    render_conflict, three_way_merge_trees,
+    compute_changed_entries, format_conflict_side_label, load_conflict, load_revision, load_tree,
+    read_blob_bytes, render_conflict, three_way_merge_trees,
 };
 use wot_model::{
-    ChangeId, ChangeStatus, CoAuthor, EntryId, EntryKind, IntKeyMap, OpenChangeIndex,
-    PrincipalKind, Provenance, RevisionObject, SessionContext, Timestamps, TreeEntry, TreeObject,
-    WotObject, check_windows_unsafe, detect_case_collisions, validate_repo_path,
-    validate_symlink_target,
+    ChangeId, ChangeStatus, CoAuthor, ConflictRole, ConflictSide, EntryId, EntryKind, IntKeyMap,
+    OpenChangeIndex, PrincipalKind, Provenance, RevisionObject, SessionContext, Timestamps,
+    TreeEntry, TreeObject, WotObject, check_windows_unsafe, detect_case_collisions,
+    validate_repo_path, validate_symlink_target,
 };
 use wot_proto::{
-    ConflictChoice as WireConflictChoice, Frame, FrameError, FrameLimits, ObjectId, WireError,
-    WireErrorCode, WireOp, WireReply, WireRequest, WireVerdict, WsCmdAction, try_decode_frame,
+    ConflictChoice as WireConflictChoice, Frame, FrameError, FrameLimits, MAX_STREAM_CHUNK,
+    ObjectId, WireError, WireErrorCode, WireOp, WireReply, WireRequest, WireVerdict, WsCmdAction,
+    try_decode_frame,
 };
 use wot_revset::{EvalContext, eval_revset};
 use wot_store::fjall_kv::{
@@ -65,7 +67,8 @@ use crate::bundle::{
 };
 use crate::daemon::{
     WorkspaceRegistration, WorkstationDaemon, build_tree_from_flat, flatten_tree_entries,
-    is_conflict_sidecar_path, read_change_tip, read_file_nofollow, short_k_to_z_prefix,
+    is_conflict_sidecar_path, read_change_tip, read_file_nofollow,
+    read_persisted_workspace_runtime, scan_existing_base_entries, short_k_to_z_prefix,
     sidecar_rel_path,
 };
 use crate::local_ops::{
@@ -160,6 +163,13 @@ pub trait RemoteBrain: Send + Sync {
         &'a self,
         token: &'a str,
         ws_id: &'a str,
+    ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn drop_change<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
 }
 
@@ -327,25 +337,101 @@ async fn read_tls_frame<R: AsyncRead + Unpin>(
     }
 }
 
-/// Real TLS 1.3 client (`tokio-rustls`) pinned to `brain_ed25519_pubkey` (§5.1, §21.1).
+const MAX_STREAM_FOLLOWUP_CHUNKS: u64 = 1024;
+
+#[derive(Debug, Clone)]
+enum BrainTransport {
+    Tls {
+        addr: String,
+        server_name: String,
+        tls_config: Arc<ClientConfig>,
+    },
+    #[cfg(unix)]
+    UnixSocket(PathBuf),
+}
+
+/// Real TLS 1.3 (and local Unix domain socket) brain client (`tokio-rustls` pinned to
+/// `brain_ed25519_pubkey` for TCP, §5.1, §21.1).
 #[derive(Debug, Clone)]
 pub struct TlsBrainClient {
-    addr: String,
-    server_name: String,
-    tls_config: Arc<ClientConfig>,
+    transport: BrainTransport,
     limits: FrameLimits,
 }
 
 impl TlsBrainClient {
-    /// Construct a new TLS 1.3 client pinning `brain_pubkey`.
+    /// Construct a new TLS 1.3 client pinning `brain_pubkey` (ZERO plaintext TCP fallback).
     pub fn new(addr: impl Into<String>, brain_pubkey: [u8; 32]) -> Result<Self> {
         let tls_config = Arc::new(build_pinned_tls_client_config(brain_pubkey)?);
         Ok(Self {
-            addr: addr.into(),
-            server_name: "wot-brain".to_owned(),
-            tls_config,
+            transport: BrainTransport::Tls {
+                addr: addr.into(),
+                server_name: "wot-brain".to_owned(),
+                tls_config,
+            },
             limits: FrameLimits::default(),
         })
+    }
+
+    /// Construct a brain client talking directly to a local Unix domain socket (same-host daemon).
+    pub fn new_unix(sock_path: impl Into<PathBuf>) -> Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self {
+                transport: BrainTransport::UnixSocket(sock_path.into()),
+                limits: FrameLimits::default(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = sock_path;
+            Err(WorkstationError::Config(
+                "Unix domain sockets are not supported on this platform".into(),
+            ))
+        }
+    }
+
+    /// Execute one control/stream wire operation against the brain (supporting both authenticated
+    /// session calls and unauthenticated challenge/login calls).
+    ///
+    /// Automatically chunks outbound payloads larger than [`MAX_STREAM_CHUNK`] and concatenates
+    /// inbound `stream_chunks` / `chunks` follow-up frames on the same connection (`req_id` verified).
+    pub async fn call_op_raw(
+        &self,
+        action_name: &str,
+        token: Option<&str>,
+        op: WireOp,
+        payload: Vec<u8>,
+    ) -> Result<(serde_json::Value, Vec<u8>)> {
+        match &self.transport {
+            BrainTransport::Tls {
+                addr,
+                server_name,
+                tls_config,
+            } => {
+                let tcp = TcpStream::connect(addr).await.map_err(|e| {
+                    WorkstationError::brain_unreachable(action_name, &format!("{addr}: {e}"))
+                })?;
+                let sni = ServerName::try_from(server_name.clone())
+                    .map_err(|e| WorkstationError::Tls(format!("invalid server name: {e}")))?;
+                let connector = TlsConnector::from(Arc::clone(tls_config));
+                let mut stream = connector.connect(sni, tcp).await.map_err(|e| {
+                    WorkstationError::Tls(format!("TLS 1.3 handshake/pinning failed: {e}"))
+                })?;
+                round_trip_wire_stream(&mut stream, action_name, token, op, payload, self.limits)
+                    .await
+            }
+            #[cfg(unix)]
+            BrainTransport::UnixSocket(path) => {
+                let mut stream = tokio::net::UnixStream::connect(path).await.map_err(|e| {
+                    WorkstationError::brain_unreachable(
+                        action_name,
+                        &format!("{}: {e}", path.display()),
+                    )
+                })?;
+                round_trip_wire_stream(&mut stream, action_name, token, op, payload, self.limits)
+                    .await
+            }
+        }
     }
 
     async fn call_op(
@@ -355,43 +441,118 @@ impl TlsBrainClient {
         op: WireOp,
         payload: Vec<u8>,
     ) -> Result<(serde_json::Value, Vec<u8>)> {
-        let tcp = TcpStream::connect(&self.addr)
+        self.call_op_raw(action_name, Some(token), op, payload)
             .await
-            .map_err(|e| WorkstationError::brain_unreachable(action_name, &format!("{}: {e}", self.addr)))?;
-        let sni = ServerName::try_from(self.server_name.clone())
-            .map_err(|e| WorkstationError::Tls(format!("invalid server name: {e}")))?;
-        let connector = TlsConnector::from(Arc::clone(&self.tls_config));
-        let mut stream = connector
-            .connect(sni, tcp)
-            .await
-            .map_err(|e| WorkstationError::Tls(format!("TLS 1.3 handshake/pinning failed: {e}")))?;
+    }
+}
 
-        let req_id = ChangeId::new_v7().as_uuid().to_string();
-        let req = WireRequest::new(&req_id, Some(token.to_owned()), op);
-        let frame = Frame::from_header(&req, payload, self.limits)?;
-        write_tls_frame(&mut stream, &frame, self.limits).await?;
+async fn round_trip_wire_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    action_name: &str,
+    token: Option<&str>,
+    op: WireOp,
+    payload: Vec<u8>,
+    limits: FrameLimits,
+) -> Result<(serde_json::Value, Vec<u8>)> {
+    let req_id = ChangeId::new_v7().as_uuid().to_string();
+    let req = WireRequest::new(&req_id, token.map(ToOwned::to_owned), op);
+    if payload.len() <= MAX_STREAM_CHUNK {
+        let frame = Frame::from_header(&req, payload, limits)?;
+        write_tls_frame(stream, &frame, limits).await?;
+    } else {
+        let chunks: Vec<&[u8]> = payload.chunks(MAX_STREAM_CHUNK).collect();
+        if chunks.len() as u64 > MAX_STREAM_FOLLOWUP_CHUNKS {
+            return Err(WorkstationError::Model(format!(
+                "outbound payload chunk count {} exceeds max {}",
+                chunks.len(),
+                MAX_STREAM_FOLLOWUP_CHUNKS
+            )));
+        }
+        let mut hdr_val = serde_json::to_value(&req)?;
+        if let Some(obj) = hdr_val.as_object_mut() {
+            obj.insert("stream_chunks".to_owned(), json!(chunks.len()));
+        }
+        let frame0 = Frame::from_header(&hdr_val, Vec::new(), limits)?;
+        write_tls_frame(stream, &frame0, limits).await?;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let chunk_hdr = json!({
+                "v": 1,
+                "req_id": req_id,
+                "chunk_idx": idx,
+                "encoding": "raw",
+            });
+            let f = Frame::from_header(&chunk_hdr, chunk.to_vec(), limits)?;
+            write_tls_frame(stream, &f, limits).await?;
+        }
+    }
 
-        let mut buf = Vec::new();
-        let resp_frame = read_tls_frame(&mut stream, &mut buf, self.limits)
+    let mut buf = Vec::new();
+    let resp_frame = read_tls_frame(stream, &mut buf, limits)
+        .await?
+        .ok_or_else(|| WorkstationError::brain_unreachable(action_name, "brain closed TLS stream"))?;
+    let reply: WireReply<serde_json::Value> = resp_frame.header_as()?;
+    reply
+        .validate()
+        .map_err(|e| WorkstationError::Model(e.to_string()))?;
+    if reply.req_id != req_id {
+        return Err(WorkstationError::Model(format!(
+            "brain reply req_id `{}` did not match `{req_id}`",
+            reply.req_id
+        )));
+    }
+    if !reply.ok {
+        let err = reply.err.unwrap_or_else(|| {
+            WireError::new(WireErrorCode::BrainUnreachable, "unknown brain error")
+        });
+        return Err(WorkstationError::domain(err.code, err.msg));
+    }
+
+    let data = reply.data.unwrap_or(serde_json::Value::Null);
+    let mut full_payload = resp_frame.raw_payload;
+    let followup_chunks = data
+        .get("stream_chunks")
+        .or_else(|| data.get("chunks"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if followup_chunks > MAX_STREAM_FOLLOWUP_CHUNKS {
+        return Err(WorkstationError::Model(format!(
+            "inbound stream_chunks {followup_chunks} exceeds max {MAX_STREAM_FOLLOWUP_CHUNKS}"
+        )));
+    }
+    for expected_idx in 0..followup_chunks {
+        let chunk_frame = read_tls_frame(stream, &mut buf, limits)
             .await?
             .ok_or_else(|| {
-                WorkstationError::brain_unreachable(action_name, "brain closed TLS stream")
+                WorkstationError::brain_unreachable(action_name, "brain closed stream mid-chunk")
             })?;
-        let reply: WireReply<serde_json::Value> = resp_frame.header_as()?;
-        reply
+        let chunk_reply: WireReply<serde_json::Value> = chunk_frame.header_as()?;
+        chunk_reply
             .validate()
             .map_err(|e| WorkstationError::Model(e.to_string()))?;
-        if !reply.ok {
-            let err = reply.err.unwrap_or_else(|| {
-                WireError::new(WireErrorCode::BrainUnreachable, "unknown brain error")
+        if chunk_reply.req_id != req_id {
+            return Err(WorkstationError::Model(format!(
+                "chunk follow-up req_id `{}` did not match `{req_id}`",
+                chunk_reply.req_id
+            )));
+        }
+        if !chunk_reply.ok {
+            let err = chunk_reply.err.unwrap_or_else(|| {
+                WireError::new(WireErrorCode::BrainUnreachable, "chunk stream error")
             });
             return Err(WorkstationError::domain(err.code, err.msg));
         }
-        Ok((
-            reply.data.unwrap_or(serde_json::Value::Null),
-            resp_frame.raw_payload,
-        ))
+        if let Some(cd) = &chunk_reply.data
+            && let Some(idx) = cd.get("chunk_idx").and_then(|v| v.as_u64())
+            && idx != expected_idx
+        {
+            return Err(WorkstationError::Model(format!(
+                "expected chunk_idx {expected_idx}, got {idx}"
+            )));
+        }
+        full_payload.extend_from_slice(&chunk_frame.raw_payload);
     }
+
+    Ok((data, full_payload))
 }
 
 impl RemoteBrain for TlsBrainClient {
@@ -404,7 +565,7 @@ impl RemoteBrain for TlsBrainClient {
     ) -> BoxFuture<'a, Result<SyncPullResponse>> {
         Box::pin(async move {
             let uuids = change_ids.iter().map(|c| c.as_uuid()).collect();
-            let (mut data, payload) = self
+            let (data, payload) = self
                 .call_op(
                     "sync",
                     token,
@@ -416,13 +577,15 @@ impl RemoteBrain for TlsBrainClient {
                     Vec::new(),
                 )
                 .await?;
-            if !payload.is_empty() && data.get("pack_stream").is_none_or(|v| v.as_array().is_none_or(Vec::is_empty)) {
-                data["pack_stream"] = serde_json::to_value(&payload)?;
-                if let Ok(objs) = decode_pack_stream(&payload) {
-                    data["objects"] = serde_json::to_value(objs)?;
+            let mut resp: SyncPullResponse = serde_json::from_value(data)?;
+            if !payload.is_empty() && resp.pack_stream.is_empty() {
+                if resp.objects.is_empty()
+                    && let Ok(objs) = decode_pack_stream(&payload)
+                {
+                    resp.objects = objs;
                 }
+                resp.pack_stream = payload;
             }
-            let resp: SyncPullResponse = serde_json::from_value(data)?;
             Ok(resp)
         })
     }
@@ -460,6 +623,7 @@ impl RemoteBrain for TlsBrainClient {
                         base_heads,
                         changes: changes_val,
                         pack_stream: !payload.is_empty(),
+                        rebase_onto_main: req.rebase_onto_main,
                     },
                     payload,
                 )
@@ -648,6 +812,28 @@ impl RemoteBrain for TlsBrainClient {
             Ok(data)
         })
     }
+
+    fn drop_change<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let (data, _) = self
+                .call_op(
+                    "drop",
+                    token,
+                    WireOp::DropChange {
+                        repo: repo.to_owned(),
+                        change_id: change_id.as_uuid(),
+                    },
+                    Vec::new(),
+                )
+                .await?;
+            Ok(data)
+        })
+    }
 }
 
 /// Loopback in-memory / in-process brain client wrapping any [`StoreBackend`] + [`VcsConfig`],
@@ -713,7 +899,7 @@ impl LoopbackBrainClient {
     fn caller(&self, token: &str) -> Result<SessionContext> {
         self.sessions
             .lock()
-            .expect("sessions lock")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(token)
             .cloned()
             .ok_or_else(|| {
@@ -722,7 +908,11 @@ impl LoopbackBrainClient {
     }
 
     fn engine(&self) -> WotVcsEngine<'_> {
-        let cfg = self.cfg.read().expect("cfg lock").clone();
+        let cfg = self
+            .cfg
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         WotVcsEngine::new(self.store.as_ref(), cfg)
     }
 
@@ -895,6 +1085,20 @@ impl RemoteBrain for LoopbackBrainClient {
             }
         })
     }
+
+    fn drop_change<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_connected("drop")?;
+            let caller = self.caller(token)?;
+            let eng = self.engine();
+            Ok(eng.drop_change(&caller, repo, &change_id)?)
+        })
+    }
 }
 
 /// Real TLS 1.3 loopback brain server (`tokio-rustls`) serving [`LoopbackBrainClient`] for tests.
@@ -927,18 +1131,82 @@ impl TlsBrainServer {
                             let Ok(mut tls) = acc.accept(tcp).await else { return; };
                             let mut buf = Vec::new();
                             let Ok(Some(frame)) = read_tls_frame(&mut tls, &mut buf, limits).await else { return; };
-                            let Ok(req) = frame.header_as::<WireRequest>() else { return; };
+                            let Ok(hdr_val) = frame.header_as::<serde_json::Value>() else { return; };
+                            let Ok(req) = serde_json::from_value::<WireRequest>(hdr_val.clone()) else { return; };
                             let tok = req.token.clone().unwrap_or_default();
                             let req_id = req.req_id.clone();
+                            let mut inbound_payload = frame.raw_payload;
+                            let inbound_chunks = hdr_val
+                                .get("stream_chunks")
+                                .or_else(|| hdr_val.get("bao_chunks"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            if inbound_chunks > MAX_STREAM_FOLLOWUP_CHUNKS {
+                                let reply: WireReply<serde_json::Value> = WireReply::err_code(
+                                    &req_id,
+                                    WireErrorCode::PathInvalid,
+                                    "too many inbound stream chunks",
+                                );
+                                if let Ok(resp) = Frame::from_header(&reply, Vec::new(), limits) {
+                                    let _ = write_tls_frame(&mut tls, &resp, limits).await;
+                                }
+                                return;
+                            }
+                            for _ in 0..inbound_chunks {
+                                let Ok(Some(extra)) = read_tls_frame(&mut tls, &mut buf, limits).await else {
+                                    return;
+                                };
+                                let Ok(extra_hdr) = extra.header_as::<serde_json::Value>() else {
+                                    return;
+                                };
+                                if extra_hdr.get("req_id").and_then(|v| v.as_str()) != Some(req_id.as_str()) {
+                                    return;
+                                }
+                                inbound_payload.extend_from_slice(&extra.raw_payload);
+                            }
+
+                            let mut followups: Vec<(serde_json::Value, Vec<u8>)> = Vec::new();
                             let reply = match req.op {
                                 WireOp::SyncPull { repo, since_main_seq, change_ids } => {
                                     let cids: Vec<ChangeId> = change_ids.into_iter().map(ChangeId::from).collect();
                                     match b.sync_pull(&tok, &repo, since_main_seq, &cids).await {
-                                        Ok(r) => WireReply::ok(req_id, serde_json::to_value(r).unwrap()),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(mut r) => {
+                                            if r.pack_stream.is_empty() && !r.objects.is_empty() {
+                                                r.pack_stream = encode_pack_stream(&r.objects);
+                                            }
+                                            if r.pack_stream.len() > MAX_STREAM_CHUNK {
+                                                let pack = std::mem::take(&mut r.pack_stream);
+                                                r.objects.clear();
+                                                let chunks: Vec<&[u8]> =
+                                                    pack.chunks(MAX_STREAM_CHUNK).collect();
+                                                let mut val = serde_json::to_value(&r).unwrap();
+                                                if let Some(obj) = val.as_object_mut() {
+                                                    obj.insert(
+                                                        "stream_chunks".to_owned(),
+                                                        json!(chunks.len()),
+                                                    );
+                                                }
+                                                for (idx, chunk) in chunks.into_iter().enumerate() {
+                                                    followups.push((
+                                                        json!({
+                                                            "chunk_idx": idx,
+                                                            "encoding": "raw",
+                                                        }),
+                                                        chunk.to_vec(),
+                                                    ));
+                                                }
+                                                WireReply::ok(req_id.clone(), val)
+                                            } else {
+                                                WireReply::ok(
+                                                    req_id.clone(),
+                                                    serde_json::to_value(r).unwrap(),
+                                                )
+                                            }
+                                        }
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
-                                WireOp::SyncPush { repo, base_heads, changes, .. } => {
+                                WireOp::SyncPush { repo, base_heads, changes, pack_stream: _, rebase_onto_main } => {
                                     let push_changes: Vec<SyncPushChange> = changes
                                         .into_iter()
                                         .filter_map(|v| serde_json::from_value(v).ok())
@@ -954,61 +1222,77 @@ impl TlsBrainServer {
                                             .collect(),
                                         changes: push_changes,
                                         objects: Vec::new(),
-                                        pack_stream: frame.raw_payload.clone(),
-                                        rebase_onto_main: true,
+                                        pack_stream: inbound_payload,
+                                        rebase_onto_main,
                                     };
                                     match b.sync_push(&tok, &push_req).await {
-                                        Ok(r) => WireReply::ok(req_id, serde_json::to_value(r).unwrap()),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(r) => WireReply::ok(req_id.clone(), serde_json::to_value(r).unwrap()),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
                                 WireOp::BundleImport { repo, .. } => {
-                                    match b.bundle_import(&tok, &repo, &frame.raw_payload).await {
-                                        Ok(r) => WireReply::ok(req_id, json!({"changes": r})),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                    match b.bundle_import(&tok, &repo, &inbound_payload).await {
+                                        Ok(r) => WireReply::ok(req_id.clone(), json!({"changes": r})),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                    }
+                                }
+                                WireOp::DropChange { repo, change_id } => {
+                                    match b.drop_change(&tok, &repo, ChangeId::from(change_id)).await {
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
                                 WireOp::Submit { repo, change_id, expected_revision_id, stack } => {
                                     match b.submit(&tok, &repo, ChangeId::from(change_id), expected_revision_id, stack).await {
-                                        Ok(v) => WireReply::ok(req_id, v),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
                                 WireOp::Approve { repo, change_id, revision_id, verdict } => {
                                     match b.approve(&tok, &repo, ChangeId::from(change_id), revision_id, verdict).await {
-                                        Ok(v) => WireReply::ok(req_id, v),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
                                 WireOp::Comment { repo, change_id, revision_id, path, line, body, thread_id } => {
                                     let tid = thread_id.map(|u| *u.as_bytes());
                                     match b.comment(&tok, &repo, ChangeId::from(change_id), revision_id, path.as_deref(), line, &body, tid).await {
-                                        Ok(v) => WireReply::ok(req_id, v),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
                                 WireOp::Handoff { repo, change_id, target, note } => {
                                     match b.handoff(&tok, &repo, ChangeId::from(change_id), &target, note.as_deref()).await {
-                                        Ok(v) => WireReply::ok(req_id, v),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
                                 WireOp::Radar { repo, paths } => {
                                     match b.radar(&tok, &repo, &paths).await {
-                                        Ok(v) => WireReply::ok(req_id, json!({"active": v})),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(v) => WireReply::ok(req_id.clone(), json!({"active": v})),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
                                 WireOp::WsSnapshot { ws_id } => {
                                     match b.workspace_snapshot(&tok, &ws_id).await {
-                                        Ok(v) => WireReply::ok(req_id, v),
-                                        Err(e) => WireReply::err(req_id, e.to_wire()),
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
-                                _ => WireReply::err_code(req_id, WireErrorCode::PathInvalid, "unsupported op"),
+                                _ => WireReply::err_code(req_id.clone(), WireErrorCode::PathInvalid, "unsupported op"),
                             };
-                            if let Ok(resp) = Frame::from_header(&reply, Vec::new(), limits) {
-                                let _ = write_tls_frame(&mut tls, &resp, limits).await;
+                            if let Ok(resp) = Frame::from_header(&reply, Vec::new(), limits)
+                                && write_tls_frame(&mut tls, &resp, limits).await.is_ok()
+                            {
+                                for (chunk_data, chunk_bytes) in followups {
+                                    let chunk_reply = WireReply::ok(req_id.clone(), chunk_data);
+                                    if let Ok(cf) =
+                                        Frame::from_header(&chunk_reply, chunk_bytes, limits)
+                                        && write_tls_frame(&mut tls, &cf, limits).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                             }
                         });
                     }
@@ -1157,6 +1441,8 @@ pub async fn open_workspace(
     token: &str,
     req: OpenWorkspaceRequest,
 ) -> Result<OpenWorkspaceReport> {
+    let lock = daemon.locks().get(&req.ws_id);
+    let _g = lock.lock_async().await;
     let pull = brain.sync_pull(token, &req.repo, 0, &[]).await?;
     daemon.apply_purge_tombs(pull.brain_purge_epoch, &pull.missed_tombs)?;
     import_pull_into_local_store(daemon, &pull, &HashSet::new())?;
@@ -1172,6 +1458,144 @@ pub async fn open_workspace(
         }
     };
 
+    let mut last_synced = BTreeMap::new();
+    for ch in &pull.change_heads {
+        last_synced.insert(ch.change_id, ch.rev_id);
+    }
+
+    finish_open_workspace(
+        daemon,
+        caller,
+        req,
+        base_rev,
+        base_tree,
+        pull.main_tip_seq,
+        last_synced,
+        false,
+    )
+}
+
+/// Offline / plain workspace open & registration (`wot open --plain`) when no remote brain is
+/// connected (`CW-04` / TRIZ #3). Re-registers existing workspaces in `local_store` cleanly or
+/// initializes a fresh plain local workspace under `ws_lock`.
+pub async fn open_workspace_plain(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    req: OpenWorkspaceRequest,
+) -> Result<OpenWorkspaceReport> {
+    let lock = daemon.locks().get(&req.ws_id);
+    let _g = lock.lock_async().await;
+    let store = daemon.local_store().as_ref();
+
+    if let (Some(cid), _base_rev) = crate::daemon::read_ws_change_and_base(store, &req.ws_id)?
+        && let Some(meta) = read_change_meta(store, &req.repo, &cid)?
+    {
+        let saved = read_persisted_workspace_runtime(store, &req.ws_id)?.unwrap_or_default();
+        let sparse_paths = match &req.mode {
+            OpenWorkspaceMode::LocalFull => saved.sparse_paths.clone(),
+            OpenWorkspaceMode::Sparse(paths) => Some(paths.clone()),
+        };
+        let acl_deny_prefixes = if req.acl_deny_prefixes.is_empty() {
+            saved.acl_deny_prefixes.clone()
+        } else {
+            req.acl_deny_prefixes.clone()
+        };
+        let scratch_paths = if req.scratch_paths.is_empty() {
+            saved.scratch_paths.clone()
+        } else {
+            req.scratch_paths.clone()
+        };
+        let unmounted_prefixes = saved.unmounted_prefixes.clone();
+        let main_seq = if saved.main_seq > 0 {
+            saved.main_seq
+        } else {
+            main_tip(store, &req.repo)?
+                .map(|(seq, _)| seq)
+                .unwrap_or(0)
+        };
+        let base_entries = scan_existing_base_entries(
+            store,
+            &req.ws_id,
+            &req.repo,
+            &req.dir,
+            sparse_paths.as_deref(),
+            &unmounted_prefixes,
+            &acl_deny_prefixes,
+        )?;
+        let symlink_fallbacks = saved.symlink_fallbacks.clone();
+        let ws_id = req.ws_id.clone();
+        let repo = req.repo.clone();
+        let dir = req.dir.clone();
+        let sparse_mode = sparse_paths.is_some();
+        daemon.register_workspace(WorkspaceRegistration {
+            ws_id: ws_id.clone(),
+            repo_id: repo.clone(),
+            ws_root: dir.clone(),
+            sparse_paths,
+            unmounted_prefixes: unmounted_prefixes.clone(),
+            acl_deny_prefixes,
+            scratch_paths,
+            base_entries,
+            symlink_fallbacks: symlink_fallbacks.clone(),
+            main_seq,
+        })?;
+        let _ = daemon.refresh_prompt(&ws_id, false)?;
+        let _ = meta;
+        let prefix = short_k_to_z_prefix(
+            store,
+            &repo,
+            cid,
+            daemon.config().ui.short_change_prefix_min,
+        );
+        return Ok(OpenWorkspaceReport {
+            ws_id,
+            repo,
+            dir,
+            main_seq,
+            current_change_id: cid,
+            change_prefix: prefix,
+            files_written: 0,
+            files_skipped: 0,
+            mode: if sparse_mode { "sparse" } else { "local_full" }.to_owned(),
+            fallback_to_plain: true,
+            opaque_subtrees: unmounted_prefixes,
+            refused_paths: Vec::new(),
+            symlink_fallbacks,
+        });
+    }
+
+    fs::create_dir_all(&req.dir)?;
+    let (main_seq, base_rev, base_tree) = match main_tip(store, &req.repo)? {
+        Some((seq, e)) => (seq, Some(e.revision), e.tree),
+        None => {
+            let empty = TreeObject::new(Vec::new(), None)?;
+            let tid = store.put_model_object(&WotObject::Tree(empty))?;
+            (0, None, tid)
+        }
+    };
+    finish_open_workspace(
+        daemon,
+        caller,
+        req,
+        base_rev,
+        base_tree,
+        main_seq,
+        BTreeMap::new(),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_open_workspace(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    req: OpenWorkspaceRequest,
+    base_rev: Option<ObjectId>,
+    base_tree: ObjectId,
+    main_tip_seq: u64,
+    last_synced_heads: BTreeMap<ChangeId, ObjectId>,
+    fallback_to_plain: bool,
+) -> Result<OpenWorkspaceReport> {
     // Prepare MountEntries from `base_tree` (ACL-missing opaque subtrees skipped safely while
     // preserving root tree hash!).
     let mut entries = Vec::new();
@@ -1274,13 +1698,9 @@ pub async fn open_workspace(
         .put(KvPartition::WsRec, ws_rec_key(&req.ws_id), ws_rec.encode()?);
     daemon.local_store().kv_write_batch(txn.batch)?;
 
-    let mut last_synced = BTreeMap::new();
-    for ch in &pull.change_heads {
-        last_synced.insert(ch.change_id, ch.rev_id);
-    }
     let ws_state = WsStateRecord {
         repo_id: req.repo.clone(),
-        last_synced_heads: last_synced,
+        last_synced_heads,
         unsynced_changes: Vec::new(),
     };
     write_ws_state(daemon.local_store().as_ref(), &req.ws_id, &ws_state)?;
@@ -1295,9 +1715,9 @@ pub async fn open_workspace(
         scratch_paths: req.scratch_paths,
         base_entries,
         symlink_fallbacks: report.symlink_fallbacks.clone(),
-        main_seq: pull.main_tip_seq,
+        main_seq: main_tip_seq,
     })?;
-    let _ = daemon.refresh_prompt(&req.ws_id, true)?;
+    let _ = daemon.refresh_prompt(&req.ws_id, !fallback_to_plain)?;
     let baseline = capture_ws_snapshot(daemon, &req.ws_id)?;
     write_cursor_snapshot(daemon.local_store().as_ref(), &req.ws_id, &baseline)?;
 
@@ -1312,13 +1732,13 @@ pub async fn open_workspace(
         ws_id: req.ws_id,
         repo: req.repo,
         dir: req.dir,
-        main_seq: pull.main_tip_seq,
+        main_seq: main_tip_seq,
         current_change_id: cid,
         change_prefix: prefix,
         files_written: report.written.len(),
         files_skipped: 0,
         mode: if sparse_mode { "sparse" } else { "local_full" }.to_owned(),
-        fallback_to_plain: false,
+        fallback_to_plain,
         opaque_subtrees: unmounted.into_iter().collect(),
         refused_paths: report.refused.into_iter().map(|r| r.path).collect(),
         symlink_fallbacks: report.symlink_fallbacks,
@@ -1715,12 +2135,7 @@ pub fn diff_change(
     let rev = load_revision(daemon.local_store().as_ref(), &tip)?;
     let parent_at = match rev.parents.first() {
         Some(p) => At::Rev(*p),
-        None => {
-            let empty = TreeObject::new(Vec::new(), None)?;
-            let _ = daemon.local_store().put_model_object(&WotObject::Tree(empty))?;
-            return Ok(eng
-                .diff(&info.repo_id, &At::Rev(tip), &At::Rev(tip), paths, caller)?);
-        }
+        None => At::MainSeq(0),
     };
     Ok(eng.diff(&info.repo_id, &parent_at, &At::Rev(tip), paths, caller)?)
 }
@@ -1802,6 +2217,142 @@ pub fn split_change(
     split_change_with_messages(daemon, caller, ws_id, revset, selectors, None, None, dry_run)
 }
 
+/// Collect changed file texts and line-level diff hunks for interactive `wot split` (`wot_tui::SplitFileItem`).
+pub fn list_split_items(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+    revset: Option<&str>,
+) -> Result<serde_json::Value> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock();
+    let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+
+    let info = daemon.workspace_info(ws_id)?;
+    let cid = resolve_local_change(daemon, caller, &info.repo_id, ws_id, revset)?;
+    let (meta, tip) = read_change_tip(daemon.local_store().as_ref(), &info.repo_id, &cid)?;
+    let ro = ReadOnlyOverlayStore::new(daemon.local_store().as_ref());
+    let tip_rev = load_revision(&ro, &tip)?;
+    let parent_tree = match tip_rev.parents.first() {
+        Some(p) => load_revision(&ro, p)?.tree,
+        None => {
+            let empty = TreeObject::new(Vec::new(), None)?;
+            ro.put_model_object(&WotObject::Tree(empty))?
+        }
+    };
+    let changed = compute_changed_entries(&ro, parent_tree, tip_rev.tree)?;
+    let parent_flat = flatten_tree_entries(&ro, &parent_tree, "")?;
+    let tip_flat = flatten_tree_entries(&ro, &tip_rev.tree, "")?;
+
+    let read_entry_utf8 = |entry: Option<&TreeEntry>| -> String {
+        let Some(e) = entry else {
+            return String::new();
+        };
+        if !matches!(e.kind, EntryKind::File | EntryKind::Exec) {
+            return String::new();
+        }
+        let EntryId::Wot(bid) = e.id else {
+            return String::new();
+        };
+        read_blob_bytes(&ro, &bid)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+            .unwrap_or_default()
+    };
+
+    let mut items = Vec::with_capacity(changed.len());
+    for ch in &changed {
+        let path = String::from_utf8_lossy(&ch.path).into_owned();
+        let old_path = ch
+            .old_path
+            .as_ref()
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        let old_key = old_path.as_deref().unwrap_or(path.as_str());
+        let old_content = read_entry_utf8(parent_flat.get(old_key));
+        let new_content = read_entry_utf8(tip_flat.get(&path));
+        let diff = TextDiff::from_lines(&old_content, &new_content);
+        let mut hunks = Vec::new();
+        for group in diff.grouped_ops(3) {
+            let (Some(first), Some(last)) = (group.first(), group.last()) else {
+                continue;
+            };
+            let old_start = first.old_range().start + 1;
+            let old_count = last.old_range().end.saturating_sub(first.old_range().start);
+            let new_start = first.new_range().start + 1;
+            let new_count = last.new_range().end.saturating_sub(first.new_range().start);
+            let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+            let mut lines = Vec::new();
+            for op in &group {
+                for diff_ch in diff.iter_changes(op) {
+                    let tag = match diff_ch.tag() {
+                        ChangeTag::Equal => ' ',
+                        ChangeTag::Delete => '-',
+                        ChangeTag::Insert => '+',
+                    };
+                    lines.push(json!({
+                        "tag": tag,
+                        "text": diff_ch.value(),
+                    }));
+                }
+            }
+            hunks.push(json!({
+                "header": header,
+                "old_start": old_start,
+                "old_count": old_count,
+                "new_start": new_start,
+                "new_count": new_count,
+                "lines": lines,
+                "selected": false,
+            }));
+        }
+        items.push(json!({
+            "path": path,
+            "op": wot_vcs::changed_op_str(ch.op),
+            "old_content": old_content,
+            "new_content": new_content,
+            "hunks": hunks,
+            "whole_file_selected": false,
+            "expanded": true,
+        }));
+    }
+
+    let short = short_k_to_z_prefix(daemon.local_store().as_ref(), &info.repo_id, cid, 4);
+    Ok(json!({
+        "change_id": cid.to_string(),
+        "prefix": short,
+        "description": meta.description,
+        "items": items,
+    }))
+}
+
+fn finalize_split_state(
+    daemon: &WorkstationDaemon,
+    ws_id: &str,
+    repo_id: &str,
+    short: &str,
+    prev: &WsStateSnapshot,
+    cid: ChangeId,
+    first_cid: ChangeId,
+) -> Result<()> {
+    let mut ws_state = read_ws_state(daemon.local_store().as_ref(), ws_id)?.unwrap_or_default();
+    ws_state.repo_id = repo_id.to_owned();
+    ws_state.mark_unsynced(first_cid);
+    ws_state.mark_unsynced(cid);
+    write_ws_state(daemon.local_store().as_ref(), ws_id, &ws_state)?;
+
+    let next = capture_ws_snapshot(daemon, ws_id)?;
+    record_op(
+        daemon.local_store().as_ref(),
+        ws_id,
+        &format!("split {short}"),
+        prev,
+        &next,
+        now_ns(),
+    )?;
+    let _ = daemon.refresh_prompt(ws_id, false);
+    Ok(())
+}
+
 /// Like [`split_change`], allowing explicit descriptions for the split-out (`first_desc`, defaulting
 /// to empty instead of duplicating the original description) and remaining (`second_desc`) halves.
 #[allow(clippy::too_many_arguments)]
@@ -1825,17 +2376,21 @@ pub fn split_change_with_messages(
     let cid = resolve_local_change(daemon, caller, &info.repo_id, ws_id, revset)?;
     let (_, tip) = read_change_tip(daemon.local_store().as_ref(), &info.repo_id, &cid)?;
     let eng = local_engine(daemon);
-    let tip_rev = load_revision(daemon.local_store().as_ref(), &tip)?;
+    let ro = ReadOnlyOverlayStore::new(daemon.local_store().as_ref());
+    let work_store: &dyn StoreBackend = if dry_run {
+        &ro
+    } else {
+        daemon.local_store().as_ref()
+    };
+    let tip_rev = load_revision(work_store, &tip)?;
     let parent_tree = match tip_rev.parents.first() {
-        Some(p) => load_revision(daemon.local_store().as_ref(), p)?.tree,
+        Some(p) => load_revision(work_store, p)?.tree,
         None => {
             let empty = TreeObject::new(Vec::new(), None)?;
-            daemon
-                .local_store()
-                .put_model_object(&WotObject::Tree(empty))?
+            work_store.put_model_object(&WotObject::Tree(empty))?
         }
     };
-    let changed = compute_changed_entries(daemon.local_store().as_ref(), parent_tree, tip_rev.tree)?;
+    let changed = compute_changed_entries(work_store, parent_tree, tip_rev.tree)?;
     let matched_paths: Vec<String> = changed
         .iter()
         .filter(|e| {
@@ -1858,7 +2413,7 @@ pub fn split_change_with_messages(
     let short = short_k_to_z_prefix(daemon.local_store().as_ref(), &info.repo_id, cid, 4);
     let preview = SyncDryRunReport {
         action: "split".to_owned(),
-        would_mutate: false,
+        would_mutate: !dry_run,
         changes_to_move_or_push: vec![short.clone()],
         landed_to_drop: Vec::new(),
         conflict_paths: Vec::new(),
@@ -1884,22 +2439,203 @@ pub fn split_change_with_messages(
         .parse()
         .map_err(|e: wot_model::ChangeIdError| WorkstationError::Model(e.to_string()))?;
 
-    let mut ws_state = read_ws_state(daemon.local_store().as_ref(), ws_id)?.unwrap_or_default();
-    ws_state.repo_id = info.repo_id.clone();
-    ws_state.mark_unsynced(first_cid);
-    ws_state.mark_unsynced(cid);
-    write_ws_state(daemon.local_store().as_ref(), ws_id, &ws_state)?;
+    finalize_split_state(daemon, ws_id, &info.repo_id, &short, &prev, cid, first_cid)?;
+    Ok((first_cid, cid, preview))
+}
 
-    let next = capture_ws_snapshot(daemon, ws_id)?;
-    record_op(
-        daemon.local_store().as_ref(),
-        ws_id,
-        &format!("split {short}"),
-        &prev,
-        &next,
-        now_ns(),
+/// Split `revset` by writing explicit hunk-selected file contents (`first_file_contents`) into the
+/// new parent change while keeping the original combined tree intact as `@` (`rest`).
+#[allow(clippy::too_many_arguments)]
+pub fn split_change_with_contents(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+    revset: Option<&str>,
+    first_file_contents: &[(String, Vec<u8>)],
+    first_desc: Option<&str>,
+    second_desc: Option<&str>,
+    dry_run: bool,
+) -> Result<(ChangeId, ChangeId, SyncDryRunReport)> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock();
+    if !dry_run {
+        let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+    }
+
+    let info = daemon.workspace_info(ws_id)?;
+    let cid = resolve_local_change(daemon, caller, &info.repo_id, ws_id, revset)?;
+    let (mut meta, tip) = read_change_tip(daemon.local_store().as_ref(), &info.repo_id, &cid)?;
+    if meta.status != ChangeStatus::Open {
+        return Err(WorkstationError::domain(
+            WireErrorCode::CasMismatch,
+            format!("cannot split non-open change {}", cid.to_k_to_z()),
+        ));
+    }
+    let ro = ReadOnlyOverlayStore::new(daemon.local_store().as_ref());
+    let work_store: &dyn StoreBackend = if dry_run {
+        &ro
+    } else {
+        daemon.local_store().as_ref()
+    };
+    let tip_rev = load_revision(work_store, &tip)?;
+    let parent_tree = match tip_rev.parents.first() {
+        Some(p) => load_revision(work_store, p)?.tree,
+        None => {
+            let empty = TreeObject::new(Vec::new(), None)?;
+            work_store.put_model_object(&WotObject::Tree(empty))?
+        }
+    };
+    let parent_flat = flatten_tree_entries(work_store, &parent_tree, "")?;
+    let tip_flat = flatten_tree_entries(work_store, &tip_rev.tree, "")?;
+
+    let mut first_flat = parent_flat.clone();
+    let mut selected_paths = BTreeSet::new();
+    for (raw_path, bytes) in first_file_contents {
+        let norm = validate_repo_path(raw_path)?.join("/");
+        if !tip_flat.contains_key(&norm) && bytes.is_empty() && parent_flat.contains_key(&norm) {
+            first_flat.remove(&norm);
+            selected_paths.insert(norm);
+            continue;
+        }
+        if let Some(par_entry) = parent_flat.get(&norm)
+            && matches!(par_entry.kind, EntryKind::File | EntryKind::Exec)
+            && let EntryId::Wot(par_bid) = par_entry.id
+            && read_blob_bytes(work_store, &par_bid).ok().as_deref() == Some(bytes.as_slice())
+        {
+            continue;
+        }
+        let exec = tip_flat
+            .get(&norm)
+            .or_else(|| parent_flat.get(&norm))
+            .is_some_and(|e| e.kind == EntryKind::Exec);
+        let (blob_id, size) = wot_merge::write_blob_bytes(work_store, bytes)?;
+        first_flat.insert(
+            norm.clone(),
+            TreeEntry {
+                name: Vec::new(),
+                kind: if exec { EntryKind::Exec } else { EntryKind::File },
+                id: EntryId::Wot(blob_id),
+                size,
+            },
+        );
+        selected_paths.insert(norm);
+    }
+
+    let first_tree = build_tree_from_flat(work_store, &first_flat)?;
+    if first_tree == parent_tree || first_tree == tip_rev.tree {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            "choose some, but not all, hunks/paths to split out",
+        ));
+    }
+
+    let short = short_k_to_z_prefix(daemon.local_store().as_ref(), &info.repo_id, cid, 4);
+    let preview = SyncDryRunReport {
+        action: "split".to_owned(),
+        would_mutate: !dry_run,
+        changes_to_move_or_push: vec![short.clone()],
+        landed_to_drop: Vec::new(),
+        conflict_paths: Vec::new(),
+        refs_to_update: vec![format!("change/{short}"), "new split change".to_owned()],
+        summary: format!(
+            "would split {} hunk-selected path(s) out of {short}",
+            selected_paths.len()
+        ),
+    };
+    if dry_run {
+        return Ok((cid, cid, preview));
+    }
+
+    let prev = capture_ws_snapshot(daemon, ws_id)?;
+    let store = daemon.local_store().as_ref();
+    let changed_first = compute_changed_entries(store, parent_tree, first_tree)?;
+    let changed_second = compute_changed_entries(store, first_tree, tip_rev.tree)?;
+
+    let first_cid = ChangeId::new_v7();
+    let now = now_ns();
+    let first_desc_str = first_desc.unwrap_or("").to_owned();
+    let second_desc_str = second_desc
+        .map(str::to_owned)
+        .unwrap_or_else(|| tip_rev.description.clone());
+
+    let rev1 = RevisionObject {
+        tree: first_tree,
+        parents: tip_rev.parents.clone(),
+        changed: changed_first,
+        change_id: first_cid,
+        description: first_desc_str.clone(),
+        by: tip_rev.by.clone(),
+        provenance: tip_rev.provenance.clone(),
+        timestamps: Timestamps {
+            author_ns: tip_rev.timestamps.author_ns,
+            author_tz_min: tip_rev.timestamps.author_tz_min,
+            commit_ns: now,
+            commit_tz_min: 0,
+        },
+        git_meta_hash: None,
+        co_authors: tip_rev.co_authors.clone(),
+        predecessors: vec![tip],
+        git_author: None,
+    };
+    let rev1_id = store.put_model_object(&WotObject::Revision(rev1))?;
+    let meta1 = ChangeMeta {
+        revisions: vec![rev1_id],
+        description: first_desc_str,
+        owner_user_id: meta.owner_user_id.clone(),
+        owner_via: meta.owner_via.clone(),
+        approvals: Vec::new(),
+        split_parent: None,
+        status: ChangeStatus::Open,
+        imported_from: None,
+    };
+
+    let rev2 = RevisionObject {
+        tree: tip_rev.tree,
+        parents: vec![rev1_id],
+        changed: changed_second,
+        change_id: cid,
+        description: second_desc_str.clone(),
+        by: tip_rev.by.clone(),
+        provenance: tip_rev.provenance.clone(),
+        timestamps: Timestamps {
+            author_ns: tip_rev.timestamps.author_ns,
+            author_tz_min: tip_rev.timestamps.author_tz_min,
+            commit_ns: now,
+            commit_tz_min: 0,
+        },
+        git_meta_hash: None,
+        co_authors: tip_rev.co_authors.clone(),
+        predecessors: vec![tip],
+        git_author: None,
+    };
+    let rev2_id = store.put_model_object(&WotObject::Revision(rev2))?;
+    meta.revisions.push(rev2_id);
+    meta.description = second_desc_str;
+    meta.approvals.clear();
+
+    let who = principal_of(caller);
+    let mut txn = RefTxn::new(store);
+    txn.advance(
+        &info.repo_id,
+        &change_ref_name(&first_cid),
+        rev1_id,
+        &who,
+        now,
+        "split",
     )?;
-    let _ = daemon.refresh_prompt(ws_id, false);
+    stage_change_meta(&mut txn.batch, &info.repo_id, &first_cid, &meta1)?;
+    txn.advance(
+        &info.repo_id,
+        &change_ref_name(&cid),
+        rev2_id,
+        &who,
+        now,
+        "split",
+    )?;
+    stage_change_meta(&mut txn.batch, &info.repo_id, &cid, &meta)?;
+    store.kv_write_batch(txn.batch)?;
+
+    finalize_split_state(daemon, ws_id, &info.repo_id, &short, &prev, cid, first_cid)?;
     Ok((first_cid, cid, preview))
 }
 
@@ -1933,7 +2669,7 @@ pub fn fold_change(
     let dst_short = short_k_to_z_prefix(daemon.local_store().as_ref(), &info.repo_id, dst_cid, 4);
     let preview = SyncDryRunReport {
         action: "fold".to_owned(),
-        would_mutate: false,
+        would_mutate: !dry_run,
         changes_to_move_or_push: vec![src_short.clone(), dst_short.clone()],
         landed_to_drop: vec![src_short.clone()],
         conflict_paths: Vec::new(),
@@ -1945,8 +2681,77 @@ pub fn fold_change(
     }
 
     let prev = capture_ws_snapshot(daemon, ws_id)?;
+    let store = daemon.local_store().as_ref();
+    let (_, src_tip) = read_change_tip(store, &info.repo_id, &src_cid)?;
+    let src_rev = load_revision(store, &src_tip)?;
     let eng = local_engine(daemon);
     let res = eng.fold_change(caller, &info.repo_id, &dst_cid, &src_cid)?;
+
+    // If `src_cid` was a direct parent of `dst_cid` (e.g. `split` then `fold` back into the second
+    // half), reparent `dst_cid` onto `src_cid`'s parents so `dst_cid` does not stay parented on a
+    // Dropped revision.
+    let folded_rev = load_revision(store, &res.rev_id)?;
+    let parent_uses_src = folded_rev.parents.iter().any(|p| {
+        load_revision(store, p)
+            .ok()
+            .is_some_and(|r| r.change_id == src_cid)
+    });
+    if parent_uses_src {
+        let mut repaired_parents = Vec::new();
+        for p in &folded_rev.parents {
+            if load_revision(store, p)
+                .ok()
+                .is_some_and(|r| r.change_id == src_cid)
+            {
+                repaired_parents.extend(src_rev.parents.iter().copied());
+            } else {
+                repaired_parents.push(*p);
+            }
+        }
+        let repaired_parent_tree = match repaired_parents.first() {
+            Some(p) => load_revision(store, p)?.tree,
+            None => {
+                let empty = TreeObject::new(Vec::new(), None)?;
+                store.put_model_object(&WotObject::Tree(empty))?
+            }
+        };
+        let repaired_changed =
+            compute_changed_entries(store, repaired_parent_tree, res.tree_id)?;
+        let now = now_ns();
+        let repaired_rev = RevisionObject {
+            tree: res.tree_id,
+            parents: repaired_parents,
+            changed: repaired_changed,
+            change_id: dst_cid,
+            description: folded_rev.description.clone(),
+            by: folded_rev.by.clone(),
+            provenance: folded_rev.provenance.clone(),
+            timestamps: Timestamps {
+                author_ns: folded_rev.timestamps.author_ns,
+                author_tz_min: folded_rev.timestamps.author_tz_min,
+                commit_ns: now,
+                commit_tz_min: 0,
+            },
+            git_meta_hash: folded_rev.git_meta_hash,
+            co_authors: folded_rev.co_authors.clone(),
+            predecessors: vec![res.rev_id],
+            git_author: folded_rev.git_author.clone(),
+        };
+        let repaired_id = store.put_model_object(&WotObject::Revision(repaired_rev))?;
+        let (mut dst_meta, _) = read_change_tip(store, &info.repo_id, &dst_cid)?;
+        dst_meta.revisions.push(repaired_id);
+        let mut txn = RefTxn::new(store);
+        txn.advance(
+            &info.repo_id,
+            &change_ref_name(&dst_cid),
+            repaired_id,
+            &principal_of(caller),
+            now,
+            "fold_reparent",
+        )?;
+        stage_change_meta(&mut txn.batch, &info.repo_id, &dst_cid, &dst_meta)?;
+        store.kv_write_batch(txn.batch)?;
+    }
 
     // If `@` was `src_cid`, point `@` to `dst_cid`.
     if prev.current_change_id == Some(src_cid) || prev.current_change_id == Some(dst_cid) {
@@ -2080,7 +2885,6 @@ pub fn drop_change(
     let info = daemon.workspace_info(ws_id)?;
     let cid = resolve_local_change(daemon, caller, &info.repo_id, ws_id, Some(revset))?;
     let (meta, tip) = read_change_tip(daemon.local_store().as_ref(), &info.repo_id, &cid)?;
-    let eng = local_engine(daemon);
     if meta.status == ChangeStatus::Landed {
         return Err(WorkstationError::domain(
             WireErrorCode::CasMismatch,
@@ -2109,19 +2913,164 @@ pub fn drop_change(
         return Ok((cid, report));
     }
 
+    apply_local_drop_locked(
+        daemon,
+        caller,
+        ws_id,
+        &info.repo_id,
+        cid,
+        tip,
+        ws_state,
+        false,
+        &short,
+    )?;
+    Ok((cid, report))
+}
+
+/// Drop an open change, contacting the remote brain via `WireOp::DropChange` when `cid` was
+/// previously synced (`CW-13`), or returning `BrainUnreachable` when offline.
+pub async fn drop_change_with_brain(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    brain: Option<&dyn RemoteBrain>,
+    token: Option<&str>,
+    ws_id: &str,
+    revset: &str,
+    dry_run: bool,
+) -> Result<(ChangeId, SyncDryRunReport)> {
+    drop_change_with_opts(daemon, caller, brain, token, ws_id, revset, dry_run, false).await
+}
+
+/// Like [`drop_change_with_brain`], with `force_local` allowing an undoable local-only drop of a
+/// synced change while genuinely offline (leaving `last_synced_heads` intact).
+#[allow(clippy::too_many_arguments)]
+pub async fn drop_change_with_opts(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    brain: Option<&dyn RemoteBrain>,
+    token: Option<&str>,
+    ws_id: &str,
+    revset: &str,
+    dry_run: bool,
+    force_local: bool,
+) -> Result<(ChangeId, SyncDryRunReport)> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock_async().await;
+    if !dry_run {
+        let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+    }
+
+    let info = daemon.workspace_info(ws_id)?;
+    let cid = resolve_local_change(daemon, caller, &info.repo_id, ws_id, Some(revset))?;
+    let (meta, tip) = read_change_tip(daemon.local_store().as_ref(), &info.repo_id, &cid)?;
+    if meta.status == ChangeStatus::Landed {
+        return Err(WorkstationError::domain(
+            WireErrorCode::CasMismatch,
+            "cannot drop a change that has already landed on main",
+        ));
+    }
+    let ws_state = read_ws_state(daemon.local_store().as_ref(), ws_id)?.unwrap_or_default();
+    let is_synced = ws_state.last_synced_heads.contains_key(&cid);
+    let short = short_k_to_z_prefix(daemon.local_store().as_ref(), &info.repo_id, cid, 4);
+
+    let tok_opt = token.filter(|t| !t.is_empty());
+    let summary = if is_synced {
+        match (brain, tok_opt) {
+            (Some(_), Some(_)) => {
+                format!("would drop synced change {short} on brain and workstation")
+            }
+            _ if force_local => {
+                format!("would drop synced change {short} locally (brain offline; force_local)")
+            }
+            _ => {
+                return Err(WorkstationError::brain_unreachable(
+                    "drop",
+                    "change was already synced to the brain",
+                ));
+            }
+        }
+    } else {
+        format!("would drop local unsynced change {short}")
+    };
+
+    let report = SyncDryRunReport {
+        action: "drop".to_owned(),
+        would_mutate: !dry_run,
+        changes_to_move_or_push: Vec::new(),
+        landed_to_drop: vec![short.clone()],
+        conflict_paths: Vec::new(),
+        refs_to_update: vec![format!("change/{short}")],
+        summary,
+    };
+    if dry_run {
+        return Ok((cid, report));
+    }
+
+    let mut dropped_remotely = false;
+    if is_synced {
+        match (brain, tok_opt) {
+            (Some(b), Some(tok)) => match b.drop_change(tok, &info.repo_id, cid).await {
+                Ok(_) => dropped_remotely = true,
+                Err(WorkstationError::BrainUnreachable(_)) if force_local => {
+                    dropped_remotely = false;
+                }
+                Err(e) => return Err(e),
+            },
+            _ if force_local => {
+                dropped_remotely = false;
+            }
+            _ => {
+                return Err(WorkstationError::brain_unreachable(
+                    "drop",
+                    "change was already synced to the brain",
+                ));
+            }
+        }
+    }
+
+    apply_local_drop_locked(
+        daemon,
+        caller,
+        ws_id,
+        &info.repo_id,
+        cid,
+        tip,
+        ws_state,
+        dropped_remotely,
+        &short,
+    )?;
+    Ok((cid, report))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_local_drop_locked(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+    repo_id: &str,
+    cid: ChangeId,
+    tip: ObjectId,
+    ws_state: WsStateRecord,
+    dropped_remotely: bool,
+    short: &str,
+) -> Result<()> {
+    let eng = local_engine(daemon);
     let prev = capture_ws_snapshot(daemon, ws_id)?;
     let tip_rev = load_revision(daemon.local_store().as_ref(), &tip)?;
-    let _ = eng.drop_change(caller, &info.repo_id, &cid)?;
+    let _ = eng.drop_change(caller, repo_id, &cid)?;
 
     let mut next_ws_state = ws_state;
     next_ws_state.clear_unsynced(&cid);
+    if dropped_remotely {
+        next_ws_state.last_synced_heads.remove(&cid);
+    }
     write_ws_state(daemon.local_store().as_ref(), ws_id, &next_ws_state)?;
 
     // If we dropped `@`, move `@` to parent change (or create a fresh open change on parent/main).
     if prev.current_change_id == Some(cid) {
         let fallback_cid = if let Some(par_id) = tip_rev.parents.first()
             && let Ok(par_rev) = load_revision(daemon.local_store().as_ref(), par_id)
-            && read_change_meta(daemon.local_store().as_ref(), &info.repo_id, &par_rev.change_id)?
+            && read_change_meta(daemon.local_store().as_ref(), repo_id, &par_rev.change_id)?
                 .is_some_and(|m| m.status == ChangeStatus::Open)
         {
             update_ws_rec_current_change(
@@ -2133,14 +3082,14 @@ pub fn drop_change(
             sync_working_copy_to_tree(
                 daemon,
                 ws_id,
-                &info.repo_id,
+                repo_id,
                 par_rev.change_id,
                 &par_rev.tree,
             )?;
             par_rev.change_id
         } else {
             let base_at = tip_rev.parents.first().map(|p| At::Rev(*p));
-            let created = eng.change_create(caller, &info.repo_id, ws_id, "", base_at.as_ref())?;
+            let created = eng.change_create(caller, repo_id, ws_id, "", base_at.as_ref())?;
             let new_cid: ChangeId = created
                 .change_id
                 .parse()
@@ -2151,7 +3100,7 @@ pub fn drop_change(
                 new_cid,
                 tip_rev.parents.first().copied(),
             )?;
-            sync_working_copy_to_tree(daemon, ws_id, &info.repo_id, new_cid, &created.tree_id)?;
+            sync_working_copy_to_tree(daemon, ws_id, repo_id, new_cid, &created.tree_id)?;
             new_cid
         };
         let _ = fallback_cid;
@@ -2166,8 +3115,8 @@ pub fn drop_change(
         &next,
         now_ns(),
     )?;
-    let _ = daemon.refresh_prompt(ws_id, false);
-    Ok((cid, report))
+    let _ = daemon.refresh_prompt(ws_id, dropped_remotely);
+    Ok(())
 }
 
 /// `wot resolve <path> [--keep-mine|--keep-incoming|--keep-base|--file <p>]` (§8.3).
@@ -2220,6 +3169,213 @@ pub fn resolve_conflict(
     )?;
     let _ = daemon.refresh_prompt(ws_id, false);
     Ok(cid)
+}
+
+fn read_conflict_side_text(store: &dyn StoreBackend, side: Option<&ConflictSide>) -> String {
+    let Some(s) = side else {
+        return String::new();
+    };
+    if !matches!(s.kind, EntryKind::File | EntryKind::Exec) {
+        return String::new();
+    }
+    let EntryId::Wot(bid) = s.id else {
+        return String::new();
+    };
+    read_blob_bytes(store, &bid)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_default()
+}
+
+/// Collect active conflicts in `@` formatted for `wot_tui::ResolveState` (`ConflictFileItem`),
+/// strictly using origin labels (`your change: <k..z>`, `base: ...`, `incoming: ...`).
+pub fn list_conflict_items(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+) -> Result<serde_json::Value> {
+    let lock = daemon.locks().get(ws_id);
+    let _g = lock.lock();
+    let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+
+    let info = daemon.workspace_info(ws_id)?;
+    let store = daemon.local_store().as_ref();
+    let (cid_opt, _) = crate::daemon::read_ws_change_and_base(store, ws_id)?;
+    let cid = cid_opt.ok_or_else(|| {
+        WorkstationError::domain(WireErrorCode::NotFound, "no active @ change in workspace")
+    })?;
+    let (_, tip) = read_change_tip(store, &info.repo_id, &cid)?;
+    let tip_rev = load_revision(store, &tip)?;
+
+    let mut open_ids = Vec::new();
+    let mut agent_changes = BTreeSet::new();
+    for (id, meta) in scan_change_metas(store, &info.repo_id)? {
+        if matches!(
+            meta.status,
+            ChangeStatus::Open | ChangeStatus::Landing | ChangeStatus::WaitingOnParent
+        ) {
+            open_ids.push(id);
+        }
+        if meta
+            .owner_via
+            .iter()
+            .any(|v| v.kind == PrincipalKind::AgentSession)
+        {
+            agent_changes.insert(id);
+        }
+    }
+    open_ids.push(cid);
+    let open_idx = OpenChangeIndex::from_ids(open_ids);
+    let viewer_ctx = ViewerContext::for_user(Some(cid))
+        .with_open_changes(&open_idx)
+        .with_agent_changes(&agent_changes);
+
+    let flat = flatten_tree_entries(store, &tip_rev.tree, "")?;
+    let mut items = Vec::new();
+    let short = short_k_to_z_prefix(store, &info.repo_id, cid, 4);
+
+    for (path, entry) in flat {
+        if entry.kind != EntryKind::Conflict {
+            continue;
+        }
+        let EntryId::Wot(conflict_id) = entry.id else {
+            continue;
+        };
+        let conflict = load_conflict(store, &conflict_id)?;
+        let (is_sidecar, sidecar_kind) =
+            match render_conflict(store, path.as_bytes(), &conflict, &viewer_ctx)? {
+                RenderedConflict::InlineMarkers { .. } => (false, None),
+                RenderedConflict::Sidecar { kind, .. } => (true, Some(kind.as_str().to_owned())),
+            };
+        let your_side = conflict
+            .adds
+            .iter()
+            .find(|s| s.role == ConflictRole::RebasedChange);
+        let incoming_side = conflict
+            .adds
+            .iter()
+            .find(|s| s.role == ConflictRole::OntoTarget);
+        let base_side = conflict.removes.first();
+
+        let your_label = your_side.map_or_else(
+            || format!("your change: {short}"),
+            |s| format_conflict_side_label(s, &viewer_ctx),
+        );
+        let base_label = base_side.map_or_else(
+            || "base".to_owned(),
+            |s| format_conflict_side_label(s, &viewer_ctx),
+        );
+        let incoming_label = incoming_side.map_or_else(
+            || "incoming".to_owned(),
+            |s| format_conflict_side_label(s, &viewer_ctx),
+        );
+
+        items.push(json!({
+            "path": path,
+            "your_label": your_label,
+            "base_label": base_label,
+            "incoming_label": incoming_label,
+            "your_content": read_conflict_side_text(store, your_side),
+            "base_content": read_conflict_side_text(store, base_side),
+            "incoming_content": read_conflict_side_text(store, incoming_side),
+            "is_sidecar": is_sidecar,
+            "sidecar_kind": sidecar_kind,
+            "resolution": null,
+        }));
+    }
+
+    Ok(json!({
+        "change_id": cid.to_string(),
+        "prefix": short,
+        "conflicts": items,
+    }))
+}
+
+fn build_keep_both_choice(
+    store: &dyn StoreBackend,
+    tip_tree: &ObjectId,
+    path: &str,
+) -> Result<ResolveChoice> {
+    let norm = validate_repo_path(path)?;
+    let entry = wot_vcs::lookup_entry(store, tip_tree, &norm)?
+        .ok_or_else(|| WorkstationError::domain(WireErrorCode::NotFound, format!("conflict `{path}` not found")))?;
+    if entry.kind != EntryKind::Conflict {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            format!("`{path}` is not currently in conflict"),
+        ));
+    }
+    let EntryId::Wot(conflict_id) = entry.id else {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            format!("`{path}` has invalid conflict entry"),
+        ));
+    };
+    let conflict = load_conflict(store, &conflict_id)?;
+    let your_side = conflict
+        .adds
+        .iter()
+        .find(|s| s.role == ConflictRole::RebasedChange);
+    let incoming_side = conflict
+        .adds
+        .iter()
+        .find(|s| s.role == ConflictRole::OntoTarget);
+
+    let your_text = read_conflict_side_text(store, your_side);
+    let incoming_text = read_conflict_side_text(store, incoming_side);
+    let mut merged = your_text;
+    if !merged.is_empty() && !merged.ends_with('\n') && !incoming_text.is_empty() {
+        merged.push('\n');
+    }
+    merged.push_str(&incoming_text);
+
+    let exec = your_side.is_some_and(|s| s.kind == EntryKind::Exec)
+        || incoming_side.is_some_and(|s| s.kind == EntryKind::Exec);
+    Ok(ResolveChoice::ResolvedBytes {
+        bytes: merged.into_bytes(),
+        executable: exec.then_some(true),
+    })
+}
+
+fn parse_resolve_choice_json(
+    store: &dyn StoreBackend,
+    tip_tree: &ObjectId,
+    path: &str,
+    choice_val: Option<&serde_json::Value>,
+    edited_text: Option<&str>,
+) -> Result<ResolveChoice> {
+    if let Some(txt) = edited_text {
+        return Ok(ResolveChoice::ResolvedBytes {
+            bytes: txt.as_bytes().to_vec(),
+            executable: None,
+        });
+    }
+    let val = choice_val.ok_or_else(|| {
+        WorkstationError::domain(WireErrorCode::PathInvalid, "missing `resolution` or `choice`")
+    })?;
+    if let Some(s) = val
+        .as_str()
+        .or_else(|| val.get("choice").and_then(|v| v.as_str()))
+    {
+        return match s {
+            "KeepMine" | "keep_mine" => Ok(ResolveChoice::KeepMine),
+            "KeepIncoming" | "keep_incoming" => Ok(ResolveChoice::KeepIncoming),
+            "KeepBase" | "keep_base" => Ok(ResolveChoice::KeepBase),
+            "KeepBoth" | "keep_both" => build_keep_both_choice(store, tip_tree, path),
+            _ => {
+                let wire: WireConflictChoice = serde_json::from_value(val.clone())?;
+                Ok(ResolveChoice::from_wire(&wire, None)?)
+            }
+        };
+    }
+    if let Some(edited) = val.get("Edited").and_then(|v| v.as_str()) {
+        return Ok(ResolveChoice::ResolvedBytes {
+            bytes: edited.as_bytes().to_vec(),
+            executable: None,
+        });
+    }
+    let wire: WireConflictChoice = serde_json::from_value(val.clone())?;
+    Ok(ResolveChoice::from_wire(&wire, None)?)
 }
 
 /// Result item returned by `wot recover --list`.
@@ -2876,16 +4032,27 @@ fn resolve_recovery_revision(
     spec: &str,
 ) -> Result<(ObjectId, RevisionObject)> {
     let trimmed = spec.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("k_to_z:")
+        .or_else(|| trimmed.strip_prefix("change:"))
+    {
+        return resolve_recovery_by_change_spec(store, repo_id, rest, trimmed);
+    }
+
+    let explicit_rev = trimmed.starts_with("rev:") || trimmed.starts_with("blake3:");
     let hex_needle = trimmed
         .strip_prefix("rev:")
         .unwrap_or(trimmed)
         .strip_prefix("blake3:")
         .unwrap_or_else(|| trimmed.strip_prefix("rev:").unwrap_or(trimmed))
         .to_ascii_lowercase();
+    if !explicit_rev && !hex_needle.chars().all(|c| c.is_ascii_hexdigit()) {
+        return resolve_recovery_by_change_spec(store, repo_id, trimmed, trimmed);
+    }
     if hex_needle.len() < 4 || !hex_needle.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(WorkstationError::domain(
             WireErrorCode::PathInvalid,
-            format!("invalid revision reference `{spec}`; pass a 'blake3:...' revision ID or >= 4 hex chars from 'wot recover --list'"),
+            format!("invalid revision reference `{spec}`; pass a 'blake3:...' revision ID, >= 4 hex chars, or k..z change prefix from 'wot recover --list'"),
         ));
     }
     if hex_needle.len() == 64 {
@@ -2959,12 +4126,120 @@ fn resolve_recovery_revision(
                 format!("no revision matched `{spec}` in local store; run 'wot recover --list'"),
             ))
         }
-        1 => Ok(chosen.into_iter().next().expect("1")),
+        1 => chosen.into_iter().next().ok_or_else(|| {
+            WorkstationError::domain(
+                WireErrorCode::NotFound,
+                format!("no revision matched `{spec}` in local store"),
+            )
+        }),
         _ => Err(WorkstationError::domain(
             WireErrorCode::AmbiguousPrefix,
             format!("revision prefix `{spec}` matches multiple revisions; provide more hex characters"),
         )),
     }
+}
+
+fn resolve_recovery_by_change_spec(
+    store: &dyn StoreBackend,
+    repo_id: &str,
+    raw_change: &str,
+    orig_spec: &str,
+) -> Result<(ObjectId, RevisionObject)> {
+    let needle = raw_change.trim().to_ascii_lowercase();
+    let parsed_uuid = needle.parse::<ChangeId>().ok();
+    let is_k_to_z = !needle.is_empty() && needle.bytes().all(|b| (b'k'..=b'z').contains(&b));
+    if parsed_uuid.is_none() && !is_k_to_z {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            format!("invalid recovery target `{orig_spec}`; pass a hex rev prefix, k..z change prefix, or UUID"),
+        ));
+    }
+
+    let matches_cid = |cid: ChangeId| -> bool {
+        if let Some(exact) = parsed_uuid {
+            cid == exact
+        } else {
+            cid.to_k_to_z().starts_with(&needle)
+        }
+    };
+
+    let reachable = collect_reachable_objects_for_recover(store)?;
+    let mut by_cid_unreach: BTreeMap<ChangeId, Vec<(ObjectId, RevisionObject)>> = BTreeMap::new();
+    let mut by_cid_all: BTreeMap<ChangeId, Vec<(ObjectId, RevisionObject)>> = BTreeMap::new();
+    let mut saw_purged_rev = false;
+
+    for id in store.list_ids()? {
+        if let Ok(raw) = store.get_obj(&id)
+            && let Ok(WotObject::Revision(rev)) = WotObject::from_cbor_bytes(&raw)
+            && matches_cid(rev.change_id)
+            && rev_belongs_to_repo(store, repo_id, &rev)?
+        {
+            if store.is_purged(&id)? {
+                saw_purged_rev = true;
+                continue;
+            }
+            if !reachable.contains(&id) {
+                by_cid_unreach
+                    .entry(rev.change_id)
+                    .or_default()
+                    .push((id, rev.clone()));
+            }
+            by_cid_all
+                .entry(rev.change_id)
+                .or_default()
+                .push((id, rev));
+        }
+    }
+
+    let selected_map = if !by_cid_unreach.is_empty() {
+        by_cid_unreach
+    } else {
+        by_cid_all
+    };
+
+    if selected_map.is_empty() {
+        if saw_purged_rev {
+            return Err(WorkstationError::domain(
+                WireErrorCode::Purged,
+                format!("all matching revisions for `{orig_spec}` have been purged"),
+            ));
+        }
+        return Err(WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("no change matched `{orig_spec}` in local store; run 'wot recover --list'"),
+        ));
+    }
+    if selected_map.len() > 1 {
+        return Err(WorkstationError::domain(
+            WireErrorCode::AmbiguousPrefix,
+            format!("change prefix `{orig_spec}` matches multiple changes; provide more k..z characters"),
+        ));
+    }
+
+    let (cid, mut revs) = selected_map.into_iter().next().ok_or_else(|| {
+        WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("no change matched `{orig_spec}`"),
+        )
+    })?;
+    revs.sort_by(|a, b| {
+        b.1.timestamps
+            .commit_ns
+            .cmp(&a.1.timestamps.commit_ns)
+            .then_with(|| b.0.to_hex().cmp(&a.0.to_hex()))
+    });
+    if let Ok(Some(meta)) = read_change_meta(store, repo_id, &cid)
+        && let Some(tip) = meta.tip()
+        && let Some(idx) = revs.iter().position(|(id, _)| *id == tip)
+    {
+        return Ok(revs.swap_remove(idx));
+    }
+    revs.into_iter().next().ok_or_else(|| {
+        WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("no revision matched `{orig_spec}`"),
+        )
+    })
 }
 
 /// `wot recover <rev> [--dry-run]`: recover a revision from `local_store` as a new change
@@ -3022,8 +4297,12 @@ pub fn recover_revision(
         }
     };
     let onto = match cur_tip {
-        Some(tid) => RevisionOrTree::Revision(tid),
-        None => RevisionOrTree::Tree(live_snap.working_tree),
+        Some(tid) if load_revision(work_store, &tid).is_ok() => RevisionOrTree::Revision(tid),
+        _ if live_snap.working_tree != ObjectId::ZERO => RevisionOrTree::Tree(live_snap.working_tree),
+        _ => {
+            let empty = TreeObject::new(Vec::new(), None)?;
+            RevisionOrTree::Tree(work_store.put_model_object(&WotObject::Tree(empty))?)
+        }
     };
     let merged = three_way_merge_trees(
         work_store,
@@ -3178,6 +4457,24 @@ pub fn recover_revision(
 
 // ─────────────────────────────── sync (§22.2 item 3) ───────────────────────────────
 
+/// Request options for [`sync_workspace_with_opts`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncRequest {
+    pub ws_id: String,
+    pub dry_run: bool,
+    pub rebase_onto_main: bool,
+}
+
+impl Default for SyncRequest {
+    fn default() -> Self {
+        Self {
+            ws_id: "default".to_owned(),
+            dry_run: false,
+            rebase_onto_main: true,
+        }
+    }
+}
+
 /// `wot sync [--dry-run]` (§22.2 item 3):
 /// 1. Requires reachable brain (otherwise returns `BrainUnreachable` with 0 mutations).
 /// 2. Pulls `main@N`, change heads, and `epoch_tomb`s -> scrubs purged blobs on reconnect.
@@ -3193,6 +4490,30 @@ pub async fn sync_workspace(
     ws_id: &str,
     dry_run: bool,
 ) -> Result<std::result::Result<SyncReport, SyncDryRunReport>> {
+    sync_workspace_with_opts(
+        daemon,
+        caller,
+        brain,
+        token,
+        SyncRequest {
+            ws_id: ws_id.to_owned(),
+            dry_run,
+            rebase_onto_main: true,
+        },
+    )
+    .await
+}
+
+/// Like [`sync_workspace`], respecting [`SyncRequest::rebase_onto_main`] (e.g. `sync --no-rebase`).
+pub async fn sync_workspace_with_opts(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    brain: Option<&dyn RemoteBrain>,
+    token: &str,
+    req: SyncRequest,
+) -> Result<std::result::Result<SyncReport, SyncDryRunReport>> {
+    let ws_id = req.ws_id.as_str();
+    let dry_run = req.dry_run;
     let brain = brain.ok_or_else(|| WorkstationError::brain_unreachable("sync", "no brain configured"))?;
     let lock = daemon.locks().get(ws_id);
     let _g = lock.lock_async().await;
@@ -3325,7 +4646,7 @@ pub async fn sync_workspace(
                 changes: push_changes,
                 objects: push_objects,
                 pack_stream,
-                rebase_onto_main: true,
+                rebase_onto_main: req.rebase_onto_main,
             },
         )
         .await?;
@@ -3539,6 +4860,114 @@ pub async fn handoff_change(
         .await
 }
 
+/// Resolve a revset / `k..z` prefix / `@` / `main@N` reference cleanly over `ws_daemon.sock`.
+pub fn resolve_ref_for_ws(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+    revset: Option<&str>,
+    snapshot_first: bool,
+) -> Result<serde_json::Value> {
+    if snapshot_first {
+        let _ = daemon.snapshot_working_copy(ws_id, caller)?;
+    }
+    let info = daemon.workspace_info(ws_id)?;
+    let store = daemon.local_store().as_ref();
+    let spec = revset.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("@");
+
+    if let Ok(cid) = resolve_local_change(daemon, caller, &info.repo_id, ws_id, Some(spec)) {
+        let (meta, rev_id) = read_change_tip(store, &info.repo_id, &cid)?;
+        let rev = load_revision(store, &rev_id)?;
+        let prefix = short_k_to_z_prefix(
+            store,
+            &info.repo_id,
+            cid,
+            daemon.config().ui.short_change_prefix_min,
+        );
+        return Ok(json!({
+            "repo": info.repo_id,
+            "ws_id": ws_id,
+            "change_id": cid.to_string(),
+            "change_prefix": prefix,
+            "rev_id": rev_id.to_string(),
+            "tree_id": rev.tree.to_string(),
+            "description": meta.description,
+            "status": meta.status,
+            "owner_user_id": meta.owner_user_id,
+            "parents": rev.parents,
+        }));
+    }
+
+    let rev_id = resolve_local_revision(daemon, caller, &info.repo_id, ws_id, spec)?;
+    let rev = load_revision(store, &rev_id)?;
+    let meta_opt = read_change_meta(store, &info.repo_id, &rev.change_id)?;
+    let prefix = short_k_to_z_prefix(
+        store,
+        &info.repo_id,
+        rev.change_id,
+        daemon.config().ui.short_change_prefix_min,
+    );
+    Ok(json!({
+        "repo": info.repo_id,
+        "ws_id": ws_id,
+        "change_id": rev.change_id.to_string(),
+        "change_prefix": prefix,
+        "rev_id": rev_id.to_string(),
+        "tree_id": rev.tree.to_string(),
+        "description": meta_opt.as_ref().map_or(rev.description.as_str(), |m| m.description.as_str()),
+        "status": meta_opt.as_ref().map_or(ChangeStatus::Landed, |m| m.status),
+        "owner_user_id": meta_opt.as_ref().map(|m| m.owner_user_id.as_str()).unwrap_or(""),
+        "parents": rev.parents,
+    }))
+}
+
+fn parse_split_first_contents(args: &serde_json::Value) -> Result<Vec<(String, Vec<u8>)>> {
+    let raw = args
+        .get("first_file_contents")
+        .or_else(|| args.get("first_files"));
+    let Some(val) = raw else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = val.as_array() else {
+        return Ok(Vec::new());
+    };
+    if arr.is_empty() || arr.iter().all(|v| v.is_string()) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(pair) = item.as_array()
+            && pair.len() == 2
+            && let Some(path) = pair[0].as_str()
+        {
+            let bytes = if let Some(s) = pair[1].as_str() {
+                s.as_bytes().to_vec()
+            } else {
+                serde_json::from_value::<Vec<u8>>(pair[1].clone())?
+            };
+            out.push((path.to_owned(), bytes));
+            continue;
+        }
+        if let Some(obj) = item.as_object()
+            && let Some(path) = obj.get("path").and_then(|v| v.as_str())
+        {
+            if let Some(s) = obj.get("content").and_then(|v| v.as_str()) {
+                out.push((path.to_owned(), s.as_bytes().to_vec()));
+                continue;
+            }
+            if let Some(b) = obj.get("bytes") {
+                out.push((path.to_owned(), serde_json::from_value::<Vec<u8>>(b.clone())?));
+                continue;
+            }
+        }
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            "invalid `first_file_contents` item; expected `(path, bytes|text)`",
+        ));
+    }
+    Ok(out)
+}
+
 // ─────────────────────────────── WsCmd IPC dispatcher ───────────────────────────────
 
 /// Dispatch `WireOp::WsCmd { action, args }` from `ws_daemon.sock`.
@@ -3559,6 +4988,86 @@ pub async fn handle_ws_cmd(
         .unwrap_or("");
 
     match action {
+        WsCmdAction::Open => {
+            let repo = args
+                .get("repo")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `repo`"))?;
+            let dir_str = args
+                .get("dir")
+                .or_else(|| args.get("ws_root"))
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `dir`"))?;
+            let mode_str = args.get("mode").and_then(|v| v.as_str()).unwrap_or("local_full");
+            let plain = args
+                .get("plain")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(mode_str == "plain");
+            let sparse_paths: Option<Vec<String>> = args
+                .get("sparse_paths")
+                .or_else(|| args.get("sparse"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .filter(|v: &Vec<String>| !v.is_empty());
+            let mode = match sparse_paths {
+                Some(paths) => OpenWorkspaceMode::Sparse(paths),
+                None if mode_str == "sparse" => OpenWorkspaceMode::Sparse(Vec::new()),
+                None => OpenWorkspaceMode::LocalFull,
+            };
+            let acl_deny_prefixes: Vec<String> = args
+                .get("acl_deny_prefixes")
+                .or_else(|| args.get("acl_deny"))
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            let scratch_paths: Vec<String> = args
+                .get("scratch_paths")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_else(|| {
+                    crate::watcher::DEFAULT_SCRATCH_PATHS
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect()
+                });
+            let req = OpenWorkspaceRequest {
+                ws_id: ws_id.to_owned(),
+                repo: repo.to_owned(),
+                dir: PathBuf::from(dir_str),
+                mode,
+                acl_deny_prefixes,
+                scratch_paths,
+                clone_policy: ClonePolicy::Auto,
+                symlink_mode: SymlinkMode::Native,
+            };
+            let report = if plain {
+                open_workspace_plain(daemon, caller, req).await?
+            } else {
+                let b = brain.ok_or_else(|| {
+                    WorkstationError::brain_unreachable(
+                        "open",
+                        "brain unreachable (pass plain: true for offline local checkout)",
+                    )
+                })?;
+                if token.is_empty() {
+                    return Err(WorkstationError::domain(
+                        WireErrorCode::Unauthenticated,
+                        "missing session token for remote open",
+                    ));
+                }
+                open_workspace(daemon, caller, b, token, req).await?
+            };
+            Ok(serde_json::to_value(report)?)
+        }
+        WsCmdAction::ResolveRef => {
+            let revset = args
+                .get("revset")
+                .or_else(|| args.get("ref"))
+                .or_else(|| args.get("target"))
+                .and_then(|v| v.as_str());
+            let snapshot_first = args
+                .get("snapshot")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            resolve_ref_for_ws(daemon, caller, ws_id, revset, snapshot_first)
+        }
         WsCmdAction::St => {
             let st = status_report(daemon, caller, brain, (!token.is_empty()).then_some(token), ws_id).await?;
             Ok(serde_json::to_value(st)?)
@@ -3601,23 +5110,46 @@ pub async fn handle_ws_cmd(
         }
         WsCmdAction::Split => {
             let revset = args.get("revset").and_then(|v| v.as_str());
-            let paths: Vec<String> = args
-                .get("paths")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .unwrap_or_default();
+            if args
+                .get("list_items")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return list_split_items(daemon, caller, ws_id, revset);
+            }
             let first_desc = args.get("first_description").and_then(|v| v.as_str());
             let second_desc = args.get("second_description").and_then(|v| v.as_str());
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (first, rest, preview) = split_change_with_messages(
-                daemon,
-                caller,
-                ws_id,
-                revset,
-                &paths,
-                first_desc,
-                second_desc,
-                dry_run,
-            )?;
+
+            let first_contents = parse_split_first_contents(&args)?;
+            let (first, rest, preview) = if !first_contents.is_empty() {
+                split_change_with_contents(
+                    daemon,
+                    caller,
+                    ws_id,
+                    revset,
+                    &first_contents,
+                    first_desc,
+                    second_desc,
+                    dry_run,
+                )?
+            } else {
+                let paths: Vec<String> = args
+                    .get("paths")
+                    .or_else(|| args.get("first_files"))
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                split_change_with_messages(
+                    daemon,
+                    caller,
+                    ws_id,
+                    revset,
+                    &paths,
+                    first_desc,
+                    second_desc,
+                    dry_run,
+                )?
+            };
             let info = daemon.workspace_info(ws_id)?;
             let store = daemon.local_store();
             let first_prefix = short_k_to_z_prefix(store.as_ref(), &info.repo_id, first, 4);
@@ -3661,19 +5193,95 @@ pub async fn handle_ws_cmd(
         WsCmdAction::Drop => {
             let revset = args.get("revset").and_then(|v| v.as_str()).unwrap_or("@");
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-            let (cid, preview) = drop_change(daemon, caller, ws_id, revset, dry_run)?;
+            let force_local = args
+                .get("force_local")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let tok_opt = (!token.is_empty()).then_some(token);
+            let (cid, preview) = drop_change_with_opts(
+                daemon,
+                caller,
+                brain,
+                tok_opt,
+                ws_id,
+                revset,
+                dry_run,
+                force_local,
+            )
+            .await?;
             Ok(json!({ "change_id": cid.to_string(), "dry_run": preview }))
         }
         WsCmdAction::Resolve => {
+            if args
+                .get("list_conflicts")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                return list_conflict_items(daemon, caller, ws_id);
+            }
+            let info = daemon.workspace_info(ws_id)?;
+            let store = daemon.local_store().as_ref();
+            let (cid_opt, _) = crate::daemon::read_ws_change_and_base(store, ws_id)?;
+            let active_cid = cid_opt.ok_or_else(|| {
+                WorkstationError::domain(WireErrorCode::NotFound, "no active @ change")
+            })?;
+            let (_, tip) = read_change_tip(store, &info.repo_id, &active_cid)?;
+            let mut tip_tree = load_revision(store, &tip)?.tree;
+
+            if let Some(items) = args.get("resolutions").and_then(|v| v.as_array()) {
+                let mut resolved_paths = Vec::with_capacity(items.len());
+                let mut last_cid = active_cid;
+                for item in items {
+                    let (item_path, choice_val, item_edited) = if let Some(arr) = item.as_array()
+                        && arr.len() >= 2
+                    {
+                        (
+                            arr[0].as_str().ok_or_else(|| {
+                                WorkstationError::domain(
+                                    WireErrorCode::PathInvalid,
+                                    "resolution tuple missing path",
+                                )
+                            })?,
+                            Some(&arr[1]),
+                            None,
+                        )
+                    } else {
+                        let p = item.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+                            WorkstationError::domain(
+                                WireErrorCode::PathInvalid,
+                                "resolution item missing `path`",
+                            )
+                        })?;
+                        let cv = item.get("resolution").or_else(|| item.get("choice"));
+                        let ed = item.get("edited_text").and_then(|v| v.as_str());
+                        (p, cv, ed)
+                    };
+                    let choice = parse_resolve_choice_json(
+                        store,
+                        &tip_tree,
+                        item_path,
+                        choice_val,
+                        item_edited,
+                    )?;
+                    last_cid = resolve_conflict(daemon, caller, ws_id, item_path, choice)?;
+                    let (_, new_tip) = read_change_tip(store, &info.repo_id, &last_cid)?;
+                    tip_tree = load_revision(store, &new_tip)?.tree;
+                    resolved_paths.push(item_path.to_owned());
+                }
+                return Ok(json!({
+                    "change_id": last_cid.to_string(),
+                    "resolved": resolved_paths,
+                }));
+            }
+
             let path = args
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `path`"))?;
-            let choice_val = args
-                .get("resolution")
-                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `resolution`"))?;
-            let wire: WireConflictChoice = serde_json::from_value(choice_val.clone())?;
-            let choice = ResolveChoice::from_wire(&wire, None)?;
+            let choice_val = args.get("resolution").or_else(|| args.get("choice"));
+            let edited_text = args.get("edited_text").and_then(|v| v.as_str());
+            let choice =
+                parse_resolve_choice_json(store, &tip_tree, path, choice_val, edited_text)?;
             let cid = resolve_conflict(daemon, caller, ws_id, path, choice)?;
             Ok(json!({ "change_id": cid.to_string() }))
         }
@@ -3722,7 +5330,28 @@ pub async fn handle_ws_cmd(
         }
         WsCmdAction::Sync => {
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-            match sync_workspace(daemon, caller, brain, token, ws_id, dry_run).await? {
+            let rebase_onto_main = args
+                .get("rebase_onto_main")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| {
+                    !args
+                        .get("no_rebase")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                });
+            match sync_workspace_with_opts(
+                daemon,
+                caller,
+                brain,
+                token,
+                SyncRequest {
+                    ws_id: ws_id.to_owned(),
+                    dry_run,
+                    rebase_onto_main,
+                },
+            )
+            .await?
+            {
                 Ok(rep) => Ok(serde_json::to_value(rep)?),
                 Err(preview) => Ok(serde_json::to_value(preview)?),
             }

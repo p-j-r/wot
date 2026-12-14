@@ -305,8 +305,32 @@ impl<'de> Deserialize<'de> for Sha256Id {
             let s = String::deserialize(deserializer)?;
             Self::from_str(&s).map_err(de::Error::custom)
         } else {
-            let bytes: Vec<u8> = Deserialize::deserialize(deserializer)?;
-            Self::from_slice(&bytes).map_err(de::Error::custom)
+            struct BytesVisitor;
+            impl<'de> de::Visitor<'de> for BytesVisitor {
+                type Value = Sha256Id;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("32-byte SHA-256 digest")
+                }
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    Sha256Id::from_slice(v).map_err(de::Error::custom)
+                }
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut buf = [0u8; 32];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        *slot = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(i, &"32 bytes"))?;
+                    }
+                    if seq.next_element::<u8>()?.is_some() {
+                        return Err(de::Error::invalid_length(33, &"32 bytes"));
+                    }
+                    Ok(Sha256Id(buf))
+                }
+            }
+            deserializer.deserialize_bytes(BytesVisitor)
         }
     }
 }

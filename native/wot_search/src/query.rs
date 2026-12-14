@@ -702,9 +702,14 @@ fn resolve_ws_rec(
                 (0 | 1, Some(CborValue::Bytes(b))) => {
                     if b.len() == 32
                         && let Ok(oid) = ObjectId::from_slice(b)
-                        && store.has_obj(&oid)?
                     {
-                        overlay.upsert_blob(store, path.clone(), oid)?;
+                        if store.is_purged(&oid)? {
+                            overlay.remove(path.clone());
+                        } else if store.has_obj(&oid)? {
+                            overlay.upsert_blob(store, path.clone(), oid)?;
+                        } else {
+                            overlay.upsert_bytes(path.clone(), b);
+                        }
                     } else {
                         overlay.upsert_bytes(path.clone(), b);
                     }

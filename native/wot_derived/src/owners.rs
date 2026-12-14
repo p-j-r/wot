@@ -770,10 +770,10 @@ fn collect_owners_and_config_files(
     Ok(())
 }
 
-pub(crate) fn read_utf8_blob_opt(
+pub(crate) fn read_raw_blob_opt(
     store: &dyn StoreBackend,
     blob_id: &ObjectId,
-) -> Result<Option<String>, DerivedError> {
+) -> Result<Option<Vec<u8>>, DerivedError> {
     let obj = match store.get_model_object(blob_id) {
         Ok(o) => o,
         Err(StoreError::Purged(_)) => return Ok(None),
@@ -797,7 +797,14 @@ pub(crate) fn read_utf8_blob_opt(
             buf
         }
     };
-    Ok(String::from_utf8(raw).ok())
+    Ok(Some(raw))
+}
+
+pub(crate) fn read_utf8_blob_opt(
+    store: &dyn StoreBackend,
+    blob_id: &ObjectId,
+) -> Result<Option<String>, DerivedError> {
+    Ok(read_raw_blob_opt(store, blob_id)?.and_then(|raw| String::from_utf8(raw).ok()))
 }
 
 fn expand_principals(

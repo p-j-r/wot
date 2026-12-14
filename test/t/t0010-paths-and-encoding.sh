@@ -75,7 +75,8 @@ assert got_sha == want_sha, f"big.bin sha mismatch: {got_sha} != {want_sha}"
 PYEOF
 
     wot verify --strict --full --json >"$TRASH_DIRECTORY/ver10.json" &&
-    test_json_check "$TRASH_DIRECTORY/ver10.json" "data[\"ok\"] is True and data[\"error_count\"] == 0"
+    test_json_check "$TRASH_DIRECTORY/ver10.json" "data[\"ok\"] is True and data[\"error_count\"] == 0" &&
+    test_path_is_missing "$TRASH_DIRECTORY/work/ws/.git"
   )
 '
 
@@ -97,6 +98,7 @@ test_expect_success PYTHON3 'valid in-tree symlinks are tracked while escaping s
     test_json_check "$TRASH_DIRECTORY/sym_st.json" "any(e[\"path\"] == \"sub/rel_ok\" for e in data[\"files\"])" &&
     test_json_check "$TRASH_DIRECTORY/sym_st.json" "any(e[\"path\"] == \"top_ok\" for e in data[\"files\"])" &&
     test_json_check "$TRASH_DIRECTORY/sym_st.json" "not any(e[\"path\"] in (\".git/config\", \".GIT/HEAD\", \"bad_escape\", \"bad_abs\") for e in data[\"files\"])" &&
+    rm -rf .git .GIT &&
 
     c1="$(python3 -c "import json; print(json.load(open(\"$TRASH_DIRECTORY/sym_st.json\"))[\"current_change_id\"])")" &&
     wot start -m "other" &&
@@ -106,12 +108,12 @@ import os
 assert os.readlink("sub/rel_ok") == "../root.txt"
 assert os.readlink("top_ok") == "root.txt"
 PYEOF
-    test_path_is_missing ws_sym/.git/.git
+    test_path_is_missing .git &&
+    test_path_is_missing "$TRASH_DIRECTORY/work/ws_sym/.git"
   )
 '
 
-test_expect_success GIT 'wot-git inspect flags and wot-git import rejects escaping symlinks and .git paths in git trees' '
-  has_prereq PYTHON3 &&
+test_expect_success GIT,PYTHON3 'wot-git inspect flags and wot-git import rejects escaping symlinks and .git paths in git trees' '
   git_clean init --bare bad_git.git &&
   python3 - bad_git.git <<\PYEOF &&
 import hashlib, os, sys, zlib
@@ -148,8 +150,7 @@ PYEOF
   test_assert_clean_wot_language "$TRASH_DIRECTORY/imp.err"
 '
 
-test_expect_success GIT 'case_collision and windows_unsafe detected via wot-git import and wot verify non-strict vs strict' '
-  has_prereq PYTHON3 &&
+test_expect_success GIT,PYTHON3 'case_collision and windows_unsafe detected via wot-git import and wot verify non-strict vs strict' '
   git_clean init --bare warn_git.git &&
   python3 - "$REAL_GIT" warn_git.git <<\PYEOF &&
 import subprocess, sys

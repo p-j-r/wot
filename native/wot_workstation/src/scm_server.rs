@@ -14,11 +14,14 @@ use wot_model::{EntryKind, SessionContext};
 use wot_proto::{ObjectId, WireErrorCode, WireOp, WireReply};
 use wot_vcs::{At, WotVcsEngine, traits::VcsConfig};
 
-use crate::daemon::{WorkstationDaemon, read_change_tip, short_k_to_z_prefix};
+use crate::daemon::{
+    WorkstationDaemon, read_change_tip, read_file_nofollow, short_k_to_z_prefix, sidecar_rel_path,
+};
 use crate::ipc::{IpcHandler, IpcServer, IpcServerHandle};
 use crate::local_ops::{
     ChangeSnapshotState, WsStateSnapshot, read_ws_state, record_op,
 };
+use crate::watcher::path_has_unresolved_conflict_markers;
 use crate::ws_sync::RemoteBrain;
 use crate::{Result, WorkstationError, now_ns};
 
@@ -43,6 +46,8 @@ pub struct ScmStatusReport {
     pub changed: Vec<ScmChangedFile>,
     pub conflicts: Vec<String>,
     pub symlink_fallbacks: Vec<String>,
+    #[serde(default)]
+    pub main_seq: u64,
     pub radar_warnings: Vec<RadarWarning>,
 }
 
@@ -128,7 +133,9 @@ impl ScmServer {
     }
 }
 
-async fn handle_scm_op(
+/// Dispatch a `WireOp::Scm*` request against `daemon`, returning its canonical JSON payload
+/// (`ScmBlame` returns `{"lines": [...]}`).
+pub async fn handle_scm_op(
     daemon: &WorkstationDaemon,
     caller: &SessionContext,
     brain: Option<&dyn RemoteBrain>,
@@ -242,8 +249,91 @@ pub async fn scm_status(
         changed,
         conflicts,
         symlink_fallbacks: info.symlink_fallbacks,
+        main_seq: info.main_seq,
         radar_warnings,
     })
+}
+
+fn read_text_nofollow(full: &Path, norm: &str, missing_ok: bool) -> Result<String> {
+    match fs::symlink_metadata(full) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                format!("refusing symlink at `{norm}`"),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing_ok => {
+            return Ok(String::new());
+        }
+        Err(e) => return Err(e.into()),
+    }
+    match read_file_nofollow(full) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
+            WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                format!("`{norm}` on disk is binary"),
+            )
+        }),
+        Err(WorkstationError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound && missing_ok => {
+            Ok(String::new())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn file_has_open_conflict(
+    daemon: &WorkstationDaemon,
+    ws_id: &str,
+    repo: &str,
+    ws_root: &Path,
+    norm: &str,
+) -> Result<bool> {
+    let (cid_opt, _) =
+        crate::daemon::read_ws_change_and_base(daemon.local_store().as_ref(), ws_id)?;
+    if let Some(cid) = cid_opt {
+        let (_, tip) = read_change_tip(daemon.local_store().as_ref(), repo, &cid)?;
+        let tip_rev = load_revision(daemon.local_store().as_ref(), &tip)?;
+        let comps = wot_model::validate_repo_path(norm)?;
+        if let Some(e) = wot_vcs::lookup_entry(daemon.local_store().as_ref(), &tip_rev.tree, &comps)?
+            && e.kind == EntryKind::Conflict
+        {
+            return Ok(true);
+        }
+    }
+    if path_has_unresolved_conflict_markers(ws_root, norm) {
+        return Ok(true);
+    }
+    let sidecar_path = ws_root.join(sidecar_rel_path(norm));
+    Ok(fs::symlink_metadata(&sidecar_path).is_ok())
+}
+
+fn lookup_exec_mode_for_path(
+    daemon: &WorkstationDaemon,
+    ws_id: &str,
+    repo: &str,
+    norm: &str,
+) -> Result<bool> {
+    let (cid_opt, _) =
+        crate::daemon::read_ws_change_and_base(daemon.local_store().as_ref(), ws_id)?;
+    let Some(cid) = cid_opt else {
+        return Ok(false);
+    };
+    let (_, tip) = read_change_tip(daemon.local_store().as_ref(), repo, &cid)?;
+    let tip_rev = load_revision(daemon.local_store().as_ref(), &tip)?;
+    let comps = wot_model::validate_repo_path(norm)?;
+    if let Some(e) = wot_vcs::lookup_entry(daemon.local_store().as_ref(), &tip_rev.tree, &comps)? {
+        return Ok(e.kind == EntryKind::Exec);
+    }
+    if let Some(par) = tip_rev.parents.first() {
+        let par_rev = load_revision(daemon.local_store().as_ref(), par)?;
+        if let Some(e) =
+            wot_vcs::lookup_entry(daemon.local_store().as_ref(), &par_rev.tree, &comps)?
+        {
+            return Ok(e.kind == EntryKind::Exec);
+        }
+    }
+    Ok(false)
 }
 
 fn load_parent_and_disk_text(
@@ -287,16 +377,7 @@ fn load_parent_and_disk_text(
     };
 
     let full = ws_root.join(&norm);
-    let new_text = match fs::read(&full) {
-        Ok(bytes) => String::from_utf8(bytes).map_err(|_| {
-            WorkstationError::domain(
-                WireErrorCode::PathInvalid,
-                format!("`{norm}` on disk is binary"),
-            )
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
+    let new_text = read_text_nofollow(&full, &norm, true)?;
 
     Ok((old_text, new_text))
 }
@@ -305,8 +386,9 @@ fn compute_hunks(old_text: &str, new_text: &str) -> Vec<DiffHunk> {
     let diff = TextDiff::from_lines(old_text, new_text);
     let mut hunks = Vec::new();
     for (idx, group) in diff.grouped_ops(3).into_iter().enumerate() {
-        let first = group.first().expect("non-empty group");
-        let last = group.last().expect("non-empty group");
+        let (Some(first), Some(last)) = (group.first(), group.last()) else {
+            continue;
+        };
         let old_start = first.old_range().start + 1;
         let old_end = last.old_range().end;
         let old_count = old_end.saturating_sub(first.old_range().start);
@@ -376,6 +458,12 @@ pub fn scm_revert_hunk(
     let _ = daemon.snapshot_working_copy_locked(&ws_id, caller)?;
     let info = daemon.workspace_info(&ws_id)?;
     let norm = wot_model::validate_repo_path(path)?.join("/");
+    if file_has_open_conflict(daemon, &ws_id, &info.repo_id, ws_root, &norm)? {
+        return Err(WorkstationError::domain(
+            WireErrorCode::CasMismatch,
+            format!("cannot revert hunk in conflicted file `{norm}`; resolve conflicts first"),
+        ));
+    }
 
     let prev = capture_simple_snapshot(daemon, &ws_id, &info.repo_id)?;
     let (old_text, new_text) =
@@ -392,10 +480,16 @@ pub fn scm_revert_hunk(
 
     // Reconstruct new_text keeping all hunks EXCEPT `hunk_idx`, where we keep `old` lines.
     let target_group = &groups[hunk_idx];
-    let tgt_new_start = target_group.first().expect("op").new_range().start;
-    let tgt_new_end = target_group.last().expect("op").new_range().end;
-    let tgt_old_start = target_group.first().expect("op").old_range().start;
-    let tgt_old_end = target_group.last().expect("op").old_range().end;
+    let (Some(tgt_first), Some(tgt_last)) = (target_group.first(), target_group.last()) else {
+        return Err(WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("hunk index {hunk_idx} is empty for `{norm}`"),
+        ));
+    };
+    let tgt_new_start = tgt_first.new_range().start;
+    let tgt_new_end = tgt_last.new_range().end;
+    let tgt_old_start = tgt_first.old_range().start;
+    let tgt_old_end = tgt_last.old_range().end;
 
     let old_lines: Vec<&str> = old_text.split_inclusive('\n').collect();
     let new_lines: Vec<&str> = new_text.split_inclusive('\n').collect();
@@ -414,6 +508,29 @@ pub fn scm_revert_hunk(
     }
 
     let full = ws_root.join(&norm);
+    #[cfg(unix)]
+    let preserved_mode: Option<u32> = {
+        use std::os::unix::fs::PermissionsExt;
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(WorkstationError::domain(
+                        WireErrorCode::PathInvalid,
+                        format!("refusing symlink at `{norm}`"),
+                    ));
+                }
+                Some(meta.permissions().mode())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if lookup_exec_mode_for_path(daemon, &ws_id, &info.repo_id, &norm)? {
+                    Some(0o755)
+                } else {
+                    None
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
     if rebuilt.is_empty() && old_text.is_empty() {
         let _ = fs::remove_file(&full);
     } else {
@@ -422,10 +539,16 @@ pub fn scm_revert_hunk(
         }
         let tmp = full.with_extension("wot-revert.tmp");
         fs::write(&tmp, rebuilt.as_bytes())?;
+        #[cfg(unix)]
+        if let Some(mode) = preserved_mode {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
         fs::rename(&tmp, &full)?;
     }
 
     let _ = daemon.snapshot_working_copy_locked(&ws_id, caller)?;
+    let _ = daemon.refresh_prompt(&ws_id, false);
     let next = capture_simple_snapshot(daemon, &ws_id, &info.repo_id)?;
     record_op(
         daemon.local_store().as_ref(),
@@ -473,7 +596,7 @@ pub fn scm_blame(
     }
 
     // Fallback for newly created local file in `@`: attribute lines to `@`.
-    let content = fs::read_to_string(ws_root.join(&norm)).unwrap_or_default();
+    let content = read_text_nofollow(&ws_root.join(&norm), &norm, true)?;
     let rev = load_revision(daemon.local_store().as_ref(), &snap.rev_id)?;
     let by = rev.by.to_principal_string();
     Ok(content
@@ -709,5 +832,111 @@ mod tests {
         assert_eq!(bad.err.unwrap().code, WireErrorCode::Unauthenticated);
 
         srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scm_revert_preserves_exec_mode_refuses_conflicts_and_blocks_symlinks() {
+        let td = tempfile::tempdir().unwrap();
+        let brain_store = Arc::new(LooseStore::open(td.path().join("brain")).unwrap());
+        let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+        let caller = alice();
+        let c = eng
+            .commit(
+                &caller,
+                &CommitRequest {
+                    repo: "demo".into(),
+                    base_rev: None,
+                    change_id: None,
+                    expected_change_rev: None,
+                    edits: vec![Edit::WriteBytes {
+                        path: "bin/run.sh".into(),
+                        content: Content::Bytes(b"#!/bin/sh\necho one\n".to_vec()),
+                        executable: Some(true),
+                    }],
+                    description: "init exec".into(),
+                    provenance: Default::default(),
+                },
+            )
+            .unwrap();
+        let cid: wot_model::ChangeId = c.change_id.parse().unwrap();
+        eng.land(&caller, "demo", &cid, Some(&c.rev_id)).unwrap();
+        let brain = Arc::new(LoopbackBrainClient::new(brain_store, VcsConfig::default()));
+        brain.register_session("tok", caller.clone());
+
+        let mut cfg = WorkstationConfig::default();
+        cfg.user.user_id = "alice".into();
+        cfg.workstation.local_store_dir =
+            td.path().join("state2/local_store").to_string_lossy().into_owned();
+        cfg.workstation.change_notify_hint = false;
+        let daemon = Arc::new(WorkstationDaemon::open(cfg.clone()).unwrap());
+        let ws_dir = td.path().join("ws-scm2");
+
+        open_workspace(
+            daemon.as_ref(),
+            &caller,
+            brain.as_ref(),
+            "tok",
+            OpenWorkspaceRequest {
+                ws_id: "ws-scm2".into(),
+                repo: "demo".into(),
+                dir: ws_dir.clone(),
+                mode: OpenWorkspaceMode::LocalFull,
+                acl_deny_prefixes: vec![],
+                scratch_paths: vec!["target/".into()],
+                clone_policy: ClonePolicy::Auto,
+                symlink_mode: SymlinkMode::Native,
+            },
+        )
+        .await
+        .unwrap();
+
+        let status = scm_status(daemon.as_ref(), &caller, None, None, &ws_dir)
+            .await
+            .unwrap();
+        assert_eq!(status.main_seq, 1);
+
+        // Edit the executable script while keeping +x mode bit.
+        let script_path = ws_dir.join("bin/run.sh");
+        fs::write(&script_path, b"#!/bin/sh\necho edited\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rev_rep = scm_revert_hunk(daemon.as_ref(), &caller, &ws_dir, "bin/run.sh", 0).unwrap();
+        assert_eq!(rev_rep.remaining_hunks, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&script_path).unwrap().permissions().mode();
+            assert_ne!(mode & 0o111, 0, "+x bit must be preserved after scm_revert_hunk");
+        }
+        let prompt = crate::daemon::read_prompt_status(daemon.prompts_dir(), "ws-scm2").unwrap();
+        assert_eq!(prompt.main_seq, 1);
+
+        // File with unresolved conflict markers must refuse scm_revert_hunk cleanly.
+        let conflict_file = ws_dir.join("bin/run.sh");
+        fs::write(
+            &conflict_file,
+            b"<<<<<<< your change: kmqw\na\n||||||| base: main@1\nb\n>>>>>>> incoming: main@2\n",
+        )
+        .unwrap();
+        let conflict_err =
+            scm_revert_hunk(daemon.as_ref(), &caller, &ws_dir, "bin/run.sh", 0).unwrap_err();
+        assert_eq!(conflict_err.wire_code(), WireErrorCode::CasMismatch);
+
+        // Symlink escapes must be refused by scm_blame / scm_hunk_diff (`O_NOFOLLOW` + check).
+        #[cfg(unix)]
+        {
+            let secret = td.path().join("outside_secret.txt");
+            fs::write(&secret, b"top_secret\n").unwrap();
+            std::os::unix::fs::symlink(&secret, ws_dir.join("bin/link.txt")).unwrap();
+            let diff_err =
+                scm_hunk_diff(daemon.as_ref(), &caller, &ws_dir, "bin/link.txt").unwrap_err();
+            assert_eq!(diff_err.wire_code(), WireErrorCode::PathInvalid);
+            let blame_err =
+                scm_blame(daemon.as_ref(), &caller, &ws_dir, "bin/link.txt").unwrap_err();
+            assert_eq!(blame_err.wire_code(), WireErrorCode::PathInvalid);
+        }
     }
 }

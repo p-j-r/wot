@@ -173,6 +173,41 @@ try {
     & $InstShim --version | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Installed wot-git-shim.exe --version failed" }
 
+    # 5. Single-entry User PATH under Set-StrictMode -Version Latest (PS 5.1 + pwsh)
+    $origUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    $origProcPath = $env:Path
+    try {
+        $existingSingle = Join-Path $Scratch "single-existing-bin"
+        $PrefixWithPath = Join-Path $Scratch "installed-with-path"
+        $expectedBin = Join-Path $PrefixWithPath "bin"
+
+        # Case A: Current shell (pwsh)
+        [Environment]::SetEnvironmentVariable("Path", $existingSingle, "User")
+        & $Installer -FromArchive $ZipPath -Prefix $PrefixWithPath | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "install.ps1 with single-entry User PATH failed ($LASTEXITCODE)" }
+        $updatedUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+        if ($updatedUserPath -ne "$existingSingle;$expectedBin") {
+            throw "Expected User PATH '$existingSingle;$expectedBin', got '$updatedUserPath'"
+        }
+
+        # Case B: Windows PowerShell 5.1 if installed (regression guard for DI-01 StrictMode array unwrapping)
+        $ps51 = Get-Command "powershell.exe" -ErrorAction SilentlyContinue
+        if ($ps51) {
+            $PrefixPs51 = Join-Path $Scratch "installed-ps51"
+            $expectedPs51Bin = Join-Path $PrefixPs51 "bin"
+            [Environment]::SetEnvironmentVariable("Path", $existingSingle, "User")
+            & $ps51.Source -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Installer -FromArchive $ZipPath -Prefix $PrefixPs51 | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "install.ps1 under PowerShell 5.1 failed ($LASTEXITCODE)" }
+            $updatedPs51Path = [Environment]::GetEnvironmentVariable("Path", "User")
+            if ($updatedPs51Path -ne "$existingSingle;$expectedPs51Bin") {
+                throw "Expected PS 5.1 User PATH '$existingSingle;$expectedPs51Bin', got '$updatedPs51Path'"
+            }
+        }
+    } finally {
+        [Environment]::SetEnvironmentVariable("Path", $origUserPath, "User")
+        $env:Path = $origProcPath
+    }
+
     Write-Output "Windows smoke suite PASSED."
 } finally {
     Remove-Item Env:WOT_STATE_DIR -ErrorAction SilentlyContinue

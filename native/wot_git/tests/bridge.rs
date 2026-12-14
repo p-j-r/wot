@@ -1212,3 +1212,92 @@ fn sha256_repo_and_v3_bundle_roundtrip() {
     let inc_exp = export(&store_repo, &ExportOptions::new(REPO), &exported_dir).unwrap();
     assert_eq!(oid_hex(&inc_exp.tip_git_oid), next_tip);
 }
+
+#[test]
+fn detect_repo_hash_kind_handles_over_64_native_commits_above_sha256() {
+    let Some(git) = git_bin() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("sha256_work");
+    std::fs::create_dir_all(&work).unwrap();
+    run_git(&work, &["init", "-q", "--object-format=sha256", "-b", "main"]);
+    run_git(&work, &["config", "user.name", "Alice"]);
+    run_git(&work, &["config", "user.email", "alice@example.com"]);
+    std::fs::write(work.join("seed.txt"), b"seed\n").unwrap();
+    run_git(&work, &["add", "seed.txt"]);
+    run_git(&work, &["commit", "-q", "-m", "sha256 base"]);
+
+    let (_d, store) = new_store();
+    let rep = import_path(&store, &work, &ImportOptions::new(REPO)).unwrap();
+    assert_eq!(rep.object_format, GitHashKind::Sha256);
+
+    // Chain 70 native Wot revisions directly on top of the imported SHA-256 revision.
+    let base_rev = load_rev(&store, &rep.tip_rev);
+    let mut cur_id = rep.tip_rev;
+    for i in 1..=70u64 {
+        let rev = RevisionObject {
+            tree: base_rev.tree,
+            parents: vec![cur_id],
+            changed: Vec::new(),
+            change_id: wot_git::meta::derive_change_id_from(&i.to_be_bytes()),
+            description: format!("native commit {i}"),
+            by: wot_model::ByChain::user("alice", "Alice", "alice@example.com"),
+            provenance: wot_model::Provenance::default(),
+            timestamps: wot_model::Timestamps {
+                author_ns: 1_700_000_000_000_000_000 + (i as i64) * 1_000_000_000,
+                author_tz_min: 0,
+                commit_ns: 1_700_000_000_000_000_000 + (i as i64) * 1_000_000_000,
+                commit_tz_min: 0,
+            },
+            git_meta_hash: None,
+            co_authors: Vec::new(),
+            predecessors: Vec::new(),
+            git_author: None,
+        };
+        cur_id = store.put_model_object(&WotObject::Revision(rev)).unwrap();
+    }
+
+    assert_eq!(
+        wot_git::export::detect_repo_hash_kind(&store, REPO, &cur_id).unwrap(),
+        GitHashKind::Sha256
+    );
+    let computed = wot_git::export::compute_git_oid(&store, REPO, &cur_id).unwrap();
+    assert_eq!(computed.kind(), GitHashKind::Sha256);
+    let _ = git;
+}
+
+#[test]
+fn import_rejects_unexpected_rewind_and_divergence_on_known_main_tip() {
+    let Some(_git) = git_bin() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("remote.git");
+    std::process::Command::new("git")
+        .args(["clone", "--bare", "-q"])
+        .arg(fixture("basic_history.bundle"))
+        .arg(&repo_dir)
+        .status()
+        .unwrap();
+
+    let (_d, store) = new_store();
+    let rep = import_path(&store, &repo_dir, &ImportOptions::new(REPO)).unwrap();
+    assert_eq!(read_main_seq(&store, REPO).unwrap().len(), 6);
+
+    // Rewind `refs/heads/main` backwards to an earlier already-known commit `main@3`.
+    let c3_hex = oid_hex(&rep.commits[2].0);
+    run_git(&repo_dir, &["update-ref", "refs/heads/main", &c3_hex]);
+
+    let err = import_path(&store, &repo_dir, &ImportOptions::new(REPO)).unwrap_err();
+    assert!(
+        matches!(err, GitError::LeaseRejected(_)),
+        "expected LeaseRejected on main rewind, got {err:?}"
+    );
+
+    // Safely allowed when `assign_main_seq = false` or `allow_diverged = true`.
+    let mut safe_no_seq = ImportOptions::new(REPO);
+    safe_no_seq.assign_main_seq = false;
+    import_path(&store, &repo_dir, &safe_no_seq).unwrap();
+
+    let mut safe_allow = ImportOptions::new(REPO);
+    safe_allow.allow_diverged = true;
+    let rep_allow = import_path(&store, &repo_dir, &safe_allow).unwrap();
+    assert!(rep_allow.diverged.is_some());
+}

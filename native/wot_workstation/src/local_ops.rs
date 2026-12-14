@@ -493,7 +493,10 @@ pub fn collect_all_local_ops_roots(store: &dyn StoreBackend) -> Result<Vec<Objec
         if k.len() < 11 {
             continue;
         }
-        let seq = u64::from_be_bytes(k[k.len() - 8..].try_into().expect("8"));
+        let Ok(seq_bytes): std::result::Result<[u8; 8], _> = k[k.len() - 8..].try_into() else {
+            continue;
+        };
+        let seq = u64::from_be_bytes(seq_bytes);
         if let Ok(row) = LocalOpRow::decode(seq, &v) {
             if let Ok(prev) = row.prev_snapshot() {
                 push_snapshot_roots(&prev, &mut roots);
@@ -551,7 +554,10 @@ fn scan_op_rows(store: &dyn StoreBackend, ws_id: &str) -> Result<Vec<LocalOpRow>
         if k.len() != prefix.len() + 8 {
             continue;
         }
-        let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8"));
+        let seq_bytes: [u8; 8] = k[prefix.len()..].try_into().map_err(|_| {
+            WorkstationError::Model("local_ops row key suffix must be 8 bytes".into())
+        })?;
+        let seq = u64::from_be_bytes(seq_bytes);
         rows.push(LocalOpRow::decode(seq, &v)?);
     }
     rows.sort_by_key(|r| r.op_seq);
@@ -653,17 +659,19 @@ pub fn find_op_row_by_prefix(
         .filter(|r| r.op_id_hex().starts_with(&needle))
         .cloned()
         .collect();
-    match matches.len() {
-        0 => Err(WorkstationError::domain(
-            WireErrorCode::NotFound,
-            format!("operation `{op_id_or_prefix}` not found; run 'wot history' to list operations"),
-        )),
-        1 => Ok((active, rows, matches.into_iter().next().expect("1"))),
-        _ => Err(WorkstationError::domain(
+    if matches.len() > 1 {
+        return Err(WorkstationError::domain(
             WireErrorCode::AmbiguousPrefix,
             format!("operation prefix `{op_id_or_prefix}` matches multiple entries; provide more characters"),
-        )),
+        ));
     }
+    let matched = matches.into_iter().next().ok_or_else(|| {
+        WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("operation `{op_id_or_prefix}` not found; run 'wot history' to list operations"),
+        )
+    })?;
+    Ok((active, rows, matched))
 }
 
 /// List recorded `local_ops` history entries for `ws_id`.
@@ -818,16 +826,15 @@ pub fn apply_restore_with_live(
     let current = if let Some(c) = live_current {
         c.clone()
     } else if active > 0 {
-        rows.iter()
-            .find(|r| r.op_seq == active)
-            .map(|r| r.new_snapshot())
-            .transpose()?
-            .unwrap_or_else(|| row.prev_snapshot().expect("prev snapshot"))
+        match rows.iter().find(|r| r.op_seq == active) {
+            Some(r) => r.new_snapshot()?,
+            None => row.prev_snapshot()?,
+        }
     } else {
-        rows.first()
-            .map(|r| r.prev_snapshot())
-            .transpose()?
-            .unwrap_or_else(|| row.prev_snapshot().expect("prev snapshot"))
+        match rows.first() {
+            Some(r) => r.prev_snapshot()?,
+            None => row.prev_snapshot()?,
+        }
     };
 
     let target = row.new_snapshot()?;

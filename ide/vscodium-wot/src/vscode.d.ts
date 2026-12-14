@@ -384,21 +384,39 @@ declare module "node:fs" {
 declare module "node:path" {
   export const sep: string;
   export namespace posix {
+    export const sep: string;
     export function join(...paths: string[]): string;
+    export function dirname(p: string): string;
+    export function relative(from: string, to: string): string;
+    export function resolve(...paths: string[]): string;
+    export function basename(p: string): string;
+    export function isAbsolute(p: string): boolean;
+  }
+  export namespace win32 {
+    export const sep: string;
+    export function join(...paths: string[]): string;
+    export function dirname(p: string): string;
+    export function relative(from: string, to: string): string;
+    export function resolve(...paths: string[]): string;
+    export function basename(p: string): string;
+    export function isAbsolute(p: string): boolean;
   }
   export function join(...paths: string[]): string;
   export function dirname(p: string): string;
   export function relative(from: string, to: string): string;
   export function resolve(...paths: string[]): string;
   export function basename(p: string): string;
+  export function isAbsolute(p: string): boolean;
   const pathDefault: {
     sep: string;
     posix: typeof posix;
+    win32: typeof win32;
     join: typeof join;
     dirname: typeof dirname;
     relative: typeof relative;
     resolve: typeof resolve;
     basename: typeof basename;
+    isAbsolute: typeof isAbsolute;
   };
   export default pathDefault;
 }

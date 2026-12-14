@@ -314,3 +314,234 @@ async fn exec_run_signs_action_result_only_with_sign_results_and_enforced_sandbo
         assert_eq!(node.cache().read_content(&res.core.stdout).unwrap(), b"done\n");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_seatbelt_deny_default_blocks_outside_reads_tmp_writes_and_control_dir() {
+    use wot_node::sandbox::DenyRule;
+
+    let td = tempfile::tempdir().unwrap();
+    let sbx_root = td.path().join("sbx_work");
+    let ctl_dir = td.path().join("sbx_ctl");
+    let outside_secret = td.path().join("sibling_secret.txt");
+    fs::write(&outside_secret, b"OUTSIDE_SANDBOX_SECRET").unwrap();
+
+    // Put a secret inside a `read_only_extra` dir and deny a child literal + prefix to test
+    // last-match-wins over an explicit allow.
+    let ro_dir = td.path().join("ro_toolchain");
+    fs::create_dir_all(ro_dir.join("etc/wot-node")).unwrap();
+    fs::write(ro_dir.join("allowed.txt"), b"ok_tool_data").unwrap();
+    let denied_key = ro_dir.join("etc/wot-node/exec.key");
+    fs::write(&denied_key, b"KEY_INSIDE_EXTRA").unwrap();
+
+    let script = format!(
+        r#"
+set -u
+# Reading inside read_only_extra allowed file works and running standard tools works.
+tool_data=$(cat "{allowed}")
+if [ "$tool_data" != "ok_tool_data" ]; then echo "MISSING_ALLOWED"; exit 20; fi
+# Writing inside sandbox root works.
+echo "inside" > local.txt
+# Reading sibling secret outside sandbox root must FAIL under (deny default).
+if cat "{outside}" >/dev/null 2>&1; then echo "READ_OUTSIDE"; exit 21; fi
+# Reading fs_deny inside read_only_extra must FAIL (last-match-wins).
+if cat "{denied}" >/dev/null 2>&1; then echo "READ_DENIED"; exit 22; fi
+# Reading control_dir spec file must FAIL.
+if ls "{ctl}" >/dev/null 2>&1; then echo "LIST_CTL"; exit 23; fi
+# Writing to /tmp outside sandbox root must FAIL.
+if (echo bad > /tmp/wot_seatbelt_escape_test_file) 2>/dev/null; then echo "WRITE_TMP"; exit 24; fi
+echo "SEATBELT_OK"
+"#,
+        allowed = ro_dir.join("allowed.txt").display(),
+        outside = outside_secret.display(),
+        denied = denied_key.display(),
+        ctl = ctl_dir.display(),
+    );
+
+    let mut spec = SandboxSpec::new(
+        "mac-seatbelt-deny-default",
+        &sbx_root,
+        &ctl_dir,
+        vec!["/bin/sh".into(), "-c".into(), script],
+    );
+    spec.read_only_extra = vec![ro_dir];
+    spec.fs_deny = vec![DenyRule::Subpath(denied_key.parent().unwrap().to_path_buf())];
+    spec.require_enforcement = true;
+
+    let outcome = SingleUseSandbox::new(spec)
+        .unwrap()
+        .with_helper(sandbox_helper())
+        .run()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    assert_eq!(outcome.exit_code, 0, "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("SEATBELT_OK"), "stdout={stdout}");
+    assert!(outcome.receipt.fs_deny_enforced());
+    assert_eq!(fs::read(outcome.root.path().join("local.txt")).unwrap(), b"inside\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn helper_setup_failure_never_reports_enforced() {
+    let td = tempfile::tempdir().unwrap();
+    let mut spec = SandboxSpec::new(
+        "bad-helper-status",
+        &td.path().join("sbx_work"),
+        &td.path().join("sbx_ctl"),
+        vec!["/bin/true".into()],
+    );
+    spec.require_enforcement = false;
+    // Empty/nonexistent helper binary path must return HelperSetup error, never enforced receipt.
+    let err = SingleUseSandbox::new(spec)
+        .unwrap()
+        .with_helper(td.path().join("does-not-exist-helper"))
+        .run()
+        .unwrap_err();
+    assert!(matches!(err, SandboxError::HelperSetup(_)));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_run_builds_nested_output_trees_and_rejects_symlinks() {
+    let td = tempfile::tempdir().unwrap();
+    let brain = std::sync::Arc::new(LoopbackBrain::new());
+    let src_id = brain
+        .put_object(&WotObject::Blob(wot_model::BlobObject::Inline(b"seed\n".to_vec())))
+        .unwrap();
+    let tree = TreeObject::new(
+        vec![TreeEntry {
+            name: b"seed.txt".to_vec(),
+            kind: EntryKind::File,
+            id: EntryId::Wot(src_id),
+            size: 5,
+        }],
+        None,
+    )
+    .unwrap();
+    let tree_id = brain.put_object(&WotObject::Tree(tree)).unwrap();
+
+    let dev_key = SigningKey::from_bytes(&[31u8; 32]);
+    let exec_key = SigningKey::from_bytes(&[32u8; 32]);
+    let dev_key_path = td.path().join("node.key");
+    let exec_key_path = td.path().join("exec.key");
+    fs::write(&dev_key_path, dev_key.to_bytes()).unwrap();
+    fs::write(&exec_key_path, exec_key.to_bytes()).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dev_key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&exec_key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let cfg = NodeConfig {
+        machine_id: "nested-out-node".into(),
+        brain_addr: "127.0.0.1:9443".into(),
+        brain_ed25519_pubkey: String::new(),
+        device_key_path: dev_key_path,
+        exec_signing_key_path: Some(exec_key_path),
+        staging_dir: td.path().join("staging"),
+        scratch_dir: td.path().join("scratch"),
+        cache_dir: td.path().join("cache"),
+        sccache_sock: td.path().join("sccache.sock"),
+        cache_max_bytes: 64 << 20,
+        workspace_soft_bytes: 4 << 30,
+        workspace_hard_bytes: 16 << 30,
+        quota_poll_ms: 1000,
+        real_git_bin: PathBuf::from("/usr/bin/git"),
+        workspaces_dir: Some(td.path().join("workspaces")),
+    };
+    // SAFETY: test sets identical built helper binary path.
+    unsafe {
+        std::env::set_var("WOT_SANDBOX_EXEC", sandbox_helper());
+    }
+    let node = WotNode::open(
+        cfg,
+        [MachineCapability::Host, MachineCapability::SignResults],
+        std::sync::Arc::new(InProcessBrainClient::new(brain)),
+    )
+    .unwrap();
+    let req_enf = SandboxBackend::detect().enforces_fs_deny();
+
+    // 1. Multi-segment declared_outputs must build valid nested TreeObjects.
+    let action_ok = ActionObject {
+        kind: ActionKind::Build,
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "mkdir -p out/sub && echo nested_val > out/sub/nested.txt && echo top_val > top.txt".into(),
+        ],
+        env: vec![],
+        relative_cwd: String::new(),
+        input_root: tree_id,
+        toolchain_id: ObjectId::hash_bytes(b"tc"),
+        platform: Platform::MacosAarch64,
+        declared_outputs: vec!["out/sub/nested.txt".into(), "top.txt".into()],
+        registry_allowlist: vec![],
+    };
+    let res = node.exec_run(&action_ok, 30, req_enf).await.unwrap();
+    assert_eq!(res.core.exit_code, 0);
+    let root_bytes = node.cache().read_object(&res.core.output_tree).unwrap();
+    let WotObject::Tree(root_tree) = WotObject::from_cbor_bytes(&root_bytes).unwrap() else {
+        panic!("expected root TreeObject");
+    };
+    root_tree.validate().unwrap();
+    let out_ent = root_tree.entries.iter().find(|e| e.name == b"out").unwrap();
+    assert_eq!(out_ent.kind, EntryKind::Tree);
+    let EntryId::Wot(out_id) = out_ent.id else { panic!() };
+    let WotObject::Tree(out_tree) =
+        WotObject::from_cbor_bytes(&node.cache().read_object(&out_id).unwrap()).unwrap()
+    else {
+        panic!();
+    };
+    let sub_ent = out_tree.entries.iter().find(|e| e.name == b"sub").unwrap();
+    let EntryId::Wot(sub_id) = sub_ent.id else { panic!() };
+    let WotObject::Tree(sub_tree) =
+        WotObject::from_cbor_bytes(&node.cache().read_object(&sub_id).unwrap()).unwrap()
+    else {
+        panic!();
+    };
+    let nested_ent = sub_tree
+        .entries
+        .iter()
+        .find(|e| e.name == b"nested.txt")
+        .unwrap();
+    let EntryId::Wot(nested_blob) = nested_ent.id else { panic!() };
+    assert_eq!(node.cache().read_content(&nested_blob).unwrap(), b"nested_val\n");
+
+    // 2. Intermediate symlink along declared_outputs MUST be refused.
+    let action_inter_symlink = ActionObject {
+        kind: ActionKind::Build,
+        argv: vec!["/bin/sh".into(), "-c".into(), "ln -s /etc evil_link".into()],
+        env: vec![],
+        relative_cwd: String::new(),
+        input_root: tree_id,
+        toolchain_id: ObjectId::hash_bytes(b"tc"),
+        platform: Platform::MacosAarch64,
+        declared_outputs: vec!["evil_link/passwd".into()],
+        registry_allowlist: vec![],
+    };
+    assert!(
+        node.exec_run(&action_inter_symlink, 30, req_enf)
+            .await
+            .is_err(),
+        "intermediate symlink in declared_outputs must be refused"
+    );
+
+    // 3. Direct symlink at declared output MUST be refused.
+    let action_leaf_symlink = ActionObject {
+        kind: ActionKind::Build,
+        argv: vec!["/bin/sh".into(), "-c".into(), "ln -s /etc/hosts out_link".into()],
+        env: vec![],
+        relative_cwd: String::new(),
+        input_root: tree_id,
+        toolchain_id: ObjectId::hash_bytes(b"tc"),
+        platform: Platform::MacosAarch64,
+        declared_outputs: vec!["out_link".into()],
+        registry_allowlist: vec![],
+    };
+    assert!(
+        node.exec_run(&action_leaf_symlink, 30, req_enf)
+            .await
+            .is_err(),
+        "leaf symlink in declared_outputs must be refused"
+    );
+}

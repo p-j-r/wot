@@ -21,9 +21,10 @@
 //! reading its local copies (§5.3); after it, reads return [`CacheMountError::Purged`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -31,8 +32,10 @@ use wot_model::{BlobObject, ChunkObject, WotObject};
 use wot_proto::bao::create_pre_order_outboard;
 use wot_proto::{BaoChunkPacket, BaoStreamVerifier, ObjectId};
 
-use crate::staging::{FsyncMode, StagedFile, StagingArea, sync_dir};
+use crate::staging::{FsyncMode, StagedFile, StagingArea, atomic_move_file, sync_dir};
 use crate::{CacheMountError, Result};
+
+static PURGE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The stub left in a workspace file whose content was purged.
 pub const PURGED_STUB: &[u8] = b"[PURGED]\n";
@@ -236,6 +239,12 @@ impl Entry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct ContentFingerprint {
+    content_size: u64,
+    content_hash: ObjectId,
+}
+
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct StateFile {
     local_purge_epoch: u64,
@@ -243,6 +252,8 @@ struct StateFile {
     purged: Vec<PurgeRecord>,
     #[serde(default)]
     workspaces: Vec<RegisteredWorkspace>,
+    #[serde(default)]
+    fingerprints: Vec<(ObjectId, ContentFingerprint)>,
 }
 
 #[derive(Debug)]
@@ -255,6 +266,8 @@ struct State {
     local_purge_epoch: u64,
     purged: BTreeMap<ObjectId, PurgeRecord>,
     workspaces: BTreeMap<String, RegisteredWorkspace>,
+    fingerprints: BTreeMap<ObjectId, ContentFingerprint>,
+    fingerprints_dirty: AtomicBool,
 }
 
 /// The two-tier object cache.
@@ -358,6 +371,11 @@ impl State {
             local_purge_epoch: self.local_purge_epoch,
             purged: self.purged.values().cloned().collect(),
             workspaces: self.workspaces.values().cloned().collect(),
+            fingerprints: self
+                .fingerprints
+                .iter()
+                .map(|(&id, &fp)| (id, fp))
+                .collect(),
         };
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| CacheMountError::State(e.to_string()))?;
@@ -372,6 +390,7 @@ impl State {
         clear_readonly_if_exists(&dst);
         fs::rename(&tmp, &dst)?;
         sync_dir(&self.cfg.root)?;
+        self.fingerprints_dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -387,9 +406,9 @@ impl State {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        move_file(&src, &dst)?;
+        move_file(&src, &dst, self.cfg.fsync_mode)?;
         if e.bao_len > 0 {
-            move_file(&bao_sibling(&src), &bao_sibling(&dst))?;
+            move_file(&bao_sibling(&src), &bao_sibling(&dst), self.cfg.fsync_mode)?;
         }
         self.account(e.tier, -i128::from(e.total()));
         self.account(to, i128::from(e.total()));
@@ -413,6 +432,36 @@ impl State {
         }
         self.account(e.tier, -i128::from(e.total()));
         Ok(n)
+    }
+
+    fn record_fingerprint(&mut self, id: ObjectId, data: &[u8]) {
+        if self.purged.contains_key(&id) || self.fingerprints.contains_key(&id) {
+            return;
+        }
+        self.fingerprints.insert(
+            id,
+            ContentFingerprint {
+                content_size: data.len() as u64,
+                content_hash: ObjectId::hash_bytes(data),
+            },
+        );
+        self.fingerprints_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Snapshot content fingerprint for `id` before eviction so a later `epoch_tomb` can
+    /// still scrub workspace copies even after cache eviction and restart.
+    fn capture_fingerprint_for_eviction(&mut self, id: &ObjectId) {
+        if self.purged.contains_key(id) || self.fingerprints.contains_key(id) {
+            return;
+        }
+        if let Some(data) = self.derive_content_for_fingerprint(id) {
+            self.record_fingerprint(*id, &data);
+        }
+    }
+
+    fn evict_entry(&mut self, key: (Class, ObjectId)) -> Result<usize> {
+        self.capture_fingerprint_for_eviction(&key.1);
+        self.delete_entry(key)
     }
 
     /// Touch an entry (LRU) and promote it to the hot tier.
@@ -444,12 +493,17 @@ impl State {
             let Some(k) = self.lru(Tier::Hot, keep) else { break };
             self.move_tier(k, Tier::Cold)?;
         }
+        let mut evicted_any = false;
         while self.hot_bytes + self.cold_bytes > self.cfg.cache_max_bytes {
             let victim = self
                 .lru(Tier::Cold, keep)
                 .or_else(|| self.lru(Tier::Hot, keep));
             let Some(k) = victim else { break };
-            self.delete_entry(k)?;
+            self.evict_entry(k)?;
+            evicted_any = true;
+        }
+        if evicted_any && self.fingerprints_dirty.load(Ordering::Relaxed) {
+            self.persist()?;
         }
         Ok(())
     }
@@ -527,16 +581,14 @@ impl State {
     }
 }
 
-fn move_file(src: &Path, dst: &Path) -> Result<()> {
+fn move_file(src: &Path, dst: &Path, fsync_mode: FsyncMode) -> Result<()> {
     #[cfg(windows)]
-    clear_readonly_if_exists(dst);
-    if fs::rename(src, dst).is_ok() {
-        return Ok(());
+    {
+        clear_readonly_if_exists(src);
+        clear_readonly_if_exists(dst);
     }
-    // Cross-device (tiers on different volumes): copy, fsync, remove.
-    fs::copy(src, dst)?;
-    File::open(dst)?.sync_all()?;
-    remove_cached(src)?;
+    atomic_move_file(src, dst, fsync_mode)?;
+    set_readonly(dst);
     Ok(())
 }
 
@@ -561,6 +613,8 @@ impl ObjectCache {
             local_purge_epoch: 0,
             purged: BTreeMap::new(),
             workspaces: BTreeMap::new(),
+            fingerprints: BTreeMap::new(),
+            fingerprints_dirty: AtomicBool::new(false),
         };
         if let Ok(bytes) = fs::read(st.state_path()) {
             let f: StateFile = serde_json::from_slice(&bytes)
@@ -571,6 +625,11 @@ impl ObjectCache {
             }
             for w in f.workspaces {
                 st.workspaces.insert(w.ws_id.clone(), w);
+            }
+            for (id, fp) in f.fingerprints {
+                if !st.purged.contains_key(&id) {
+                    st.fingerprints.insert(id, fp);
+                }
             }
         }
         if let Ok(rd) = fs::read_dir(st.ws_registry_dir()) {
@@ -584,15 +643,29 @@ impl ObjectCache {
                 }
             }
         }
-        // Rescan, oldest mtime first so LRU order survives a restart.
-        let mut found: Vec<(std::time::SystemTime, Tier, Class, ObjectId, u64, u64, PathBuf)> = Vec::new();
+        // Rescan, oldest mtime first (Cold before Hot on equal mtime) so LRU order survives
+        // a restart and duplicate cross-tier copies resolve cleanly without leaking bytes.
+        let mut found: Vec<(std::time::SystemTime, Tier, Class, ObjectId, u64, u64, PathBuf)> =
+            Vec::new();
         for tier in [Tier::Hot, Tier::Cold] {
             for class in [Class::Object, Class::Content] {
                 let base = st.cfg.root.join(tier.dir()).join(class.dir());
-                for e in walkdir::WalkDir::new(&base).min_depth(2).max_depth(2).into_iter().flatten() {
+                for e in walkdir::WalkDir::new(&base)
+                    .min_depth(2)
+                    .max_depth(2)
+                    .into_iter()
+                    .flatten()
+                {
                     let p = e.path();
-                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+                    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
                     if name.ends_with(".bao") {
+                        continue;
+                    }
+                    if name.contains(".part.") || name.ends_with(".part") || name.ends_with(".tmp")
+                    {
+                        let _ = remove_cached(p);
                         continue;
                     }
                     let Ok(id) = ObjectId::from_hex(name) else { continue };
@@ -610,13 +683,32 @@ impl ObjectCache {
                 }
             }
         }
-        found.sort_by_key(|f| f.0);
+        found.sort_by_key(|f| {
+            let tier_rank = match f.1 {
+                Tier::Cold => 0u8,
+                Tier::Hot => 1u8,
+            };
+            (f.0, tier_rank)
+        });
         for (_, tier, class, id, size, bao_len, path) in found {
             if st.purged.contains_key(&id) {
                 // A purged id must never survive a restart (crash between tomb and delete).
                 let _ = remove_cached(&path);
                 let _ = remove_cached(&bao_sibling(&path));
                 continue;
+            }
+            if let Some(prev) = st.entries.get(&(class, id)).cloned() {
+                // Eliminate cross-tier duplicate cleanly: keep the later/hotter winner, deduct
+                // the loser from accounting, and physically remove the losing tier files.
+                if prev.tier == Tier::Hot && tier == Tier::Cold {
+                    let _ = remove_cached(&path);
+                    let _ = remove_cached(&bao_sibling(&path));
+                    continue;
+                }
+                let prev_path = st.path(prev.tier, class, &id);
+                let _ = remove_cached(&prev_path);
+                let _ = remove_cached(&bao_sibling(&prev_path));
+                st.account(prev.tier, -i128::from(prev.total()));
             }
             let t = st.next_tick();
             st.entries.insert(
@@ -745,6 +837,7 @@ impl ObjectCache {
         }
         self.staging.stage_bytes(&id.to_hex(), data)?.commit(&dst)?;
         set_readonly(&dst);
+        g.record_fingerprint(id, data);
         g.insert_entry(key, data.len() as u64, 0);
         g.enforce_budget(Some(key))?;
         let tier = g.entries.get(&key).map_or(Tier::Hot, |e| e.tier);
@@ -831,12 +924,17 @@ impl ObjectCache {
     pub fn evict_bytes(&self, bytes_to_free: u64) -> Result<u64> {
         let mut g = self.lock();
         let mut freed = 0u64;
+        let mut evicted_any = false;
         while freed < bytes_to_free {
             let victim = g.lru(Tier::Cold, None).or_else(|| g.lru(Tier::Hot, None));
             let Some(k) = victim else { break };
             let sz = g.entries.get(&k).map_or(0, Entry::total);
-            g.delete_entry(k)?;
+            g.evict_entry(k)?;
+            evicted_any = true;
             freed += sz;
+        }
+        if evicted_any && g.fingerprints_dirty.load(Ordering::Relaxed) {
+            g.persist()?;
         }
         Ok(freed)
     }
@@ -873,51 +971,98 @@ impl ObjectCache {
     /// both cache tiers (objects, content, outboards), the staging directory, and all
     /// registered workspaces (stubbing files with `[PURGED]`). Idempotent; tombs at or below
     /// the local epoch are ignored. Advances `local_purge_epoch` to
-    /// `max(local, brain_purge_epoch, tomb epochs)` and persists it.
+    /// `max(local, brain_purge_epoch, tomb epochs)` **strictly after** workspace scrubs succeed.
     pub fn apply_epoch_tombs(&self, brain_purge_epoch: u64, tombs: &[EpochTomb]) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
         let mut sorted: Vec<&EpochTomb> = tombs.iter().collect();
         sorted.sort_by_key(|t| t.epoch);
 
-        let mut fresh: Vec<PurgeRecord> = Vec::new();
-        {
+        let (target_epoch, pending_records) = {
             let mut g = self.lock();
-            let local = g.local_purge_epoch;
-            let mut new_epoch = local.max(brain_purge_epoch);
-            for t in sorted.into_iter().filter(|t| t.epoch > local) {
-                new_epoch = new_epoch.max(t.epoch);
+            let prev = g.local_purge_epoch;
+            let mut target = prev.max(brain_purge_epoch);
+            for t in &sorted {
+                target = target.max(t.epoch);
+            }
+
+            // Re-include any already-recorded purged items above `prev` (for example from a
+            // previously interrupted or failed workspace scrub) so retries finish the scrub
+            // before advancing `local_purge_epoch`.
+            let mut pending_by_id: BTreeMap<ObjectId, PurgeRecord> = g
+                .purged
+                .values()
+                .filter(|r| r.epoch > prev)
+                .map(|r| (r.id, r.clone()))
+                .collect();
+
+            let mut tomb_ids_to_delete: Vec<ObjectId> = Vec::new();
+            for t in sorted.into_iter().filter(|t| t.epoch > prev) {
                 let mut ids = vec![t.blob_id];
                 ids.extend(t.scrubbed_chunks.iter().copied());
                 for id in ids {
-                    if g.purged.contains_key(&id) {
+                    tomb_ids_to_delete.push(id);
+                    if let Some(existing) = g.purged.get(&id) {
+                        pending_by_id.entry(id).or_insert_with(|| existing.clone());
                         continue;
                     }
-                    // Remember what the blob's raw content looked like so copies can still be found.
-                    let (content_size, content_hash) = match g.derive_content_for_fingerprint(&id) {
-                        Some(data) => (Some(data.len() as u64), Some(ObjectId::hash_bytes(&data))),
-                        None => (None, None),
-                    };
+                    // Capture fingerprint from live content/blob OR persisted pre-eviction record.
+                    let fp = g
+                        .derive_content_for_fingerprint(&id)
+                        .map(|data| ContentFingerprint {
+                            content_size: data.len() as u64,
+                            content_hash: ObjectId::hash_bytes(&data),
+                        })
+                        .or_else(|| g.fingerprints.remove(&id));
                     let rec = PurgeRecord {
                         id,
                         epoch: t.epoch,
-                        content_size,
-                        content_hash,
+                        content_size: fp.map(|f| f.content_size),
+                        content_hash: fp.map(|f| f.content_hash),
                     };
                     g.purged.insert(id, rec.clone());
-                    fresh.push(rec);
-                    for class in [Class::Object, Class::Content] {
-                        report.cache_files_deleted += g.delete_entry((class, id))?;
-                    }
-                    report.staging_files_deleted += self.staging.scrub_prefix(&id.to_hex())?;
+                    pending_by_id.insert(id, rec);
                     report.purged_ids.push(id);
                 }
             }
-            g.local_purge_epoch = new_epoch;
-            report.new_epoch = new_epoch;
-            g.persist()?;
+
+            // Persist newly recorded tombs while keeping `local_purge_epoch` at `prev` so an
+            // incomplete scrub never falsely marks the machine caught up.
+            if !report.purged_ids.is_empty() {
+                g.persist()?;
+            }
+
+            for id in tomb_ids_to_delete {
+                for class in [Class::Object, Class::Content] {
+                    report.cache_files_deleted += g.delete_entry((class, id))?;
+                    for tier in [Tier::Hot, Tier::Cold] {
+                        let p = g.path(tier, class, &id);
+                        if remove_cached(&p)? {
+                            report.cache_files_deleted += 1;
+                        }
+                        if remove_cached(&bao_sibling(&p))? {
+                            report.cache_files_deleted += 1;
+                        }
+                    }
+                }
+                report.staging_files_deleted += self.staging.scrub_prefix(&id.to_hex())?;
+            }
+
+            let pending: Vec<PurgeRecord> = pending_by_id.into_values().collect();
+            (target, pending)
+        };
+
+        if !pending_records.is_empty() {
+            report.workspace_files_stubbed = self.scrub_workspaces_for_purge(&pending_records)?;
         }
-        if !fresh.is_empty() {
-            report.workspace_files_stubbed = self.scrub_workspaces_for_purge(&fresh)?;
+
+        {
+            let mut g = self.lock();
+            let new_epoch = g.local_purge_epoch.max(target_epoch);
+            report.new_epoch = new_epoch;
+            if new_epoch != g.local_purge_epoch {
+                g.local_purge_epoch = new_epoch;
+                g.persist()?;
+            }
         }
         Ok(report)
     }
@@ -925,7 +1070,8 @@ impl ObjectCache {
     /// Scrub every registered workspace of the purged `records`: files recorded in a
     /// workspace manifest for a purged id, and any file whose size and BLAKE3 match a purged
     /// blob's content fingerprint, are atomically replaced by the [`PURGED_STUB`].
-    /// Returns `(ws_id, relative path)` for every stubbed file.
+    /// Fails closed if any workspace directory or matching regular file cannot be inspected or
+    /// replaced. Returns `(ws_id, relative path)` for every stubbed file.
     pub fn scrub_workspaces_for_purge(&self, records: &[PurgeRecord]) -> Result<Vec<(String, String)>> {
         let workspaces: Vec<RegisteredWorkspace> = self.lock().workspaces.values().cloned().collect();
         let ids: HashSet<ObjectId> = records.iter().map(|r| r.id).collect();
@@ -944,29 +1090,48 @@ impl ObjectCache {
                     stubbed.insert(rel.clone());
                 }
             }
-            if !prints.is_empty() && ws.root.is_dir() {
-                for e in walkdir::WalkDir::new(&ws.root).follow_links(false).into_iter().flatten() {
-                    if !e.file_type().is_file() {
-                        continue;
+            if !prints.is_empty() {
+                match fs::symlink_metadata(&ws.root) {
+                    Ok(meta) if meta.is_dir() => {
+                        for res in walkdir::WalkDir::new(&ws.root).follow_links(false) {
+                            let e = res.map_err(std::io::Error::from)?;
+                            if !e.file_type().is_file() {
+                                continue;
+                            }
+                            let meta = match fs::symlink_metadata(e.path()) {
+                                Ok(m) => m,
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(err) => return Err(err.into()),
+                            };
+                            if !meta.is_file() || !sizes.contains(&meta.len()) {
+                                continue;
+                            }
+                            let Ok(rel) = e.path().strip_prefix(&ws.root) else {
+                                continue;
+                            };
+                            let rel = rel
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            if stubbed.contains(&rel) {
+                                continue;
+                            }
+                            let mut f = match open_nofollow_readonly(e.path()) {
+                                Ok(file) => file,
+                                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                                Err(err) => return Err(err.into()),
+                            };
+                            let h = ObjectId::hash_reader(&mut f)?;
+                            drop(f);
+                            if hashes.contains(&h) && stub_file(&ws.root, &rel)? {
+                                stubbed.insert(rel);
+                            }
+                        }
                     }
-                    let Ok(meta) = fs::symlink_metadata(e.path()) else { continue };
-                    if !sizes.contains(&meta.len()) {
-                        continue;
-                    }
-                    let Ok(rel) = e.path().strip_prefix(&ws.root) else { continue };
-                    let rel = rel
-                        .components()
-                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                        .collect::<Vec<_>>()
-                        .join("/");
-                    if stubbed.contains(&rel) {
-                        continue;
-                    }
-                    let Ok(mut f) = File::open(e.path()) else { continue };
-                    let Ok(h) = ObjectId::hash_reader(&mut f) else { continue };
-                    if hashes.contains(&h) && stub_file(&ws.root, &rel)? {
-                        stubbed.insert(rel);
-                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
                 }
             }
             let mut v: Vec<String> = stubbed.into_iter().collect();
@@ -1037,16 +1202,46 @@ impl ObjectCache {
 }
 
 impl State {
-    /// Best-effort raw content of `id` for fingerprinting (never errors, never cached).
-    fn derive_content_for_fingerprint(&mut self, id: &ObjectId) -> Option<Vec<u8>> {
+    fn read_object_no_touch(&self, id: &ObjectId) -> Result<Vec<u8>> {
+        self.check_not_purged(id)?;
+        let e = self
+            .entries
+            .get(&(Class::Object, *id))
+            .ok_or(CacheMountError::NotFound(*id))?;
+        Ok(fs::read(self.path(e.tier, Class::Object, id))?)
+    }
+
+    /// Best-effort raw content of `id` for fingerprinting (never errors, never touches LRU or
+    /// triggers budget eviction, preventing recursion from `evict_entry`).
+    fn derive_content_for_fingerprint(&self, id: &ObjectId) -> Option<Vec<u8>> {
         if let Some(e) = self.entries.get(&(Class::Content, *id)) {
             let p = self.path(e.tier, Class::Content, id);
             if let Ok(d) = fs::read(p) {
                 return Some(d);
             }
         }
-        // `derive_content` consults the purged set, which does not yet contain `id`.
-        self.derive_content(id).ok()
+        let raw = self.read_object_no_touch(id).ok()?;
+        let obj = WotObject::from_cbor_bytes(&raw).ok()?;
+        match obj {
+            WotObject::Blob(BlobObject::Inline(data)) => Some(data),
+            WotObject::Blob(BlobObject::Chunked { total_size, chunks }) => {
+                let mut out = Vec::with_capacity(usize::try_from(total_size).ok()?);
+                for c in chunks {
+                    let cb = self.read_object_no_touch(&c.chunk_id).ok()?;
+                    let WotObject::Chunk(ChunkObject { data }) =
+                        WotObject::from_cbor_bytes(&cb).ok()?
+                    else {
+                        return None;
+                    };
+                    if data.len() as u64 != c.chunk_len {
+                        return None;
+                    }
+                    out.extend_from_slice(&data);
+                }
+                (out.len() as u64 == total_size).then_some(out)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -1099,6 +1294,22 @@ impl IngestSession<'_> {
     }
 }
 
+fn open_nofollow_readonly(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    opts.open(path)
+}
+
 fn safe_component(c: Component<'_>) -> Option<&std::ffi::OsStr> {
     match c {
         Component::Normal(s) => Some(s),
@@ -1120,33 +1331,54 @@ pub(crate) fn safe_resolve(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(cur)
 }
 
+struct StubTmpGuard(Option<PathBuf>);
+
+impl Drop for StubTmpGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
 /// Atomically replace the regular file `root/rel` with [`PURGED_STUB`]. Returns whether a
 /// file was replaced (missing files, directories and symlinks are left alone).
 fn stub_file(root: &Path, rel: &str) -> Result<bool> {
     let Some(path) = safe_resolve(root, rel) else {
         return Ok(false);
     };
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return Ok(false);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     if !meta.is_file() {
         return Ok(false);
     }
     let parent = path.parent().unwrap_or(root);
-    let tmp = parent.join(format!(
-        ".{}.wot-purge-{}",
-        path.file_name().and_then(|n| n.to_str()).unwrap_or("f"),
-        std::process::id()
-    ));
-    {
-        let mut f = File::create(&tmp)?;
-        f.write_all(PURGED_STUB)?;
-        f.sync_all()?;
-    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("f");
+    let pid = std::process::id();
+    let (mut f, tmp, mut guard) = loop {
+        let seq = PURGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{name}.wot-purge-{pid}-{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (file, candidate.clone(), StubTmpGuard(Some(candidate))),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    };
+    f.write_all(PURGED_STUB)?;
+    f.sync_all()?;
+    drop(f);
     let _ = fs::set_permissions(&tmp, meta.permissions());
     #[cfg(windows)]
     clear_readonly_if_exists(&path);
     fs::rename(&tmp, &path)?;
+    guard.0 = None;
     Ok(true)
 }
 
@@ -1354,5 +1586,133 @@ mod tests {
             assert!(matches!(c.read_object(&i), Err(CacheMountError::Purged(_))));
         }
         assert!(matches!(c.read_content(&id), Err(CacheMountError::Purged(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_purge_epoch_does_not_advance_when_workspace_scrub_fails_and_retries_cleanly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tempfile::tempdir().unwrap();
+        let c = cache(td.path(), 1 << 24, 1 << 22);
+        let secret_bytes = b"TOP_SECRET_CREDENTIAL_MATERIAL";
+        let secret = c.ingest_content(secret_bytes).unwrap();
+
+        let ws_root = td.path().join("ws_readonly_dir");
+        fs::create_dir_all(&ws_root).unwrap();
+        let copy_path = ws_root.join("renamed_copy.txt");
+        fs::write(&copy_path, secret_bytes).unwrap();
+        // Make parent dir read-only (`0555`) so `stub_file` cannot create temp/rename inside it.
+        fs::set_permissions(&ws_root, fs::Permissions::from_mode(0o555)).unwrap();
+
+        c.register_workspace(RegisteredWorkspace {
+            ws_id: "ws-fail".into(),
+            kind: WorkspaceKind::Checkout,
+            root: ws_root.clone(),
+            manifest: BTreeMap::from([("renamed_copy.txt".into(), secret)]),
+        })
+        .unwrap();
+
+        let tomb = EpochTomb {
+            epoch: 3,
+            blob_id: secret,
+            scrubbed_chunks: vec![],
+        };
+        let err = c.apply_epoch_tombs(3, std::slice::from_ref(&tomb));
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(err.is_err(), "unwritable workspace dir must fail scrub");
+            // local_purge_epoch MUST stay 0, and cache blob MUST still be deleted/purged.
+            assert_eq!(c.local_purge_epoch(), 0);
+            assert!(c.check_remote_allowed(3).is_err());
+            assert!(c.is_purged(&secret));
+            assert!(matches!(c.read_content(&secret), Err(CacheMountError::Purged(_))));
+
+            // Reopen after simulated crash: epoch must still be 0 and retry must finish scrub!
+            drop(c);
+            let c2 = cache(td.path(), 1 << 24, 1 << 22);
+            assert_eq!(c2.local_purge_epoch(), 0);
+            fs::set_permissions(&ws_root, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let rep = c2.apply_epoch_tombs(3, &[tomb]).unwrap();
+            assert_eq!(rep.new_epoch, 3);
+            assert_eq!(c2.local_purge_epoch(), 3);
+            assert_eq!(
+                rep.workspace_files_stubbed,
+                vec![("ws-fail".into(), "renamed_copy.txt".into())]
+            );
+            assert_eq!(fs::read(&copy_path).unwrap(), PURGED_STUB);
+        } else {
+            let _ = err;
+            fs::set_permissions(&ws_root, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn evicted_blob_still_scrubs_unlisted_workspace_copy_by_fingerprint() {
+        let td = tempfile::tempdir().unwrap();
+        let c = cache(td.path(), 4096, 2048);
+        let secret_bytes = b"EVICTED_SECRET_BYTES_SHOULD_STILL_SCRUB";
+        let secret = c.ingest_content(secret_bytes).unwrap();
+        // Force eviction of all cache entries (including `secret`).
+        c.evict_bytes(u64::MAX).unwrap();
+        assert!(!c.contains_object(&secret));
+
+        // Reopen cache from disk so fingerprint persistence is exercised too.
+        drop(c);
+        let c2 = cache(td.path(), 4096, 2048);
+
+        let ws_root = td.path().join("ws_unlisted");
+        fs::create_dir_all(&ws_root).unwrap();
+        let copied = ws_root.join("moved_secret.txt");
+        fs::write(&copied, secret_bytes).unwrap();
+        c2.register_workspace(RegisteredWorkspace {
+            ws_id: "ws-evict".into(),
+            kind: WorkspaceKind::OverlayUpper,
+            root: ws_root,
+            manifest: BTreeMap::new(), // unlisted copy found only via persisted fingerprint!
+        })
+        .unwrap();
+
+        let tomb = EpochTomb {
+            epoch: 5,
+            blob_id: secret,
+            scrubbed_chunks: vec![],
+        };
+        let rep = c2.apply_epoch_tombs(5, &[tomb]).unwrap();
+        assert_eq!(
+            rep.workspace_files_stubbed,
+            vec![("ws-evict".into(), "moved_secret.txt".into())]
+        );
+        assert_eq!(fs::read(&copied).unwrap(), PURGED_STUB);
+    }
+
+    #[test]
+    fn open_cleans_duplicate_cross_tier_entries_without_leaking_accounting() {
+        let td = tempfile::tempdir().unwrap();
+        let c = cache(td.path(), 1 << 20, 1 << 19);
+        let (id, bytes) = obj(42, 128);
+        c.ingest_object(id, &bytes).unwrap();
+        let expected_stats = c.stats();
+        let hot_path = td
+            .path()
+            .join("cache/hot/obj")
+            .join(&id.to_hex()[..2])
+            .join(id.to_hex());
+        let cold_path = td
+            .path()
+            .join("cache/cold/obj")
+            .join(&id.to_hex()[..2])
+            .join(id.to_hex());
+        fs::create_dir_all(cold_path.parent().unwrap()).unwrap();
+        fs::copy(&hot_path, &cold_path).unwrap();
+        drop(c);
+
+        let c2 = cache(td.path(), 1 << 20, 1 << 19);
+        let stats2 = c2.stats();
+        assert_eq!(stats2.hot_entries, 1);
+        assert_eq!(stats2.cold_entries, 0);
+        assert_eq!(stats2.hot_bytes, expected_stats.hot_bytes);
+        assert_eq!(stats2.cold_bytes, 0);
+        assert!(!cold_path.exists(), "duplicate cold file must be deleted on open");
     }
 }

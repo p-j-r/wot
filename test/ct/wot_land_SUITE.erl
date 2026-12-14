@@ -26,7 +26,9 @@
     t_land_intent_crash_recovery/1,
     t_self_approve_and_protected_paths/1,
     t_mode_b_post_submit_flaky_revert_and_fallback/1,
-    t_allow_direct_push_forward_merge_and_quarantine/1
+    t_allow_direct_push_forward_merge_and_quarantine/1,
+    t_land_batch_id_consistency_and_partial_recovery/1,
+    t_wot_ref_notify_committed_deadlock_freedom/1
 ]).
 
 -define(ACTIVE_INTENTS_KEY, <<0:8, 0:16, "__active_intents__">>).
@@ -41,7 +43,9 @@ all() ->
         t_land_intent_crash_recovery,
         t_self_approve_and_protected_paths,
         t_mode_b_post_submit_flaky_revert_and_fallback,
-        t_allow_direct_push_forward_merge_and_quarantine
+        t_allow_direct_push_forward_merge_and_quarantine,
+        t_land_batch_id_consistency_and_partial_recovery,
+        t_wot_ref_notify_committed_deadlock_freedom
     ].
 
 init_per_suite(Config) ->
@@ -527,6 +531,117 @@ t_allow_direct_push_forward_merge_and_quarantine(_Config) ->
         #{}
     ),
     ?assert(binary:match(RemMsg, <<"post-receive">>) =/= nomatch),
+    ok.
+
+%%--------------------------------------------------------------------
+%% 7. Multi-item `state = 1` partial batch recovery & persisted `next_batch_id`
+%%--------------------------------------------------------------------
+
+t_land_batch_id_consistency_and_partial_recovery(_Config) ->
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    Repo = <<"batch_rec_repo">>,
+    {ok, #{<<"change_id">> := C1, <<"rev_id">> := R1}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"one.txt">>, <<"1\n">>, <<"c1">>),
+    {ok, #{<<"state">> := <<"landing">>}} = wot_land:submit(Repo, C1, R1, false, AliceCtx),
+    ok = wot_land:sync_wait(Repo),
+    {ok, #{seq := 1, head := R1}} = wot_ref:head(Repo, <<"main">>),
+
+    %% Second change stays pending while simulating a partial multi-item `state = 1` batch crash
+    {ok, #{<<"change_id">> := C2, <<"rev_id">> := R2}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, R1, <<"two.txt">>, <<"2\n">>, <<"c2">>),
+    {ok, _} = call_engine_submit(Repo, C2, R2, AliceCtx),
+
+    Cid1_16 = cid_to_16bytes(C1),
+    Cid2_16 = cid_to_16bytes(C2),
+    BatchId = 9105,
+    Intent1 = wot_ref:cbor_encode(#{
+        0 => 1,
+        1 => [
+            #{0 => {bytes, Cid1_16}, 1 => {bytes, wot_ref:parse_blake3(R1)}, 2 => {bytes, wot_ref:parse_blake3(R1)}},
+            #{0 => {bytes, Cid2_16}, 1 => {bytes, wot_ref:parse_blake3(R2)}, 2 => {bytes, wot_ref:parse_blake3(R2)}}
+        ]
+    }),
+    ok = wot_ref:engine_kv_put(<<"land_intent">>, wot_ref:land_intent_key(Repo, BatchId), Intent1),
+    ok = wot_ref:engine_kv_put(<<"land_intent">>, ?ACTIVE_INTENTS_KEY, wot_ref:cbor_encode([#{0 => Repo, 1 => BatchId}])),
+
+    %% Recover partial batch: C1 is already landed (skipped, never reverts to open!), C2 lands onto main@2
+    ok = wot_land:recover_intents(),
+    {ok, #{seq := 2, head := R2}} = wot_ref:head(Repo, <<"main">>),
+    {ok, #{<<"status">> := <<"landed">>}} = wot_land:status(Repo, C1, AliceCtx),
+    {ok, #{<<"status">> := <<"landed">>}} = wot_land:status(Repo, C2, AliceCtx),
+
+    %% Active intents index is cleaned up (`BatchId` finalized consistently)
+    {ok, FinalActiveBin} = wot_ref:engine_kv_get(<<"land_intent">>, ?ACTIVE_INTENTS_KEY),
+    ?assertEqual([], wot_ref:cbor_decode(FinalActiveBin)),
+
+    %% Persisted `next_batch_id` survives `wot_land` restart monotonically
+    {ok, NextBinBefore} = wot_ref:engine_kv_get(<<"land_intent">>, <<0:8, 0:16, "__next_batch_id__">>),
+    NextBefore = wot_ref:cbor_decode(NextBinBefore),
+    ?assert(is_integer(NextBefore) andalso NextBefore >= 2),
+    ok = restart_wot_land_with(#{group_commit_window_ms => 0}),
+    {ok, #{<<"change_id">> := C3, <<"rev_id">> := R3}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, R2, <<"three.txt">>, <<"3\n">>, <<"c3">>),
+    {ok, _} = wot_land:submit(Repo, C3, R3, false, AliceCtx),
+    ok = wot_land:sync_wait(Repo),
+    {ok, #{seq := 3, head := R3}} = wot_ref:head(Repo, <<"main">>),
+    {ok, NextBinAfter} = wot_ref:engine_kv_get(<<"land_intent">>, <<0:8, 0:16, "__next_batch_id__">>),
+    ?assert(wot_ref:cbor_decode(NextBinAfter) > NextBefore),
+    ok.
+
+%%--------------------------------------------------------------------
+%% 8. `wot_ref` / `wot_ref_writer` deadlock freedom & monotonic `notify_committed`
+%%--------------------------------------------------------------------
+
+t_wot_ref_notify_committed_deadlock_freedom(_Config) ->
+    Repo = <<"ref_deadlock_repo">>,
+    MainRef = <<"main">>,
+    Rev1 = wot_ref:format_blake3(crypto:hash(sha256, <<"dl_rev_1">>)),
+    Tree1 = wot_ref:format_blake3(crypto:hash(sha256, <<"dl_tree_1">>)),
+    Rev2 = wot_ref:format_blake3(crypto:hash(sha256, <<"dl_rev_2">>)),
+    Tree2 = wot_ref:format_blake3(crypto:hash(sha256, <<"dl_tree_2">>)),
+
+    %% Spawn concurrent readers/refreshers on `main` while `append_batch` writes `main`
+    Parent = self(),
+    Readers = [
+        spawn_link(fun() ->
+            lists:foreach(
+                fun(_) ->
+                    _ = wot_ref:head(Repo, MainRef),
+                    _ = wot_ref:refresh(Repo, MainRef)
+                end,
+                lists:seq(1, 10)
+            ),
+            Parent ! {reader_done, I}
+        end)
+        || I <- lists:seq(1, 6)
+    ],
+    _ = Readers,
+
+    {ok, #{to_seq := 1}} = wot_ref_writer:append_batch(Repo, [
+        #{<<"revision_id">> => Rev1, <<"tree_id">> => Tree1, <<"who">> => <<"user:alice">>, <<"reason">> => <<"dl1">>}
+    ]),
+    {ok, #{to_seq := 2}} = wot_ref_writer:append_batch(Repo, [
+        #{<<"revision_id">> => Rev2, <<"tree_id">> => Tree2, <<"who">> => <<"user:alice">>, <<"reason">> => <<"dl2">>}
+    ]),
+
+    lists:foreach(
+        fun(I) ->
+            receive
+                {reader_done, I} -> ok
+            after 5000 ->
+                ct:fail({reader_deadlocked, I})
+            end
+        end,
+        lists:seq(1, 6)
+    ),
+
+    %% Monotonic guard: stale older `notify_committed(Seq=1)` MUST NOT regress `main` at seq=2!
+    ok = wot_ref:notify_committed(Repo, MainRef, 1, wot_ref:parse_blake3(Rev1), wot_ref:parse_blake3(Tree1)),
+    timer:sleep(30),
+    ?assertMatch({ok, #{seq := 2, head := Rev2}}, wot_ref:head(Repo, MainRef)),
     ok.
 
 %%--------------------------------------------------------------------

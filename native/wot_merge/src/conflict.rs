@@ -153,7 +153,7 @@ pub fn format_conflict_side_label(side: &ConflictSide, ctx: &ViewerContext<'_>) 
                 } else if ctx.viewer_change_id == Some(cid) {
                     format!("your change: {kz}")
                 } else {
-                    format!("agent: {kz}")
+                    format!("change: {kz}")
                 }
             } else if let Some(seq) = side.main_seq {
                 format!("rebased: main@{seq}")

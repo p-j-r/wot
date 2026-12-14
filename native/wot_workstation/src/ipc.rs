@@ -96,7 +96,17 @@ fn windows_state_pipe_suffix(state_dir: &Path) -> String {
 #[must_use]
 pub fn is_endpoint_reachable(endpoint: &IpcEndpoint) -> bool {
     match endpoint {
-        IpcEndpoint::UnixSocket(path) => path.exists(),
+        IpcEndpoint::UnixSocket(path) => {
+            #[cfg(unix)]
+            {
+                std::os::unix::net::UnixStream::connect(path).is_ok()
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                false
+            }
+        }
         IpcEndpoint::WindowsNamedPipe(pipe_name) => {
             #[cfg(windows)]
             {
@@ -187,6 +197,8 @@ pub fn generate_and_write_cookie(cookie_path: &Path) -> Result<String> {
         opts.mode(0o600);
     }
     let mut f = opts.open(&tmp)?;
+    #[cfg(windows)]
+    set_windows_owner_only_dacl(&tmp)?;
     f.write_all(cookie.as_bytes())?;
     f.sync_all()?;
     drop(f);
@@ -196,10 +208,13 @@ pub fn generate_and_write_cookie(cookie_path: &Path) -> Result<String> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(cookie_path, fs::Permissions::from_mode(0o600))?;
     }
+    #[cfg(windows)]
+    set_windows_owner_only_dacl(cookie_path)?;
     Ok(cookie)
 }
 
-/// Read an existing local IPC cookie file (rejecting missing or overly permissive Unix modes).
+/// Read an existing local IPC cookie file (rejecting missing or overly permissive Unix modes
+/// and enforcing owner-only DACL on Windows).
 pub fn read_cookie_file(cookie_path: &Path) -> Result<String> {
     #[cfg(unix)]
     {
@@ -218,6 +233,16 @@ pub fn read_cookie_file(cookie_path: &Path) -> Result<String> {
                 ),
             });
         }
+    }
+    #[cfg(windows)]
+    {
+        if !cookie_path.exists() {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!("missing local IPC cookie `{}`", cookie_path.display()),
+            });
+        }
+        verify_windows_owner_only_dacl(cookie_path)?;
     }
     let raw = fs::read_to_string(cookie_path).map_err(|e| WorkstationError::Ipc {
         code: WireErrorCode::Unauthenticated,
@@ -315,6 +340,7 @@ impl IpcServer {
         cookie_path: PathBuf,
         handler: IpcHandler,
     ) -> Result<IpcServerHandle> {
+        ensure_endpoint_inactive(&endpoint)?;
         let cookie = match read_cookie_file(&cookie_path) {
             Ok(existing) => existing,
             Err(_) => generate_and_write_cookie(&cookie_path)?,
@@ -330,6 +356,7 @@ impl IpcServer {
         policy: PeerPolicy,
         handler: IpcHandler,
     ) -> Result<IpcServerHandle> {
+        ensure_endpoint_inactive(&endpoint)?;
         let cookie = generate_and_write_cookie(&cookie_path)?;
         Self::start_with_cookie_value(endpoint, cookie_path, cookie, policy, handler).await
     }
@@ -347,6 +374,12 @@ impl IpcServer {
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
+                    if is_endpoint_reachable(&endpoint) {
+                        return Err(WorkstationError::Ipc {
+                            code: WireErrorCode::CasMismatch,
+                            msg: format!("daemon is already running at {}", path.display()),
+                        });
+                    }
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent)?;
                         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
@@ -835,6 +868,273 @@ fn read_windows_token_info(
     Ok(buf)
 }
 
+fn ensure_endpoint_inactive(endpoint: &IpcEndpoint) -> Result<()> {
+    if is_endpoint_reachable(endpoint) {
+        let desc = match endpoint {
+            IpcEndpoint::UnixSocket(p) => p.display().to_string(),
+            IpcEndpoint::WindowsNamedPipe(p) => p.clone(),
+        };
+        return Err(WorkstationError::Ipc {
+            code: WireErrorCode::CasMismatch,
+            msg: format!("daemon is already running at {desc}"),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct ProcessTokenSids {
+    user_buf: Vec<u8>,
+    owner_buf: Option<Vec<u8>>,
+}
+
+#[cfg(windows)]
+impl ProcessTokenSids {
+    fn current() -> Result<Self> {
+        use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+        use windows_sys::Win32::Security::{TOKEN_QUERY, TokenOwner, TokenUser};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+        // SAFETY: Querying the current process token for its user and owner SIDs.
+        unsafe {
+            let mut raw_proc_token: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_proc_token) == 0 {
+                return Err(WorkstationError::Ipc {
+                    code: WireErrorCode::Unauthenticated,
+                    msg: format!("OpenProcessToken failed (win32={})", GetLastError()),
+                });
+            }
+            let proc_token = WinHandleGuard(raw_proc_token);
+            let user_buf = read_windows_token_info(proc_token.0, TokenUser).map_err(|rc| {
+                WorkstationError::Ipc {
+                    code: WireErrorCode::Unauthenticated,
+                    msg: format!("GetTokenInformation(TokenUser) failed for process (win32={rc})"),
+                }
+            })?;
+            let owner_buf = read_windows_token_info(proc_token.0, TokenOwner).ok();
+            Ok(Self {
+                user_buf,
+                owner_buf,
+            })
+        }
+    }
+
+    fn user_sid(&self) -> windows_sys::Win32::Security::PSID {
+        use windows_sys::Win32::Security::TOKEN_USER;
+        // SAFETY: `user_buf` was populated by `GetTokenInformation(TokenUser)`.
+        unsafe { std::ptr::read_unaligned(self.user_buf.as_ptr().cast::<TOKEN_USER>()) }
+            .User
+            .Sid
+    }
+
+    fn owner_sid(&self) -> Option<windows_sys::Win32::Security::PSID> {
+        use windows_sys::Win32::Security::TOKEN_OWNER;
+        self.owner_buf.as_ref().map(|b| {
+            // SAFETY: `owner_buf` was populated by `GetTokenInformation(TokenOwner)`.
+            unsafe { std::ptr::read_unaligned(b.as_ptr().cast::<TOKEN_OWNER>()) }.Owner
+        })
+    }
+}
+
+#[cfg(windows)]
+fn path_to_wide_null(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn set_windows_owner_only_dacl(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Security::Authorization::{
+        EXPLICIT_ACCESS_W, NO_MULTIPLE_TRUSTEE, SET_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW,
+        SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_IS_USER, TRUSTEE_W,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, NO_INHERITANCE, PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+
+    let sids = ProcessTokenSids::current()?;
+    let user_sid = sids.user_sid();
+    let wide = path_to_wide_null(path);
+
+    let ea = EXPLICIT_ACCESS_W {
+        grfAccessPermissions: FILE_ALL_ACCESS,
+        grfAccessMode: SET_ACCESS,
+        grfInheritance: NO_INHERITANCE,
+        Trustee: TRUSTEE_W {
+            pMultipleTrustee: std::ptr::null_mut(),
+            MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
+            TrusteeForm: TRUSTEE_IS_SID,
+            TrusteeType: TRUSTEE_IS_USER,
+            ptstrName: user_sid.cast::<u16>(),
+        },
+    };
+
+    // SAFETY: `ea.Trustee.ptstrName` points into `sids.user_buf` for the duration of the call,
+    // and `new_dacl` is immediately freed via `LocalMemGuard`.
+    unsafe {
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        let acl_rc = SetEntriesInAclW(1, &ea, std::ptr::null(), &mut new_dacl);
+        let _dacl_guard = LocalMemGuard(new_dacl.cast());
+        if acl_rc != 0 || new_dacl.is_null() {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!(
+                    "SetEntriesInAclW failed for local IPC cookie `{}` (win32={acl_rc})",
+                    path.display()
+                ),
+            });
+        }
+        let sec_rc = SetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            new_dacl,
+            std::ptr::null(),
+        );
+        if sec_rc != 0 {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!(
+                    "SetNamedSecurityInfoW failed for local IPC cookie `{}` (win32={sec_rc})",
+                    path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_owner_only_dacl(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation, OWNER_SECURITY_INFORMATION,
+        PSID,
+    };
+
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 5;
+
+    let sids = ProcessTokenSids::current()?;
+    let user_sid = sids.user_sid();
+    let owner_sid_opt = sids.owner_sid();
+    let wide = path_to_wide_null(path);
+
+    // SAFETY: `sd` is guarded by `LocalMemGuard` and all pointers derived from it stay within
+    // this block before `_sd_guard` drops.
+    unsafe {
+        let mut file_owner: PSID = std::ptr::null_mut();
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut sd: *mut std::ffi::c_void = std::ptr::null_mut();
+        let rc = GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut file_owner,
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        let _sd_guard = LocalMemGuard(sd);
+        if rc != 0 {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!(
+                    "cannot inspect security descriptor for local IPC cookie `{}` (win32={rc})",
+                    path.display()
+                ),
+            });
+        }
+        let owner_ok = (!file_owner.is_null() && !user_sid.is_null() && EqualSid(file_owner, user_sid) != 0)
+            || (!file_owner.is_null()
+                && owner_sid_opt.is_some_and(|sid| !sid.is_null() && EqualSid(file_owner, sid) != 0));
+        if !owner_ok {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!(
+                    "refusing local IPC cookie `{}` owned by another SID",
+                    path.display()
+                ),
+            });
+        }
+        if dacl.is_null() {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!(
+                    "refusing local IPC cookie `{}` with NULL DACL",
+                    path.display()
+                ),
+            });
+        }
+        let mut size_info = ACL_SIZE_INFORMATION::default();
+        if GetAclInformation(
+            dacl,
+            std::ptr::addr_of_mut!(size_info).cast(),
+            std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+            AclSizeInformation,
+        ) == 0
+        {
+            return Err(WorkstationError::Ipc {
+                code: WireErrorCode::Unauthenticated,
+                msg: format!(
+                    "GetAclInformation failed for local IPC cookie `{}` (win32={})",
+                    path.display(),
+                    GetLastError()
+                ),
+            });
+        }
+        for idx in 0..size_info.AceCount {
+            let mut ace_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+            if GetAce(dacl, idx, &mut ace_ptr) == 0 || ace_ptr.is_null() {
+                return Err(WorkstationError::Ipc {
+                    code: WireErrorCode::Unauthenticated,
+                    msg: format!(
+                        "GetAce failed for local IPC cookie `{}` (win32={})",
+                        path.display(),
+                        GetLastError()
+                    ),
+                });
+            }
+            let header = std::ptr::read_unaligned(ace_ptr.cast::<ACE_HEADER>());
+            if header.AceType == ACCESS_ALLOWED_OBJECT_ACE_TYPE {
+                return Err(WorkstationError::Ipc {
+                    code: WireErrorCode::Unauthenticated,
+                    msg: format!(
+                        "refusing local IPC cookie `{}` with unexpected object ACE",
+                        path.display()
+                    ),
+                });
+            }
+            if header.AceType == ACCESS_ALLOWED_ACE_TYPE {
+                let sid_ptr = ace_ptr
+                    .cast::<u8>()
+                    .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                    .cast::<std::ffi::c_void>();
+                let matches_user = !user_sid.is_null() && EqualSid(sid_ptr, user_sid) != 0;
+                if !matches_user {
+                    return Err(WorkstationError::Ipc {
+                        code: WireErrorCode::Unauthenticated,
+                        msg: format!(
+                            "refusing local IPC cookie `{}` with non-owner DACL entry",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn verify_windows_pipe_peer(
     pipe: &tokio::net::windows::named_pipe::NamedPipeServer,
@@ -843,38 +1143,18 @@ fn verify_windows_pipe_peer(
     use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
     use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
-        EqualSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_OWNER, TOKEN_QUERY, TOKEN_USER,
-        TokenOwner, TokenUser,
+        EqualSid, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+        OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
+    let proc_sids = ProcessTokenSids::current()?;
+    let proc_sid = proc_sids.user_sid();
+    let proc_owner_sid = proc_sids.owner_sid();
+
     unsafe {
-        let mut raw_proc_token: HANDLE = std::ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_proc_token) == 0 {
-            return Err(WorkstationError::Ipc {
-                code: WireErrorCode::Unauthenticated,
-                msg: format!("OpenProcessToken failed (win32={})", GetLastError()),
-            });
-        }
-        let proc_token = WinHandleGuard(raw_proc_token);
-
-        let proc_user_buf = read_windows_token_info(proc_token.0, TokenUser).map_err(|rc| {
-            WorkstationError::Ipc {
-                code: WireErrorCode::Unauthenticated,
-                msg: format!("GetTokenInformation(TokenUser) failed for process (win32={rc})"),
-            }
-        })?;
-        let proc_sid: PSID = std::ptr::read_unaligned(proc_user_buf.as_ptr().cast::<TOKEN_USER>())
-            .User
-            .Sid;
-
-        let proc_owner_buf = read_windows_token_info(proc_token.0, TokenOwner).ok();
-        let proc_owner_sid: Option<PSID> = proc_owner_buf
-            .as_ref()
-            .map(|b| std::ptr::read_unaligned(b.as_ptr().cast::<TOKEN_OWNER>()).Owner);
 
         // Verify pipe object owner SID against either process TokenUser or TokenOwner (elevated
         // tokens assign TokenOwner, e.g. BUILTIN\Administrators, to newly created named pipes).
@@ -1052,5 +1332,62 @@ mod tests {
             assert_eq!(err.wire_code(), WireErrorCode::Unauthenticated);
             srv2.shutdown().await;
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_unix_socket_is_unlinked_while_live_socket_is_protected() {
+        let td = tempfile::tempdir().unwrap();
+        let sock = td.path().join("ws_daemon.sock");
+        let cookie = td.path().join("daemon.cookie");
+        let endpoint = IpcEndpoint::UnixSocket(sock.clone());
+        let handler: IpcHandler = Arc::new(|_peer, req| {
+            Box::pin(async move { WireReply::ok(req.req_id, json!({"ok": true})) })
+        });
+
+        // Create a leftover stale socket file by binding a std UnixListener and dropping it.
+        {
+            let _dead = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        }
+        assert!(sock.exists());
+        assert!(
+            !is_endpoint_reachable(&endpoint),
+            "dead leftover socket file must NOT count as reachable"
+        );
+
+        // Starting on a stale socket unlinks it cleanly and succeeds.
+        let srv = IpcServer::start(endpoint.clone(), cookie.clone(), Arc::clone(&handler))
+            .await
+            .unwrap();
+        assert!(is_endpoint_reachable(&endpoint));
+        let original_cookie = read_cookie_file(&cookie).unwrap();
+
+        // Attempting to start a second daemon while the first is alive fails with CasMismatch
+        // and does NOT unlink the live socket or clobber the cookie.
+        let err = match IpcServer::start(endpoint.clone(), cookie.clone(), Arc::clone(&handler)).await {
+            Ok(_) => panic!("expected CasMismatch when starting against live socket"),
+            Err(e) => e,
+        };
+        assert_eq!(err.wire_code(), WireErrorCode::CasMismatch);
+        assert!(is_endpoint_reachable(&endpoint));
+        assert_eq!(read_cookie_file(&cookie).unwrap(), original_cookie);
+
+        // Calling start_with_cookie_value directly while live also protects the socket.
+        let direct_err = match IpcServer::start_with_cookie_value(
+            endpoint.clone(),
+            cookie.clone(),
+            "0".repeat(64),
+            PeerPolicy::CurrentUser,
+            handler,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected CasMismatch from start_with_cookie_value"),
+            Err(e) => e,
+        };
+        assert_eq!(direct_err.wire_code(), WireErrorCode::CasMismatch);
+        assert!(is_endpoint_reachable(&endpoint));
+
+        srv.shutdown().await;
     }
 }

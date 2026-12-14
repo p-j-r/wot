@@ -18,12 +18,15 @@ pub mod server;
 pub use digest_map::{
     ActionResultProvenance, EMPTY_SHA256_BYTES, EMPTY_SHA256_HEX, ImportedAction,
     META_ACTION_RESULT_SIG, META_DURATION_MS, META_EXECUTOR_PUBKEY, META_PRODUCED_NS,
-    ReapiDigestStore, ReapiError, build_reapi_digest_key, ed25519_pubkey_from_seed,
-    ed25519_sign_with_seed, extract_bearer_token, parse_reapi_digest, resolve_repo_name,
-    sha256_digest, sign_action_result_core, validate_repo_id,
+    ReapiDigestStore, ReapiError, SUPPORTED_NODE_PROPERTIES, build_reapi_digest_key,
+    ed25519_pubkey_from_seed, ed25519_sign_with_seed, ed25519_verify_strict,
+    extract_bearer_token, parse_reapi_digest, resolve_repo_name, sha256_digest,
+    sign_action_result_core, validate_repo_id,
 };
 pub use server::{
-    DEFAULT_MAX_BATCH_TOTAL_BYTES, DEFAULT_MAX_GRPC_MESSAGE_BYTES, DEFAULT_READ_CHUNK_BYTES,
-    ParsedReadResource, ParsedWriteResource, ReapiServerConfig, TestReapiServer, WotReapiService,
-    parse_read_resource_name, parse_write_resource_name, spawn_test_reapi_server,
+    DEFAULT_MAX_BATCH_TOTAL_BYTES, DEFAULT_MAX_GRPC_MESSAGE_BYTES,
+    DEFAULT_MAX_IN_FLIGHT_UPLOAD_BYTES, DEFAULT_MAX_IN_FLIGHT_UPLOADS, DEFAULT_READ_CHUNK_BYTES,
+    DEFAULT_UPLOAD_TTL_SECS, ParsedReadResource, ParsedWriteResource, ReapiServerConfig,
+    TestReapiServer, WotReapiService, parse_read_resource_name, parse_write_resource_name,
+    spawn_test_reapi_server,
 };

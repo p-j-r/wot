@@ -31,7 +31,7 @@ rebar3 as prod release
 cd native && cargo build --release -p wot_node
 ```
 
-`wotd` invokes `wot-engine --store <data_dir>` and `wot-git serve --store <data_dir>/git_store` as Erlang ports speaking §2.2 8-byte binary-framed JSON+payload (`4 MiB` control cap, `1 MiB` stream chunk cap, fail-closed on Erlang External Term Format byte `131`).
+`wotd` invokes `wot-engine --store <data_dir>` and `wot-git serve --store <data_dir>/git_store` as Erlang ports speaking 8-byte binary-framed JSON+payload (`4 MiB` control cap, `1 MiB` stream chunk cap, fail-closed on Erlang External Term Format byte `131`).
 
 ---
 

@@ -28,7 +28,8 @@
     t_moved_and_landed_keep_author_by_while_ref_log_records_mover/1,
     t_bundle_imported_from_verified_and_unverified/1,
     t_editing_user_email_preserves_git_export_sha1/1,
-    t_fail_closed_audit_dir_refuses_mutations/1
+    t_fail_closed_audit_dir_refuses_mutations/1,
+    t_fail_closed_authz_and_security_guards/1
 ]).
 
 suite() ->
@@ -45,7 +46,8 @@ all() ->
         t_moved_and_landed_keep_author_by_while_ref_log_records_mover,
         t_bundle_imported_from_verified_and_unverified,
         t_editing_user_email_preserves_git_export_sha1,
-        t_fail_closed_audit_dir_refuses_mutations
+        t_fail_closed_audit_dir_refuses_mutations,
+        t_fail_closed_authz_and_security_guards
     ].
 
 init_per_suite(Config) ->
@@ -242,12 +244,15 @@ t_owner_actions_refused_for_agent_and_tokens_file(Config) ->
     {ok, #{<<"session_token">> := AgentTok}} = wot_auth:session_delegate(AliceTok, #{}, 600),
     {ok, AgentCtx} = wot_auth:authenticate_token(AgentTok),
 
-    %% 2. `tokens_file` static token mapped to brain owner `alice` (acts as agent session!)
+    %% 2. `tokens_file` static token mapped to brain owner `alice` (unix-only, acts as agent session!)
     RawFileTok = <<"wot_tok_static_test_secret_12345">>,
     FileTokShaHex = string:lowercase(binary:encode_hex(crypto:hash(sha256, RawFileTok))),
     ok = file:write_file(TokensPath, <<"ci-tok-1:", FileTokShaHex/binary, ":alice\n">>),
     ok = wot_auth:reload_tokens_file(TokensPath),
-    {ok, TokensFileCtx} = wot_auth:authenticate_token(RawFileTok),
+    %% Over TLS (`authenticate_token/1`), static `tokens_file` entries MUST be rejected!
+    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(RawFileTok)),
+    %% Over local Unix socket (`authenticate_unix_token/1`), `tokens_file` authenticates as `agent_session`!
+    {ok, TokensFileCtx} = wot_auth:authenticate_unix_token(RawFileTok),
     ?assertEqual(agent_session, maps:get(principal_kind, TokensFileCtx)),
 
     {MachPub, _} = wot_ct_helpers:gen_ed25519_keypair(),
@@ -673,6 +678,77 @@ t_fail_closed_audit_dir_refuses_mutations(Config) ->
     end,
     ok = wot_audit:check_writable(),
     {ok, _} = wot_ct_helpers:commit_file(AliceCtx, <<"audit_repo">>, undefined, undefined, <<"ok.txt">>, <<"recovered\n">>, <<"recover">>),
+    ok.
+
+%%--------------------------------------------------------------------
+%% 11. Fail-closed authz, machine-only gates, repo validation, no `wot_git_port`
+%%--------------------------------------------------------------------
+
+t_fail_closed_authz_and_security_guards(Config) ->
+    Env = proplists:get_value(env, Config),
+    TlsPort = maps:get(tls_port, Env),
+
+    %% 1. `wot_sup` runs without `wot_git_port` (single engine store via `wot_engine_port`)
+    ?assertEqual(undefined, whereis(wot_git_port)),
+    SupChildren = [Id || {Id, _, _, _} <- supervisor:which_children(wot_sup)],
+    ?assertNot(lists:member(wot_git_port, SupChildren)),
+
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    AliceSsh = wot_ct_helpers:openssh_ed25519_pubkey(AlicePub),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, AliceSsh),
+    {ok, AliceTok, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    %% Duplicate `user_add` must fail closed instead of overwriting existing user
+    ?assertEqual({error, cas_mismatch},
+        wot_auth:user_add(AliceCtx, <<"alice">>, <<"Dup">>, <<"dup@wot.local">>, AliceSsh)),
+
+    %% Synthetic agent session without `login_key_fp` MUST fail closed with `unauthenticated`,
+    %% and with valid `login_key_fp` but missing explicit `grant` MUST fail closed with `grant_denied`.
+    ?assertEqual({error, unauthenticated},
+        wot_api_srv:dispatch(#{principal_kind => agent_session, user_id => <<"alice">>, via => [{agent_session, <<"bad">>}]}, <<"list">>, #{<<"repo">> => <<"r1">>, <<"at">> => <<"main@tip">>}, <<>>)),
+    ?assertEqual({error, grant_denied},
+        wot_api_srv:dispatch(#{principal_kind => agent_session, user_id => <<"alice">>, via => [{agent_session, <<"bad">>}], login_key_fp => maps:get(login_key_fp, AliceCtx)}, <<"list">>, #{<<"repo">> => <<"r1">>, <<"at">> => <<"main@tip">>}, <<>>)),
+
+    %% Machine-only operations are refused for both `user` AND `agent_session`
+    {ok, #{<<"session_token">> := AgentTok}} = wot_auth:session_delegate(AliceTok, #{}, 600),
+    {ok, AgentCtx} = wot_auth:authenticate_token(AgentTok),
+    lists:foreach(
+        fun(Op) ->
+            ?assertEqual({error, capability_missing}, wot_api_srv:dispatch(AliceCtx, Op, #{}, <<>>)),
+            ?assertEqual({error, capability_missing}, wot_api_srv:dispatch(AgentCtx, Op, #{}, <<>>))
+        end,
+        [<<"fetch_obj">>, <<"get_obj_start">>, <<"exec_run">>, <<"ws_open">>, <<"ws_snapshot">>, <<"disk_stat">>, <<"evict_cache">>, <<"action_cache_lookup">>, <<"action_cache_store">>]
+    ),
+
+    %% `ws_*` and `wot_place:evict_cache` fail closed with `not_implemented` even for paired machines
+    {MachPub, _} = wot_ct_helpers:gen_ed25519_keypair(),
+    MachSsh = wot_ct_helpers:openssh_ed25519_pubkey(MachPub),
+    {ok, _} = wot_auth:machine_pair(AliceCtx, <<"m-sec">>, MachSsh, [<<"host">>, <<"sign_results">>]),
+    MachCtx = #{principal_kind => machine, machine_id => <<"m-sec">>, capabilities => [<<"host">>, <<"sign_results">>]},
+    ?assertEqual({error, not_implemented}, wot_api_srv:dispatch(MachCtx, <<"ws_open">>, #{}, <<>>)),
+    ?assertEqual({error, not_implemented}, wot_api_srv:dispatch(MachCtx, <<"evict_cache">>, #{<<"machine">> => <<"m-sec">>, <<"target_bytes">> => 1024}, <<>>)),
+    ?assertEqual({error, not_implemented}, wot_place:evict_cache(<<"m-sec">>, 1024)),
+
+    %% Invalid `repo_id` rejected at API/core boundary; genesis constant preserved
+    ?assertEqual({error, path_invalid}, wot_api_srv:dispatch(AliceCtx, <<"list">>, #{<<"repo">> => <<"../evil">>, <<"at">> => <<"main@tip">>}, <<>>)),
+    ?assertEqual({error, path_invalid}, wot_ref:validate_repo_id(<<"bad:repo">>)),
+    ?assertEqual(ok, wot_ref:validate_repo_id(<<"valid.repo_1-2">>)),
+
+    %% External wire `"op": "api_call"` MUST be rejected
+    {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
+    try
+        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"grant_denied">>}}, <<>>}] =
+            wot_ct_helpers:wire_call(TlsSock, #{
+                <<"v">> => 1,
+                <<"req_id">> => <<"ext-api-call">>,
+                <<"op">> => <<"api_call">>,
+                <<"token">> => AliceTok,
+                <<"method">> => <<"list">>,
+                <<"args">> => #{<<"repo">> => <<"r1">>, <<"at">> => <<"main@tip">>}
+            }, <<>>)
+    after
+        ssl:close(element(2, TlsSock))
+    end,
     ok.
 
 %%--------------------------------------------------------------------

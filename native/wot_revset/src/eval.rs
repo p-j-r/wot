@@ -742,7 +742,12 @@ impl<'a> Evaluator<'a> {
                     return Err(RevsetError::AmbiguousPrefix { prefix, candidates });
                 }
                 Err(PrefixResolveError::NotFound { .. } | PrefixResolveError::InvalidPrefix { .. }) => {
-                    if let Some(&(_, rev_id)) = self.export_names.get(sym) {
+                    if let Some(&(cid, fallback_rev)) = self.export_names.get(sym) {
+                        let rev_id = self
+                            .latest_rev_by_change
+                            .get(&cid)
+                            .copied()
+                            .unwrap_or(fallback_rev);
                         let _ = self.get_rev(rev_id)?;
                         return Ok(rev_id);
                     }
@@ -964,35 +969,40 @@ impl<'a> Evaluator<'a> {
 
     fn sort_topological_desc(&mut self, set: &BTreeSet<ObjectId>) -> Result<Vec<ObjectId>, RevsetError> {
         let mut gen_memo: HashMap<ObjectId, usize> = HashMap::new();
-        fn compute_gen(
-            id: ObjectId,
-            eval: &mut Evaluator<'_>,
-            memo: &mut HashMap<ObjectId, usize>,
-            visiting: &mut BTreeSet<ObjectId>,
-        ) -> Result<usize, RevsetError> {
-            if let Some(&g) = memo.get(&id) {
-                return Ok(g);
-            }
-            if !visiting.insert(id) {
-                return Ok(0);
-            }
-            let parents = eval.get_rev(id)?.parents.clone();
-            let mut max_p = 0usize;
-            for p in parents {
-                let pg = compute_gen(p, eval, memo, visiting)?;
-                max_p = max_p.max(pg + 1);
-            }
-            visiting.remove(&id);
-            memo.insert(id, max_p);
-            Ok(max_p)
-        }
-
-        let mut visiting = BTreeSet::new();
+        let mut visiting: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut work: Vec<(ObjectId, bool)> = Vec::new();
         let mut keyed = Vec::with_capacity(set.len());
-        for &id in set {
-            let g = compute_gen(id, self, &mut gen_memo, &mut visiting)?;
-            let ts = self.get_rev(id)?.timestamps.commit_ns;
-            keyed.push((Reverse(g), Reverse(ts), id));
+
+        for &root in set {
+            if !gen_memo.contains_key(&root) {
+                work.push((root, false));
+                while let Some((id, exited)) = work.pop() {
+                    if gen_memo.contains_key(&id) {
+                        continue;
+                    }
+                    let parents = self.get_rev(id)?.parents.clone();
+                    if exited {
+                        visiting.remove(&id);
+                        let mut max_p = 0usize;
+                        for p in parents {
+                            if let Some(&pg) = gen_memo.get(&p) {
+                                max_p = max_p.max(pg + 1);
+                            }
+                        }
+                        gen_memo.insert(id, max_p);
+                    } else if visiting.insert(id) {
+                        work.push((id, true));
+                        for p in parents {
+                            if !gen_memo.contains_key(&p) && !visiting.contains(&p) {
+                                work.push((p, false));
+                            }
+                        }
+                    }
+                }
+            }
+            let g = gen_memo.get(&root).copied().unwrap_or(0);
+            let ts = self.get_rev(root)?.timestamps.commit_ns;
+            keyed.push((Reverse(g), Reverse(ts), root));
         }
         keyed.sort_unstable();
         Ok(keyed.into_iter().map(|(_, _, id)| id).collect())

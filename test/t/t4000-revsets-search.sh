@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-TEST_DESCRIPTION='Revset queries (wot graph -r): main@N, k..z prefixes, change/rev selectors, parents, ancestors/descendants/stack, range/boolean ops, mine/by/conflicts/delegated, path filter, and @ known bug'
+TEST_DESCRIPTION='Revset queries (wot graph -r): main@N, k..z prefixes, change/rev selectors, parents, ancestors/descendants/stack, range/boolean ops, mine/by/conflicts/delegated, path filter, and @ selector'
 . "$(dirname "$0")/test-lib.sh"
 
 start_ws_daemon() {

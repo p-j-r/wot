@@ -411,12 +411,44 @@ impl DelegationGrant {
     }
 }
 
+fn normalize_prefix(raw: &str) -> Option<&str> {
+    if raw.is_empty() {
+        return Some("");
+    }
+    if raw.contains('\\') || raw.contains('\0') {
+        return None;
+    }
+    let trimmed = raw
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if trimmed.is_empty() {
+        // Explicit root prefix must be encoded as `""`, never `/` or `.` / `./`.
+        return None;
+    }
+    if trimmed
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return None;
+    }
+    Some(trimmed)
+}
+
 fn prefix_contains(parent_prefix: &str, candidate: &str) -> bool {
     if parent_prefix.is_empty() {
-        return true;
+        return !candidate.contains('\\')
+            && !candidate.contains('\0')
+            && !candidate.split('/').any(|c| c == "." || c == "..");
     }
-    let norm_p = parent_prefix.trim_end_matches('/');
-    let norm_c = candidate.trim_end_matches('/');
+    let Some(norm_p) = normalize_prefix(parent_prefix) else {
+        return false;
+    };
+    let norm_c = match normalize_prefix(candidate) {
+        Some(c) => c,
+        None if candidate.is_empty() => "",
+        None => return false,
+    };
     norm_c == norm_p || norm_c.starts_with(&format!("{norm_p}/"))
 }
 

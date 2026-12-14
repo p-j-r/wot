@@ -660,3 +660,35 @@ fn purge_inline_blob_and_error_cases() {
     store.get_obj(&chunk).unwrap();
     assert_eq!(store.current_purge_epoch().unwrap(), 1);
 }
+
+#[test]
+fn put_obj_at_refreshes_created_ns_and_trait_purge_scrubs_pack() {
+    let dir = tempdir().unwrap();
+    let store = open(dir.path());
+    let payload = rand_bytes(99, 2400);
+    let obj_bytes = WotObject::Blob(BlobObject::Inline(payload.clone()))
+        .to_cbor_bytes()
+        .unwrap();
+    // Insert at t = 10s, then re-put at t = 999_000_000_000 ns (fresh enough to survive cutoff).
+    let id = store.put_obj_at(&obj_bytes, 10).unwrap();
+    assert_eq!(store.put_obj_at(&obj_bytes, 999_000_000_000).unwrap(), id);
+
+    let gc_rep = store
+        .gc(
+            &[],
+            &GcConfig {
+                min_gc_age_secs: 100,
+                now_ns: 1_000_000_000_000,
+                compact: true,
+            },
+        )
+        .unwrap();
+    assert!(gc_rep.swept.is_empty());
+    assert!(store.has_obj(&id).unwrap());
+
+    // Calling `StoreBackend::purge_object` via trait object physically scrubs packs too!
+    let backend: &dyn StoreBackend = &store;
+    backend.purge_object(&id, 1, &[], 200).unwrap();
+    assert!(matches!(store.get_obj(&id), Err(StoreError::Purged(_))));
+    assert!(!files_contain(&dir.path().join("packs"), &payload[500..564]));
+}

@@ -249,11 +249,25 @@ pub fn expected_chunk_len(total_size: u64, chunk_idx: u64) -> Result<usize, BaoE
     Ok(rem.min(BAO_CHUNK_GROUP_BYTES as u64) as usize)
 }
 
+/// Maximum supported payload size for in-memory Bao streaming verification (256 MiB).
+pub const MAX_BAO_STREAM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Return the `ChunkRanges` covering 64 KiB chunk group `chunk_idx`.
+pub fn try_chunk_group_range(chunk_idx: u64) -> Result<ChunkRanges, BaoError> {
+    let start_chunk = chunk_idx
+        .checked_mul(BAO_CHUNKS_PER_GROUP)
+        .ok_or_else(|| BaoError::MalformedPacket("chunk_idx range overflow".to_owned()))?;
+    let end_chunk = start_chunk
+        .checked_add(BAO_CHUNKS_PER_GROUP)
+        .ok_or_else(|| BaoError::MalformedPacket("chunk_idx end range overflow".to_owned()))?;
+    Ok(ChunkRanges::from(ChunkNum(start_chunk)..ChunkNum(end_chunk)))
+}
+
 /// Return the `ChunkRanges` covering 64 KiB chunk group `chunk_idx`.
 #[must_use]
 pub fn chunk_group_range(chunk_idx: u64) -> ChunkRanges {
-    let start = ChunkNum(chunk_idx * BAO_CHUNKS_PER_GROUP);
-    let end = ChunkNum((chunk_idx + 1) * BAO_CHUNKS_PER_GROUP);
+    let start = ChunkNum(chunk_idx.saturating_mul(BAO_CHUNKS_PER_GROUP));
+    let end = ChunkNum(start.0.saturating_add(BAO_CHUNKS_PER_GROUP));
     ChunkRanges::from(start..end)
 }
 
@@ -322,7 +336,7 @@ pub fn encode_chunk_packet<O: Outboard>(
         });
     }
 
-    let ranges = chunk_group_range(chunk_idx);
+    let ranges = try_chunk_group_range(chunk_idx)?;
     let mut encoded = Vec::new();
     encode_ranges_validated(data, outboard, &ranges, &mut encoded)?;
     if encoded.len() < expected_len {
@@ -399,13 +413,20 @@ pub struct BaoStreamVerifier {
 }
 
 impl BaoStreamVerifier {
-    /// Start a sequential streaming verifier expecting chunks `0..total_chunk_groups(total_size)`.
-    #[must_use]
-    pub fn new(expected_root: ObjectId, total_size: u64) -> Self {
+    /// Start a sequential streaming verifier expecting chunks `0..total_chunk_groups(total_size)`,
+    /// validating size bounds and outboard allocation capacity without silent truncation.
+    pub fn try_new(expected_root: ObjectId, total_size: u64) -> Result<Self, BaoError> {
+        if total_size > MAX_BAO_STREAM_BYTES {
+            return Err(BaoError::MalformedPacket(format!(
+                "total_size {total_size} exceeds MAX_BAO_STREAM_BYTES ({MAX_BAO_STREAM_BYTES})"
+            )));
+        }
         let tree = bao_tree(total_size);
         let total_chunks = tree.blocks();
-        let outboard_size = usize::try_from(tree.outboard_size()).unwrap_or(0);
-        Self {
+        let outboard_size = usize::try_from(tree.outboard_size()).map_err(|_| {
+            BaoError::MalformedPacket("outboard buffer exceeds addressable memory".to_owned())
+        })?;
+        Ok(Self {
             root: expected_root,
             tree,
             total_chunks,
@@ -417,7 +438,14 @@ impl BaoStreamVerifier {
                 data: vec![0u8; outboard_size],
             },
             known_outboard: false,
-        }
+        })
+    }
+
+    /// Start a sequential streaming verifier expecting chunks `0..total_chunk_groups(total_size)`.
+    #[must_use]
+    pub fn new(expected_root: ObjectId, total_size: u64) -> Self {
+        Self::try_new(expected_root, total_size)
+            .expect("BaoStreamVerifier::new total_size exceeds MAX_BAO_STREAM_BYTES")
     }
 
     /// Start a streaming verifier backed by a pre-populated trusted outboard,
@@ -454,7 +482,7 @@ impl BaoStreamVerifier {
         total_size: u64,
         chunk_idx: u64,
     ) -> Result<Self, BaoError> {
-        let mut s = Self::new(expected_root, total_size);
+        let mut s = Self::try_new(expected_root, total_size)?;
         if chunk_idx >= s.total_chunks {
             return Err(BaoError::ChunkOutOfRange {
                 chunk_idx,
@@ -531,7 +559,7 @@ impl BaoStreamVerifier {
         }
 
         // Multi-chunk-group tree (total_size > 65536)
-        let ranges = chunk_group_range(chunk_idx);
+        let ranges = try_chunk_group_range(chunk_idx)?;
         let proof_bytes: Vec<u8> = match packet.flag {
             BaoChunkFlag::OutboardAndData => {
                 if packet.proof.is_empty() {

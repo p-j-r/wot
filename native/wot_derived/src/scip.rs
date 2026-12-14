@@ -11,7 +11,7 @@ use wot_model::{CborError, CborValue, EntryId, EntryKind, IntKeyMap, IntMapReade
 use wot_proto::{AtSelector, ObjectId};
 use wot_store::{KvPartition, StoreBackend, StoreError};
 
-use crate::owners::{AclConfig, read_utf8_blob_opt};
+use crate::owners::{AclConfig, read_raw_blob_opt, read_utf8_blob_opt};
 use crate::{DERIVED_KIND_SCIP, DerivedError, derived_key, resolve_at_to_revision};
 
 /// SCIP `SymbolRole` bitmask constant for definitions (`0x1` in `scip.proto`).
@@ -403,10 +403,8 @@ fn collect_scip_and_source_files(
             }
             (EntryKind::File | EntryKind::Exec, EntryId::Wot(blob_id)) => {
                 if full.ends_with(".scip") {
-                    if let Ok(WotObject::Blob(wot_model::BlobObject::Inline(b))) =
-                        store.get_model_object(&blob_id)
-                    {
-                        scip_bins.push(b);
+                    if let Some(bin) = read_raw_blob_opt(store, &blob_id)? {
+                        scip_bins.push(bin);
                     }
                 } else if (is_rust_path(&full) || is_typescript_path(&full))
                     && let Some(text) = read_utf8_blob_opt(store, &blob_id)?

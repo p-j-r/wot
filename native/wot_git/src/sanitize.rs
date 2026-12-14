@@ -12,14 +12,14 @@
 //! Recorded but **non-blocking** ([`Warnings`]): `case_collisions` (NFC + Unicode 16 Simple Case
 //! Folding, plus non-UTF-8 names) and `windows_unsafe` names.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 use serde_json::{Value, json};
 use wot_model::fastcdc::MAX_BLOB_BYTES;
 use wot_model::{
-    CaseCollision, MAX_TREE_ENTRIES, PathValidationError, SENTINEL_WOT_WS, WindowsUnsafePath,
-    check_windows_unsafe, detect_case_collisions, is_forbidden_git_component,
+    CaseCollision, MAX_TREE_ENTRIES, PathValidationError, WindowsUnsafePath, check_windows_unsafe,
+    detect_case_collisions, is_forbidden_git_component, is_forbidden_wot_ws_component,
     validate_symlink_target,
 };
 use wot_proto::WireErrorCode;
@@ -30,9 +30,12 @@ use crate::{GitError, GitOid, Result, oid_hex};
 
 /// Longest symlink target accepted (`PATH_MAX`).
 pub const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
-/// Deepest directory nesting accepted (protects the recursive scanners).
-pub const MAX_TREE_DEPTH: usize = 1024;
+/// Deepest directory nesting accepted (`<= 128`, protects recursive scanners and stack).
+pub const MAX_TREE_DEPTH: usize = 128;
+/// Maximum symlink resolution hops allowed while checking symlink chains (`SYMLOOP_MAX`).
+const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_COLLECTED_VIOLATIONS: usize = 1000;
+const OVER_MAX_ENTRIES: u64 = MAX_TREE_ENTRIES as u64 + 1;
 
 /// Category of a blocking violation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,28 +167,15 @@ pub enum Mode {
     Collect,
 }
 
-fn is_hfs_ignorable(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
-    )
-}
-
 /// Hardened check that a path component is a forbidden `.git` / `.wot-ws` spelling.
 ///
-/// On top of the model's `.git` / `.git~N` check this also looks through NTFS alternate-stream
-/// suffixes (`.git::$INDEX_ALLOCATION`) and HFS+-ignorable code points (`.g\u{200c}it`).
+/// Reuses `wot_model` sentinel checks so case variants, trailing dots/spaces, DOS `~N` aliases,
+/// NTFS alternate-data streams (e.g. `.wot-ws::$DATA`), and HFS+-ignorable code points are
+/// uniformly rejected.
 #[must_use]
 pub fn is_forbidden_component(name: &[u8]) -> bool {
     let lossy = String::from_utf8_lossy(name);
-    let cleaned: String = lossy.chars().filter(|c| !is_hfs_ignorable(*c)).collect();
-    let base = cleaned.split(':').next().unwrap_or("");
-    let wot_ws = SENTINEL_WOT_WS;
-    is_forbidden_git_component(&lossy)
-        || is_forbidden_git_component(&cleaned)
-        || is_forbidden_git_component(base)
-        || cleaned.eq_ignore_ascii_case(wot_ws)
-        || base.eq_ignore_ascii_case(wot_ws)
+    is_forbidden_git_component(&lossy) || is_forbidden_wot_ws_component(&lossy)
 }
 
 fn join_path(prefix: &[u8], name: &[u8]) -> Vec<u8> {
@@ -200,13 +190,24 @@ fn join_path(prefix: &[u8], name: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Scans git trees reachable from commits, memoizing by `(tree oid, depth)`.
+#[derive(Clone)]
+struct TreeSummary {
+    /// Total entries in this subtree (direct + descendant), capped at `OVER_MAX_ENTRIES`.
+    total_entries: u64,
+    /// Maximum relative edge depth below this tree (`0` if empty or leaves-only).
+    max_sub_depth: usize,
+    /// Relative `(path, target)` pairs for symlinks contained in this subtree.
+    symlinks: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Scans git trees reachable from commits, memoizing per `GitOid` with depth/DAG-bomb bounds.
 pub struct Sanitizer<'a> {
     src: &'a dyn ObjectSource,
     mode: Mode,
-    memo: HashMap<(GitOid, usize), u64>,
+    memo: HashMap<GitOid, TreeSummary>,
     warned: HashSet<GitOid>,
     commit: Option<GitOid>,
+    commit_symlinks: BTreeMap<String, Vec<u8>>,
     /// Non-blocking findings across every scanned tree.
     pub warnings: Warnings,
     /// Violations gathered in [`Mode::Collect`].
@@ -223,6 +224,7 @@ impl<'a> Sanitizer<'a> {
             memo: HashMap::new(),
             warned: HashSet::new(),
             commit: None,
+            commit_symlinks: BTreeMap::new(),
             warnings: Warnings::default(),
             violations: Vec::new(),
         }
@@ -254,15 +256,20 @@ impl<'a> Sanitizer<'a> {
     /// Scan the tree of `commit` (whose root tree is `tree`).
     pub fn scan_commit(&mut self, commit: &GitOid, tree: &GitOid) -> Result<()> {
         self.commit = Some(*commit);
+        self.commit_symlinks.clear();
         let before = self.violations.len();
-        let total = self.scan_tree(tree, b"", 0)?;
-        if total > MAX_TREE_ENTRIES as u64 && self.violations.len() == before {
+        let summary = self.scan_tree(tree, b"", 0)?;
+        if summary.total_entries > MAX_TREE_ENTRIES as u64 && self.violations.len() == before {
             self.report(
                 ViolationKind::TooManyEntries,
                 b"",
-                format!("snapshot has {total} entries, maximum is {MAX_TREE_ENTRIES}"),
+                format!(
+                    "snapshot has {} entries, maximum is {MAX_TREE_ENTRIES}",
+                    summary.total_entries
+                ),
             )?;
         }
+        self.check_chained_symlinks()?;
         Ok(())
     }
 
@@ -280,17 +287,41 @@ impl<'a> Sanitizer<'a> {
         Ok(pc)
     }
 
-    fn scan_tree(&mut self, oid: &GitOid, path: &[u8], depth: usize) -> Result<u64> {
+    fn scan_tree(&mut self, oid: &GitOid, path: &[u8], depth: usize) -> Result<TreeSummary> {
         if depth > MAX_TREE_DEPTH {
             self.report(
                 ViolationKind::InvalidPath,
                 path,
-                "directory nesting too deep",
+                format!("directory nesting exceeds maximum depth {MAX_TREE_DEPTH}"),
             )?;
-            return Ok(0);
+            return Ok(TreeSummary {
+                total_entries: 0,
+                max_sub_depth: 0,
+                symlinks: Vec::new(),
+            });
         }
-        if let Some(n) = self.memo.get(&(*oid, depth)) {
-            return Ok(*n);
+        if let Some(summary) = self.memo.get(oid).cloned() {
+            if depth.saturating_add(summary.max_sub_depth) > MAX_TREE_DEPTH {
+                self.report(
+                    ViolationKind::InvalidPath,
+                    path,
+                    format!("directory nesting exceeds maximum depth {MAX_TREE_DEPTH}"),
+                )?;
+                return Ok(summary);
+            }
+            if summary.total_entries > MAX_TREE_ENTRIES as u64 {
+                self.report(
+                    ViolationKind::TooManyEntries,
+                    path,
+                    format!("tree entries exceed maximum {MAX_TREE_ENTRIES}"),
+                )?;
+                return Ok(summary);
+            }
+            for (rel, target) in &summary.symlinks {
+                let full = join_path(path, rel);
+                self.validate_symlink_bytes(&full, target)?;
+            }
+            return Ok(summary);
         }
         let violations_before = self.violations.len();
         let (kind, data) = match self.src.read(oid) {
@@ -298,22 +329,34 @@ impl<'a> Sanitizer<'a> {
             Err(e @ GitError::Collision { .. }) => return Err(e),
             Err(e) => {
                 self.report(ViolationKind::MissingObject, path, e.to_string())?;
-                return Ok(0);
+                return Ok(TreeSummary {
+                    total_entries: 0,
+                    max_sub_depth: 0,
+                    symlinks: Vec::new(),
+                });
             }
         };
         if kind != ObjKind::Tree {
             self.report(
                 ViolationKind::MalformedTree,
                 path,
-                format!("{} is not a tree", oid_hex(oid)),
+                format!("{} is not a tree (got {})", oid_hex(oid), kind.name()),
             )?;
-            return Ok(0);
+            return Ok(TreeSummary {
+                total_entries: 0,
+                max_sub_depth: 0,
+                symlinks: Vec::new(),
+            });
         }
         let entries = match parse_tree_with(&data, oid.kind()) {
             Ok(e) => e,
             Err(e) => {
                 self.report(ViolationKind::MalformedTree, path, e.to_string())?;
-                return Ok(0);
+                return Ok(TreeSummary {
+                    total_entries: 0,
+                    max_sub_depth: 0,
+                    symlinks: Vec::new(),
+                });
             }
         };
         if entries
@@ -325,7 +368,11 @@ impl<'a> Sanitizer<'a> {
                 path,
                 "tree entries are unsorted or contain duplicate names (cannot round-trip)",
             )?;
-            return Ok(0);
+            return Ok(TreeSummary {
+                total_entries: 0,
+                max_sub_depth: 0,
+                symlinks: Vec::new(),
+            });
         }
         if entries.len() > MAX_TREE_ENTRIES {
             self.report(
@@ -336,11 +383,18 @@ impl<'a> Sanitizer<'a> {
                     entries.len()
                 ),
             )?;
-            return Ok(0);
+            return Ok(TreeSummary {
+                total_entries: OVER_MAX_ENTRIES,
+                max_sub_depth: 0,
+                symlinks: Vec::new(),
+            });
         }
 
         let mut total = entries.len() as u64;
+        let mut max_sub_depth = 0usize;
+        let mut symlinks: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut sibling_paths: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+        let mut overflowed = false;
         for e in &entries {
             let full = join_path(path, &e.name);
             sibling_paths.push(full.clone());
@@ -363,11 +417,45 @@ impl<'a> Sanitizer<'a> {
             };
             match ek {
                 wot_model::EntryKind::Tree => {
-                    total += self.scan_tree(&e.oid, &full, depth + 1)?;
+                    if overflowed {
+                        continue;
+                    }
+                    let sub = self.scan_tree(&e.oid, &full, depth + 1)?;
+                    max_sub_depth = max_sub_depth.max(sub.max_sub_depth.saturating_add(1));
+                    total = total
+                        .checked_add(sub.total_entries)
+                        .map_or(OVER_MAX_ENTRIES, |sum| sum.min(OVER_MAX_ENTRIES));
+                    if total > MAX_TREE_ENTRIES as u64 {
+                        overflowed = true;
+                        total = OVER_MAX_ENTRIES;
+                        self.report(
+                            ViolationKind::TooManyEntries,
+                            &full,
+                            format!("snapshot exceeds maximum {MAX_TREE_ENTRIES} entries"),
+                        )?;
+                    } else if symlinks.len().saturating_add(sub.symlinks.len()) <= MAX_TREE_ENTRIES {
+                        for (rel, target) in &sub.symlinks {
+                            symlinks.push((join_path(&e.name, rel), target.clone()));
+                        }
+                    }
                 }
-                wot_model::EntryKind::Symlink => self.check_symlink(&e.oid, &full)?,
+                wot_model::EntryKind::Symlink => {
+                    if let Some(target) = self.check_symlink(&e.oid, &full)?
+                        && !overflowed
+                        && symlinks.len() <= MAX_TREE_ENTRIES
+                    {
+                        symlinks.push((e.name.clone(), target));
+                    }
+                }
                 wot_model::EntryKind::File | wot_model::EntryKind::Exec => {
                     match self.src.header(&e.oid) {
+                        Ok((obj_kind, _)) if obj_kind != ObjKind::Blob => {
+                            self.report(
+                                ViolationKind::MalformedTree,
+                                &full,
+                                format!("expected blob for file entry, got {}", obj_kind.name()),
+                            )?;
+                        }
                         Ok((_, size)) if size > MAX_BLOB_BYTES as u64 => {
                             self.report(
                                 ViolationKind::BlobTooLarge,
@@ -401,34 +489,67 @@ impl<'a> Sanitizer<'a> {
                 }
             }
         }
-        if self.violations.len() == violations_before {
-            self.memo.insert((*oid, depth), total);
+        let summary = TreeSummary {
+            total_entries: total,
+            max_sub_depth,
+            symlinks,
+        };
+        if self.violations.len() == violations_before || overflowed {
+            self.memo.insert(*oid, summary.clone());
         }
-        Ok(total)
+        Ok(summary)
     }
 
-    fn check_symlink(&mut self, oid: &GitOid, full: &[u8]) -> Result<()> {
-        let size = match self.src.header(oid) {
-            Ok((_, s)) => s,
-            Err(e) => return self.report(ViolationKind::MissingObject, full, e.to_string()),
+    fn check_symlink(&mut self, oid: &GitOid, full: &[u8]) -> Result<Option<Vec<u8>>> {
+        let (hdr_kind, size) = match self.src.header(oid) {
+            Ok(x) => x,
+            Err(e) => {
+                self.report(ViolationKind::MissingObject, full, e.to_string())?;
+                return Ok(None);
+            }
         };
+        if hdr_kind != ObjKind::Blob {
+            self.report(
+                ViolationKind::MalformedTree,
+                full,
+                format!("expected blob for symlink entry, got {}", hdr_kind.name()),
+            )?;
+            return Ok(None);
+        }
         if size > MAX_SYMLINK_TARGET_BYTES {
-            return self.report(
+            self.report(
                 ViolationKind::EscapingSymlink,
                 full,
                 format!("symlink target is {size} bytes (> {MAX_SYMLINK_TARGET_BYTES})"),
-            );
+            )?;
+            return Ok(None);
         }
-        let target = match self.src.read(oid) {
-            Ok((_, d)) => d,
+        let (kind, target) = match self.src.read(oid) {
+            Ok(x) => x,
             Err(e @ GitError::Collision { .. }) => return Err(e),
-            Err(e) => return self.report(ViolationKind::MissingObject, full, e.to_string()),
+            Err(e) => {
+                self.report(ViolationKind::MissingObject, full, e.to_string())?;
+                return Ok(None);
+            }
         };
+        if kind != ObjKind::Blob {
+            self.report(
+                ViolationKind::MalformedTree,
+                full,
+                format!("expected blob for symlink entry, got {}", kind.name()),
+            )?;
+            return Ok(None);
+        }
+        self.validate_symlink_bytes(full, &target)?;
+        Ok(Some(target))
+    }
+
+    fn validate_symlink_bytes(&mut self, full: &[u8], target: &[u8]) -> Result<()> {
         let path_str = String::from_utf8_lossy(full);
-        match validate_symlink_target(&path_str, &target) {
+        match validate_symlink_target(&path_str, target) {
             Ok(()) => {
-                // Refuse targets that name `.git`-like components through hardened spellings.
-                let t = String::from_utf8_lossy(&target);
+                // Refuse targets that name `.git` / `.wot-ws` components through hardened spellings.
+                let t = String::from_utf8_lossy(target);
                 if t.split(['/', '\\']).any(|c| {
                     !c.is_empty() && c != "." && c != ".." && is_forbidden_component(c.as_bytes())
                 }) {
@@ -438,6 +559,8 @@ impl<'a> Sanitizer<'a> {
                         format!("symlink target `{t}` names a forbidden component"),
                     );
                 }
+                self.commit_symlinks
+                    .insert(path_str.into_owned(), target.to_vec());
                 Ok(())
             }
             Err(PathValidationError::ForbiddenComponent { component, .. }) => self.report(
@@ -448,9 +571,98 @@ impl<'a> Sanitizer<'a> {
             Err(e) => self.report(
                 ViolationKind::EscapingSymlink,
                 full,
-                format!("symlink -> `{}`: {e}", String::from_utf8_lossy(&target)),
+                format!("symlink -> `{}`: {e}", String::from_utf8_lossy(target)),
             ),
         }
+    }
+
+    fn check_chained_symlinks(&mut self) -> Result<()> {
+        if self.commit_symlinks.is_empty() {
+            return Ok(());
+        }
+        let symlinks: Vec<(String, Vec<u8>)> = self
+            .commit_symlinks
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (link_path, target_bytes) in symlinks {
+            let Ok(target_str) = std::str::from_utf8(&target_bytes) else {
+                continue;
+            };
+            let mut cur_parts: Vec<String> = link_path
+                .split('/')
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned)
+                .collect();
+            cur_parts.pop(); // starting directory of the symlink
+            let mut pending: VecDeque<String> = target_str
+                .split(['/', '\\'])
+                .filter(|c| !c.is_empty() && *c != ".")
+                .map(str::to_owned)
+                .collect();
+            let mut hops = 0usize;
+            while let Some(comp) = pending.pop_front() {
+                if comp == ".." {
+                    if cur_parts.pop().is_none() {
+                        self.report(
+                            ViolationKind::EscapingSymlink,
+                            link_path.as_bytes(),
+                            format!(
+                                "chained symlink `{link_path}` -> `{target_str}` escapes repository root"
+                            ),
+                        )?;
+                        break;
+                    }
+                    continue;
+                }
+                if is_forbidden_component(comp.as_bytes()) {
+                    self.report(
+                        ViolationKind::ForbiddenComponent,
+                        link_path.as_bytes(),
+                        format!(
+                            "chained symlink `{link_path}` resolves through forbidden component `{comp}`"
+                        ),
+                    )?;
+                    break;
+                }
+                cur_parts.push(comp);
+                let joined = cur_parts.join("/");
+                if let Some(next_bytes) = self.commit_symlinks.get(&joined) {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        self.report(
+                            ViolationKind::EscapingSymlink,
+                            link_path.as_bytes(),
+                            format!(
+                                "chained symlink `{link_path}` exceeds {MAX_SYMLINK_HOPS} hops (cycle or deep chain)"
+                            ),
+                        )?;
+                        break;
+                    }
+                    cur_parts.pop();
+                    let Ok(next_str) = std::str::from_utf8(next_bytes) else {
+                        break;
+                    };
+                    if next_str.starts_with('/') || next_str.starts_with('\\') {
+                        self.report(
+                            ViolationKind::EscapingSymlink,
+                            link_path.as_bytes(),
+                            format!("chained symlink `{link_path}` -> `{next_str}` is absolute"),
+                        )?;
+                        break;
+                    }
+                    let next_parts: Vec<String> = next_str
+                        .split(['/', '\\'])
+                        .filter(|c| !c.is_empty() && *c != ".")
+                        .map(str::to_owned)
+                        .collect();
+                    for np in next_parts.into_iter().rev() {
+                        pending.push_front(np);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -528,19 +740,62 @@ impl QuarantineReport {
     }
 }
 
+fn is_shell_safe_arg(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b':' | b'-' | b'+' | b'=')
+        })
+}
+
+fn quote_shell_arg(s: &str) -> String {
+    // Strip ASCII control characters (e.g. `\r`, `\n`, `\0`) to prevent terminal/line injection.
+    let cleaned: String = s.chars().filter(|&c| !c.is_control()).collect();
+    if is_shell_safe_arg(&cleaned) {
+        cleaned
+    } else {
+        let mut out = String::with_capacity(cleaned.len() + 2);
+        out.push('\'');
+        for ch in cleaned.chars() {
+            if ch == '\'' {
+                out.push_str("'\\''");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
+    }
+}
+
 /// The safe remediation command: force `branch_ref` back onto `main@tip`, but only if the host
 /// still holds the hostile tip (`--force-with-lease=<ref>:<hostile tip>`), so nobody else's newer
 /// push is overwritten.
+///
+/// Untrusted fields (`remote`, `branch_ref`, `known_good_git_oid`) are sanitized and POSIX-quoted
+/// when non-trivial so shell metacharacters cannot execute.
 #[must_use]
 pub fn remediation_command(ctx: &QuarantineContext<'_>, host_tip: &GitOid) -> String {
-    format!(
-        "git push --force-with-lease={}:{} {} {}:{}",
-        ctx.branch_ref,
-        oid_hex(host_tip),
-        ctx.remote,
+    let lease_arg = format!("--force-with-lease={}:{}", ctx.branch_ref, oid_hex(host_tip));
+    let lease_token = if lease_arg.strip_prefix("--force-with-lease=").is_some_and(is_shell_safe_arg)
+        && !lease_arg.chars().any(char::is_control)
+    {
+        lease_arg
+    } else {
+        quote_shell_arg(&lease_arg)
+    };
+    let remote_token = quote_shell_arg(ctx.remote);
+    let refspec_raw = format!(
+        "{}:{}",
         ctx.known_good_git_oid.unwrap_or("<main@tip git oid>"),
         ctx.branch_ref
-    )
+    );
+    let refspec_token = quote_shell_arg(&refspec_raw);
+    if ctx.remote.trim_start().starts_with('-') {
+        format!("git push {lease_token} -- {remote_token} {refspec_token}")
+    } else {
+        format!("git push {lease_token} {remote_token} {refspec_token}")
+    }
 }
 
 /// Inspect every not-yet-known commit reachable from `host_tip` (`allow_direct_push`, §12): a
@@ -848,5 +1103,118 @@ mod tests {
         );
         let clean = check_direct_push(&m, &commit, &|o| *o == commit, &ctx).unwrap();
         assert!(!clean.quarantined && clean.remediation.is_none());
+    }
+
+    #[test]
+    fn rejects_wot_ws_variants_and_objkind_mismatches() {
+        for bad in [
+            b".wot-ws".as_slice(),
+            b".WOT-WS",
+            b".wot-ws.",
+            b".wot-ws ",
+            b".wot-ws::$DATA",
+            ".\u{200B}wot-ws".as_bytes(),
+            b".wot-w~1",
+        ] {
+            assert!(
+                is_forbidden_component(bad),
+                "expected `{}` to be rejected",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // ObjKind mismatch: file entry pointing at a Tree OID, and symlink entry pointing at a Tree OID.
+        let m = Mem::default();
+        let inner = m.tree(&[]);
+        let bad_file_tree = m.tree(&[(0o100_644, "file.txt", inner)]);
+        assert_eq!(kind_of(scan(&m, bad_file_tree)), ViolationKind::MalformedTree);
+
+        let bad_sym_tree = m.tree(&[(0o120_000, "link", inner)]);
+        assert_eq!(kind_of(scan(&m, bad_sym_tree)), ViolationKind::MalformedTree);
+    }
+
+    #[test]
+    fn rejects_tree_dag_bomb_without_u64_overflow_and_enforces_depth_128() {
+        let m = Mem::default();
+        let leaf = m.put(ObjKind::Blob, b"x");
+        // 66-level binary diamond DAG => 2^67 - 2 expanded entries (> u64::MAX / 2, would wrap unchecked u64!).
+        let mut cur = m.tree(&[(0o100_644, "a", leaf), (0o100_644, "b", leaf)]);
+        for _ in 0..65 {
+            cur = m.tree(&[(0o040_000, "l", cur), (0o040_000, "r", cur)]);
+        }
+        assert_eq!(kind_of(scan(&m, cur)), ViolationKind::TooManyEntries);
+
+        // Linear tree nesting: depth 128 passes; depth 129 rejects with InvalidPath.
+        let mut ok_chain = m.tree(&[(0o100_644, "f", leaf)]);
+        for _ in 0..MAX_TREE_DEPTH {
+            ok_chain = m.tree(&[(0o040_000, "d", ok_chain)]);
+        }
+        scan(&m, ok_chain).expect("depth == MAX_TREE_DEPTH should succeed");
+        let too_deep = m.tree(&[(0o040_000, "d", ok_chain)]);
+        assert_eq!(kind_of(scan(&m, too_deep)), ViolationKind::InvalidPath);
+    }
+
+    #[test]
+    fn rejects_chained_symlink_escape_and_loop_allows_valid_chain() {
+        let m = Mem::default();
+        let leaf = m.put(ObjKind::Blob, b"ok\n");
+
+        // `sub/up -> ".."` (depth 1 -> 0, valid alone) + `dir/escape -> "../sub/up/../../secret"` (escapes through chain!)
+        let up_blob = m.put(ObjKind::Blob, b"..");
+        let sub = m.tree(&[(0o120_000, "up", up_blob)]);
+        let esc_blob = m.put(ObjKind::Blob, b"../sub/up/../../secret");
+        let dir = m.tree(&[(0o120_000, "escape", esc_blob)]);
+        let root_escape = m.tree(&[(0o040_000, "dir", dir), (0o040_000, "sub", sub)]);
+        assert_eq!(kind_of(scan(&m, root_escape)), ViolationKind::EscapingSymlink);
+
+        // Symlink loop: `a -> "b"`, `b -> "a"`.
+        let to_b = m.put(ObjKind::Blob, b"b");
+        let to_a = m.put(ObjKind::Blob, b"a");
+        let root_loop = m.tree(&[(0o120_000, "a", to_b), (0o120_000, "b", to_a)]);
+        assert_eq!(kind_of(scan(&m, root_loop)), ViolationKind::EscapingSymlink);
+
+        // Valid intra-repo chain: `a -> "dir/b"`, `dir/b -> "../file.txt"`.
+        let to_dir_b = m.put(ObjKind::Blob, b"dir/b");
+        let to_file = m.put(ObjKind::Blob, b"../file.txt");
+        let dir_ok = m.tree(&[(0o120_000, "b", to_file)]);
+        let root_ok = m.tree(&[
+            (0o120_000, "a", to_dir_b),
+            (0o040_000, "dir", dir_ok),
+            (0o100_644, "file.txt", leaf),
+        ]);
+        scan(&m, root_ok).expect("valid intra-repo symlink chain must pass");
+    }
+
+    #[test]
+    fn remediation_command_safely_quotes_shell_metacharacters() {
+        let oid = GitOid::from([0xab; 20]);
+        let ctx = QuarantineContext {
+            remote: "origin; touch /tmp/pwn",
+            branch_ref: "refs/heads/main$(id)\n",
+            known_good_git_oid: Some("deadbeef`whoami`"),
+        };
+        let cmd = remediation_command(&ctx, &oid);
+        assert!(!cmd.contains('\n'), "control chars must be stripped: {cmd}");
+        assert!(
+            cmd.contains("'--force-with-lease=refs/heads/main$(id):"),
+            "branch shell metacharacters must be single-quoted: {cmd}"
+        );
+        assert!(
+            cmd.contains("'origin; touch /tmp/pwn'"),
+            "remote shell metacharacters must be single-quoted: {cmd}"
+        );
+        assert!(
+            cmd.contains("'deadbeef`whoami`:refs/heads/main$(id)'"),
+            "refspec shell metacharacters must be single-quoted: {cmd}"
+        );
+
+        let opt_ctx = QuarantineContext {
+            remote: "--upload-pack=evil",
+            branch_ref: "refs/heads/main",
+            known_good_git_oid: None,
+        };
+        let opt_cmd = remediation_command(&opt_ctx, &oid);
+        assert!(opt_cmd.contains(" -- '--upload-pack=evil' "), "{opt_cmd}");
+        assert!(opt_cmd.contains("'<main@tip git oid>:refs/heads/main'"), "{opt_cmd}");
     }
 }

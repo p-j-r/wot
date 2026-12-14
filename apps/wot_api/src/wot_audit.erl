@@ -42,7 +42,8 @@
 ]).
 
 -record(state, {
-    audit_dir :: string() | undefined
+    audit_dir :: string() | undefined,
+    allow_ephemeral_audit :: boolean()
 }).
 
 %%--------------------------------------------------------------------
@@ -189,25 +190,26 @@ init(Opts) ->
         undefined -> undefined;
         D -> to_string(D)
     end,
-    {ok, #state{audit_dir = Dir}}.
+    AllowEph = allow_ephemeral_audit(Opts),
+    {ok, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph}}.
 
 handle_call({set_audit_dir, Dir}, _From, State) ->
     {reply, ok, State#state{audit_dir = Dir}};
-handle_call(get_audit_dir, _From, #state{audit_dir = Dir} = State) ->
+handle_call(get_audit_dir, _From, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph} = State) ->
     Effective = case Dir of
-        undefined -> resolve_audit_dir(#{});
+        undefined -> resolve_audit_dir(#{allow_ephemeral_audit => AllowEph});
         D -> D
     end,
     {reply, Effective, State};
-handle_call(check_writable, _From, #state{audit_dir = Dir} = State) ->
+handle_call(check_writable, _From, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph} = State) ->
     Effective = case Dir of
-        undefined -> resolve_audit_dir(#{});
+        undefined -> resolve_audit_dir(#{allow_ephemeral_audit => AllowEph});
         D -> D
     end,
     {reply, do_check_writable(Effective), State};
-handle_call({write_event, Record}, _From, #state{audit_dir = Dir} = State) ->
+handle_call({write_event, Record}, _From, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph} = State) ->
     Effective = case Dir of
-        undefined -> resolve_audit_dir(#{});
+        undefined -> resolve_audit_dir(#{allow_ephemeral_audit => AllowEph});
         D -> D
     end,
     {reply, do_write_event(Effective, Record), State};
@@ -355,12 +357,25 @@ resolve_audit_dir(Opts) ->
                         {ok, CoreDir} when CoreDir =/= undefined ->
                             to_string(CoreDir);
                         _ ->
-                            resolve_audit_dir_from_config()
+                            resolve_audit_dir_from_config(allow_ephemeral_audit(Opts))
                     end
             end
     end.
 
-resolve_audit_dir_from_config() ->
+allow_ephemeral_audit(Opts) ->
+    case maps:get(allow_ephemeral_audit, Opts, undefined) of
+        true ->
+            true;
+        false ->
+            false;
+        undefined ->
+            case application:get_env(wot_api, allow_ephemeral_audit) of
+                {ok, V} -> V =:= true;
+                undefined -> application:get_env(wot_core, allow_ephemeral_audit, false) =:= true
+            end
+    end.
+
+resolve_audit_dir_from_config(AllowEphemeral) ->
     {CfgPath, IsExplicitCfg} = resolve_config_path(),
     Cfg = case tomerl:read_file(CfgPath) of
         {ok, Map} when is_map(Map) -> Map;
@@ -380,34 +395,40 @@ resolve_audit_dir_from_config() ->
                         undefined -> "/var/lib/wotd/audit";
                         TD -> to_string(TD)
                     end,
-                    case ensure_writable_dir(DefaultDir) of
-                        ok ->
-                            DefaultDir;
-                        error ->
-                            TmpBase = lists:foldl(
-                                fun(Var, Acc) ->
-                                    case Acc of
-                                        undefined ->
-                                            case os:getenv(Var) of
-                                                false -> undefined;
-                                                "" -> undefined;
-                                                T -> T
-                                            end;
-                                        _ ->
-                                            Acc
-                                    end
-                                end,
-                                undefined,
-                                ["TMPDIR", "TEMP", "TMP"]
-                            ),
-                            EffTmp = case TmpBase of
-                                undefined -> "/tmp";
-                                V -> V
-                            end,
-                            filename:join(EffTmp, "wotd_audit_" ++ os:getpid())
+                    case AllowEphemeral of
+                        true ->
+                            case ensure_writable_dir(DefaultDir) of
+                                ok -> DefaultDir;
+                                error -> ephemeral_tmp_audit_dir()
+                            end;
+                        false ->
+                            DefaultDir
                     end
             end
     end.
+
+ephemeral_tmp_audit_dir() ->
+    TmpBase = lists:foldl(
+        fun(Var, Acc) ->
+            case Acc of
+                undefined ->
+                    case os:getenv(Var) of
+                        false -> undefined;
+                        "" -> undefined;
+                        T -> T
+                    end;
+                _ ->
+                    Acc
+            end
+        end,
+        undefined,
+        ["TMPDIR", "TEMP", "TMP"]
+    ),
+    EffTmp = case TmpBase of
+        undefined -> "/tmp";
+        V -> V
+    end,
+    filename:join(EffTmp, "wotd_audit_" ++ os:getpid()).
 
 resolve_config_path() ->
     case application:get_env(wot_api, config_path) of

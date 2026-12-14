@@ -358,45 +358,7 @@ pub trait StoreBackend: Send + Sync {
         scrubbed_chunks: &[ObjectId],
         purged_ns: i64,
     ) -> Result<(), StoreError> {
-        let mut epoch_val = IntKeyMap::new();
-        epoch_val.insert(0, CborValue::bytes(id.as_bytes().as_slice()));
-        epoch_val.insert(
-            1,
-            CborValue::Array(
-                scrubbed_chunks
-                    .iter()
-                    .map(|c| CborValue::bytes(c.as_bytes().as_slice()))
-                    .collect(),
-            ),
-        );
-        epoch_val.insert(2, CborValue::sint(purged_ns));
-        let epoch_cbor = epoch_val.encode()?;
-
-        let mut batch = WriteBatch::new();
-        batch.put(
-            KvPartition::PurgeEpochs,
-            purge_epoch_tomb_key(epoch, id).to_vec(),
-            epoch_cbor,
-        );
-        batch.put(
-            KvPartition::PurgeEpochs,
-            purge_tomb_key(id).to_vec(),
-            epoch.to_be_bytes().to_vec(),
-        );
-        for chunk_id in scrubbed_chunks {
-            batch.put(
-                KvPartition::PurgeEpochs,
-                purge_tomb_key(chunk_id).to_vec(),
-                epoch.to_be_bytes().to_vec(),
-            );
-        }
-        self.kv_write_batch(batch)?;
-
-        let _ = self.delete_obj(id)?;
-        for chunk_id in scrubbed_chunks {
-            let _ = self.delete_obj(chunk_id)?;
-        }
-        Ok(())
+        record_purge_tombstones_and_delete(self, id, epoch, scrubbed_chunks, purged_ns)
     }
 
     /// Encode and store a typed `WotObject`, returning its `ObjectId`.
@@ -410,4 +372,54 @@ pub trait StoreBackend: Send + Sync {
         let bytes = self.get_obj(id)?;
         Ok(WotObject::from_cbor_bytes(&bytes)?)
     }
+}
+
+/// Write `purge_epochs` tombstone rows (`0x01` epoch log + `0x02` object/chunk tombstones) and
+/// invoke `delete_obj` for `id` and every scrubbed chunk.
+pub fn record_purge_tombstones_and_delete<S: StoreBackend + ?Sized>(
+    store: &S,
+    id: &ObjectId,
+    epoch: u64,
+    scrubbed_chunks: &[ObjectId],
+    purged_ns: i64,
+) -> Result<(), StoreError> {
+    let mut epoch_val = IntKeyMap::new();
+    epoch_val.insert(0, CborValue::bytes(id.as_bytes().as_slice()));
+    epoch_val.insert(
+        1,
+        CborValue::Array(
+            scrubbed_chunks
+                .iter()
+                .map(|c| CborValue::bytes(c.as_bytes().as_slice()))
+                .collect(),
+        ),
+    );
+    epoch_val.insert(2, CborValue::sint(purged_ns));
+    let epoch_cbor = epoch_val.encode()?;
+
+    let mut batch = WriteBatch::new();
+    batch.put(
+        KvPartition::PurgeEpochs,
+        purge_epoch_tomb_key(epoch, id).to_vec(),
+        epoch_cbor,
+    );
+    batch.put(
+        KvPartition::PurgeEpochs,
+        purge_tomb_key(id).to_vec(),
+        epoch.to_be_bytes().to_vec(),
+    );
+    for chunk_id in scrubbed_chunks {
+        batch.put(
+            KvPartition::PurgeEpochs,
+            purge_tomb_key(chunk_id).to_vec(),
+            epoch.to_be_bytes().to_vec(),
+        );
+    }
+    store.kv_write_batch(batch)?;
+
+    let _ = store.delete_obj(id)?;
+    for chunk_id in scrubbed_chunks {
+        let _ = store.delete_obj(chunk_id)?;
+    }
+    Ok(())
 }

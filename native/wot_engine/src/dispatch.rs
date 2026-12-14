@@ -7,17 +7,21 @@
 //! with a bad JSON header or an unknown op only gets an error reply.
 
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use serde::Deserialize;
 use serde_json::{Value, json};
-use wot_model::{ChangeId, WotObject};
+use wot_derived::AclConfig;
+use wot_model::{BlobObject, ChangeId, WotObject, validate_repo_id};
 use wot_proto::bao::BaoError;
 use wot_proto::ops::MainAppendSpec;
 use wot_proto::{
@@ -25,22 +29,224 @@ use wot_proto::{
     ObjectId, RefCommitUpdate, WIRE_PROTOCOL_VERSION, WireError, WireErrorCode, WireOp,
     WireRequest, read_frame,
 };
-use wot_store::fjall_kv::{action_cache_key, action_cache_lru_key, lease_key};
+use wot_store::fjall_kv::{
+    action_cache_key, action_cache_lru_key, lease_key, main_seq_key, sccache_cache_key,
+    sccache_lru_key,
+};
 use wot_store::{
     BaoObject, CacheEntry, FjallPackStore, GcConfig, KvPartition, LeaseEntry, LeaseKind,
     MainSeqEntry, SHARD_COUNT, StoreBackend, StoreError, WriteBatch, shard_for_ref, shard_of,
 };
 use wot_vcs::{
-    ChangeMeta, KvPrincipalDirectory, PrincipalDirectory, RefCas, RefCommitter, RefTxn,
-    VcsConfig, VcsError, VcsResult, WotVcsEngine, main_shard, read_change_meta,
-    stage_change_meta,
+    AuditEvent, AuditEventSink, ChangeMeta, KvPrincipalDirectory, PrincipalDirectory, RefCas,
+    RefCommitter, RefTxn, TrustedBrain, VcsConfig, VcsError, VcsResult, WotVcsEngine, main_shard,
+    read_change_meta, read_ref_head, stage_change_meta,
 };
 
 /// Largest object / file content accepted by `put_obj_start` (`256 MiB`, §4.2).
 pub const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum simultaneous open `put_obj_*` uploads held in engine memory.
+const MAX_CONCURRENT_UPLOADS: usize = 64;
+/// Maximum total announced bytes held across simultaneous `put_obj_*` uploads (`1 GiB`).
+const MAX_CONCURRENT_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Header keys of the request envelope (stripped before handing a header to `wot_vcs`).
 const ENVELOPE_KEYS: [&str; 4] = ["v", "req_id", "op", "token"];
+
+// ─────────────────────────────── wotd.toml parsing ─────────────────────────
+
+#[derive(Default, Deserialize)]
+struct RawWotdToml {
+    #[serde(default)]
+    server: RawServerSection,
+    #[serde(default)]
+    login: RawLoginSection,
+    #[serde(default)]
+    store: RawStoreSection,
+    #[serde(default)]
+    cache: RawCacheSection,
+    #[serde(default)]
+    landing: RawLandingSection,
+    #[serde(default)]
+    #[allow(dead_code)]
+    refs: Option<toml::Value>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    git_bridge: Option<toml::Value>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawServerSection {
+    brain_id: Option<String>,
+    audit_dir: Option<String>,
+    #[serde(default)]
+    initial_brain_owners: Vec<String>,
+    #[serde(default)]
+    trusted_bundle_brains: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLoginSection {
+    hardware_key_for_owner_actions: Option<bool>,
+    hardware_login_fresh_secs: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawStoreSection {
+    max_blob_bytes: Option<u64>,
+    max_tree_entries: Option<usize>,
+    open_change_rev_cap: Option<usize>,
+    upload_lease_secs: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawCacheSection {
+    action_cache_max_bytes: Option<u64>,
+    derive_fence_timeout_ms: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+struct RawLandingSection {
+    radar_window_secs: Option<u64>,
+}
+
+fn parse_trusted_brain(spec: &str) -> Result<TrustedBrain, String> {
+    let (brain_id, hex_key) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("trusted_bundle_brains entry `{spec}` must be `brain_id:hex_pubkey`"))?;
+    if brain_id.is_empty() {
+        return Err(format!("trusted_bundle_brains entry `{spec}` has empty brain_id"));
+    }
+    let raw = hex::decode(hex_key.trim())
+        .map_err(|e| format!("trusted_bundle_brains `{brain_id}` invalid hex pubkey: {e}"))?;
+    let pubkey: [u8; 32] = raw
+        .try_into()
+        .map_err(|_| format!("trusted_bundle_brains `{brain_id}` pubkey must be 32 bytes"))?;
+    Ok(TrustedBrain {
+        brain_id: brain_id.to_owned(),
+        pubkey,
+    })
+}
+
+/// Parse `wotd.toml` into [`VcsConfig`] plus optional configured `[server].audit_dir`.
+pub fn load_wotd_config(toml_text: &str) -> Result<(VcsConfig, Option<PathBuf>), String> {
+    let raw: RawWotdToml =
+        toml::from_str(toml_text).map_err(|e| format!("wotd.toml parse error: {e}"))?;
+    let mut cfg = VcsConfig::default();
+    if let Some(id) = raw.server.brain_id.filter(|s| !s.is_empty()) {
+        cfg.brain_id = id;
+    }
+    cfg.brain_owners = raw.server.initial_brain_owners;
+    cfg.trusted_bundle_brains = raw
+        .server
+        .trusted_bundle_brains
+        .iter()
+        .map(|s| parse_trusted_brain(s))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let audit_dir = match raw.server.audit_dir {
+        Some(dir) if dir.trim().is_empty() => {
+            return Err("server.audit_dir must not be empty".to_owned());
+        }
+        Some(dir) => Some(PathBuf::from(dir)),
+        None => None,
+    };
+
+    if let Some(v) = raw.login.hardware_key_for_owner_actions {
+        cfg.hardware_key_for_owner_actions = v;
+    }
+    if let Some(v) = raw.login.hardware_login_fresh_secs {
+        cfg.hardware_login_fresh_secs = v;
+    }
+    if let Some(v) = raw.store.max_blob_bytes {
+        cfg.max_blob_bytes = v;
+    }
+    if let Some(v) = raw.store.max_tree_entries {
+        cfg.max_tree_entries = v;
+    }
+    if let Some(v) = raw.store.open_change_rev_cap {
+        cfg.open_change_rev_cap = v;
+    }
+    if let Some(v) = raw.store.upload_lease_secs {
+        cfg.upload_lease_secs = v;
+    }
+    if let Some(v) = raw.cache.action_cache_max_bytes {
+        cfg.action_cache_max_bytes = v;
+    }
+    if let Some(v) = raw.cache.derive_fence_timeout_ms {
+        cfg.derive_fence_timeout_ms = v;
+    }
+    if let Some(v) = raw.landing.radar_window_secs {
+        cfg.radar_window_secs = v;
+    }
+    Ok((cfg, audit_dir))
+}
+
+// ─────────────────────────────── fail-closed audit sink ───────────────────
+
+/// Fail-closed JSON-line audit sink writing durable lines to `<audit_dir>/audit.log`.
+pub struct FileAuditSink {
+    audit_dir: PathBuf,
+    write_lock: Mutex<()>,
+}
+
+impl FileAuditSink {
+    #[must_use]
+    pub fn new(audit_dir: PathBuf) -> Self {
+        Self {
+            audit_dir,
+            write_lock: Mutex::new(()),
+        }
+    }
+}
+
+impl AuditEventSink for FileAuditSink {
+    fn record(&self, event: &AuditEvent) -> VcsResult<()> {
+        if self.audit_dir.as_os_str().is_empty() {
+            return Err(VcsError::new(
+                WireErrorCode::Enospc,
+                "audit log directory is not configured (fail-closed)",
+            ));
+        }
+        let _g = lock(&self.write_lock);
+        fs::create_dir_all(&self.audit_dir).map_err(|e| {
+            VcsError::new(
+                WireErrorCode::Enospc,
+                format!(
+                    "audit log directory `{}` is not writable (fail-closed): {e}",
+                    self.audit_dir.display()
+                ),
+            )
+        })?;
+        let mut line = serde_json::to_vec(event)
+            .map_err(|e| VcsError::invalid(format!("audit event encode failed: {e}")))?;
+        line.push(b'\n');
+        let log_path = self.audit_dir.join("audit.log");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .map_err(|e| {
+                VcsError::new(
+                    WireErrorCode::Enospc,
+                    format!(
+                        "audit log `{}` is not writable (fail-closed): {e}",
+                        log_path.display()
+                    ),
+                )
+            })?;
+        file.write_all(&line).and_then(|()| file.sync_all()).map_err(|e| {
+            VcsError::new(
+                WireErrorCode::Enospc,
+                format!(
+                    "audit log `{}` write failed (fail-closed): {e}",
+                    log_path.display()
+                ),
+            )
+        })?;
+        Ok(())
+    }
+}
 
 fn now_ns() -> i64 {
     SystemTime::now()
@@ -137,12 +343,28 @@ fn frame_from_value(header: &Value, payload: Vec<u8>) -> Frame {
     }
 }
 
+fn try_frame_from_value(header: &Value, payload: Vec<u8>) -> OpResult<Frame> {
+    Frame::from_header(header, payload, FrameLimits::default())
+        .map_err(|e| OpError::from(e.to_wire_error()))
+}
+
 fn ok_frame(req_id: &str, data: Value) -> Frame {
     ok_frame_with_payload(req_id, data, Vec::new())
 }
 
 fn ok_frame_with_payload(req_id: &str, data: Value, payload: Vec<u8>) -> Frame {
     frame_from_value(
+        &json!({"v": WIRE_PROTOCOL_VERSION, "req_id": req_id, "ok": true, "data": data}),
+        payload,
+    )
+}
+
+fn try_ok_frame(req_id: &str, data: Value) -> OpResult<Frame> {
+    try_ok_frame_with_payload(req_id, data, Vec::new())
+}
+
+fn try_ok_frame_with_payload(req_id: &str, data: Value, payload: Vec<u8>) -> OpResult<Frame> {
+    try_frame_from_value(
         &json!({"v": WIRE_PROTOCOL_VERSION, "req_id": req_id, "ok": true, "data": data}),
         payload,
     )
@@ -172,20 +394,47 @@ impl RefCommitter for DurableCommitter {
 
 // ─────────────────────────────── dispatcher ───────────────────────────────
 
+type UploadKey = (Option<String>, ObjectId);
+
 /// An in-progress `put_obj_*` upload.
 struct Upload {
     total_len: u64,
     verifier: BaoStreamVerifier,
     data: Vec<u8>,
-    /// `Some` for agent file-content uploads (`put_obj_start.caller_principal`).
+    /// `Some` for agent/user file-content uploads (`put_obj_start.caller_principal`).
     caller_principal: Option<String>,
+    /// Monotonic timestamp (ns) of start or last received chunk for idle TTL eviction.
+    last_activity_ns: i64,
+}
+
+fn rw_read<T>(r: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    r.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn rw_write<T>(r: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    r.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn check_repo_id(repo: &str) -> OpResult<()> {
+    validate_repo_id(repo).map_err(|e| OpError::invalid(e.to_string()))
+}
+
+fn optional_caller_principal(header: &Value) -> OpResult<Option<Option<String>>> {
+    match header.get("caller_principal") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => Ok(Some(Some(s.clone()))),
+        Some(_) => Err(OpError::invalid("`caller_principal` must be a string")),
+    }
 }
 
 /// Dispatches `wotd → wot-engine` frames against one `FjallPackStore`.
 pub struct EngineDispatcher {
     store: Arc<FjallPackStore>,
-    cfg: VcsConfig,
-    uploads: Mutex<HashMap<ObjectId, Upload>>,
+    cfg: RwLock<VcsConfig>,
+    acls_path: RwLock<Option<PathBuf>>,
+    audit_sink: RwLock<Arc<dyn AuditEventSink>>,
+    uploads: Mutex<HashMap<UploadKey, Upload>>,
     downloads: Mutex<HashMap<ObjectId, BaoObject>>,
     last_ts: Mutex<i64>,
 }
@@ -193,13 +442,57 @@ pub struct EngineDispatcher {
 impl EngineDispatcher {
     #[must_use]
     pub fn new(store: Arc<FjallPackStore>, cfg: VcsConfig) -> Self {
+        let default_audit_dir = store.root().join("audit");
         Self {
             store,
-            cfg,
+            cfg: RwLock::new(cfg),
+            acls_path: RwLock::new(None),
+            audit_sink: RwLock::new(Arc::new(FileAuditSink::new(default_audit_dir))),
             uploads: Mutex::new(HashMap::new()),
             downloads: Mutex::new(HashMap::new()),
             last_ts: Mutex::new(0),
         }
+    }
+
+    #[must_use]
+    pub fn with_audit_dir(self, dir: PathBuf) -> Self {
+        *rw_write(&self.audit_sink) = Arc::new(FileAuditSink::new(dir));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_audit_sink(self, sink: Arc<dyn AuditEventSink>) -> Self {
+        *rw_write(&self.audit_sink) = sink;
+        self
+    }
+
+    #[must_use]
+    pub fn with_acls_path(self, path: PathBuf) -> Self {
+        *rw_write(&self.acls_path) = Some(path);
+        self
+    }
+
+    fn cfg_snapshot(&self) -> VcsConfig {
+        rw_read(&self.cfg).clone()
+    }
+
+    fn record_audit(
+        &self,
+        kind: &str,
+        repo: Option<&str>,
+        principal: &str,
+        detail: Value,
+    ) -> OpResult<()> {
+        let sink = Arc::clone(&*rw_read(&self.audit_sink));
+        let event = AuditEvent {
+            kind: kind.to_owned(),
+            repo: repo.map(str::to_owned),
+            principal: principal.to_owned(),
+            detail,
+            ts_ns: self.monotonic_now_ns(),
+        };
+        sink.record(&event).map_err(OpError::from)
     }
 
     fn monotonic_now_ns(&self) -> i64 {
@@ -214,8 +507,10 @@ impl EngineDispatcher {
     }
 
     fn vcs(&self) -> WotVcsEngine<'_> {
-        WotVcsEngine::new(self.backend(), self.cfg.clone())
+        let audit = Arc::clone(&*rw_read(&self.audit_sink));
+        WotVcsEngine::new(self.backend(), self.cfg_snapshot())
             .with_committer(Arc::new(DurableCommitter(self.store.clone())))
+            .with_audit(audit)
     }
 
     /// Handle one request frame and return its reply frames (never empty).
@@ -232,6 +527,33 @@ impl EngineDispatcher {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        if header.get("v").and_then(Value::as_u64) != Some(u64::from(WIRE_PROTOCOL_VERSION)) {
+            return vec![err_frame(
+                &req_id,
+                &OpError::invalid("unsupported envelope version"),
+            )];
+        }
+        let op_name = header.get("op").and_then(Value::as_str).unwrap_or("");
+        if matches!(
+            op_name,
+            "reload_acls" | "collect_gc_roots" | "git_check_push"
+        ) {
+            if req_id.is_empty() {
+                return vec![err_frame(&req_id, &OpError::invalid("req_id must be non-empty"))];
+            }
+            let result = catch_unwind(AssertUnwindSafe(|| match op_name {
+                "reload_acls" => self.reload_acls(&header).map(|d| vec![ok_frame(&req_id, d)]),
+                "collect_gc_roots" => self.collect_gc_roots().map(|d| vec![ok_frame(&req_id, d)]),
+                "git_check_push" => self.git_op(&header).map(|d| vec![ok_frame(&req_id, d)]),
+                _ => unreachable!(),
+            }));
+            return match result {
+                Ok(Ok(frames)) => frames,
+                Ok(Err(e)) => vec![err_frame(&req_id, &e)],
+                Err(panic) => Self::panic_reply(&req_id, panic),
+            };
+        }
+
         let req: WireRequest = match serde_json::from_value(header.clone()) {
             Ok(r) => r,
             Err(e) => {
@@ -251,39 +573,43 @@ impl EngineDispatcher {
         match result {
             Ok(Ok(frames)) => frames,
             Ok(Err(e)) => vec![err_frame(&req_id, &e)],
-            Err(panic) => {
-                let what = panic
-                    .downcast_ref::<String>()
-                    .cloned()
-                    .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-                    .unwrap_or_else(|| "unknown panic".to_owned());
-                tracing::error!("wot-engine: handler panicked: {what}");
-                vec![err_frame(
-                    &req_id,
-                    &OpError::new(WireErrorCode::BrainUnreachable, format!("internal error: {what}")),
-                )]
-            }
+            Err(panic) => Self::panic_reply(&req_id, panic),
         }
+    }
+
+    fn panic_reply(req_id: &str, panic: Box<dyn std::any::Any + Send>) -> Vec<Frame> {
+        let what = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_else(|| "unknown panic".to_owned());
+        tracing::error!("wot-engine: handler panicked: {what}");
+        vec![err_frame(
+            req_id,
+            &OpError::new(
+                WireErrorCode::BrainUnreachable,
+                format!("internal error: {what}"),
+            ),
+        )]
     }
 
     fn dispatch(&self, req: &WireRequest, header: &Value, frame: &Frame) -> OpResult<Vec<Frame>> {
         let rid = req.req_id.as_str();
-        let one = |v: OpResult<Value>| v.map(|d| vec![ok_frame(rid, d)]);
+        let one = |v: OpResult<Value>| v.and_then(|d| try_ok_frame(rid, d).map(|f| vec![f]));
         match &req.op {
-            WireOp::PutObjStart { id, total_len } => {
-                let caller = match header.get("caller_principal") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s.clone()),
-                    Some(_) => {
-                        return Err(OpError::invalid("`caller_principal` must be a string"));
-                    }
-                };
-                one(self.put_obj_start(*id, *total_len, caller))
-            }
+            WireOp::PutObjStart {
+                id,
+                total_len,
+                caller_principal,
+            } => one(self.put_obj_start(*id, *total_len, caller_principal.clone())),
             WireOp::PutObjChunk { id, chunk_idx } => {
-                one(self.put_obj_chunk(*id, *chunk_idx, &frame.raw_payload))
+                let caller = optional_caller_principal(header)?;
+                one(self.put_obj_chunk(*id, *chunk_idx, caller, &frame.raw_payload))
             }
-            WireOp::PutObjEnd { id } => one(self.put_obj_end(*id)),
+            WireOp::PutObjEnd { id } => {
+                let caller = optional_caller_principal(header)?;
+                one(self.put_obj_end(*id, caller))
+            }
             WireOp::GetObjStart { id } => one(self.get_obj_start(*id)),
             WireOp::GetObjChunk { id, chunk_idx } => self.get_obj_chunk(rid, *id, *chunk_idx),
             WireOp::GetObjEnd { id } => {
@@ -302,6 +628,9 @@ impl EngineDispatcher {
             } => self.api_call(rid, method, caller_principal, args.clone(), &frame.raw_payload),
             WireOp::MergeRebase { .. } => {
                 let mut args = header.clone();
+                if let Some(repo) = args.get("repo").and_then(Value::as_str) {
+                    check_repo_id(repo)?;
+                }
                 if let Some(obj) = args.as_object_mut() {
                     for k in ENVELOPE_KEYS {
                         obj.remove(k);
@@ -309,12 +638,15 @@ impl EngineDispatcher {
                 }
                 one(self.vcs().merge_rebase_json(args).map_err(OpError::from))
             }
-            WireOp::CheckGetRatified { repo, main_seq } => one(
-                self.vcs()
+            WireOp::CheckGetRatified { repo, main_seq } => {
+                check_repo_id(repo)?;
+                one(self
+                    .vcs()
                     .check_get_ratified(repo, *main_seq)
-                    .map_err(OpError::from),
-            ),
+                    .map_err(OpError::from))
+            }
             WireOp::DeriveStep { repo, main_seq } => {
+                check_repo_id(repo)?;
                 let seq = wot_derived::derive_step(self.backend(), repo, *main_seq)
                     .map_err(VcsError::from)?;
                 one(Ok(json!({"repo": repo, "derived_seq": seq})))
@@ -364,6 +696,14 @@ impl EngineDispatcher {
                 message,
                 sig,
             } => one(sshsig_verify(pubkey, namespace, message, sig)),
+            WireOp::GitImport { .. }
+            | WireOp::GitExport { .. }
+            | WireOp::GitReadMap { .. }
+            | WireOp::GitWriteMap { .. } => one(self.git_op(header)),
+            WireOp::SccacheGet {
+                key_hex,
+                input_root,
+            } => self.sccache_get(rid, header, key_hex, *input_root),
             other => {
                 let name = serde_json::to_value(other)
                     .ok()
@@ -379,9 +719,55 @@ impl EngineDispatcher {
 
     // ───────────── objects: put ─────────────
 
+    fn upload_idle_ttl_ns(&self) -> i64 {
+        let secs = self.cfg_snapshot().upload_lease_secs.max(1);
+        i64::try_from(secs.saturating_mul(1_000_000_000)).unwrap_or(i64::MAX)
+    }
+
+    fn evict_expired_uploads_locked(
+        uploads: &mut HashMap<UploadKey, Upload>,
+        now_ns: i64,
+        ttl_ns: i64,
+    ) {
+        uploads.retain(|_, up| now_ns.saturating_sub(up.last_activity_ns) < ttl_ns);
+    }
+
+    fn resolve_upload_key(
+        uploads: &HashMap<UploadKey, Upload>,
+        id: ObjectId,
+        caller: Option<Option<String>>,
+    ) -> OpResult<UploadKey> {
+        if let Some(explicit) = caller {
+            let key = (explicit, id);
+            if uploads.contains_key(&key) {
+                return Ok(key);
+            }
+            return Err(OpError::new(
+                WireErrorCode::NotFound,
+                format!("no upload of {id} in progress for caller; send put_obj_start first"),
+            ));
+        }
+        let unauth_key = (None, id);
+        if uploads.contains_key(&unauth_key) {
+            return Ok(unauth_key);
+        }
+        let mut matches = uploads.keys().filter(|(_, oid)| *oid == id);
+        match (matches.next(), matches.next()) {
+            (Some(sole), None) => Ok(sole.clone()),
+            (Some(_), Some(_)) => Err(OpError::invalid(format!(
+                "multiple concurrent uploads of {id} in progress; specify `caller_principal`"
+            ))),
+            (None, _) => Err(OpError::new(
+                WireErrorCode::NotFound,
+                format!("no upload of {id} in progress; send put_obj_start first"),
+            )),
+        }
+    }
+
     fn put_obj_start(&self, id: ObjectId, total_len: u64, caller: Option<String>) -> OpResult<Value> {
+        let cfg = self.cfg_snapshot();
         let limit = if caller.is_some() {
-            MAX_UPLOAD_BYTES.min(self.cfg.max_blob_bytes)
+            MAX_UPLOAD_BYTES.min(cfg.max_blob_bytes)
         } else {
             MAX_UPLOAD_BYTES
         };
@@ -401,43 +787,87 @@ impl EngineDispatcher {
             // Fail fast before accepting up to 256 MiB from an unknown caller.
             self.vcs().resolve_caller(p)?;
         }
+        let now = self.monotonic_now_ns();
+        let ttl_ns = self.upload_idle_ttl_ns();
         let expires_ns = now_ns().saturating_add(
-            i64::try_from(self.cfg.upload_lease_secs.saturating_mul(1_000_000_000)).unwrap_or(i64::MAX),
+            i64::try_from(cfg.upload_lease_secs.saturating_mul(1_000_000_000)).unwrap_or(i64::MAX),
         );
-        let lease = LeaseEntry {
-            expires_ns,
-            shard: shard_of(&id),
-            payload_hash: id.to_bytes(),
-        };
-        self.store.kv_put(
-            KvPartition::Leases,
-            &lease_key(LeaseKind::Upload, &format!("obj:{}", id.to_hex())),
-            &lease.encode(),
-        )?;
+        let key: UploadKey = (caller.clone(), id);
         let verifier = BaoStreamVerifier::new(id, total_len);
         let chunks = verifier.total_chunks();
         let initial = usize::try_from(total_len.min(4 * 1024 * 1024)).unwrap_or(0);
-        lock(&self.uploads).insert(
-            id,
-            Upload {
-                total_len,
-                verifier,
-                data: Vec::with_capacity(initial),
-                caller_principal: caller,
-            },
-        );
+
+        {
+            let mut uploads = lock(&self.uploads);
+            Self::evict_expired_uploads_locked(&mut uploads, now, ttl_ns);
+            let replacing = uploads.contains_key(&key);
+            if !replacing && uploads.len() >= MAX_CONCURRENT_UPLOADS {
+                return Err(OpError::new(
+                    WireErrorCode::SizeLimitExceeded,
+                    format!("too many concurrent uploads (maximum {MAX_CONCURRENT_UPLOADS})"),
+                ));
+            }
+            let other_bytes: u64 = uploads
+                .iter()
+                .filter(|(k, _)| *k != &key)
+                .map(|(_, u)| u.total_len)
+                .fold(0u64, u64::saturating_add);
+            if other_bytes.saturating_add(total_len) > MAX_CONCURRENT_UPLOAD_BYTES {
+                return Err(OpError::new(
+                    WireErrorCode::SizeLimitExceeded,
+                    format!(
+                        "total concurrent upload bytes would exceed {MAX_CONCURRENT_UPLOAD_BYTES}"
+                    ),
+                ));
+            }
+            let lease = LeaseEntry {
+                expires_ns,
+                shard: shard_of(&id),
+                payload_hash: id.to_bytes(),
+            };
+            self.store.kv_put(
+                KvPartition::Leases,
+                &lease_key(LeaseKind::Upload, &format!("obj:{}", id.to_hex())),
+                &lease.encode(),
+            )?;
+            uploads.insert(
+                key,
+                Upload {
+                    total_len,
+                    verifier,
+                    data: Vec::with_capacity(initial),
+                    caller_principal: caller,
+                    last_activity_ns: now,
+                },
+            );
+        }
         Ok(json!({"id": id, "total_len": total_len, "chunks": chunks, "lease_expires_ns": expires_ns}))
     }
 
-    fn put_obj_chunk(&self, id: ObjectId, chunk_idx: u64, payload: &[u8]) -> OpResult<Value> {
+    fn put_obj_chunk(
+        &self,
+        id: ObjectId,
+        chunk_idx: u64,
+        caller: Option<Option<String>>,
+        payload: &[u8],
+    ) -> OpResult<Value> {
+        let now = self.monotonic_now_ns();
+        let ttl_ns = self.upload_idle_ttl_ns();
         let mut uploads = lock(&self.uploads);
-        let Some(up) = uploads.get_mut(&id) else {
+        Self::evict_expired_uploads_locked(&mut uploads, now, ttl_ns);
+        let key = Self::resolve_upload_key(&uploads, id, caller)?;
+        let Some(up) = uploads.get_mut(&key) else {
             return Err(OpError::new(
                 WireErrorCode::NotFound,
                 format!("no upload of {id} in progress; send put_obj_start first"),
             ));
         };
-        let Upload { verifier, data, .. } = up;
+        let Upload {
+            verifier,
+            data,
+            last_activity_ns,
+            ..
+        } = up;
         let res = BaoChunkPacket::decode(payload).and_then(|pkt| {
             if pkt.chunk_idx != chunk_idx {
                 return Err(BaoError::UnexpectedChunkIndex {
@@ -449,12 +879,13 @@ impl EngineDispatcher {
         });
         match res {
             Ok(()) => {
+                *last_activity_ns = now;
                 let next = verifier.next_chunk_idx();
                 let total = verifier.total_chunks();
                 Ok(json!({"chunk_idx": chunk_idx, "next_chunk_idx": next, "total_chunks": total}))
             }
             Err(e) => {
-                uploads.remove(&id);
+                uploads.remove(&key);
                 Err(OpError::new(
                     WireErrorCode::MissingObject,
                     format!("chunk_idx {chunk_idx} of {id} failed verification ({e}); upload discarded"),
@@ -464,18 +895,26 @@ impl EngineDispatcher {
         }
     }
 
-    fn put_obj_end(&self, id: ObjectId) -> OpResult<Value> {
-        let Some(up) = lock(&self.uploads).remove(&id) else {
-            return Err(OpError::new(
-                WireErrorCode::NotFound,
-                format!("no upload of {id} in progress; send put_obj_start first"),
-            ));
+    fn put_obj_end(&self, id: ObjectId, caller: Option<Option<String>>) -> OpResult<Value> {
+        let now = self.monotonic_now_ns();
+        let ttl_ns = self.upload_idle_ttl_ns();
+        let up = {
+            let mut uploads = lock(&self.uploads);
+            Self::evict_expired_uploads_locked(&mut uploads, now, ttl_ns);
+            let key = Self::resolve_upload_key(&uploads, id, caller)?;
+            uploads.remove(&key).ok_or_else(|| {
+                OpError::new(
+                    WireErrorCode::NotFound,
+                    format!("no upload of {id} in progress; send put_obj_start first"),
+                )
+            })?
         };
         let Upload {
             total_len,
             verifier,
             data,
             caller_principal,
+            ..
         } = up;
         verifier.finish().map_err(|e| {
             OpError::new(WireErrorCode::MissingObject, format!("upload of {id} incomplete: {e}"))
@@ -537,11 +976,11 @@ impl EngineDispatcher {
                 OpError::invalid(format!("cannot encode chunk_idx {chunk_idx} of {id}: {e}"))
                     .with_details(json!({"chunk_idx": chunk_idx}))
             })?;
-        Ok(vec![ok_frame_with_payload(
+        Ok(vec![try_ok_frame_with_payload(
             rid,
             json!({"chunk_idx": chunk_idx, "total_chunks": total}),
             packet,
-        )])
+        )?])
     }
 
     // ───────────── refs ─────────────
@@ -556,9 +995,7 @@ impl EngineDispatcher {
             return Err(OpError::invalid(format!("shard {shard} out of range 0..{SHARD_COUNT}")));
         }
         let check_names = |repo: &str, ref_name: &str| -> OpResult<()> {
-            if repo.is_empty() || repo.len() > usize::from(u16::MAX) || repo.contains('\0') {
-                return Err(OpError::invalid(format!("invalid repo id `{repo}`")));
-            }
+            check_repo_id(repo)?;
             if ref_name.is_empty() || ref_name.len() > usize::from(u16::MAX) || ref_name.contains('\0') {
                 return Err(OpError::invalid(format!("invalid ref name `{ref_name}`")));
             }
@@ -631,9 +1068,8 @@ impl EngineDispatcher {
             )?;
         }
 
-        // Objects before refs (§5.2): packs + obj_idx durable, then the ref rows with SyncAll.
-        self.store.sync_shard_packs(shard)?;
-        self.store.flush_objects()?;
+        // Objects before refs (§5.2): `commit_durable` calls `flush_objects()` once, then writes
+        // the ref rows with `SyncAll`.
         self.store.commit_durable(&txn.batch)?;
 
         let rows: Vec<Value> = txn
@@ -660,6 +1096,15 @@ impl EngineDispatcher {
 
     // ───────────── API ─────────────
 
+    fn frame_api_reply(rid: &str, reply: wot_vcs::ApiReply) -> OpResult<Vec<Frame>> {
+        let mut frames = Vec::with_capacity(1 + reply.payload_frames.len());
+        frames.push(try_ok_frame(rid, reply.data)?);
+        for (i, p) in reply.payload_frames.into_iter().enumerate() {
+            frames.push(try_ok_frame_with_payload(rid, json!({"chunk_idx": i}), p)?);
+        }
+        Ok(frames)
+    }
+
     fn api_call(
         &self,
         rid: &str,
@@ -668,15 +1113,314 @@ impl EngineDispatcher {
         args: Value,
         payload: &[u8],
     ) -> OpResult<Vec<Frame>> {
+        if let Some(repo) = args.get("repo").and_then(Value::as_str) {
+            check_repo_id(repo)?;
+        }
         let vcs = self.vcs();
         let ctx = vcs.resolve_caller(caller_principal)?;
         let reply = vcs.api_call(method, &ctx, args, payload)?;
-        let mut frames = Vec::with_capacity(1 + reply.payload_frames.len());
-        frames.push(ok_frame(rid, reply.data));
-        for (i, p) in reply.payload_frames.into_iter().enumerate() {
-            frames.push(ok_frame_with_payload(rid, json!({"chunk_idx": i}), p));
+        Self::frame_api_reply(rid, reply)
+    }
+
+    // ───────────── Config / ACL reload & GC roots ─────────────
+
+    fn reload_acls(&self, header: &Value) -> OpResult<Value> {
+        let toml_text = if let Some(inline) = header.get("acls_toml").and_then(Value::as_str) {
+            inline.to_owned()
+        } else if let Some(path) = header
+            .get("path")
+            .or_else(|| header.get("acls_path"))
+            .and_then(Value::as_str)
+        {
+            fs::read_to_string(path).map_err(|e| {
+                OpError::invalid(format!("cannot read acls `{path}`: {e}"))
+            })?
+        } else if let Some(path) = rw_read(&self.acls_path).clone() {
+            fs::read_to_string(&path).map_err(|e| {
+                OpError::invalid(format!("cannot read acls `{}`: {e}", path.display()))
+            })?
+        } else {
+            return Err(OpError::invalid(
+                "reload_acls requires `acls_toml`, `path`, or configured `--acls`",
+            ));
+        };
+
+        let acls = AclConfig::parse_toml(&toml_text)
+            .map_err(|e| OpError::invalid(format!("invalid ACLs TOML: {e}")))?;
+
+        let new_epoch = {
+            let mut cfg = rw_write(&self.cfg);
+            cfg.acls = acls;
+            cfg.acl_epoch = cfg.acl_epoch.saturating_add(1);
+            cfg.acl_epoch
+        };
+
+        let principal = header
+            .get("caller_principal")
+            .and_then(Value::as_str)
+            .unwrap_or("@brain");
+        self.record_audit(
+            "reload_acls",
+            None,
+            principal,
+            json!({"acl_epoch": new_epoch}),
+        )?;
+
+        Ok(json!({
+            "ok": true,
+            "acl_epoch": new_epoch,
+        }))
+    }
+
+    fn collect_gc_roots(&self) -> OpResult<Value> {
+        let roots = wot_store::collect_all_gc_roots(self.backend())?;
+        Ok(json!({ "roots": roots }))
+    }
+
+    // ───────────── In-process wot_git bridge (TRIZ #2) ─────────────
+
+    fn git_op(&self, header: &Value) -> OpResult<Value> {
+        let op = header.get("op").and_then(Value::as_str).unwrap_or("");
+        if let Some(repo) = header.get("repo").and_then(Value::as_str) {
+            check_repo_id(repo)?;
         }
-        Ok(frames)
+        let data = wot_git::dispatch_git_op(self.backend(), header).map_err(op_err_from_git)?;
+        if op == "git_import" {
+            self.store.flush_objects()?;
+            let repo = header.get("repo").and_then(Value::as_str).unwrap_or("");
+            let last_seq = data
+                .get("main_seq_last")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if last_seq > 0 && !repo.is_empty() {
+                let last_rev = data
+                    .get("main_entries")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.last())
+                    .and_then(|item| item.get("rev"))
+                    .and_then(|v| serde_json::from_value::<ObjectId>(v.clone()).ok())
+                    .or_else(|| {
+                        wot_git::import::read_main_seq(self.backend(), repo)
+                            .ok()
+                            .and_then(|rows| rows.last().map(|e| e.1))
+                    });
+                if let Some(new_rev) = last_rev {
+                    let cur = read_ref_head(self.backend(), repo, "main")?;
+                    if cur.is_none_or(|h| h.head != new_rev) {
+                        let mut txn = RefTxn::new(self.backend());
+                        txn.cas(&RefCas {
+                            repo: repo.to_owned(),
+                            ref_name: "main".to_owned(),
+                            expected_seq: cur.map_or(0, |h| h.seq),
+                            expected_head: cur.map(|h| h.head),
+                            new_rev,
+                            who: "@brain".to_owned(),
+                            when_ns: self.monotonic_now_ns(),
+                            reason: format!("git_import main@{last_seq}"),
+                        })?;
+                        self.store.commit_durable(&txn.batch)?;
+                    }
+                }
+            }
+            self.record_audit(
+                "git_import",
+                (!repo.is_empty()).then_some(repo),
+                "@brain",
+                json!({
+                    "tip_rev": data.get("tip_rev"),
+                    "main_seq_last": data.get("main_seq_last"),
+                    "imported": data.get("imported"),
+                }),
+            )?;
+        } else if op == "git_export" {
+            let repo = header.get("repo").and_then(Value::as_str);
+            self.record_audit(
+                "git_export",
+                repo,
+                "@brain",
+                json!({
+                    "tip_rev": data.get("tip_rev"),
+                    "tip_git_oid": data.get("tip_git_oid"),
+                }),
+            )?;
+        }
+        Ok(data)
+    }
+
+    // ───────────── sccache_get (server-side ACL domain hash) ─────────────
+
+    fn sccache_get(
+        &self,
+        rid: &str,
+        header: &Value,
+        key_hex: &str,
+        _input_root: ObjectId,
+    ) -> OpResult<Vec<Frame>> {
+        if key_hex.is_empty()
+            || key_hex.len() > 128
+            || !key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(OpError::invalid("invalid sccache `key_hex`"));
+        }
+        let prefix = header
+            .get("input_root_prefix")
+            .and_then(Value::as_str)
+            .or_else(|| header.get("path_prefix").and_then(Value::as_str))
+            .unwrap_or("");
+        let explicit_repo = match header.get("repo") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                check_repo_id(s)?;
+                Some(s.clone())
+            }
+            Some(_) => return Err(OpError::invalid("`repo` must be a string")),
+        };
+
+        let cfg = self.cfg_snapshot();
+        let candidates: Vec<String> = if let Some(r) = explicit_repo {
+            vec![r]
+        } else {
+            let mut repos = BTreeSet::new();
+            for (k, _) in self.store.kv_prefix_scan(KvPartition::Repos, &[])? {
+                if let Ok(r) = std::str::from_utf8(&k)
+                    && validate_repo_id(r).is_ok()
+                {
+                    repos.insert(r.to_owned());
+                }
+            }
+            repos.extend(cfg.acls.repos.keys().cloned());
+            if repos.is_empty() {
+                vec![String::new()]
+            } else {
+                repos.into_iter().collect()
+            }
+        };
+
+        let dir = KvPrincipalDirectory::new(self.backend());
+        for r in candidates {
+            let repo_epoch = if r.is_empty() {
+                0
+            } else {
+                dir.repo(&r)?.map_or(0, |rec| rec.acl_epoch)
+            };
+            let effective_epoch = cfg.acl_epoch.max(repo_epoch);
+            let acl_hash = cfg.acls.acl_domain_hash(&r, effective_epoch, prefix);
+            let acl_bytes = acl_hash.to_bytes();
+            let cache_key = sccache_cache_key(&acl_bytes, key_hex);
+            let Some(v) = self
+                .store
+                .kv_get(KvPartition::SccacheCache, &cache_key)?
+            else {
+                continue;
+            };
+            let Ok(entry) = CacheEntry::decode(&v) else {
+                self.store.kv_delete(KvPartition::SccacheCache, &cache_key)?;
+                continue;
+            };
+            let bytes = match self.load_sccache_blob_bytes(&entry.id) {
+                Ok(Some(b)) => b,
+                Ok(None) | Err(_) => {
+                    let mut batch = WriteBatch::new();
+                    batch.delete(KvPartition::SccacheCache, cache_key);
+                    batch.delete(
+                        KvPartition::SccacheLru,
+                        sccache_lru_key(entry.last_used_ns, &acl_bytes, key_hex),
+                    );
+                    self.store.kv_write_batch(batch)?;
+                    return Ok(vec![try_ok_frame(rid, json!({"hit": false}))?]);
+                }
+            };
+            if bytes.len() > FrameLimits::default().max_stream_chunk {
+                return Err(OpError::new(
+                    WireErrorCode::SizeLimitExceeded,
+                    format!(
+                        "sccache entry {} ({} bytes) exceeds frame chunk limit",
+                        entry.id,
+                        bytes.len()
+                    ),
+                ));
+            }
+            let now = self
+                .monotonic_now_ns()
+                .max(entry.last_used_ns.saturating_add(1));
+            let updated = CacheEntry {
+                last_used_ns: now,
+                ..entry
+            };
+            let mut batch = WriteBatch::new();
+            batch.delete(
+                KvPartition::SccacheLru,
+                sccache_lru_key(entry.last_used_ns, &acl_bytes, key_hex),
+            );
+            batch.put(
+                KvPartition::SccacheLru,
+                sccache_lru_key(now, &acl_bytes, key_hex),
+                Vec::new(),
+            );
+            batch.put(
+                KvPartition::SccacheCache,
+                cache_key,
+                updated.encode().to_vec(),
+            );
+            self.store.kv_write_batch(batch)?;
+
+            return Ok(vec![try_ok_frame_with_payload(
+                rid,
+                json!({
+                    "hit": true,
+                    "repo": r,
+                    "blob_id": entry.id,
+                    "bytes": bytes.len(),
+                    "last_used_ns": now,
+                    "acl_domain_hash": acl_hash,
+                }),
+                bytes,
+            )?]);
+        }
+
+        Ok(vec![try_ok_frame(rid, json!({"hit": false}))?])
+    }
+
+    fn load_sccache_blob_bytes(&self, id: &ObjectId) -> OpResult<Option<Vec<u8>>> {
+        if self.store.is_purged(id)? || !self.store.has_obj(id)? {
+            return Ok(None);
+        }
+        let obj = match self.store.get_model_object(id) {
+            Ok(o) => o,
+            Err(StoreError::NotFound(_) | StoreError::Purged(_)) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let WotObject::Blob(blob) = obj else {
+            return Err(OpError::invalid(format!(
+                "sccache entry {id} is not a BlobObject"
+            )));
+        };
+        match blob {
+            BlobObject::Inline(b) => Ok(Some(b)),
+            BlobObject::Chunked { total_size, chunks } => {
+                if total_size > FrameLimits::default().max_stream_chunk as u64 {
+                    return Ok(Some(vec![0u8; FrameLimits::default().max_stream_chunk + 1]));
+                }
+                let mut out = Vec::with_capacity(usize::try_from(total_size).unwrap_or(0));
+                for c in chunks {
+                    if self.store.is_purged(&c.chunk_id)? {
+                        return Ok(None);
+                    }
+                    match self.store.get_model_object(&c.chunk_id) {
+                        Ok(WotObject::Chunk(ch)) => out.extend_from_slice(&ch.data),
+                        Ok(_) => {
+                            return Err(OpError::invalid(format!(
+                                "chunk {} is not a ChunkObject",
+                                c.chunk_id
+                            )));
+                        }
+                        Err(StoreError::NotFound(_) | StoreError::Purged(_)) => return Ok(None),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Ok(Some(out))
+            }
+        }
     }
 
     // ───────────── GC and purge ─────────────
@@ -701,7 +1445,80 @@ impl EngineDispatcher {
         }))
     }
 
+    fn collect_all_repos(&self, seed_repo: &str) -> OpResult<BTreeSet<String>> {
+        let mut repos = BTreeSet::new();
+        repos.insert(seed_repo.to_owned());
+        for (k, _) in self.store.kv_prefix_scan(KvPartition::Repos, &[])? {
+            if let Ok(r) = std::str::from_utf8(&k)
+                && !r.is_empty()
+            {
+                repos.insert(r.to_owned());
+            }
+        }
+        for (k, _) in self.store.kv_prefix_scan(KvPartition::Derived, &[])? {
+            if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 0) {
+                repos.insert(r.to_owned());
+            }
+        }
+        for (k, _) in self.store.kv_prefix_scan(KvPartition::MainSeq, &[])? {
+            if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 1) {
+                repos.insert(r.to_owned());
+            }
+        }
+        for (k, _) in self.store.kv_prefix_scan(KvPartition::RefHeads, &[])? {
+            if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 1) {
+                repos.insert(r.to_owned());
+            }
+        }
+        Ok(repos)
+    }
+
+    fn repo_main_reaches_purged(
+        &self,
+        repo: &str,
+        gone: &HashSet<ObjectId>,
+        cache: &mut HashMap<String, bool>,
+    ) -> bool {
+        if let Some(&tainted) = cache.get(repo) {
+            return tainted;
+        }
+        let full_key = main_seq_key(main_shard(repo), repo, 0);
+        let prefix = &full_key[..full_key.len() - 8];
+        let Ok(rows) = self.store.kv_prefix_scan(KvPartition::MainSeq, prefix) else {
+            cache.insert(repo.to_owned(), true);
+            return true;
+        };
+        let tainted = if rows.is_empty() {
+            // No main_seq history in store (e.g. synthetic derived entry): fail safe and scrub.
+            true
+        } else {
+            let mut visited = HashSet::new();
+            let mut hit = false;
+            for (_, v) in rows {
+                if let Ok(entry) = MainSeqEntry::decode(&v) {
+                    if self.object_reaches_purged_with_visited(entry.tree, gone, &mut visited)
+                        || self.object_reaches_purged_with_visited(
+                            entry.revision,
+                            gone,
+                            &mut visited,
+                        )
+                    {
+                        hit = true;
+                        break;
+                    }
+                } else {
+                    hit = true;
+                    break;
+                }
+            }
+            hit
+        };
+        cache.insert(repo.to_owned(), tainted);
+        tainted
+    }
+
     fn purge_blob(&self, repo: &str, blob_id: ObjectId, epoch: u64, purged_ns: i64) -> OpResult<Value> {
+        check_repo_id(repo)?;
         let rep = self.store.purge_blob_with_chunks(&blob_id, purged_ns)?;
         if epoch != 0 && epoch != rep.epoch {
             tracing::warn!(
@@ -709,12 +1526,77 @@ impl EngineDispatcher {
                 rep.epoch
             );
         }
-        wot_search::purge_trigram_blob(self.backend(), repo, &blob_id).map_err(VcsError::from)?;
-        let blame_rows =
-            wot_derived::purge_blame_cache(self.backend(), repo, None).map_err(VcsError::from)?;
+
         let mut gone = rep.scrubbed_chunks.clone();
         gone.push(blob_id);
+        let gone_set: HashSet<ObjectId> = gone.iter().copied().collect();
+
+        let repos = self.collect_all_repos(repo)?;
+        let mut blame_rows = 0usize;
+        for r in &repos {
+            wot_search::purge_trigram_blob(self.backend(), r, &blob_id).map_err(VcsError::from)?;
+            blame_rows += wot_derived::purge_blame_cache(self.backend(), r, None)
+                .map_err(VcsError::from)?;
+        }
+
+        let mut derived_rows = 0usize;
+        let mut batch = WriteBatch::new();
+        let mut repo_tainted_cache: HashMap<String, bool> = HashMap::new();
+        for (k, _) in self.store.kv_prefix_scan(KvPartition::Derived, &[])? {
+            let Some((r_name, kind, subkey)) = parse_len_prefixed_repo(&k, 0) else {
+                continue;
+            };
+            match kind {
+                wot_derived::DERIVED_KIND_BLAME => {
+                    batch.delete(KvPartition::Derived, k);
+                    blame_rows += 1;
+                }
+                wot_derived::DERIVED_KIND_SCIP => {
+                    let drop_row = if subkey.len() != 32 {
+                        true
+                    } else if let Ok(rev_id) = ObjectId::from_slice(subkey) {
+                        match self.store.get_model_object(&rev_id) {
+                            Ok(_) => self.object_reaches_purged(rev_id, &gone_set),
+                            Err(_) => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if drop_row {
+                        batch.delete(KvPartition::Derived, k);
+                        derived_rows += 1;
+                    }
+                }
+                wot_derived::DERIVED_KIND_PKG_GRAPH | wot_derived::DERIVED_KIND_OWNERS
+                    if self.repo_main_reaches_purged(r_name, &gone_set, &mut repo_tainted_cache) =>
+                {
+                    batch.delete(KvPartition::Derived, k);
+                    derived_rows += 1;
+                }
+                _ => {}
+            }
+        }
+        if !batch.is_empty() {
+            self.store.kv_write_batch(batch)?;
+        }
+
+        let sccache_rows = self.drop_sccache_refs(&gone_set)?;
         let cache_rows = self.drop_action_cache_refs(&gone)?;
+
+        self.record_audit(
+            "purge_blob",
+            Some(repo),
+            "@brain",
+            json!({
+                "blob_id": rep.blob_id,
+                "epoch": rep.epoch,
+                "repos_scrubbed": repos.len(),
+                "derived_rows_dropped": derived_rows,
+                "sccache_rows_dropped": sccache_rows,
+                "action_cache_rows_dropped": cache_rows,
+            }),
+        )?;
+
         Ok(json!({
             "epoch": rep.epoch,
             "requested_epoch": epoch,
@@ -724,7 +1606,10 @@ impl EngineDispatcher {
             "shards_rewritten": rep.shards_rewritten,
             "segments_rewritten": rep.segments_rewritten,
             "blame_rows_dropped": blame_rows,
+            "derived_rows_dropped": derived_rows,
+            "sccache_rows_dropped": sccache_rows,
             "action_cache_rows_dropped": cache_rows,
+            "repos_scrubbed": repos.len(),
         }))
     }
 
@@ -793,9 +1678,52 @@ impl EngineDispatcher {
         Ok(n)
     }
 
+    fn drop_sccache_refs(&self, gone_set: &HashSet<ObjectId>) -> OpResult<usize> {
+        let mut batch = WriteBatch::new();
+        let mut n = 0usize;
+        for (k, v) in self.store.kv_prefix_scan(KvPartition::SccacheCache, &[])? {
+            let entry_opt = CacheEntry::decode(&v).ok();
+            let refs_gone = match entry_opt {
+                Some(entry) => {
+                    gone_set.contains(&entry.id)
+                        || !self.store.has_obj(&entry.id)?
+                        || self.object_reaches_purged(entry.id, gone_set)
+                }
+                None => true,
+            };
+            if refs_gone {
+                batch.delete(KvPartition::SccacheCache, k.clone());
+                if let Some(entry) = entry_opt
+                    && k.len() > 32
+                {
+                    let acl: [u8; 32] = k[..32].try_into().expect("32 bytes");
+                    let key_hex = String::from_utf8_lossy(&k[32..]);
+                    batch.delete(
+                        KvPartition::SccacheLru,
+                        sccache_lru_key(entry.last_used_ns, &acl, &key_hex),
+                    );
+                }
+                n += 1;
+            }
+        }
+        if !batch.is_empty() {
+            self.store.kv_write_batch(batch)?;
+        }
+        Ok(n)
+    }
+
     fn object_reaches_purged(&self, root: ObjectId, gone: &HashSet<ObjectId>) -> bool {
-        let mut stack = vec![root];
         let mut visited = HashSet::new();
+        self.object_reaches_purged_with_visited(root, gone, &mut visited)
+    }
+
+    fn object_reaches_purged_with_visited(
+        &self,
+        root: ObjectId,
+        gone: &HashSet<ObjectId>,
+        visited: &mut HashSet<ObjectId>,
+    ) -> bool {
+        let mut stack = vec![root];
         while let Some(id) = stack.pop() {
             if !visited.insert(id) {
                 continue;
@@ -961,7 +1889,7 @@ impl EngineDispatcher {
 
     /// Evict least-recently-used rows (never `keep`) while the cache exceeds its byte cap.
     fn evict_action_cache(&self, keep: &[u8; 64]) -> OpResult<usize> {
-        let max = self.cfg.action_cache_max_bytes;
+        let max = self.cfg_snapshot().action_cache_max_bytes;
         let mut total: u64 = 0;
         for (_, v) in self.store.kv_prefix_scan(KvPartition::ActionCache, &[])? {
             if let Ok(e) = CacheEntry::decode(&v) {
@@ -996,6 +1924,36 @@ impl EngineDispatcher {
             self.store.kv_write_batch(batch)?;
         }
         Ok(evicted)
+    }
+}
+
+fn parse_len_prefixed_repo(key: &[u8], offset: usize) -> Option<(&str, u8, &[u8])> {
+    let hdr = key.get(offset..offset + 2)?;
+    let rlen = usize::from(u16::from_be_bytes([hdr[0], hdr[1]]));
+    let r_start = offset + 2;
+    let r_end = r_start.checked_add(rlen)?;
+    let repo_bytes = key.get(r_start..r_end)?;
+    let repo = std::str::from_utf8(repo_bytes).ok()?;
+    let rest = key.get(r_end..)?;
+    if let Some((&first, tail)) = rest.split_first() {
+        Some((repo, first, tail))
+    } else {
+        Some((repo, 0, &[]))
+    }
+}
+
+fn op_err_from_git(e: wot_git::GitError) -> OpError {
+    let code = e.wire_code();
+    let msg = e.to_string();
+    match e {
+        wot_git::GitError::Rejected(violations) => {
+            let v: Vec<Value> = violations
+                .iter()
+                .map(wot_git::Violation::to_json)
+                .collect();
+            OpError::new(code, msg).with_details(json!({ "violations": v }))
+        }
+        _ => OpError::new(code, msg),
     }
 }
 
@@ -1355,6 +2313,11 @@ mod tests {
         })));
         let trace = d.store.take_durability_trace();
         assert_eq!(trace.last(), Some(&DurabilityEvent::RefsCommit), "{trace:?}");
+        assert_eq!(
+            trace.iter().filter(|e| **e == DurabilityEvent::ObjIdxPersist).count(),
+            1,
+            "cas_batch_ref_commit must flush objects once without double flush: {trace:?}"
+        );
         let fsync = trace.iter().position(|e| matches!(e, DurabilityEvent::PackFsync { .. })).expect("pack fsync");
         let persist = trace.iter().position(|e| *e == DurabilityEvent::ObjIdxPersist).expect("obj_idx persist");
         assert!(fsync < persist && persist < trace.len() - 1, "{trace:?}");
@@ -1995,8 +2958,10 @@ mod tests {
         assert_eq!(err(&r).0, "path_invalid");
         let r = call_raw(&d, &json!({"v": 2, "req_id": "q3", "op": "kv_get", "part": "repos", "key_b64": ""}), Vec::new());
         assert_eq!(err(&r).0, "path_invalid");
-        let r = call(&d, "git_import", json!({"repo": "r", "url": "u", "incremental": false}));
+        let r = call_raw(&d, &json!({"v": 1, "req_id": "q4", "op": "frobnicate"}), Vec::new());
         assert_eq!(err(&r).0, "not_found");
+        let r = call(&d, "git_import", json!({"repo": "r", "url": "u", "incremental": false}));
+        assert_eq!(err(&r).0, "path_invalid");
     }
 
     fn encode(h: &Value, payload: &[u8]) -> Vec<u8> {
@@ -2069,5 +3034,684 @@ mod tests {
         let mut out = Vec::new();
         run_frame_loop(&d, &mut [].as_slice(), &mut out).unwrap();
         assert!(out.is_empty());
+    }
+
+    fn seed_named_user_session(d: &EngineDispatcher, user: &str, token: &str) {
+        let dir = KvPrincipalDirectory::new(d.backend());
+        let key = format!("key-{user}").into_bytes();
+        dir.put_user(
+            user,
+            &UserRecord {
+                display_name: user.to_owned(),
+                email: format!("{user}@example.com"),
+                login_keys: vec![key.clone()],
+                brain_owner: false,
+                disabled: false,
+            },
+        )
+        .unwrap();
+        dir.put_session(
+            token,
+            &SessionRecord {
+                principal_kind: wot_model::PrincipalKind::User,
+                user_id: user.to_owned(),
+                via: vec![],
+                grant: None,
+                expires_ns: now_ns() + 3_600_000_000_000,
+                revoked: false,
+                login_key_fp: login_key_fingerprint(&key),
+                login_ns: now_ns(),
+                hw_flags: 0,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reload_acls_swaps_rules_dynamically_and_validates_toml() {
+        let (_dir, d) = setup();
+        seed_named_user_session(&d, "alice", "tok-alice");
+        seed_named_user_session(&d, "bob", "tok-bob");
+
+        // Create a repo commit as alice.
+        let raw = b"secret = 42\n".to_vec();
+        let ticket = ok(&upload(&d, &raw, json!({"caller_principal": "token:tok-alice"})));
+        let commit_data = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "commit",
+                "caller_principal": "token:tok-alice",
+                "args": {
+                    "repo": "r1",
+                    "edits": [{"kind": "write_bytes", "path": "secrets/key.txt", "upload_id": ticket["upload_id"]}],
+                    "description": "seed secret"
+                }
+            }),
+        ));
+        let cid = commit_data["change_id"].as_str().unwrap().to_owned();
+
+        // Initially no ACLs => bob can read `secrets/key.txt`.
+        ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "read",
+                "caller_principal": "token:tok-bob",
+                "args": {"repo": "r1", "path": "secrets/key.txt", "at": format!("change:{cid}")}
+            }),
+        ));
+
+        // Reload inline ACLs denying bob from `secrets/`.
+        let acl1 = r#"
+[groups]
+owners = ["alice"]
+
+[repos.r1]
+rules = [
+  { path_prefix = "secrets/", read = ["group:owners"], write = ["group:owners"] },
+  { path_prefix = "", read = ["*"], write = ["*"] }
+]
+"#;
+        let rep = ok(&call(&d, "reload_acls", json!({"acls_toml": acl1})));
+        assert_eq!(rep["ok"], true);
+        assert_eq!(rep["acl_epoch"], 1);
+
+        let denied = call(
+            &d,
+            "api_call",
+            json!({
+                "method": "read",
+                "caller_principal": "token:tok-bob",
+                "args": {"repo": "r1", "path": "secrets/key.txt", "at": format!("change:{cid}")}
+            }),
+        );
+        assert_eq!(err(&denied).0, "acl_denied");
+
+        // Invalid TOML must fail and keep previous active ACLs (epoch stays 1).
+        let bad = call(&d, "reload_acls", json!({"acls_toml": "not = [valid toml"}));
+        assert_eq!(err(&bad).0, "path_invalid");
+        let still_denied = call(
+            &d,
+            "api_call",
+            json!({
+                "method": "read",
+                "caller_principal": "token:tok-bob",
+                "args": {"repo": "r1", "path": "secrets/key.txt", "at": format!("change:{cid}")}
+            }),
+        );
+        assert_eq!(err(&still_denied).0, "acl_denied");
+
+        // Reload via `"path"` granting `bob` read access.
+        let acl_file = _dir.path().join("acls.toml");
+        std::fs::write(
+            &acl_file,
+            r#"
+[repos.r1]
+rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
+"#,
+        )
+        .unwrap();
+        let rep2 = ok(&call(&d, "reload_acls", json!({"path": acl_file})));
+        assert_eq!(rep2["ok"], true);
+        assert_eq!(rep2["acl_epoch"], 2);
+        ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "read",
+                "caller_principal": "token:tok-bob",
+                "args": {"repo": "r1", "path": "secrets/key.txt", "at": format!("change:{cid}")}
+            }),
+        ));
+    }
+
+    #[test]
+    fn collect_gc_roots_returns_store_roots() {
+        let (_dir, d) = setup();
+        let rev = ObjectId::hash_bytes(b"gc-root-rev");
+        let shard = shard_for_ref("r1", "main");
+        ok(&call(
+            &d,
+            "cas_batch_ref_commit",
+            json!({
+                "shard": shard,
+                "updates": [update("r1", "main", 0, None, rev)],
+                "main_append": {"repo": "r1", "main_seq": 1, "revision_id": rev, "tree_id": rev, "landed_ns": 5},
+            }),
+        ));
+        let expected = wot_store::collect_all_gc_roots(d.backend()).unwrap();
+        assert!(expected.contains(&rev));
+        let res = ok(&call(&d, "collect_gc_roots", json!({})));
+        let got: Vec<ObjectId> = serde_json::from_value(res["roots"].clone()).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn upload_isolation_by_caller_principal_ttl_and_capacity_bounds() {
+        let (_dir, d) = setup();
+        seed_named_user_session(&d, "alice", "tok-alice");
+        seed_named_user_session(&d, "bob", "tok-bob");
+
+        let raw = b"shared content uploaded concurrently by two callers".to_vec();
+        let (id, packets) = wot_proto::bao::encode_all_chunks(&raw).unwrap();
+
+        // Both Alice and Bob concurrently open uploads for the SAME ObjectId.
+        ok(&call(
+            &d,
+            "put_obj_start",
+            json!({"id": id, "total_len": raw.len(), "caller_principal": "token:tok-alice"}),
+        ));
+        ok(&call(
+            &d,
+            "put_obj_start",
+            json!({"id": id, "total_len": raw.len(), "caller_principal": "token:tok-bob"}),
+        ));
+
+        // Explicit wrong/null caller cannot chunk or finalize Alice's or Bob's upload.
+        let bad_null = call(&d, "put_obj_end", json!({"id": id, "caller_principal": Value::Null}));
+        assert_eq!(err(&bad_null).0, "not_found");
+
+        // Omitting caller_principal while two callers concurrently own `id` is refused as ambiguous.
+        let ambig = call(&d, "put_obj_end", json!({"id": id}));
+        assert_eq!(err(&ambig).0, "path_invalid");
+
+        // Bob sends a corrupt chunk -> discards ONLY Bob's upload; Alice's remains intact!
+        let mut corrupt = packets[0].clone();
+        corrupt.data[0] ^= 0xff;
+        let bob_err = call_raw(
+            &d,
+            &header(
+                "put_obj_chunk",
+                json!({"id": id, "chunk_idx": 0, "caller_principal": "token:tok-bob"}),
+            ),
+            corrupt.encode().unwrap(),
+        );
+        assert_eq!(err(&bob_err).0, "missing_object");
+        let bob_end = call(
+            &d,
+            "put_obj_end",
+            json!({"id": id, "caller_principal": "token:tok-bob"}),
+        );
+        assert_eq!(err(&bob_end).0, "not_found");
+
+        for p in &packets {
+            ok(&call_raw(
+                &d,
+                &header(
+                    "put_obj_chunk",
+                    json!({"id": id, "chunk_idx": p.chunk_idx, "caller_principal": "token:tok-alice"}),
+                ),
+                p.encode().unwrap(),
+            ));
+        }
+        let ticket = ok(&call(
+            &d,
+            "put_obj_end",
+            json!({"id": id, "caller_principal": "token:tok-alice"}),
+        ));
+        assert!(ticket["upload_id"].as_str().unwrap().starts_with("user:alice/"));
+
+        // Idle TTL eviction cleans stale uploads when time passes beyond `upload_lease_secs`.
+        let ttl_cfg = VcsConfig {
+            upload_lease_secs: 5,
+            ..VcsConfig::default()
+        };
+        let (_d2, d2) = setup_with(ttl_cfg);
+        let stale_bytes = b"stale-upload".to_vec();
+        let (stale_id, _) = wot_proto::bao::encode_all_chunks(&stale_bytes).unwrap();
+        ok(&call(
+            &d2,
+            "put_obj_start",
+            json!({"id": stale_id, "total_len": stale_bytes.len()}),
+        ));
+        {
+            let mut ups = lock(&d2.uploads);
+            let u = ups.get_mut(&(None, stale_id)).unwrap();
+            u.last_activity_ns -= 10_000_000_000;
+        }
+        assert_eq!(err(&call(&d2, "put_obj_end", json!({"id": stale_id}))).0, "not_found");
+
+        // Concurrent upload count cap rejects `(MAX_CONCURRENT_UPLOADS + 1)`-th open upload.
+        for i in 0..MAX_CONCURRENT_UPLOADS {
+            let b = format!("cap-item-{i}").into_bytes();
+            let oid = ObjectId::hash_bytes(&b);
+            ok(&call(&d2, "put_obj_start", json!({"id": oid, "total_len": b.len()})));
+        }
+        let over_b = b"over-cap".to_vec();
+        let over_id = ObjectId::hash_bytes(&over_b);
+        let over = call(
+            &d2,
+            "put_obj_start",
+            json!({"id": over_id, "total_len": over_b.len()}),
+        );
+        assert_eq!(err(&over).0, "size_limit_exceeded");
+    }
+
+    #[test]
+    fn multi_frame_api_call_frame_too_large_emits_single_error_without_trailing_frames() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+        // 1. Direct frame_api_reply test: Frame 0 > 4 MiB + trailing payload_frames returns Err
+        //    so caller never emits partial trailing frames.
+        let err_rep = EngineDispatcher::frame_api_reply(
+            "req-direct",
+            wot_vcs::ApiReply {
+                data: json!({"huge": "x".repeat(5 * 1024 * 1024)}),
+                payload_frames: vec![b"trailing-chunk".to_vec()],
+            },
+        );
+        assert!(matches!(
+            err_rep,
+            Err(OpError {
+                code: WireErrorCode::FrameTooLarge,
+                ..
+            })
+        ));
+
+        // 2. End-to-end `sync_pull` over `run_frame_loop`: incompressible 1.2 MiB pack streams cleanly
+        //    across `1 + N` chunked frames (`stream_chunks == 2`) without bloating Frame 0 JSON or
+        //    desyncing the following `kv_put`.
+        let mut big = Vec::with_capacity(1_200_000);
+        let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+        while big.len() < 1_200_000 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            big.extend_from_slice(&s.to_le_bytes());
+        }
+        let ticket = ok(&upload(&d, &big, json!({"caller_principal": "token:tok-alice"})));
+        let commit_data = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "commit",
+                "caller_principal": "token:tok-alice",
+                "args": {
+                    "repo": "r1",
+                    "edits": [{"kind": "write_bytes", "path": "huge.bin", "upload_id": ticket["upload_id"]}],
+                    "description": "huge pull test"
+                }
+            }),
+        ));
+        let cid = commit_data["change_id"].as_str().unwrap().to_owned();
+
+        let mut input = encode(
+            &header(
+                "api_call",
+                json!({
+                    "method": "sync_pull",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r1", "since_main_seq": 0, "change_ids": [cid]}
+                }),
+            ),
+            b"",
+        );
+        let followup = header(
+            "kv_put",
+            json!({"part": "repos", "key_b64": B64.encode(b"sync"), "val_b64": B64.encode(b"ok")}),
+        );
+        input.extend(encode(&followup, b""));
+
+        let mut out = Vec::new();
+        run_frame_loop(&d, &mut input.as_slice(), &mut out).unwrap();
+        let replies = decode_all(&out);
+        assert_eq!(
+            replies.len(),
+            4,
+            "1.2 MiB sync_pull must emit Frame 0 + 2 stream_chunks + next kv_put: {replies:?}"
+        );
+        assert_eq!(replies[0]["ok"], true);
+        assert_eq!(replies[0]["data"]["stream_chunks"], 2);
+        assert_eq!(replies[0]["data"]["pack_stream"], json!([]));
+        assert_eq!(replies[1]["data"]["chunk_idx"], 0);
+        assert_eq!(replies[2]["data"]["chunk_idx"], 1);
+        assert_eq!(replies[3]["req_id"], "req-kv_put");
+        assert_eq!(replies[3]["ok"], true);
+
+        // 3. `run_frame_loop` with an oversized control reply (`FrameTooLarge`) keeps subsequent frames synced.
+        let mut oversized_in = encode(
+            &header(
+                "api_call",
+                json!({
+                    "method": "echo_unknown_huge",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r1"}
+                }),
+            ),
+            b"",
+        );
+        oversized_in.extend(encode(&followup, b""));
+        let mut out2 = Vec::new();
+        run_frame_loop(&d, &mut oversized_in.as_slice(), &mut out2).unwrap();
+        let replies2 = decode_all(&out2);
+        assert_eq!(replies2.len(), 2);
+        assert_eq!(replies2[0]["ok"], false);
+        assert_eq!(replies2[1]["req_id"], "req-kv_put");
+        assert_eq!(replies2[1]["ok"], true);
+    }
+
+    #[test]
+    fn git_import_in_engine_persists_and_updates_ref_heads_main() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/fixtures/git/basic_history.bundle");
+        if !bundle.exists() {
+            return;
+        }
+        {
+            let store = Arc::new(FjallPackStore::open(dir.path()).unwrap());
+            let d = EngineDispatcher::new(store.clone(), VcsConfig::default());
+            let imp = ok(&call(
+                &d,
+                "git_import",
+                json!({"repo": "eng-git", "url": bundle, "incremental": true}),
+            ));
+            let last_seq = imp["main_seq_last"].as_u64().unwrap();
+            assert!(last_seq > 0);
+            let main_rows = wot_git::import::read_main_seq(d.backend(), "eng-git").unwrap();
+            let expected_tip = main_rows.last().unwrap().1;
+            let rh = read_ref_head(d.backend(), "eng-git", "main")
+                .unwrap()
+                .expect("ref_heads[\"main\"] must be populated after git_import");
+            assert_eq!(rh.head, expected_tip);
+            assert!(verify_ref_chain(d.backend(), "eng-git", "main").unwrap());
+            assert!(wot_store::verify_pack_store(&d.store, &wot_store::VerifyOptions::default()).unwrap().ok);
+
+            // git_read_map works in-process too.
+            let tip_git = imp["tip_git_oid"].as_str().unwrap().to_owned();
+            let map = ok(&call(&d, "git_read_map", json!({"repo": "eng-git", "git_oid": tip_git})));
+            assert_eq!(map["found"], true);
+
+            // git_export works in-process too.
+            let export_dir = dir.path().join("out.git");
+            let exp = ok(&call(
+                &d,
+                "git_export",
+                json!({"repo": "eng-git", "target": export_dir, "force_with_lease": false}),
+            ));
+            assert_eq!(exp["tip_git_oid"], tip_git);
+        }
+        // Reopen store immediately and verify ref_heads["main"] persisted cleanly across restart.
+        let reopened = FjallPackStore::open(dir.path()).unwrap();
+        let main_rows = wot_git::import::read_main_seq(&reopened, "eng-git").unwrap();
+        let rh = read_ref_head(&reopened, "eng-git", "main").unwrap().unwrap();
+        assert_eq!(rh.head, main_rows.last().unwrap().1);
+    }
+
+    #[test]
+    fn purge_blob_scrubs_all_repos_and_derived_indexes_and_sccache() {
+        let (_dir, d) = setup();
+        let secret = d
+            .store
+            .put_model_object(&WotObject::Blob(BlobObject::Inline(
+                b"top secret credential token".to_vec(),
+            )))
+            .unwrap();
+        let clean = d
+            .store
+            .put_model_object(&WotObject::Blob(BlobObject::Inline(b"clean\n".to_vec())))
+            .unwrap();
+
+        let make_tree = |entries: Vec<(String, ObjectId)>| {
+            let mut tes: Vec<TreeEntry> = entries
+                .into_iter()
+                .map(|(n, id)| TreeEntry {
+                    name: n.into_bytes(),
+                    kind: EntryKind::File,
+                    id: EntryId::Wot(id),
+                    size: 10,
+                })
+                .collect();
+            tes.sort_by(|a, b| a.name.cmp(&b.name));
+            d.store
+                .put_model_object(&WotObject::Tree(TreeObject::new(tes, None).unwrap()))
+                .unwrap()
+        };
+        let make_rev = |tree: ObjectId, desc: &str| {
+            d.store
+                .put_model_object(&WotObject::Revision(RevisionObject {
+                    tree,
+                    parents: Vec::new(),
+                    changed: Vec::new(),
+                    change_id: ChangeId::new_v7(),
+                    description: desc.to_owned(),
+                    by: ByChain::user("alice", "Alice", "alice@example.com"),
+                    provenance: Provenance::default(),
+                    timestamps: Timestamps {
+                        author_ns: 1,
+                        author_tz_min: 0,
+                        commit_ns: 1,
+                        commit_tz_min: 0,
+                    },
+                    git_meta_hash: None,
+                    co_authors: Vec::new(),
+                    predecessors: Vec::new(),
+                    git_author: None,
+                }))
+                .unwrap()
+        };
+
+        let t_secret1 = make_tree(vec![("secret.rs".into(), secret)]);
+        let rev_secret1 = make_rev(t_secret1, "r1 secret");
+        let t_secret2 = make_tree(vec![("other.rs".into(), secret)]);
+        let rev_secret2 = make_rev(t_secret2, "r2 secret");
+        let t_clean2 = make_tree(vec![("ok.rs".into(), clean)]);
+        let rev_clean2 = make_rev(t_clean2, "r2 clean");
+
+        // Land repo1 (seq 1) and repo2 (seq 1 tainted, seq 2 clean) so MainSeq exists.
+        let mut b = WriteBatch::new();
+        b.put(
+            KvPartition::MainSeq,
+            main_seq_key(main_shard("repo1"), "repo1", 1),
+            MainSeqEntry { revision: rev_secret1, tree: t_secret1, landed_ns: 1 }.encode().to_vec(),
+        );
+        b.put(
+            KvPartition::MainSeq,
+            main_seq_key(main_shard("repo2"), "repo2", 1),
+            MainSeqEntry { revision: rev_secret2, tree: t_secret2, landed_ns: 2 }.encode().to_vec(),
+        );
+        b.put(
+            KvPartition::MainSeq,
+            main_seq_key(main_shard("repo2"), "repo2", 2),
+            MainSeqEntry { revision: rev_clean2, tree: t_clean2, landed_ns: 3 }.encode().to_vec(),
+        );
+        // Seed derived entries in BOTH repo1 and repo2: owners, pkg_graph, SCIP, blame.
+        b.put(KvPartition::Derived, wot_derived::owners_map_key("repo1"), vec![1]);
+        b.put(KvPartition::Derived, wot_derived::owners_map_key("repo2"), vec![2]);
+        b.put(KvPartition::Derived, wot_derived::pkg_graph_key("repo1"), vec![3]);
+        b.put(KvPartition::Derived, wot_derived::pkg_graph_key("repo2"), vec![4]);
+        b.put(KvPartition::Derived, wot_derived::scip_index_key("repo1", &rev_secret1), vec![5]);
+        b.put(KvPartition::Derived, wot_derived::scip_index_key("repo2", &rev_secret2), vec![6]);
+        b.put(KvPartition::Derived, wot_derived::scip_index_key("repo2", &rev_clean2), vec![7]);
+        b.put(KvPartition::Derived, wot_derived::blame_cache_key("repo2", "other.rs", 1), vec![8]);
+        // Seed SccacheCache + SccacheLru (one secret, one clean).
+        let acl_bytes = [0x11u8; 32];
+        let sk_secret = sccache_cache_key(&acl_bytes, "aaaa000011112222");
+        let ce_secret = CacheEntry { id: secret, last_used_ns: 10, bytes: 20 };
+        b.put(KvPartition::SccacheCache, sk_secret.clone(), ce_secret.encode().to_vec());
+        b.put(
+            KvPartition::SccacheLru,
+            sccache_lru_key(10, &acl_bytes, "aaaa000011112222"),
+            Vec::new(),
+        );
+        let sk_clean = sccache_cache_key(&acl_bytes, "bbbb000011112222");
+        let ce_clean = CacheEntry { id: clean, last_used_ns: 11, bytes: 6 };
+        b.put(KvPartition::SccacheCache, sk_clean.clone(), ce_clean.encode().to_vec());
+        b.put(
+            KvPartition::SccacheLru,
+            sccache_lru_key(11, &acl_bytes, "bbbb000011112222"),
+            Vec::new(),
+        );
+        d.store.kv_write_batch(b).unwrap();
+
+        // Derive repo2 seq 1 so a real trigram delta (`0x03 | seq`) indexes `secret`.
+        ok(&call(&d, "derive_step", json!({"repo": "repo2", "main_seq": 1})));
+        let trigram_delta_key = wot_search::trigram::build_derived_key(
+            "repo2",
+            3,
+            &[0x03, 0, 0, 0, 0, 0, 0, 0, 1],
+        );
+        let delta_before = d.backend().kv_get(KvPartition::Derived, &trigram_delta_key).unwrap().unwrap();
+        assert!(delta_before.windows(32).any(|w| w == secret.as_bytes()));
+
+        let rep = ok(&call(
+            &d,
+            "purge_blob",
+            json!({"repo": "repo1", "blob_id": secret, "epoch": 1, "purged_ns": 999}),
+        ));
+        assert!(rep["repos_scrubbed"].as_u64().unwrap() >= 2);
+        assert_eq!(rep["sccache_rows_dropped"], 1);
+
+        // Both repo1 AND repo2 tainted derived rows must be gone; clean SCIP rev preserved.
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::owners_map_key("repo1")).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::owners_map_key("repo2")).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::pkg_graph_key("repo1")).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::pkg_graph_key("repo2")).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::scip_index_key("repo1", &rev_secret1)).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::scip_index_key("repo2", &rev_secret2)).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::scip_index_key("repo2", &rev_clean2)).unwrap().is_some());
+        assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::blame_cache_key("repo2", "other.rs", 1)).unwrap().is_none());
+        let delta_after = d.backend().kv_get(KvPartition::Derived, &trigram_delta_key).unwrap().unwrap();
+        assert!(!delta_after.windows(32).any(|w| w == secret.as_bytes()), "trigram delta still contained purged blob id");
+
+        // Tainted SccacheCache + LRU deleted; clean SccacheCache preserved.
+        assert!(d.backend().kv_get(KvPartition::SccacheCache, &sk_secret).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::SccacheLru, &sccache_lru_key(10, &acl_bytes, "aaaa000011112222")).unwrap().is_none());
+        assert!(d.backend().kv_get(KvPartition::SccacheCache, &sk_clean).unwrap().is_some());
+    }
+
+    #[test]
+    fn sccache_get_computes_server_acl_domain_hash_and_returns_raw_payload() {
+        let acls = AclConfig::parse_toml(
+            r#"
+[groups]
+core = ["alice"]
+
+[repos.repo1]
+rules = [
+  { path_prefix = "src/", read = ["group:core"], write = ["group:core"] },
+  { path_prefix = "", read = ["*"], write = ["*"] }
+]
+"#,
+        )
+        .unwrap();
+        let cfg = VcsConfig {
+            acls: acls.clone(),
+            ..VcsConfig::default()
+        };
+        let (_dir, d) = setup_with(cfg);
+
+        let artifact = b"ELF-compiled-object-bytes-12345".to_vec();
+        let blob_id = d
+            .store
+            .put_model_object(&WotObject::Blob(BlobObject::Inline(artifact.clone())))
+            .unwrap();
+        let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let expected_acl = acls.acl_domain_hash("repo1", 0, "");
+        let cache_key = sccache_cache_key(expected_acl.as_bytes(), key_hex);
+        let entry = CacheEntry {
+            id: blob_id,
+            last_used_ns: 5,
+            bytes: artifact.len() as u64,
+        };
+        let mut b = WriteBatch::new();
+        b.put(KvPartition::SccacheCache, cache_key, entry.encode().to_vec());
+        b.put(
+            KvPartition::SccacheLru,
+            sccache_lru_key(5, expected_acl.as_bytes(), key_hex),
+            Vec::new(),
+        );
+        d.store.kv_write_batch(b).unwrap();
+
+        let hit = call(
+            &d,
+            "sccache_get",
+            json!({"repo": "repo1", "key_hex": key_hex, "input_root": ObjectId::ZERO}),
+        );
+        assert_eq!(hit.len(), 1);
+        assert_eq!(ok(&hit)["hit"], true);
+        assert_eq!(ok(&hit)["acl_domain_hash"], json!(expected_acl));
+        assert_eq!(hit[0].1, artifact);
+
+        // Reloading ACLs bumps `acl_epoch` -> cache misses instead of serving stale domain bytes.
+        ok(&call(
+            &d,
+            "reload_acls",
+            json!({
+                "acls_toml": r#"
+[groups]
+core = ["alice", "eve"]
+[repos.repo1]
+rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
+"#
+            }),
+        ));
+        let miss = call(
+            &d,
+            "sccache_get",
+            json!({"repo": "repo1", "key_hex": key_hex, "input_root": ObjectId::ZERO}),
+        );
+        assert_eq!(ok(&miss)["hit"], false);
+        assert!(miss[0].1.is_empty());
+    }
+
+    #[test]
+    fn repo_id_validation_enforced_across_engine_boundaries() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+        let oid = ObjectId::hash_bytes(b"z");
+        for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "bad:repo"] {
+            assert_eq!(
+                err(&call(&d, "derive_step", json!({"repo": bad, "main_seq": 1}))).0,
+                "path_invalid",
+                "derive_step accepted bad repo `{bad}`"
+            );
+            assert_eq!(
+                err(&call(&d, "purge_blob", json!({"repo": bad, "blob_id": oid, "epoch": 1, "purged_ns": 1}))).0,
+                "path_invalid",
+                "purge_blob accepted bad repo `{bad}`"
+            );
+            assert_eq!(
+                err(&call(&d, "git_read_map", json!({"repo": bad, "git_oid": "0000000000000000000000000000000000000001"}))).0,
+                "path_invalid",
+                "git_read_map accepted bad repo `{bad}`"
+            );
+            assert_eq!(
+                err(&call(&d, "api_call", json!({"method": "list", "caller_principal": "token:tok-alice", "args": {"repo": bad, "dir": "", "at": "main@0"}}))).0,
+                "path_invalid",
+                "api_call accepted bad repo `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_sink_writes_durable_log_and_fails_closed() {
+        let (dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+        ok(&call(&d, "reload_acls", json!({"acls_toml": ""})));
+        let log_path = dir.path().join("audit").join("audit.log");
+        let text = std::fs::read_to_string(&log_path).expect("audit.log must be written");
+        assert!(text.contains("\"kind\":\"reload_acls\""), "{text}");
+
+        // Failing audit sink (`audit_dir` pointing at an existing file) MUST fail closed with `enospc`.
+        let file_blocker = dir.path().join("not_a_dir");
+        std::fs::write(&file_blocker, b"blocker").unwrap();
+        let failing = EngineDispatcher::new(d.store.clone(), VcsConfig::default())
+            .with_audit_dir(file_blocker);
+        let res = call(&failing, "reload_acls", json!({"acls_toml": ""}));
+        assert_eq!(err(&res).0, "enospc");
+
+        // `with_audit_sink` custom sink is wired to `WotVcsEngine` too.
+        struct RejectAudit;
+        impl AuditEventSink for RejectAudit {
+            fn record(&self, _event: &AuditEvent) -> VcsResult<()> {
+                Err(VcsError::new(WireErrorCode::Enospc, "injected fail-closed"))
+            }
+        }
+        let custom = EngineDispatcher::new(d.store.clone(), VcsConfig::default())
+            .with_audit_sink(Arc::new(RejectAudit));
+        let custom_res = call(&custom, "reload_acls", json!({"acls_toml": ""}));
+        assert_eq!(err(&custom_res).0, "enospc");
     }
 }

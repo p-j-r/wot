@@ -22,7 +22,7 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
-use wot_model::{ChangeId, MAX_BLOB_BYTES};
+use wot_model::{ChangeId, MAX_BLOB_BYTES, validate_repo_id};
 use wot_proto::{
     Frame, FrameError, FrameLimits, MAX_STREAM_CHUNK, ObjectId, WireError, WireErrorCode,
     WireReply, read_frame,
@@ -35,6 +35,9 @@ use crate::meta::{GitMapEntry, ImportIdentity, ObjKind, git_map_forward_key};
 use crate::sanitize::{Mode, QuarantineContext, Sanitizer, check_direct_push};
 use crate::source::{GitSink, GitSource, ObjectSource};
 use crate::{GitError, GitHashKind, GitOid, Result, oid_hex, parse_oid};
+
+/// Strict upper bound on chunk count accepted by `git_obj_stream` (`to_git`).
+const MAX_OBJECT_CHUNKS: u64 = ((MAX_BLOB_BYTES as u64) / (MAX_STREAM_CHUNK as u64)).saturating_mul(4) + 16;
 
 /// Why [`serve`] returned.
 #[derive(Debug, PartialEq, Eq)]
@@ -61,6 +64,12 @@ fn str_field<'a>(h: &'a Value, k: &str) -> Result<&'a str> {
         .ok_or_else(|| GitError::Invalid(format!("missing string field `{k}`")))
 }
 
+fn repo_field(h: &Value) -> Result<&str> {
+    let repo = str_field(h, "repo")?;
+    validate_repo_id(repo).map_err(|e| GitError::Invalid(e.to_string()))?;
+    Ok(repo)
+}
+
 fn opt_str<'a>(h: &'a Value, k: &str) -> Option<&'a str> {
     h.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
@@ -84,13 +93,19 @@ pub fn parse_at(s: &str) -> Result<ExportAt> {
 }
 
 fn import_options(h: &Value) -> Result<ImportOptions> {
-    let mut o = ImportOptions::new(str_field(h, "repo")?);
+    let mut o = ImportOptions::new(repo_field(h)?);
     o.branch = opt_str(h, "branch").map(str::to_owned);
     o.incremental = h
         .get("incremental")
         .and_then(Value::as_bool)
         .unwrap_or(true);
     o.until = opt_str(h, "until").map(str::to_owned);
+    if let Some(assign) = h.get("assign_main_seq").and_then(Value::as_bool) {
+        o.assign_main_seq = assign;
+    }
+    if let Some(allow) = h.get("allow_diverged").and_then(Value::as_bool) {
+        o.allow_diverged = allow;
+    }
     let mut id = ImportIdentity::default();
     if let Some(v) = opt_str(h, "owner_user_id") {
         v.clone_into(&mut id.owner_user_id);
@@ -106,7 +121,7 @@ fn import_options(h: &Value) -> Result<ImportOptions> {
 }
 
 fn export_options(h: &Value) -> Result<ExportOptions> {
-    let mut o = ExportOptions::new(str_field(h, "repo")?);
+    let mut o = ExportOptions::new(repo_field(h)?);
     if let Some(r) = opt_str(h, "ref") {
         r.clone_into(&mut o.ref_name);
     }
@@ -127,7 +142,7 @@ fn export_options(h: &Value) -> Result<ExportOptions> {
 }
 
 fn read_map(store: &dyn StoreBackend, h: &Value) -> Result<Value> {
-    let repo = str_field(h, "repo")?;
+    let repo = repo_field(h)?;
     let oid = parse_oid(str_field(h, "git_oid")?)?;
     match store.kv_get(KvPartition::GitMap, &git_map_forward_key(repo, &oid)?)? {
         Some(v) => {
@@ -143,7 +158,7 @@ fn read_map(store: &dyn StoreBackend, h: &Value) -> Result<Value> {
 }
 
 fn write_map(store: &dyn StoreBackend, h: &Value) -> Result<Value> {
-    let repo = str_field(h, "repo")?;
+    let repo = repo_field(h)?;
     let oid = parse_oid(str_field(h, "git_oid")?)?;
     let raw = B64
         .decode(str_field(h, "map_cbor_b64")?)
@@ -162,7 +177,7 @@ fn write_map(store: &dyn StoreBackend, h: &Value) -> Result<Value> {
 }
 
 fn check_push(store: &dyn StoreBackend, h: &Value) -> Result<Value> {
-    let repo = str_field(h, "repo")?;
+    let repo = repo_field(h)?;
     let src = GitSource::open(local_path(str_field(h, "url")?)?)?;
     let (ref_name, tip) = src.pick_tip(opt_str(h, "branch"))?;
     let branch_ref = if ref_name.starts_with("refs/") {
@@ -222,8 +237,14 @@ fn obj_stream<R: Read, W: Write>(r: &mut R, w: &mut W, h: &Value, req_id: &str) 
                 "tag" => ObjKind::Tag,
                 k => return Err(GitError::Invalid(format!("unknown object kind `{k}`"))),
             };
-            let size = h.get("size").and_then(Value::as_u64).unwrap_or(0);
-            let n = h.get("chunks").and_then(Value::as_u64).unwrap_or(0);
+            let size = h
+                .get("size")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| GitError::Invalid("missing u64 field `size`".into()))?;
+            let n = h
+                .get("chunks")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| GitError::Invalid("missing u64 field `chunks`".into()))?;
             if size > MAX_BLOB_BYTES as u64 {
                 return Err(GitError::Rejected(vec![crate::sanitize::Violation {
                     kind: crate::sanitize::ViolationKind::BlobTooLarge,
@@ -232,25 +253,82 @@ fn obj_stream<R: Read, W: Write>(r: &mut R, w: &mut W, h: &Value, req_id: &str) 
                     detail: format!("object stream of {size} bytes exceeds {MAX_BLOB_BYTES}"),
                 }]));
             }
+            if n > MAX_OBJECT_CHUNKS {
+                return Err(GitError::Invalid(format!(
+                    "chunk count {n} exceeds maximum {MAX_OBJECT_CHUNKS}"
+                )));
+            }
+            if (size > 0 && n == 0) || (size == 0 && n > 1) {
+                return Err(GitError::Invalid(format!(
+                    "invalid chunk count {n} for size {size}"
+                )));
+            }
+            let min_chunks = size.div_ceil(MAX_STREAM_CHUNK as u64);
+            if n < min_chunks {
+                return Err(GitError::Invalid(format!(
+                    "chunk count {n} cannot carry {size} bytes within {MAX_STREAM_CHUNK}-byte chunks"
+                )));
+            }
             let mut buf = Vec::with_capacity(usize::try_from(size.min(64 << 20)).unwrap_or(0));
+            let mut first_err: Option<GitError> = None;
             for i in 0..n {
                 let f = read_frame(r, limits)
                     .map_err(|e| GitError::Invalid(e.to_string()))?
                     .ok_or_else(|| GitError::Invalid("stream ended before all chunks".into()))?;
-                let hv = f
-                    .header_value()
-                    .map_err(|e| GitError::Invalid(e.to_string()))?;
+                let hv = match f.header_value() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        first_err.get_or_insert_with(|| GitError::Invalid(e.to_string()));
+                        continue;
+                    }
+                };
                 if hv.get("op").and_then(Value::as_str) != Some("git_obj_chunk")
                     || hv.get("idx").and_then(Value::as_u64) != Some(i)
                 {
-                    return Err(GitError::Invalid(format!("expected git_obj_chunk idx {i}")));
+                    first_err.get_or_insert_with(|| {
+                        GitError::Invalid(format!("expected git_obj_chunk idx {i}"))
+                    });
+                    continue;
                 }
-                buf.extend_from_slice(&f.raw_payload);
-                if buf.len() as u64 > size {
-                    return Err(GitError::Invalid(
-                        "stream longer than announced size".into(),
-                    ));
+                if let Some(chunk_rid) = hv.get("req_id").and_then(Value::as_str)
+                    && chunk_rid != req_id
+                {
+                    first_err.get_or_insert_with(|| {
+                        GitError::Invalid(format!(
+                            "chunk req_id `{chunk_rid}` mismatches `{req_id}`"
+                        ))
+                    });
+                    continue;
                 }
+                if f.raw_payload.len() > MAX_STREAM_CHUNK {
+                    first_err.get_or_insert_with(|| {
+                        GitError::Invalid(format!(
+                            "chunk payload {} exceeds {MAX_STREAM_CHUNK}",
+                            f.raw_payload.len()
+                        ))
+                    });
+                    continue;
+                }
+                if let Some(last_flag) = hv.get("last").and_then(Value::as_bool)
+                    && last_flag != (i + 1 == n)
+                {
+                    first_err.get_or_insert_with(|| {
+                        GitError::Invalid(format!("invalid `last` flag at chunk {i}"))
+                    });
+                    continue;
+                }
+                if first_err.is_none() {
+                    if (buf.len() as u64).saturating_add(f.raw_payload.len() as u64) > size {
+                        first_err = Some(GitError::Invalid(
+                            "stream longer than announced size".into(),
+                        ));
+                        continue;
+                    }
+                    buf.extend_from_slice(&f.raw_payload);
+                }
+            }
+            if let Some(e) = first_err {
+                return Err(e);
             }
             if buf.len() as u64 != size {
                 return Err(GitError::Invalid(format!(
@@ -272,6 +350,26 @@ fn obj_stream<R: Read, W: Write>(r: &mut R, w: &mut W, h: &Value, req_id: &str) 
             Ok(())
         }
         other => Err(GitError::Invalid(format!("unknown direction `{other}`"))),
+    }
+}
+
+/// Dispatch a single non-streaming `git_*` operation (`git_import`, `git_export`,
+/// `git_read_map`, `git_write_map`, `git_check_push`) against `store`.
+///
+/// Used directly in-process by `wot-engine` (TRIZ #2) as well as the standalone CLI worker.
+pub fn dispatch_git_op(store: &dyn StoreBackend, h: &Value) -> Result<Value> {
+    let op = h.get("op").and_then(Value::as_str).unwrap_or("");
+    match op {
+        "git_import" => import_options(h)
+            .and_then(|o| import_path(store, local_path(str_field(h, "url")?)?, &o))
+            .map(|r| r.to_json()),
+        "git_export" => export_options(h)
+            .and_then(|o| export(store, &o, Path::new(str_field(h, "target")?)))
+            .map(|r| r.to_json()),
+        "git_read_map" => read_map(store, h),
+        "git_write_map" => write_map(store, h),
+        "git_check_push" => check_push(store, h),
+        other => Err(GitError::NotFound(format!("unsupported op `{other}`"))),
     }
 }
 
@@ -319,17 +417,8 @@ pub fn serve<R: Read, W: Write>(
             continue;
         }
         let result: Result<Option<Value>> = match op {
-            "git_import" => import_options(&h)
-                .and_then(|o| import_path(store, local_path(str_field(&h, "url")?)?, &o))
-                .map(|r| Some(r.to_json())),
-            "git_export" => export_options(&h)
-                .and_then(|o| export(store, &o, Path::new(str_field(&h, "target")?)))
-                .map(|r| Some(r.to_json())),
-            "git_read_map" => read_map(store, &h).map(Some),
-            "git_write_map" => write_map(store, &h).map(Some),
-            "git_check_push" => check_push(store, &h).map(Some),
             "git_obj_stream" => obj_stream(reader, writer, &h, &req_id).map(|()| None),
-            other => Err(GitError::NotFound(format!("unsupported op `{other}`"))),
+            _ => dispatch_git_op(store, &h).map(Some),
         };
         match result {
             Ok(Some(data)) => {

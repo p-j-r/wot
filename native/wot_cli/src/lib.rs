@@ -61,6 +61,12 @@ pub struct PersistedWorkspaceEntry {
     pub sparse_paths: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scratch_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmounted_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acl_deny_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symlink_fallbacks: Vec<String>,
     #[serde(default)]
     pub main_seq: u64,
 }
@@ -162,6 +168,31 @@ impl CliError {
             out.push_str(self.next_cmd.trim());
         }
         out
+    }
+
+    /// Format this error as a single structured JSON object for `--json` stderr output.
+    #[must_use]
+    pub fn to_json_error(&self) -> serde_json::Value {
+        let exit_name = match self.exit_code {
+            ExitCode::Ok => "ok",
+            ExitCode::DomainError => "domain_error",
+            ExitCode::CliSyntax => "cli_syntax",
+            ExitCode::PermissionDenied => "permission_denied",
+            ExitCode::BudgetOrQuota => "budget_or_quota",
+            ExitCode::TimeoutOrTransport => "timeout_or_transport",
+        };
+        let error_name = self
+            .wire_code
+            .map_or(exit_name, WireErrorCode::as_str);
+        serde_json::json!({
+            "ok": false,
+            "exit_code": self.exit_code.as_u8(),
+            "error_name": error_name,
+            "wire_code": self.wire_code.map(WireErrorCode::as_str),
+            "reason": self.reason,
+            "context": self.context,
+            "next_cmd": self.next_cmd.trim(),
+        })
     }
 }
 

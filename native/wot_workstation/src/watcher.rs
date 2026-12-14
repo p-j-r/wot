@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use wot_cache_mount::plain::{BaseEntry, ScanOptions, ScanReport, scan_workspace_changes};
-use wot_merge::has_unresolved_conflict_markers;
+use wot_merge::{CONFLICT_SIDECAR_PREFIX, has_unresolved_conflict_markers};
 use wot_model::{SENTINEL_WOT_WS, is_forbidden_git_component};
 
 use crate::Result;
@@ -43,9 +43,15 @@ impl WsLock {
     /// Acquire the workspace lock synchronously.
     #[must_use]
     pub fn lock(&self) -> WsLockGuard<'_> {
-        let mut g = self.held.lock().expect("ws_lock poisoned");
+        let mut g = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while *g {
-            g = self.condvar.wait(g).expect("ws_lock condvar poisoned");
+            g = self
+                .condvar
+                .wait(g)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         *g = true;
         WsLockGuard { lock: self }
@@ -54,7 +60,10 @@ impl WsLock {
     /// Try to acquire the workspace lock without blocking.
     #[must_use]
     pub fn try_lock(&self) -> Option<WsLockGuard<'_>> {
-        let mut g = self.held.lock().expect("ws_lock poisoned");
+        let mut g = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *g {
             None
         } else {
@@ -68,7 +77,10 @@ impl WsLock {
         loop {
             let notified = self.notify.notified();
             {
-                let mut g = self.held.lock().expect("ws_lock poisoned");
+                let mut g = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if !*g {
                     *g = true;
                     return WsLockGuard { lock: self };
@@ -79,7 +91,10 @@ impl WsLock {
     }
 
     fn unlock(&self) {
-        let mut g = self.held.lock().expect("ws_lock poisoned");
+        let mut g = self
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *g = false;
         drop(g);
         self.condvar.notify_all();
@@ -119,7 +134,10 @@ impl WorkspaceLockRegistry {
     /// Obtain the shared `Arc<WsLock>` for `ws_id`.
     #[must_use]
     pub fn get(&self, ws_id: &str) -> Arc<WsLock> {
-        let mut map = self.locks.lock().expect("ws lock registry poisoned");
+        let mut map = self
+            .locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.entry(ws_id.to_owned())
             .or_insert_with(|| Arc::new(WsLock::default()))
             .clone()
@@ -315,7 +333,10 @@ impl WorkspaceWatcher {
     #[must_use]
     pub fn drain_dirty_hints(&self) -> DirtyHintBatch {
         let full = self.needs_full_scan.swap(false, Ordering::SeqCst);
-        let mut g = self.dirty_hints.lock().expect("dirty_hints lock");
+        let mut g = self
+            .dirty_hints
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let paths: Vec<String> = g.iter().cloned().collect();
         g.clear();
         if full {
@@ -370,16 +391,39 @@ fn strip_verbatim_prefix(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+fn strip_prefix_case_aware(path: &Path, prefix: &Path, case_insensitive: bool) -> Option<PathBuf> {
+    if !case_insensitive {
+        return path.strip_prefix(prefix).ok().map(Path::to_path_buf);
+    }
+    let mut path_comps = path.components();
+    for p_comp in prefix.components() {
+        let c = path_comps.next()?;
+        let eq = match (p_comp, c) {
+            (std::path::Component::Normal(a), std::path::Component::Normal(b)) => {
+                a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+            }
+            (std::path::Component::Prefix(a), std::path::Component::Prefix(b)) => a
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
+            (a, b) => a == b,
+        };
+        if !eq {
+            return None;
+        }
+    }
+    Some(path_comps.as_path().to_path_buf())
+}
+
 fn to_rel_path(root: &Path, canonical_root: &Path, path: &Path) -> Option<String> {
     let stripped_path = strip_verbatim_prefix(path);
     let stripped_root = strip_verbatim_prefix(root);
     let stripped_canon = strip_verbatim_prefix(canonical_root);
-    let rel = path
-        .strip_prefix(root)
-        .or_else(|_| path.strip_prefix(canonical_root))
-        .or_else(|_| stripped_path.strip_prefix(&stripped_root))
-        .or_else(|_| stripped_path.strip_prefix(&stripped_canon))
-        .ok()?;
+    let case_insensitive = cfg!(windows);
+    let rel = strip_prefix_case_aware(path, root, case_insensitive)
+        .or_else(|| strip_prefix_case_aware(path, canonical_root, case_insensitive))
+        .or_else(|| strip_prefix_case_aware(&stripped_path, &stripped_root, case_insensitive))
+        .or_else(|| strip_prefix_case_aware(&stripped_path, &stripped_canon, case_insensitive))?;
     let mut parts = Vec::new();
     for comp in rel.components() {
         let std::path::Component::Normal(s) = comp else {
@@ -400,7 +444,11 @@ fn under_prefix(path: &str, prefix: &str) -> bool {
 }
 
 fn is_excluded_hint(rel: &str, scratch_paths: &[String]) -> bool {
-    if rel.split('/').any(|c| is_forbidden_git_component(c) || c == SENTINEL_WOT_WS) {
+    if rel.split('/').any(|c| {
+        is_forbidden_git_component(c)
+            || c == SENTINEL_WOT_WS
+            || c.as_bytes().starts_with(CONFLICT_SIDECAR_PREFIX)
+    }) {
         return true;
     }
     scratch_paths.iter().any(|s| under_prefix(rel, s))
@@ -499,5 +547,33 @@ mod tests {
 
         assert!(path_has_unresolved_conflict_markers(ws_root, "conflict.rs"));
         assert!(!path_has_unresolved_conflict_markers(ws_root, "clean.rs"));
+    }
+
+    #[test]
+    fn conflict_sidecars_are_excluded_from_hints_and_case_insensitive_prefix_works() {
+        assert!(is_excluded_hint(".wot-conflict.app.rs", &[]));
+        assert!(is_excluded_hint("sub/.wot-conflict.bin", &[]));
+        assert!(!is_excluded_hint("sub/app.rs", &[]));
+
+        let td = tempfile::tempdir().unwrap();
+        let ws_root = td.path().join("ws");
+        fs::create_dir_all(&ws_root).unwrap();
+        let reg = WorkspaceLockRegistry::new();
+        let watcher = WorkspaceWatcher::new("ws-sc", &ws_root, vec![], false, reg.get("ws-sc"));
+        let _ = watcher.drain_dirty_hints();
+        watcher.record_hint(".wot-conflict.app.rs");
+        watcher.record_hint("dir/.wot-conflict.data");
+        watcher.record_hint("dir/real.txt");
+        assert_eq!(
+            watcher.drain_dirty_hints(),
+            DirtyHintBatch::Paths(vec!["dir/real.txt".into()])
+        );
+
+        let stripped = strip_prefix_case_aware(
+            Path::new("/Users/Dev/Ws/src/main.rs"),
+            Path::new("/users/dev/ws"),
+            true,
+        );
+        assert_eq!(stripped, Some(PathBuf::from("src/main.rs")));
     }
 }

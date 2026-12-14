@@ -18,8 +18,9 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 use wot_model::{
-    BlobObject, CHUNK_MIN_BYTES, ChunkObject, EntryId, EntryKind, GitUnusualMode, Provenance,
-    RevisionObject, Timestamps, TreeEntry, TreeObject, WotObject, chunk_blob_bytes,
+    BlobObject, CHUNK_MIN_BYTES, ChunkObject, EntryId, EntryKind, GitUnusualMode, MAX_TREE_ENTRIES,
+    Provenance, RevisionObject, Timestamps, TreeEntry, TreeObject, WotObject, chunk_blob_bytes,
+    validate_repo_id,
 };
 use wot_proto::ObjectId;
 use wot_store::{KvPartition, StoreBackend, WriteBatch};
@@ -31,7 +32,7 @@ use crate::meta::{
     git_map_forward_key, git_map_reverse_key, is_lfs_pointer, main_seq_key, main_seq_prefix,
     main_seq_value, parse_commit, parse_ident, parse_main_seq_value, parse_tree_with,
 };
-use crate::sanitize::{Mode, Sanitizer, Warnings};
+use crate::sanitize::{MAX_TREE_DEPTH, Mode, Sanitizer, Warnings};
 use crate::source::{GitSource, ObjectSource};
 use crate::{GitError, GitHashKind, GitOid, Result, oid_hex, parse_oid};
 
@@ -52,6 +53,8 @@ pub struct ImportOptions {
     pub landed_ns_override: Option<i64>,
     /// Append the first-parent line to `main_seq` (default `true`).
     pub assign_main_seq: bool,
+    /// Permit importing when `main` rewound or diverged onto an already-known commit (default `false`).
+    pub allow_diverged: bool,
 }
 
 impl ImportOptions {
@@ -66,6 +69,7 @@ impl ImportOptions {
             identity: ImportIdentity::default(),
             landed_ns_override: None,
             assign_main_seq: true,
+            allow_diverged: false,
         }
     }
 }
@@ -194,6 +198,7 @@ pub fn read_main_seq(
 struct TreeConv {
     id: ObjectId,
     size: u64,
+    expanded_entries: u64,
     is_empty: bool,
     /// Unusual modes below this tree, paths relative to it.
     unusual: Rc<Vec<(Vec<u8>, u32)>>,
@@ -247,6 +252,15 @@ impl<'a> Converter<'a> {
     }
 
     fn tree(&mut self, oid: &GitOid) -> Result<TreeConv> {
+        self.tree_at(oid, 0)
+    }
+
+    fn tree_at(&mut self, oid: &GitOid, depth: usize) -> Result<TreeConv> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(GitError::Invalid(format!(
+                "directory nesting exceeds maximum depth {MAX_TREE_DEPTH}"
+            )));
+        }
         if let Some(t) = self.trees.get(oid) {
             return Ok(t.clone());
         }
@@ -255,10 +269,17 @@ impl<'a> Converter<'a> {
             return Err(GitError::Repo(format!("{} is not a tree", oid_hex(oid))));
         }
         let raw = parse_tree_with(&data, oid.kind())?;
+        if raw.len() > MAX_TREE_ENTRIES {
+            return Err(GitError::Invalid(format!(
+                "tree has {} entries, maximum is {MAX_TREE_ENTRIES}",
+                raw.len()
+            )));
+        }
         let mut entries = Vec::with_capacity(raw.len());
         let mut unusual: Vec<(Vec<u8>, u32)> = Vec::new();
         let mut empties: Vec<Vec<u8>> = Vec::new();
         let mut total = 0u64;
+        let mut expanded_entries = raw.len() as u64;
         for e in &raw {
             let (ek, is_unusual) = classify_mode(e.mode)
                 .ok_or_else(|| GitError::Repo(format!("unsupported tree mode {:o}", e.mode)))?;
@@ -267,7 +288,15 @@ impl<'a> Converter<'a> {
             }
             let (id, size) = match ek {
                 EntryKind::Tree => {
-                    let sub = self.tree(&e.oid)?;
+                    let sub = self.tree_at(&e.oid, depth + 1)?;
+                    expanded_entries = expanded_entries
+                        .checked_add(sub.expanded_entries)
+                        .filter(|&n| n <= MAX_TREE_ENTRIES as u64)
+                        .ok_or_else(|| {
+                            GitError::Invalid(format!(
+                                "expanded tree entries exceed maximum {MAX_TREE_ENTRIES}"
+                            ))
+                        })?;
                     if sub.is_empty {
                         empties.push(e.name.clone());
                     }
@@ -295,7 +324,9 @@ impl<'a> Converter<'a> {
                     return Err(GitError::Repo("conflict entry in git tree".into()));
                 }
             };
-            total += size;
+            total = total
+                .checked_add(size)
+                .ok_or_else(|| GitError::Invalid("tree byte size overflow".into()))?;
             entries.push(TreeEntry {
                 name: e.name.clone(),
                 kind: ek,
@@ -309,6 +340,7 @@ impl<'a> Converter<'a> {
         let conv = TreeConv {
             id,
             size: total,
+            expanded_entries,
             is_empty,
             unusual: Rc::new(unusual),
             empties: Rc::new(empties),
@@ -403,6 +435,7 @@ pub fn import(
     opts: &ImportOptions,
 ) -> Result<ImportReport> {
     let repo = opts.repo_id.as_str();
+    validate_repo_id(repo).map_err(|e| GitError::Invalid(e.to_string()))?;
     let (source_ref, tip) = match &opts.until {
         Some(u) => (format!("until:{u}"), src.peel_to_commit(parse_oid(u)?)?),
         None => src.pick_tip(opts.branch.as_deref())?,
@@ -617,60 +650,94 @@ pub fn import(
         .ok_or_else(|| GitError::NotFound("tip commit was not imported".into()))?;
     let mut main_entries: Vec<(u64, ObjectId)> = Vec::new();
     let mut diverged = None;
-    if opts.assign_main_seq && !done.is_empty() {
-        let first_parent_of: HashMap<GitOid, Option<GitOid>> =
-            order.iter().map(|d| (d.oid, d.first_parent)).collect();
-        let mut chain: Vec<GitOid> = Vec::new();
-        let mut base: Option<GitOid> = None;
-        let mut cur = Some(tip);
-        while let Some(c) = cur {
-            if let Some(fp) = first_parent_of.get(&c) {
-                chain.push(c);
-                cur = *fp;
-            } else {
-                base = Some(c);
-                break;
-            }
-        }
-        chain.reverse();
-        let base_rev =
-            base.and_then(|b| known.get(&b).copied().or_else(|| done.get(&b).map(|x| x.0)));
+    if opts.assign_main_seq {
         let existing = read_main_seq(store, repo)?;
-        let chain_revs: Vec<(GitOid, ObjectId)> = chain.iter().map(|g| (*g, done[g].0)).collect();
-        let mut assign_from: Option<(usize, u64)> = None; // (index into chain_revs, first seq)
-        match existing.last() {
-            None => assign_from = Some((0, 1)),
-            Some((seq, rev, _, _)) => {
-                if let Some(pos) = chain_revs.iter().position(|(_, r)| r == rev) {
-                    assign_from = Some((pos + 1, seq + 1));
-                } else if base_rev == Some(*rev) {
-                    assign_from = Some((0, seq + 1));
-                } else if tip_rev != *rev {
-                    let base_seq = base_rev
-                        .and_then(|b| existing.iter().find(|e| e.1 == b))
-                        .map(|e| e.0);
-                    diverged = Some(Divergence {
-                        host_tip_rev: tip_rev,
-                        base_main_seq: base_seq,
-                        main_tip_seq: *seq,
-                        main_tip_rev: *rev,
-                    });
+        let is_main_target = opts.until.is_none()
+            && matches!(
+                opts.branch.as_deref(),
+                None | Some("HEAD" | "main" | "refs/heads/main" | "master" | "refs/heads/master")
+            );
+        if done.is_empty() {
+            if let Some((seq, rev, _, _)) = existing.last()
+                && tip_rev != *rev
+            {
+                let base_seq = existing.iter().find(|e| e.1 == tip_rev).map(|e| e.0);
+                let is_rewind = base_seq.is_some();
+                if !opts.allow_diverged && (is_rewind || is_main_target) {
+                    return Err(GitError::LeaseRejected(format!(
+                        "ref `{source_ref}` at {} {} main@{seq} ({rev})",
+                        tip_rev,
+                        if is_rewind { "rewinds" } else { "diverges from" },
+                    )));
+                }
+                diverged = Some(Divergence {
+                    host_tip_rev: tip_rev,
+                    base_main_seq: base_seq,
+                    main_tip_seq: *seq,
+                    main_tip_rev: *rev,
+                });
+            }
+        } else {
+            let first_parent_of: HashMap<GitOid, Option<GitOid>> =
+                order.iter().map(|d| (d.oid, d.first_parent)).collect();
+            let mut chain: Vec<GitOid> = Vec::new();
+            let mut base: Option<GitOid> = None;
+            let mut cur = Some(tip);
+            while let Some(c) = cur {
+                if let Some(fp) = first_parent_of.get(&c) {
+                    chain.push(c);
+                    cur = *fp;
+                } else {
+                    base = Some(c);
+                    break;
                 }
             }
-        }
-        if let Some((idx, first_seq)) = assign_from {
-            let mut batch = WriteBatch::new();
-            for (seq, (g, rev)) in (first_seq..).zip(chain_revs.iter().skip(idx)) {
-                let (_, tree, landed) = done[g];
-                batch.put(
-                    KvPartition::MainSeq,
-                    main_seq_key(repo, seq)?,
-                    main_seq_value(rev, &tree, landed),
-                );
-                main_entries.push((seq, *rev));
+            chain.reverse();
+            let base_rev =
+                base.and_then(|b| known.get(&b).copied().or_else(|| done.get(&b).map(|x| x.0)));
+            let chain_revs: Vec<(GitOid, ObjectId)> =
+                chain.iter().map(|g| (*g, done[g].0)).collect();
+            let mut assign_from: Option<(usize, u64)> = None; // (index into chain_revs, first seq)
+            match existing.last() {
+                None => assign_from = Some((0, 1)),
+                Some((seq, rev, _, _)) => {
+                    if let Some(pos) = chain_revs.iter().position(|(_, r)| r == rev) {
+                        assign_from = Some((pos + 1, seq + 1));
+                    } else if base_rev == Some(*rev) {
+                        assign_from = Some((0, seq + 1));
+                    } else if tip_rev != *rev {
+                        let existing_pos = existing.iter().find(|e| e.1 == tip_rev).map(|e| e.0);
+                        if existing_pos.is_some() && !opts.allow_diverged {
+                            return Err(GitError::LeaseRejected(format!(
+                                "ref `{source_ref}` at {tip_rev} rewinds main@{seq} ({rev})"
+                            )));
+                        }
+                        let base_seq = base_rev
+                            .and_then(|b| existing.iter().find(|e| e.1 == b))
+                            .map(|e| e.0);
+                        diverged = Some(Divergence {
+                            host_tip_rev: tip_rev,
+                            base_main_seq: base_seq,
+                            main_tip_seq: *seq,
+                            main_tip_rev: *rev,
+                        });
+                    }
+                }
             }
-            if !batch.is_empty() {
-                store.kv_write_batch(batch)?;
+            if let Some((idx, first_seq)) = assign_from {
+                let mut batch = WriteBatch::new();
+                for (seq, (g, rev)) in (first_seq..).zip(chain_revs.iter().skip(idx)) {
+                    let (_, tree, landed) = done[g];
+                    batch.put(
+                        KvPartition::MainSeq,
+                        main_seq_key(repo, seq)?,
+                        main_seq_value(rev, &tree, landed),
+                    );
+                    main_entries.push((seq, *rev));
+                }
+                if !batch.is_empty() {
+                    store.kv_write_batch(batch)?;
+                }
             }
         }
     }

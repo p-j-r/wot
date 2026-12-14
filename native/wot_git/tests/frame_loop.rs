@@ -314,3 +314,74 @@ fn serve_subcommand_speaks_frames_over_stdin_stdout() {
     let out = child.wait_with_output().unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn to_git_drains_remaining_chunks_on_midstream_error_and_enforces_chunk_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_d, store) = new_store();
+    let imp = run(
+        &store,
+        req(
+            "imp",
+            "git_import",
+            json!({"repo": "r", "url": fixture("signed_modes_empty.bundle"), "incremental": true}),
+        ),
+    )
+    .1;
+    let known_oid = data(&imp[0])["tip_git_oid"].as_str().unwrap().to_owned();
+    let sink_dir = dir.path().join("sink.git");
+
+    // 1. Mid-stream size overflow on chunk 1 of 3 (`total > announced 10`) MUST drain chunk 2
+    //    so request `"next1"` immediately afterwards is not desynced by chunk 2.
+    let mut input = req(
+        "bad-mid",
+        "git_obj_stream",
+        json!({"repo": "r", "direction": "to_git", "git_dir": sink_dir, "kind": "blob", "size": 10, "chunks": 3}),
+    );
+    input.extend(enc(
+        &json!({"v": 1, "req_id": "bad-mid", "op": "git_obj_chunk", "idx": 0, "last": false}),
+        b"123456",
+    ));
+    input.extend(enc(
+        &json!({"v": 1, "req_id": "bad-mid", "op": "git_obj_chunk", "idx": 1, "last": false}),
+        b"123456",
+    ));
+    input.extend(enc(
+        &json!({"v": 1, "req_id": "bad-mid", "op": "git_obj_chunk", "idx": 2, "last": true}),
+        b"z",
+    ));
+    input.extend(req(
+        "next1",
+        "git_read_map",
+        json!({"repo": "r", "git_oid": known_oid}),
+    ));
+    // 2. Unbounded `chunks` count must be rejected immediately without blocking.
+    input.extend(req(
+        "bad-cnt",
+        "git_obj_stream",
+        json!({"repo": "r", "direction": "to_git", "git_dir": sink_dir, "kind": "blob", "size": 10, "chunks": 999_999_999u64}),
+    ));
+    input.extend(req(
+        "next2",
+        "git_read_map",
+        json!({"repo": "r", "git_oid": known_oid}),
+    ));
+
+    let err_code = |f: &Frame| {
+        let h = f.header_value().unwrap();
+        assert_eq!(h["ok"], false, "{h}");
+        h["err"]["code"].as_str().unwrap().to_owned()
+    };
+
+    let (r, out) = run(&store, input);
+    r.unwrap();
+    assert_eq!(out.len(), 4, "{out:?}");
+    assert_eq!(err_code(&out[0]), "path_invalid");
+    assert_eq!(out[0].header_value().unwrap()["req_id"], "bad-mid");
+    assert_eq!(data(&out[1])["found"], true);
+    assert_eq!(out[1].header_value().unwrap()["req_id"], "next1");
+    assert_eq!(err_code(&out[2]), "path_invalid");
+    assert_eq!(out[2].header_value().unwrap()["req_id"], "bad-cnt");
+    assert_eq!(data(&out[3])["found"], true);
+    assert_eq!(out[3].header_value().unwrap()["req_id"], "next2");
+}

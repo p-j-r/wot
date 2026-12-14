@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use wot_model::{check_windows_unsafe, detect_case_collisions, validate_repo_path, validate_symlink_target};
 use wot_proto::ObjectId;
@@ -15,6 +16,8 @@ use wot_proto::ObjectId;
 use crate::cache::{ObjectCache, PURGED_STUB, safe_resolve};
 use crate::plain::copy_file_plain;
 use crate::{CacheMountError, Result};
+
+static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// How a file ended up in a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -84,6 +87,69 @@ fn native_clone(src: &Path, dst: &Path) -> io::Result<Option<CloneMethod>> {
 }
 
 #[cfg(windows)]
+fn is_refs_volume(file: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationByHandleW;
+
+    let mut fs_name = [0u16; 64];
+    // SAFETY: `file` handle is valid for the call and `fs_name` buffer length matches `nfilesystemnamesize`.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle() as _,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let nul = fs_name.iter().position(|&c| c == 0).unwrap_or(fs_name.len());
+    String::from_utf16_lossy(&fs_name[..nul]).eq_ignore_ascii_case("ReFS")
+}
+
+#[cfg(windows)]
+fn volume_cluster_size(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceW, GetVolumePathNameW};
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut vol = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `vol` is a mutable buffer of `vol.len()` u16s.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) };
+    if ok == 0 {
+        return 65536;
+    }
+    let mut spc: u32 = 0;
+    let mut bps: u32 = 0;
+    let mut free_clusters: u32 = 0;
+    let mut total_clusters: u32 = 0;
+    // SAFETY: `vol` is NUL-terminated UTF-16 written by `GetVolumePathNameW`, output pointers are valid.
+    let ok2 = unsafe {
+        GetDiskFreeSpaceW(
+            vol.as_ptr(),
+            &raw mut spc,
+            &raw mut bps,
+            &raw mut free_clusters,
+            &raw mut total_clusters,
+        )
+    };
+    if ok2 == 0 {
+        return 65536;
+    }
+    let cluster = u64::from(spc).saturating_mul(u64::from(bps));
+    if cluster == 0 { 65536 } else { cluster }
+}
+
+#[cfg(windows)]
 fn native_clone(src: &Path, dst: &Path) -> io::Result<Option<CloneMethod>> {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -112,13 +178,35 @@ fn native_clone(src: &Path, dst: &Path) -> io::Result<Option<CloneMethod>> {
 
     let input = fs::File::open(src)?;
     let len = input.metadata()?.len();
-    let out = fs::OpenOptions::new().read(true).write(true).create_new(true).open(dst)?;
-    out.set_len(len)?;
+    let out = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dst)?;
     if len == 0 {
-        return Ok(Some(CloneMethod::ReFsBlockClone));
+        if is_refs_volume(&out) {
+            return Ok(Some(CloneMethod::ReFsBlockClone));
+        }
+        drop(out);
+        let _ = fs::remove_file(dst);
+        return Ok(None);
     }
-    // ReFS wants cluster-aligned lengths; 64 KiB is the largest ReFS cluster.
-    let aligned = i64::try_from(len.div_ceil(65536) * 65536).unwrap_or(i64::MAX);
+    let cluster = volume_cluster_size(dst).max(4096);
+    let Some(aligned_u64) = len.checked_next_multiple_of(cluster) else {
+        drop(out);
+        let _ = fs::remove_file(dst);
+        return Ok(None);
+    };
+    let Ok(aligned) = i64::try_from(aligned_u64) else {
+        drop(out);
+        let _ = fs::remove_file(dst);
+        return Ok(None);
+    };
+    if out.set_len(aligned_u64).is_err() {
+        drop(out);
+        let _ = fs::remove_file(dst);
+        return Ok(None);
+    }
     let data = DuplicateExtentsData {
         file_handle: input.as_raw_handle() as isize,
         source_file_offset: 0,
@@ -140,10 +228,15 @@ fn native_clone(src: &Path, dst: &Path) -> io::Result<Option<CloneMethod>> {
         )
     };
     if ok != 0 {
+        if let Err(e) = out.set_len(len) {
+            drop(out);
+            let _ = fs::remove_file(dst);
+            return Err(e);
+        }
         return Ok(Some(CloneMethod::ReFsBlockClone));
     }
     drop(out);
-    fs::remove_file(dst)?;
+    let _ = fs::remove_file(dst);
     Ok(None)
 }
 
@@ -169,20 +262,36 @@ pub fn clone_file(src: &Path, dst: &Path) -> io::Result<CloneMethod> {
     clone_file_with(src, dst, ClonePolicy::Auto)
 }
 
+struct ProbeCleanup(PathBuf, PathBuf);
+
+impl Drop for ProbeCleanup {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.1);
+    }
+}
+
 /// Whether `dir`'s filesystem supports native cloning from files in the same directory.
 #[must_use]
 pub fn native_clone_available(dir: &Path) -> bool {
-    let probe_src = dir.join(".wot-clone-probe-src");
-    let probe_dst = dir.join(".wot-clone-probe-dst");
-    let _ = fs::remove_file(&probe_src);
-    let _ = fs::remove_file(&probe_dst);
-    if fs::write(&probe_src, b"probe").is_err() {
+    use std::io::Write;
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let probe_src = dir.join(format!(".wot-clone-probe-{pid}-{seq}-src"));
+    let probe_dst = dir.join(format!(".wot-clone-probe-{pid}-{seq}-dst"));
+    let _cleanup = ProbeCleanup(probe_src.clone(), probe_dst.clone());
+    let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_src)
+    else {
+        return false;
+    };
+    if f.write_all(b"probe").is_err() {
         return false;
     }
-    let ok = matches!(native_clone(&probe_src, &probe_dst), Ok(Some(_)));
-    let _ = fs::remove_file(&probe_src);
-    let _ = fs::remove_file(&probe_dst);
-    ok
+    drop(f);
+    matches!(native_clone(&probe_src, &probe_dst), Ok(Some(_)))
 }
 
 // ── host description ────────────────────────────────────────────────────────
@@ -207,11 +316,16 @@ impl HostFs {
     /// Probe `dir` for case sensitivity; Windows rules apply on Windows only.
     #[must_use]
     pub fn detect(dir: &Path) -> Self {
-        let a = dir.join(".wot-case-probe-Aa");
-        let b = dir.join(".wot-case-probe-aA");
-        let _ = fs::remove_file(&a);
-        let insensitive = fs::write(&a, b"x").is_ok() && b.exists();
-        let _ = fs::remove_file(&a);
+        use std::io::Write;
+        let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let a = dir.join(format!(".wot-case-probe-{pid}-{seq}-Aa"));
+        let b = dir.join(format!(".wot-case-probe-{pid}-{seq}-aA"));
+        let _cleanup = ProbeCleanup(a.clone(), b.clone());
+        let insensitive = match fs::OpenOptions::new().write(true).create_new(true).open(&a) {
+            Ok(mut f) => f.write_all(b"x").is_ok() && b.exists(),
+            Err(_) => false,
+        };
         Self {
             case_insensitive: insensitive || cfg!(windows),
             windows_rules: cfg!(windows),

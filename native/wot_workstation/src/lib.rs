@@ -43,8 +43,9 @@ pub use bundle::{
     import_bundle_file, import_bundle_file_with_opts,
 };
 pub use daemon::{
-    PROMPT_MAGIC, PromptStatus, ShimState, ShimStatusEntry, WorkspaceRegistration,
-    WorkstationDaemon, read_prompt_status, write_prompt_status, write_shim_state,
+    PROMPT_MAGIC, PersistedWorkspaceRuntime, PromptStatus, ShimState, ShimStatusEntry,
+    WorkspaceRegistration, WorkstationDaemon, persist_workspace_runtime, read_persisted_workspace_runtime,
+    read_prompt_status, scan_existing_base_entries, write_prompt_status, write_shim_state,
 };
 pub use ipc::{
     IpcClient, IpcEndpoint, IpcServer, IpcServerHandle, PeerIdentity, generate_and_write_cookie,
@@ -59,14 +60,16 @@ pub use local_ops::{
 };
 pub use scm_server::{
     BlameLineInfo, DiffHunk, HunkDiffReport, RadarWarning, RevertHunkReport, ScmServer,
-    ScmStatusReport,
+    ScmStatusReport, handle_scm_op,
 };
 pub use watcher::{DirtyHintBatch, WorkspaceLockRegistry, WorkspaceWatcher, WsLock, WsLockGuard};
 pub use ws_sync::{
     LoopbackBrainClient, OpenWorkspaceMode, OpenWorkspaceRequest, OpenWorkspaceReport,
     RecoverApplyReport, RecoverCandidate, RemoteBrain, StatusFileEntry, SyncDryRunReport,
-    SyncReport, TlsBrainClient, TlsBrainServer, WorkstationStatusReport,
-    preview_redo_workspace, preview_undo_workspace, recover_list, recover_revision,
+    SyncReport, SyncRequest, TlsBrainClient, TlsBrainServer, WorkstationStatusReport,
+    drop_change_with_brain, drop_change_with_opts, list_conflict_items, list_split_items,
+    open_workspace_plain, preview_redo_workspace, preview_undo_workspace, recover_list,
+    recover_revision, resolve_ref_for_ws, split_change_with_contents, sync_workspace_with_opts,
 };
 
 /// Boxed `Send` future for async [`RemoteBrain`] trait methods.
@@ -163,9 +166,18 @@ impl WorkstationError {
             Self::Frame(f) => f.to_wire_error().code,
             Self::Tls(_) => WireErrorCode::Unauthenticated,
             Self::Config(_) | Self::Model(_) => WireErrorCode::PathInvalid,
-            Self::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => WireErrorCode::Enospc,
-            Self::Io(e) if e.kind() == std::io::ErrorKind::NotFound => WireErrorCode::NotFound,
-            Self::Io(_) => WireErrorCode::Enospc,
+            Self::Io(e) => match e.kind() {
+                std::io::ErrorKind::StorageFull => WireErrorCode::Enospc,
+                std::io::ErrorKind::NotFound => WireErrorCode::NotFound,
+                std::io::ErrorKind::PermissionDenied => WireErrorCode::GrantDenied,
+                std::io::ErrorKind::AlreadyExists => WireErrorCode::CasMismatch,
+                std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::BrokenPipe => WireErrorCode::BrainUnreachable,
+                _ => WireErrorCode::PathInvalid,
+            },
         }
     }
 

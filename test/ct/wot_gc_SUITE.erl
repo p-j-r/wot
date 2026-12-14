@@ -27,14 +27,16 @@
     end_per_testcase/2,
     t_gc_preserves_young_transitive_leased_sweeps_unreachable_in_one_cycle/1,
     t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect/1,
-    t_store_verify_clean_strict_and_unreachable/1
+    t_store_verify_clean_strict_and_unreachable/1,
+    t_gc_binary_keys_and_collect_gc_roots_fail_closed/1
 ]).
 
 all() ->
     [
         t_gc_preserves_young_transitive_leased_sweeps_unreachable_in_one_cycle,
         t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect,
-        t_store_verify_clean_strict_and_unreachable
+        t_store_verify_clean_strict_and_unreachable,
+        t_gc_binary_keys_and_collect_gc_roots_fail_closed
     ].
 
 init_per_suite(Config) ->
@@ -526,6 +528,46 @@ t_store_verify_clean_strict_and_unreachable(_Config) ->
     }),
     ?assertEqual(true, maps:get(<<"ok">>, RepOver)),
     ?assertEqual(0, maps:get(<<"error_count">>, RepOver)),
+    ok.
+
+%%--------------------------------------------------------------------
+%% 4. Binary option keys in `wot_gc:run_sweep` & `collect_gc_roots`
+%%--------------------------------------------------------------------
+
+t_gc_binary_keys_and_collect_gc_roots_fail_closed(_Config) ->
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    Repo = <<"gc_bin_repo">>,
+    {ok, #{<<"change_id">> := Cid, <<"rev_id">> := RevId}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"keep.txt">>, <<"keep me alive\n">>, <<"keep">>),
+    {ok, _} = wot_land:submit(Repo, Cid, RevId, false, AliceCtx),
+    ok = wot_land:sync_wait(Repo),
+
+    {ok, LeasedBinId, _} = wot_ct_helpers:put_raw_object(
+        wot_ct_helpers:encode_blob_inline_cbor(<<"leased_via_binary_keys">>)
+    ),
+    {ok, DeadId, _} = wot_ct_helpers:put_raw_object(
+        wot_ct_helpers:encode_blob_inline_cbor(<<"unreferenced_aged_garbage">>)
+    ),
+    ok = expire_completed_upload_lease(LeasedBinId),
+    ok = expire_completed_upload_lease(DeadId),
+    timer:sleep(2100),
+
+    %% Binary keys (as passed by wire `wot_api_srv` / `json:decode`) MUST be honored,
+    %% and `collect_gc_roots` MUST preserve committed `main@1` automatically even with `roots => []`!
+    {ok, SweepRep} = wot_gc:run_sweep(#{
+        <<"roots">> => [],
+        <<"lease_ids">> => [LeasedBinId],
+        <<"repos">> => [Repo],
+        <<"min_gc_age_secs">> => 1
+    }),
+    Swept = maps:get(<<"swept">>, SweepRep),
+    ?assert(lists:member(DeadId, Swept)),
+    ?assertNot(lists:member(LeasedBinId, Swept)),
+    ?assertMatch({ok, _}, wot_ct_helpers:get_raw_object(LeasedBinId)),
+    ?assertMatch({ok, _}, wot_ct_helpers:get_raw_object(RevId)),
     ok.
 
 %%--------------------------------------------------------------------

@@ -16,6 +16,22 @@ PROVE_JOBS ?= 4
 PERF_SCALE ?= small
 PERF_OUT ?= /tmp/wot-perf
 
+# Stage binaries to sibling temp files before mv -f so running binaries are never overwritten
+# in place (avoids ETXTBSY on Linux and Mach-O signature invalidation on macOS).
+define ATOMIC_COPY_BINS
+	for b in $(1); do \
+		src="$(NATIVE_DIR)/target/release/$$b"; \
+		dest="$(2)/$$b"; \
+		tmp=$$(mktemp "$$dest.tmp.XXXXXX") || exit 1; \
+		if cp "$$src" "$$tmp" && chmod 0755 "$$tmp" && mv -f "$$tmp" "$$dest"; then \
+			:; \
+		else \
+			rm -f "$$tmp"; \
+			exit 1; \
+		fi; \
+	done
+endef
+
 .PHONY: all build-cli install-cli release-server build build-rust stage-bins lint test-rust test-erlang test-t test-git-compat test perf-quick perf help
 
 all: build
@@ -29,22 +45,24 @@ install-cli: build-cli
 		"$(DESTDIR)$(PREFIX)/share/zsh/site-functions" \
 		"$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d" \
 		"$(DESTDIR)$(PREFIX)/share/man/man1"
-	for b in $(CLI_BINS); do \
-		cp "$(NATIVE_DIR)/target/release/$$b" "$(DESTDIR)$(PREFIX)/bin/$$b" && \
-		chmod +x "$(DESTDIR)$(PREFIX)/bin/$$b" || exit 1; \
+	$(call ATOMIC_COPY_BINS,$(CLI_BINS),$(DESTDIR)$(PREFIX)/bin)
+	for spec in "bash:share/bash-completion/completions/wot" "zsh:share/zsh/site-functions/_wot" "fish:share/fish/vendor_completions.d/wot.fish"; do \
+		shell=$${spec%%:*}; \
+		dest="$(DESTDIR)$(PREFIX)/$${spec#*:}"; \
+		tmp=$$(mktemp "$$dest.tmp.XXXXXX") || exit 1; \
+		if "$(NATIVE_DIR)/target/release/wot" completions "$$shell" > "$$tmp" && chmod 0644 "$$tmp" && mv -f "$$tmp" "$$dest"; then \
+			:; \
+		else \
+			rm -f "$$tmp"; \
+			exit 1; \
+		fi; \
 	done
-	"$(NATIVE_DIR)/target/release/wot" completions bash > "$(DESTDIR)$(PREFIX)/share/bash-completion/completions/wot"
-	"$(NATIVE_DIR)/target/release/wot" completions zsh > "$(DESTDIR)$(PREFIX)/share/zsh/site-functions/_wot"
-	"$(NATIVE_DIR)/target/release/wot" completions fish > "$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d/wot.fish"
 	"$(NATIVE_DIR)/target/release/wot" manpages --out "$(DESTDIR)$(PREFIX)/share/man/man1"
 
 release-server:
 	cd $(NATIVE_DIR) && cargo build --release -p wot_engine -p wot_git
 	mkdir -p $(PRIV_BIN_DIR)
-	for b in $(SERVER_BINS); do \
-		cp "$(NATIVE_DIR)/target/release/$$b" "$(PRIV_BIN_DIR)/$$b" && \
-		chmod +x "$(PRIV_BIN_DIR)/$$b" || exit 1; \
-	done
+	$(call ATOMIC_COPY_BINS,$(SERVER_BINS),$(PRIV_BIN_DIR))
 	rebar3 as prod release
 
 build-rust:
@@ -52,10 +70,7 @@ build-rust:
 
 stage-bins: build-rust
 	mkdir -p $(PRIV_BIN_DIR)
-	for b in $(NATIVE_BINS); do \
-		cp "$(NATIVE_DIR)/target/release/$$b" "$(PRIV_BIN_DIR)/$$b" && \
-		chmod +x "$(PRIV_BIN_DIR)/$$b" || exit 1; \
-	done
+	$(call ATOMIC_COPY_BINS,$(NATIVE_BINS),$(PRIV_BIN_DIR))
 
 build: stage-bins
 	rebar3 compile

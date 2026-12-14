@@ -12,7 +12,7 @@
 //!   session (`user_session_required`) and optionally a fresh hardware-key touch;
 //! - check definitions are read **only** from `main@tip`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
@@ -1795,7 +1795,7 @@ impl WotVcsEngine<'_> {
         })
     }
 
-    fn ensure_change_writer(&self, c: &SessionContext, meta: &ChangeMeta, tip_rev: &RevisionObject, cid: &ChangeId) -> VcsResult<()> {
+    pub(crate) fn ensure_change_writer(&self, c: &SessionContext, meta: &ChangeMeta, tip_rev: &RevisionObject, cid: &ChangeId) -> VcsResult<()> {
         if c.user_id == meta.owner_user_id {
             return Ok(());
         }
@@ -2201,10 +2201,19 @@ impl WotVcsEngine<'_> {
         if !repo_ok {
             return Err(VcsError::not_found(format!("workspace `{ws_id}` belongs to another repository")));
         }
+        let mut updated = false;
         for (k, val) in &mut entries {
             if k.as_u64().ok() == Some(2) {
                 *val = wot_model::CborValue::bytes(cid.as_bytes().to_vec());
+                updated = true;
             }
+        }
+        if !updated {
+            entries.push((
+                wot_model::CborValue::uint(2),
+                wot_model::CborValue::bytes(cid.as_bytes().to_vec()),
+            ));
+            entries.sort_by_key(|(k, _)| k.as_u64().unwrap_or(u64::MAX));
         }
         txn.batch.put(KvPartition::WsRec, key, wot_model::CborValue::Map(entries).encode()?);
         Ok(())
@@ -2705,7 +2714,8 @@ impl WotVcsEngine<'_> {
                 "this change already landed on main; start a new change that reverts it instead",
             ));
         }
-        if meta.status == ChangeStatus::Dropped {
+        let was_dropped = meta.status == ChangeStatus::Dropped;
+        if was_dropped {
             meta.status = ChangeStatus::Open;
         }
         mutable_status(&meta, cid)?;
@@ -2715,7 +2725,7 @@ impl WotVcsEngine<'_> {
             Some(t) => t,
             None if meta.revisions.len() >= 2 => meta.revisions[meta.revisions.len() - 2],
             None => {
-                if meta.status == ChangeStatus::Open {
+                if was_dropped {
                     // Undo of a drop only.
                     let mut txn = RefTxn::new(self.store);
                     stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
@@ -3005,8 +3015,15 @@ impl WotVcsEngine<'_> {
     /// change, so they survive moves and amends.
     #[allow(clippy::too_many_arguments)]
     pub fn comment(&self, c: &SessionContext, repo: &str, cid: &ChangeId, revision: &ObjectId, path: Option<&str>, line: Option<u32>, body: &str, thread: Option<Uuid>) -> VcsResult<Value> {
+        use crate::traits::{bytes, reader};
         self.check_repo(c, repo)?;
-        let _ = self.change_tip(repo, cid)?;
+        let (meta, _) = self.change_tip(repo, cid)?;
+        if !meta.revisions.contains(revision) {
+            return Err(VcsError::not_found(format!(
+                "{revision} is not a revision of change {}",
+                cid_str(cid)
+            )));
+        }
         let norm = match path {
             Some(p) => {
                 let n = norm_path(p)?;
@@ -3025,9 +3042,26 @@ impl WotVcsEngine<'_> {
         };
         let base = review_comments_key(repo, cid.as_bytes(), &thread_bytes, 0);
         let prefix = &base[..base.len() - 4];
-        let existing = self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)?.len();
-        if thread.is_some() && existing == 0 {
-            return Err(VcsError::not_found("review thread not found"));
+        let existing_entries = self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)?;
+        let existing = existing_entries.len();
+        if thread.is_some() {
+            if existing == 0 {
+                return Err(VcsError::not_found("review thread not found"));
+            }
+            let mut decoded = Vec::with_capacity(existing_entries.len());
+            for (k, v) in &existing_entries {
+                if k.len() == prefix.len() + 4 {
+                    let seq_num = u32::from_be_bytes(k[prefix.len()..].try_into().expect("4"));
+                    let val = wot_model::CborValue::decode(v)?;
+                    let mut r = reader(&val)?;
+                    let p = r.take_opt(1).map(bytes).transpose()?.map(|b| utf8(&b));
+                    decoded.push((seq_num, p));
+                }
+            }
+            decoded.sort_by_key(|(s, _)| *s);
+            if let Some((_, Some(root_p))) = decoded.first() {
+                self.check_read(c, repo, root_p)?;
+            }
         }
         let seq = u32::try_from(existing).unwrap_or(u32::MAX);
         let mut m = wot_model::IntKeyMap::new();
@@ -3052,13 +3086,15 @@ impl WotVcsEngine<'_> {
         Ok(json!({"thread_id": thread_id.to_string(), "comment_seq": seq}))
     }
 
-    /// `comments(repo, change_id)`: threads, with comments on unreadable paths filtered out.
+    /// `comments(repo, change_id)`: threads, with comments on unreadable paths (and replies on
+    /// threads whose root path is unreadable) filtered out.
     pub fn comments(&self, c: &SessionContext, repo: &str, cid: &ChangeId) -> VcsResult<Vec<Value>> {
         use crate::traits::{bytes, oid, reader, req, text};
         self.check_repo(c, repo)?;
         let base = review_comments_key(repo, cid.as_bytes(), &[0u8; 16], 0);
         let prefix = &base[..base.len() - 20];
-        let mut threads: BTreeMap<[u8; 16], Vec<Value>> = BTreeMap::new();
+        type ThreadCommentRow = (u32, Option<String>, Value);
+        let mut raw_threads: BTreeMap<[u8; 16], Vec<ThreadCommentRow>> = BTreeMap::new();
         for (k, v) in self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)? {
             if k.len() != prefix.len() + 20 {
                 continue;
@@ -3069,13 +3105,8 @@ impl WotVcsEngine<'_> {
             let mut r = reader(&val)?;
             let rev = oid(req(&mut r, 0)?)?;
             let path = r.take_opt(1).map(bytes).transpose()?.map(|b| utf8(&b));
-            if let Some(p) = &path
-                && !self.can_read(c, repo, p)
-            {
-                continue;
-            }
             let line = r.take_opt(2).map(wot_model::CborValue::as_u32).transpose()?;
-            threads.entry(thread).or_default().push(json!({
+            let entry = json!({
                 "seq": seq,
                 "rev": rev,
                 "path": path,
@@ -3084,12 +3115,29 @@ impl WotVcsEngine<'_> {
                 "body": text(req(&mut r, 4)?)?,
                 "status": if req(&mut r, 5)?.as_u8()? == 0 { "open" } else { "resolved" },
                 "ts_ns": req(&mut r, 6)?.as_i64()?,
-            }));
+            });
+            raw_threads.entry(thread).or_default().push((seq, path, entry));
         }
-        Ok(threads
-            .into_iter()
-            .map(|(t, cs)| json!({"thread_id": Uuid::from_bytes(t).to_string(), "comments": cs}))
-            .collect())
+        let mut out = Vec::new();
+        for (t, mut entries) in raw_threads {
+            entries.sort_by_key(|(seq, _, _)| *seq);
+            if let Some((_, Some(root_p), _)) = entries.first()
+                && !self.can_read(c, repo, root_p)
+            {
+                continue;
+            }
+            let cs: Vec<Value> = entries
+                .into_iter()
+                .filter(|(_, path_opt, _)| {
+                    path_opt.as_ref().is_none_or(|p| self.can_read(c, repo, p))
+                })
+                .map(|(_, _, val)| val)
+                .collect();
+            if !cs.is_empty() {
+                out.push(json!({"thread_id": Uuid::from_bytes(t).to_string(), "comments": cs}));
+            }
+        }
+        Ok(out)
     }
 
     /// Parse a handoff target: `user:<id>`, a bare user id, `session:<id>`, `token:<tok>`, or
@@ -3286,8 +3334,9 @@ impl WotVcsEngine<'_> {
         })
     }
 
-    /// `submit(repo, change_id, expected_revision_id, stack)`: lock the change for landing.
-    pub fn submit(&self, c: &SessionContext, repo: &str, cid: &ChangeId, expected: &ObjectId, _stack: bool) -> VcsResult<Value> {
+    /// `submit(repo, change_id, expected_revision_id, stack)`: lock the change (and unlanded
+    /// stack ancestors when `stack == true`) for landing.
+    pub fn submit(&self, c: &SessionContext, repo: &str, cid: &ChangeId, expected: &ObjectId, stack: bool) -> VcsResult<Value> {
         self.check_repo(c, repo)?;
         let _g = self.lock();
         let tc = self.tip_config(repo)?;
@@ -3306,12 +3355,94 @@ impl WotVcsEngine<'_> {
             return Err(VcsError::new(WireErrorCode::CheckFailed, format!("resolve conflicts first: {}", conflicts.join(", ")))
                 .with_details(json!({"conflicts": conflicts})));
         }
+
+        let mut stack_updates: Vec<(ChangeId, ChangeMeta, ObjectId)> = Vec::new();
+        if stack {
+            let mut visited = HashSet::new();
+            visited.insert(*cid);
+            let mut cursor_rev = tip_rev.clone();
+            while let Some(parent_rev_id) = cursor_rev.parents.first().copied() {
+                let parent_rev = self.rev(&parent_rev_id)?;
+                let p_cid = parent_rev.change_id;
+                if !visited.insert(p_cid) {
+                    break;
+                }
+                let Some(mut p_meta) = read_change_meta(self.store, repo, &p_cid)? else {
+                    break;
+                };
+                match p_meta.status {
+                    ChangeStatus::Landed => break,
+                    ChangeStatus::Landing => {
+                        cursor_rev = parent_rev;
+                        continue;
+                    }
+                    ChangeStatus::Dropped => {
+                        return Err(VcsError::new(
+                            WireErrorCode::CasMismatch,
+                            format!(
+                                "ancestor change {} in stack was dropped; restore or rebase before submitting stack",
+                                &p_cid.to_k_to_z()[..8]
+                            ),
+                        ));
+                    }
+                    ChangeStatus::Open | ChangeStatus::WaitingOnParent => {}
+                }
+                let p_tip = p_meta
+                    .tip()
+                    .ok_or_else(|| VcsError::not_found("ancestor change has no revisions"))?;
+                if p_tip != parent_rev_id {
+                    return Err(VcsError::new(
+                        WireErrorCode::CasMismatch,
+                        format!(
+                            "ancestor change {} moved to {p_tip} while child is based on {parent_rev_id}; rebase before submitting stack",
+                            &p_cid.to_k_to_z()[..8]
+                        ),
+                    ));
+                }
+                self.ensure_change_writer(c, &p_meta, &parent_rev, &p_cid)?;
+                let p_parent_tree = self.parent_tree(&parent_rev)?;
+                let p_changed = compute_changed_entries(self.store, p_parent_tree, parent_rev.tree)?;
+                self.check_changed_writable(c, repo, &p_changed, &tc.protected)?;
+                let p_conflicts = conflict_paths(&parent_rev.changed);
+                if !p_conflicts.is_empty() {
+                    return Err(VcsError::new(
+                        WireErrorCode::CheckFailed,
+                        format!(
+                            "resolve conflicts in stack ancestor {} first: {}",
+                            &p_cid.to_k_to_z()[..8],
+                            p_conflicts.join(", ")
+                        ),
+                    )
+                    .with_details(json!({"conflicts": p_conflicts})));
+                }
+                p_meta.status = ChangeStatus::Landing;
+                stack_updates.push((p_cid, p_meta, p_tip));
+                cursor_rev = parent_rev;
+            }
+            stack_updates.reverse();
+        }
+
         meta.status = ChangeStatus::Landing;
         let mut txn = RefTxn::new(self.store);
+        let mut submitted_stack = Vec::with_capacity(stack_updates.len() + 1);
+        for (a_cid, a_meta, a_tip) in &stack_updates {
+            stage_change_meta(&mut txn.batch, repo, a_cid, a_meta)?;
+            submitted_stack.push(json!({"change_id": cid_str(a_cid), "rev": a_tip}));
+        }
         stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
+        submitted_stack.push(json!({"change_id": cid_str(cid), "rev": tip}));
         self.commit_txn(txn)?;
-        self.audit("submit", Some(repo), c, json!({"change_id": cid_str(cid), "rev": tip}))?;
-        Ok(json!({"state": "landing", "change_id": cid_str(cid), "rev": tip}))
+
+        for (a_cid, _, a_tip) in &stack_updates {
+            self.audit("submit", Some(repo), c, json!({"change_id": cid_str(a_cid), "rev": a_tip, "stack_target": cid_str(cid)}))?;
+        }
+        self.audit("submit", Some(repo), c, json!({"change_id": cid_str(cid), "rev": tip, "stack": stack}))?;
+        Ok(json!({
+            "state": "landing",
+            "change_id": cid_str(cid),
+            "rev": tip,
+            "submitted_stack": submitted_stack
+        }))
     }
 
     /// Land a change as the next `main@N` (in-process lander used by workstations, tests and
@@ -3466,6 +3597,7 @@ impl WotVcsEngine<'_> {
     /// `release_cherry_pick(repo, release_name, main_seq)`: owner action; must merge cleanly.
     pub fn release_cherry_pick(&self, c: &SessionContext, repo: &str, name: &str, main_seq: u64) -> VcsResult<Value> {
         self.check_repo(c, repo)?;
+        validate_export_name(name)?;
         let _g = self.lock();
         self.release_owner_check(c, repo)?;
         let ref_name = format!("release/{name}");
@@ -4057,12 +4189,21 @@ impl WotVcsEngine<'_> {
                 let since: u64 = opt_from(&args, "since_main_seq")?.unwrap_or(0);
                 let cids: Vec<Uuid> = opt_from(&args, "change_ids")?.unwrap_or_default();
                 let cids: Vec<ChangeId> = cids.into_iter().map(ChangeId::from).collect();
-                let resp = crate::sync::sync_pull(self, c, repo, since, &cids)?;
-                let pack = resp.pack_stream.clone();
-                let val = serde_json::to_value(resp)?;
+                let mut resp = crate::sync::sync_pull(self, c, repo, since, &cids)?;
+                let pack = std::mem::take(&mut resp.pack_stream);
+                resp.objects.clear();
+                let payload_frames: Vec<Vec<u8>> = if pack.is_empty() {
+                    Vec::new()
+                } else {
+                    pack.chunks(wot_proto::MAX_STREAM_CHUNK)
+                        .map(<[u8]>::to_vec)
+                        .collect()
+                };
+                let mut val = serde_json::to_value(resp)?;
+                val["stream_chunks"] = json!(payload_frames.len());
                 Ok(ApiReply {
                     data: val,
-                    payload_frames: if pack.is_empty() { Vec::new() } else { vec![pack] },
+                    payload_frames,
                 })
             }
             "sync_push" => {

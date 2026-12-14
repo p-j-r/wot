@@ -7,9 +7,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use ed25519_dalek::SigningKey;
 use wot_model::{
-    ActionResultCore, BlobObject, ByChain, CborValue, ChangeId, EntryId, EntryKind, IntKeyMap,
-    Provenance, RevisionObject, Timestamps, TreeEntry, TreeObject, WotObject, ref_genesis_sha256,
-    ref_log_entry_sha256,
+    ActionKind, ActionObject, ActionResultCore, BlobObject, ByChain, CborValue, ChangeId,
+    EntryId, EntryKind, IntKeyMap, Platform, Provenance, RevisionObject, Timestamps, TreeEntry,
+    TreeObject, WotObject, ref_genesis_sha256, ref_log_entry_sha256,
 };
 use wot_proto::{ObjectId, Sha256Id};
 use wot_store::fjall_kv::{MainSeqEntry, main_seq_key, ref_heads_key, ref_logs_key, shard_for_ref};
@@ -405,11 +405,24 @@ fn verify_strict_overrides_bad_action_sig_and_fatal_downgrade_refusal() {
     let tree_id = store
         .put_obj(&WotObject::Tree(TreeObject::new(Vec::new(), None).unwrap()).to_cbor_bytes().unwrap())
         .unwrap();
+    let action_id = store
+        .put_model_object(&WotObject::Action(ActionObject {
+            kind: ActionKind::Build,
+            argv: vec!["cargo".into(), "test".into()],
+            env: Vec::new(),
+            relative_cwd: String::new(),
+            input_root: tree_id,
+            toolchain_id: ObjectId::hash_bytes(b"tc"),
+            platform: Platform::LinuxX86_64,
+            declared_outputs: Vec::new(),
+            registry_allowlist: Vec::new(),
+        }))
+        .unwrap();
 
     // Put an ActionResult with a forged signature.
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let core = ActionResultCore {
-        action_id: ObjectId::hash_bytes(b"act"),
+        action_id,
         exit_code: 0,
         stdout: out_id,
         stderr: err_id,
@@ -460,4 +473,68 @@ fn verify_strict_overrides_bad_action_sig_and_fatal_downgrade_refusal() {
         ..Default::default()
     };
     assert!(verify_loose_store(&store, &bad_opts).is_err());
+}
+
+#[test]
+fn verify_allows_identical_sibling_subtrees_without_false_cycle() {
+    let td = tempfile::tempdir().unwrap();
+    let store = FjallPackStore::open(td.path()).unwrap();
+
+    let leaf_id = store
+        .put_model_object(&WotObject::Blob(BlobObject::Inline(b"shared".to_vec())))
+        .unwrap();
+    let sub_tree_id = store
+        .put_model_object(&WotObject::Tree(
+            TreeObject::new(
+                vec![TreeEntry {
+                    name: b"file.txt".to_vec(),
+                    kind: EntryKind::File,
+                    id: EntryId::Wot(leaf_id),
+                    size: 6,
+                }],
+                None,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let root_tree_id = store
+        .put_model_object(&WotObject::Tree(
+            TreeObject::new(
+                vec![
+                    TreeEntry {
+                        name: b"dir_a".to_vec(),
+                        kind: EntryKind::Tree,
+                        id: EntryId::Wot(sub_tree_id),
+                        size: 6,
+                    },
+                    TreeEntry {
+                        name: b"dir_b".to_vec(),
+                        kind: EntryKind::Tree,
+                        id: EntryId::Wot(sub_tree_id),
+                        size: 6,
+                    },
+                ],
+                None,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    store.flush_objects().unwrap();
+
+    let rep = verify_pack_store(
+        &store,
+        &VerifyOptions {
+            strict: true,
+            unreachable: false,
+            full: true,
+            roots: vec![root_tree_id],
+            overrides: Default::default(),
+        },
+    )
+    .unwrap();
+    assert!(
+        rep.ok,
+        "identical sibling subtrees caused false verify cycle error: {:?}",
+        rep.findings
+    );
 }

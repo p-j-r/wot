@@ -43,7 +43,7 @@ test_expect_success PYTHON3 'unreachable objects detected by --unreachable, prom
 
     must_fail_nonzero wot verify --strict --unreachable --json >"$TRASH_DIRECTORY/unreach_strict.json" 2>"$TRASH_DIRECTORY/unreach.err" &&
     test_json_check "$TRASH_DIRECTORY/unreach_strict.json" "data[\"ok\"] is False and data[\"error_count\"] >= 1" &&
-    test_grep "^Run: " "$TRASH_DIRECTORY/unreach.err" &&
+    test_json_check "$TRASH_DIRECTORY/unreach.err" "data[\"ok\"] is False and isinstance(data[\"exit_code\"], int) and \"next_cmd\" in data" &&
     test_assert_clean_wot_language "$TRASH_DIRECTORY/unreach.err" &&
 
     wot verify --strict --unreachable --check unreachable_object=ignore --json >"$TRASH_DIRECTORY/unreach_ign.json" &&

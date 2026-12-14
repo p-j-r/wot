@@ -1,8 +1,9 @@
 %%%-------------------------------------------------------------------
 %%% @doc Top-level supervisor for `wot_core`.
 %%%
-%%% Starts `wot_engine_port` and `wot_git_port` when `data_dir` is writable or
-%%% configured, then `wot_ref_sup`, `wot_ref_reg`, the 64 `wot_ref_writer`
+%%% Starts the single authoritative `wot_engine_port` when `start_ports` is
+%%% enabled (failing closed if `data_dir` is unwritable or `wot-engine` is
+%%% missing), then `wot_ref_sup`, `wot_ref_reg`, the 64 `wot_ref_writer`
 %%% shard flush workers, `wot_derive`, `wot_gc`, `wot_radar`, `wot_place`,
 %%% and `wot_land`.
 %%% @end
@@ -104,86 +105,34 @@ maybe_port_children(Opts) ->
     case application:get_env(wot_core, start_ports, auto) of
         false ->
             [];
-        Mode ->
+        _Mode ->
             DataDir = case maps:get(data_dir, Opts, undefined) of
                 undefined -> wot_port:resolve_data_dir();
                 D -> D
             end,
-            ExplicitlyConfigured = case application:get_env(wot_core, data_dir) of
-                {ok, EnvDir} when EnvDir =/= undefined -> true;
-                _ -> maps:is_key(data_dir, Opts)
+            EngineBin = wot_port:engine_bin(),
+            Arg0 = #{
+                name => wot_engine_port,
+                data_dir => DataDir,
+                engine_bin => EngineBin
+            },
+            Arg1 = case maps:find(config_path, Opts) of
+                {ok, CP} -> Arg0#{config_path => CP};
+                error -> Arg0
             end,
-            ShouldStart = (Mode =:= true) orelse ExplicitlyConfigured orelse is_dir_creatable_writable(DataDir),
-            case ShouldStart of
-                false ->
-                    [];
-                true ->
-                    EngineBin = wot_port:engine_bin(),
-                    GitBin = wot_port:git_bin(),
-                    EngineSpec = case filelib:is_file(EngineBin) of
-                        true ->
-                            [#{
-                                id => wot_engine_port,
-                                start => {wot_port, start_engine, [#{name => wot_engine_port, data_dir => DataDir, engine_bin => EngineBin}]},
-                                restart => permanent,
-                                shutdown => 5000,
-                                type => worker,
-                                modules => [wot_port]
-                            }];
-                        false ->
-                            []
-                    end,
-                    GitSpec = case filelib:is_file(GitBin) of
-                        true ->
-                            GitDir = filename:join(DataDir, "git_store"),
-                            [#{
-                                id => wot_git_port,
-                                start => {wot_port, start_git, [#{name => wot_git_port, git_data_dir => GitDir, git_bin => GitBin}]},
-                                restart => permanent,
-                                shutdown => 5000,
-                                type => worker,
-                                modules => [wot_port]
-                            }];
-                        false ->
-                            []
-                    end,
-                    EngineSpec ++ GitSpec
-            end
-    end.
-
-is_dir_creatable_writable(Dir) ->
-    case filelib:is_dir(Dir) of
-        true ->
-            can_write_probe(Dir);
-        false ->
-            case nearest_existing_parent(Dir) of
-                undefined -> false;
-                Parent -> can_write_probe(Parent)
-            end
-    end.
-
-nearest_existing_parent("/") ->
-    case filelib:is_dir("/") of
-        true -> "/";
-        false -> undefined
-    end;
-nearest_existing_parent(Path) ->
-    Parent = filename:dirname(Path),
-    if
-        Parent =:= Path -> undefined;
-        true ->
-            case filelib:is_dir(Parent) of
-                true -> Parent;
-                false -> nearest_existing_parent(Parent)
-            end
-    end.
-
-can_write_probe(Dir) ->
-    Probe = filename:join(Dir, ".wot_write_probe_" ++ integer_to_list(erlang:unique_integer([positive]))),
-    case file:write_file(Probe, <<>>) of
-        ok ->
-            _ = file:delete(Probe),
-            true;
-        {error, _} ->
-            false
+            Arg2 = case maps:find(acls_path, Opts) of
+                {ok, AP} -> Arg1#{acls_path => AP};
+                error -> Arg1
+            end,
+            %% Fail closed: never silently drop `wot_engine_port` if `data_dir` is
+            %% unwritable or `wot-engine` is missing (`wot_port:start_engine/1`
+            %% verifies writability and binary presence, failing supervisor startup).
+            [#{
+                id => wot_engine_port,
+                start => {wot_port, start_engine, [Arg2]},
+                restart => permanent,
+                shutdown => 5000,
+                type => worker,
+                modules => [wot_port]
+            }]
     end.

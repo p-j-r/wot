@@ -112,7 +112,7 @@ impl MtimeLedger {
     }
 
     /// Apply the recorded `mtime_ns` of every listed path to the files under `root`.
-    /// Symlinks and missing files are skipped. Returns the number of files updated.
+    /// Symlinks, traversal paths, and missing files are skipped. Returns the number of files updated.
     pub fn apply_to_fs<'a, I>(&self, root: &Path, paths: I) -> Result<usize>
     where
         I: IntoIterator<Item = &'a str>,
@@ -120,20 +120,14 @@ impl MtimeLedger {
         let mut n = 0;
         for p in paths {
             let Some(ns) = self.map.get(p) else { continue };
-            let full = root.join(p);
-            let Ok(meta) = fs::symlink_metadata(&full) else { continue };
-            if !meta.is_file() {
+            let Some(full) = crate::cache::safe_resolve(root, p) else {
                 continue;
-            }
+            };
             let ns = u64::try_from(*ns).unwrap_or(0);
             let when = UNIX_EPOCH + Duration::from_nanos(ns);
-            let mut opts = OpenOptions::new();
-            opts.read(true);
-            #[cfg(windows)]
-            opts.write(true);
-            let f = opts.open(&full)?;
-            f.set_modified(when)?;
-            n += 1;
+            if apply_file_mtime(&full, when)? {
+                n += 1;
+            }
         }
         Ok(n)
     }
@@ -151,6 +145,84 @@ impl MtimeLedger {
         l.high_water_ns = l.high_water_ns.max(max);
         Ok(l)
     }
+}
+
+fn open_regular_for_mtime(path: &Path) -> Result<Option<fs::File>> {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.read(true).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_READ_ATTRIBUTES (0x0080) | FILE_WRITE_ATTRIBUTES (0x0100) + FILE_FLAG_OPEN_REPARSE_POINT (0x0020_0000).
+        opts.access_mode(0x0180).custom_flags(0x0020_0000);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        opts.read(true);
+    }
+    let f = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(f))
+}
+
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn apply_file_mtime(path: &Path, when: std::time::SystemTime) -> Result<bool> {
+    let attempt = || -> std::result::Result<bool, std::io::Error> {
+        let Some(f) = (match open_regular_for_mtime(path) {
+            Ok(v) => v,
+            Err(CacheMountError::Io(e)) => return Err(e),
+            Err(other) => return Err(std::io::Error::other(other.to_string())),
+        }) else {
+            return Ok(false);
+        };
+        f.set_modified(when)?;
+        Ok(true)
+    };
+    match attempt() {
+        Ok(updated) => Ok(updated),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return Ok(false);
+            };
+            if !meta.is_file() {
+                return Ok(false);
+            }
+            let mut perms = meta.permissions();
+            if !perms.readonly() {
+                return Err(e.into());
+            }
+            perms.set_readonly(false);
+            fs::set_permissions(path, perms.clone())?;
+            let res = attempt();
+            perms.set_readonly(true);
+            let _ = fs::set_permissions(path, perms);
+            Ok(res?)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_file_mtime(path: &Path, when: std::time::SystemTime) -> Result<bool> {
+    let Some(f) = open_regular_for_mtime(path)? else {
+        return Ok(false);
+    };
+    f.set_modified(when)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -216,6 +288,54 @@ mod tests {
         assert_eq!(l.apply_to_fs(td.path(), ["f.txt", "missing"]).unwrap(), 1);
         let m = fs::metadata(td.path().join("f.txt")).unwrap().modified().unwrap();
         let got = m.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        assert_eq!(got, ns as u128);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_to_fs_skips_symlinks_and_parent_traversal() {
+        let td = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("secret.txt");
+        fs::write(&outside_file, b"secret").unwrap();
+        let before = fs::metadata(&outside_file).unwrap().modified().unwrap();
+
+        std::os::unix::fs::symlink(&outside_file, td.path().join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), td.path().join("link_dir")).unwrap();
+
+        let mut l = MtimeLedger::new();
+        let ns = 1_800_000_000_000_000_000_i64;
+        l.stamp_changed("link.txt", ns);
+        l.stamp_changed("link_dir/secret.txt", ns);
+        l.stamp_changed("../outside/secret.txt", ns);
+        assert_eq!(
+            l.apply_to_fs(
+                td.path(),
+                ["link.txt", "link_dir/secret.txt", "../outside/secret.txt"]
+            )
+            .unwrap(),
+            0
+        );
+        let after = fs::metadata(&outside_file).unwrap().modified().unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn apply_to_fs_handles_readonly_files() {
+        let td = tempfile::tempdir().unwrap();
+        let file = td.path().join("ro.txt");
+        fs::write(&file, b"readonly").unwrap();
+        let mut perms = fs::metadata(&file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&file, perms).unwrap();
+
+        let mut l = MtimeLedger::new();
+        let ns = 1_750_000_000_000_000_000_i64;
+        l.stamp_changed("ro.txt", ns);
+        assert_eq!(l.apply_to_fs(td.path(), ["ro.txt"]).unwrap(), 1);
+        let meta = fs::metadata(&file).unwrap();
+        assert!(meta.permissions().readonly());
+        let got = meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         assert_eq!(got, ns as u128);
     }
 }

@@ -35,6 +35,17 @@ message Duration {
   int32 nanos = 2;
 }
 
+// Wire-compatible `google.protobuf.Timestamp` for NodeProperties mtime.
+message Timestamp {
+  int64 seconds = 1;
+  int32 nanos = 2;
+}
+
+// Wire-compatible `google.protobuf.UInt32Value` for NodeProperties unix_mode.
+message UInt32Value {
+  uint32 value = 1;
+}
+
 // Wire-compatible `build.bazel.semver.SemVer` for Capabilities version bounds.
 message SemVer {
   int32 major = 1;
@@ -55,7 +66,8 @@ message NodeProperty {
 
 message NodeProperties {
   repeated NodeProperty properties = 1;
-  uint32 unix_mode = 3;
+  Timestamp mtime = 2;
+  UInt32Value unix_mode = 3;
 }
 
 message FileNode {
@@ -108,6 +120,7 @@ message Command {
   Platform platform = 5;
   string working_directory = 6;
   repeated string output_paths = 7;
+  repeated string output_node_properties = 8;
 }
 
 message Action {
@@ -206,6 +219,7 @@ message CacheCapabilities {
 message ExecutionCapabilities {
   DigestFunction.Value digest_function = 1;
   bool exec_enabled = 2;
+  repeated string supported_node_properties = 4;
   repeated DigestFunction.Value digest_functions = 5;
 }
 

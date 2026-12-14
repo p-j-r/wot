@@ -19,23 +19,21 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use wot_merge::{load_conflict, load_revision, load_tree, read_blob_bytes};
-use wot_model::{ChangeId, EntryId, EntryKind};
+use wot_model::ChangeId;
 use wot_proto::{
     MachineCapability, ObjectId, WireErrorCode, WireOp, WireVerdict, WsCmdAction,
 };
 use wot_tui::{
-    ConflictFileItem, ConflictResolution, ResolveAction, ResolveState, ReviewAction,
-    ReviewFileDiff, ReviewState, ReviewThread, SplitAction, SplitFileItem, SplitSelection,
-    SplitState,
+    ConflictFileItem, ConflictResolution, GraphAction, GraphNode, LogGraphState, ResolveAction,
+    ResolveState, ReviewAction, ReviewCommentItem, ReviewDiffLine, ReviewFileDiff, ReviewState,
+    ReviewThread, SplitAction, SplitFileItem, SplitSelection, SplitState,
 };
-use wot_vcs::{read_change_meta, scan_change_metas};
 use wot_workstation::local_ops::{LocalRestoreOutcome, UndoRedoDryRunReport};
 use wot_workstation::ws_sync::open_workspace;
 use wot_workstation::{
-    BundleCreateReport, BundleImportReport, OpenWorkspaceMode, OpenWorkspaceRequest,
-    RecoverApplyReport, RecoverCandidate, RemoteBrain, SyncDryRunReport, SyncReport,
-    TlsBrainClient, WorkstationConfig, WorkstationDaemon, WorkstationStatusReport,
+    BundleCreateReport, BundleImportReport, OpenWorkspaceMode, OpenWorkspaceReport,
+    OpenWorkspaceRequest, RecoverApplyReport, RecoverCandidate, RemoteBrain, SyncDryRunReport,
+    SyncReport, TlsBrainClient, WorkstationConfig, WorkstationDaemon, WorkstationStatusReport,
 };
 use wot_cache_mount::cow::{ClonePolicy, SymlinkMode};
 
@@ -327,6 +325,9 @@ pub struct GraphArgs {
     /// Revset filter (defaults to `mine() | main`).
     #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "pos_revset")]
     pub revset: Option<String>,
+    /// Launch interactive DAG / stack TUI (`wot graph --tui`).
+    #[arg(long)]
+    pub tui: bool,
 }
 
 #[derive(Debug, Args)]
@@ -465,6 +466,9 @@ pub struct SyncArgs {
     /// Rebase unsynced local changes onto `main@tip`.
     #[arg(long)]
     pub rebase: bool,
+    /// Sync without rebasing unsynced local changes onto `main@tip`.
+    #[arg(long, conflicts_with = "rebase")]
+    pub no_rebase: bool,
     /// Preview sync updates without mutating any state.
     #[arg(long)]
     pub dry_run: bool,
@@ -896,7 +900,7 @@ pub struct GuideArgs {
 pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     match &cli.command {
         Some(Commands::Prompt(args)) => {
-            let line = run_prompt(args.ws.as_deref(), cli.config.as_deref())?;
+            let line = run_prompt(args.ws.as_deref().or(cli.ws.as_deref()), cli.config.as_deref())?;
             if !line.is_empty() {
                 println!("{line}");
             }
@@ -1080,6 +1084,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Graph(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let launch_tui = args.tui;
             let val = exec_ws_cmd(
                 &cfg,
                 config_path.as_deref(),
@@ -1095,7 +1100,57 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     .get("entries")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .unwrap_or_default();
-                print_graph_entries(&entries);
+                if launch_tui && io::stdout().is_terminal() {
+                    let nodes = graph_entries_to_tui_nodes(&entries, cfg.ui.short_change_prefix_min);
+                    if let Some(action) = run_graph_tui(&ctx.repo_id, nodes)? {
+                        match action {
+                            GraphAction::Switch(cid) => {
+                                let sw = exec_ws_cmd(
+                                    &cfg,
+                                    config_path.as_deref(),
+                                    &ctx,
+                                    WsCmdAction::Switch,
+                                    serde_json::json!({ "revset": cid.to_string() }),
+                                )
+                                .await?;
+                                println!("Switched @ to {}", sw["change_id"].as_str().unwrap_or(""));
+                            }
+                            GraphAction::Diff(cid) => {
+                                let df = exec_ws_cmd(
+                                    &cfg,
+                                    config_path.as_deref(),
+                                    &ctx,
+                                    WsCmdAction::Diff,
+                                    serde_json::json!({ "revset": cid.to_string() }),
+                                )
+                                .await?;
+                                let changes = df
+                                    .get("changes")
+                                    .and_then(|v| v.as_array())
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]);
+                                print_diff_changes(changes);
+                            }
+                            GraphAction::Inspect(cid) => {
+                                let info = exec_ws_cmd(
+                                    &cfg,
+                                    config_path.as_deref(),
+                                    &ctx,
+                                    WsCmdAction::ResolveRef,
+                                    serde_json::json!({
+                                        "revset": cid.to_string(),
+                                        "snapshot": false,
+                                    }),
+                                )
+                                .await?;
+                                print_json_or_pretty(&info, false);
+                            }
+                            GraphAction::None | GraphAction::Quit => {}
+                        }
+                    }
+                } else {
+                    print_graph_entries(&entries);
+                }
             }
             Ok(())
         }
@@ -1105,19 +1160,85 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let text = match args.message {
                 Some(m) => m,
                 None => {
-                    let st_val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::St, serde_json::json!({})).await?;
-                    let st: WorkstationStatusReport = serde_json::from_value(st_val).map_err(|e| {
-                        CliError::domain(format!("Invalid status payload: {e}"), Vec::new(), "wot st")
-                    })?;
-                    let changed: Vec<(String, String)> =
-                        st.files.iter().map(|f| (f.path.clone(), f.op.clone())).collect();
-                    edit_description_in_editor(
-                        &cfg,
-                        &st.description,
-                        &st.current_prefix,
-                        &changed,
-                        &st.conflicts,
-                    )?
+                    if let Some(ref rev_spec) = target_rev {
+                        let ref_val = exec_ws_cmd(
+                            &cfg,
+                            config_path.as_deref(),
+                            &ctx,
+                            WsCmdAction::ResolveRef,
+                            serde_json::json!({
+                                "revset": rev_spec,
+                                "snapshot": rev_spec.trim() == "@",
+                            }),
+                        )
+                        .await?;
+                        let current_desc = ref_val
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let prefix = ref_val
+                            .get("change_prefix")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| ref_val.get("change_id").and_then(|v| v.as_str()))
+                            .unwrap_or(rev_spec.as_str());
+                        let df_val = exec_ws_cmd(
+                            &cfg,
+                            config_path.as_deref(),
+                            &ctx,
+                            WsCmdAction::Diff,
+                            serde_json::json!({ "revset": rev_spec }),
+                        )
+                        .await?;
+                        let mut changed = Vec::new();
+                        let mut conflicts = Vec::new();
+                        if let Some(arr) = df_val.get("changes").and_then(|v| v.as_array()) {
+                            for ch in arr {
+                                let p = ch
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let op = ch
+                                    .get("op")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("modified")
+                                    .to_owned();
+                                if ch.get("new_kind").and_then(|v| v.as_str()) == Some("conflict") {
+                                    conflicts.push(p.clone());
+                                }
+                                changed.push((p, op));
+                            }
+                        }
+                        edit_description_in_editor(
+                            &cfg,
+                            current_desc,
+                            prefix,
+                            &changed,
+                            &conflicts,
+                        )?
+                    } else {
+                        let st_val = exec_ws_cmd(
+                            &cfg,
+                            config_path.as_deref(),
+                            &ctx,
+                            WsCmdAction::St,
+                            serde_json::json!({}),
+                        )
+                        .await?;
+                        let st: WorkstationStatusReport = serde_json::from_value(st_val).map_err(|e| {
+                            CliError::domain(format!("Invalid status payload: {e}"), Vec::new(), "wot st")
+                        })?;
+                        let changed: Vec<(String, String)> =
+                            st.files.iter().map(|f| (f.path.clone(), f.op.clone())).collect();
+                        edit_description_in_editor(
+                            &cfg,
+                            &st.description,
+                            &st.current_prefix,
+                            &changed,
+                            &st.conflicts,
+                        )?
+                    }
                 }
             };
             let val = exec_ws_cmd(
@@ -1143,14 +1264,30 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 .into_iter()
                 .map(|p| normalize_cli_repo_path(&p))
                 .collect();
+            let mut first_file_contents: Option<Vec<(String, String)>> = None;
             if (args.interactive || paths.is_empty()) && !args.dry_run {
-                let sel = interactive_split_picker(&cfg, &ctx, args.revset.as_deref())?;
+                let sel = interactive_split_picker(
+                    &cfg,
+                    config_path.as_deref(),
+                    &ctx,
+                    args.revset.as_deref(),
+                )
+                .await?;
                 match sel {
                     Some(selection) => {
-                        paths = selection.first_files.into_iter().map(|(p, _)| p).collect();
+                        paths = selection
+                            .first_files
+                            .iter()
+                            .map(|(p, _)| p.clone())
+                            .collect();
+                        first_file_contents = Some(selection.first_files);
                     }
                     None => {
-                        println!("Split cancelled.");
+                        if json_out {
+                            println!("{}", serde_json::json!({ "cancelled": true }));
+                        } else {
+                            println!("Split cancelled.");
+                        }
                         return Ok(());
                     }
                 }
@@ -1168,6 +1305,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 serde_json::json!({
                     "revset": args.revset,
                     "paths": paths,
+                    "first_file_contents": first_file_contents,
                     "first_description": args.first_message,
                     "second_description": args.second_message,
                     "dry_run": args.dry_run,
@@ -1391,7 +1529,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 &ctx,
                 WsCmdAction::Sync,
                 serde_json::json!({
-                    "rebase": args.rebase,
+                    "rebase": !args.no_rebase,
+                    "rebase_onto_main": !args.no_rebase,
+                    "no_rebase": args.no_rebase,
                     "dry_run": args.dry_run,
                     "token": ctx.token,
                 }),
@@ -1420,18 +1560,15 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Build(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let (addr, _pk, tok) = require_brain_and_token(&cfg, &ctx, "build")?;
+            let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "build")?;
             let (data, _) = call_brain_op(
                 &addr,
+                pk,
                 Some(&tok),
                 "build",
-                WireOp::ApiCall {
-                    method: "build".to_owned(),
-                    caller_principal: format!("user:{}", ctx.user_id),
-                    args: serde_json::json!({
-                        "repo": ctx.repo_id,
-                        "rev": args.pos_revset.or(args.rev).unwrap_or_else(|| "@".to_owned()),
-                    }),
+                WireOp::Build {
+                    repo: ctx.repo_id,
+                    rev: args.pos_revset.or(args.rev).unwrap_or_else(|| "@".to_owned()),
                 },
                 Vec::new(),
             )
@@ -1441,11 +1578,12 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Check(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let (addr, _pk, tok) = require_brain_and_token(&cfg, &ctx, "check")?;
+            let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "check")?;
             let target = args.revset.or(args.rev);
-            let cid = resolve_change_uuid(&cfg, &ctx, target.as_deref())?;
+            let cid = resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, target.as_deref()).await?;
             let (data, _) = call_brain_op(
                 &addr,
+                pk,
                 Some(&tok),
                 "check",
                 WireOp::Check {
@@ -1463,7 +1601,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "submit")?;
             let target = args.revset.or(args.rev);
-            let (cid, tip) = resolve_change_and_tip(&cfg, &ctx, target.as_deref())?;
+            let (cid, tip) = resolve_change_and_tip(&cfg, config_path.as_deref(), &ctx, target.as_deref()).await?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain.submit(&tok, &ctx.repo_id, cid, tip, args.stack).await?;
             print_json_or_pretty(&data, json_out);
@@ -1476,7 +1614,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 rev: None,
                 summary: args.summary,
             };
-            handle_review(&cfg, &ctx, norm, json_out).await
+            handle_review(&cfg, config_path.as_deref(), &ctx, norm, json_out).await
         }
         Some(Commands::Comment(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1484,7 +1622,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let target = args.revset.or(args.rev).ok_or_else(|| {
                 CliError::syntax("Specify a change to comment on.", "wot comment <revset> -m \"...\"")
             })?;
-            let (cid, tip) = resolve_change_and_tip(&cfg, &ctx, Some(&target))?;
+            let (cid, tip) = resolve_change_and_tip(&cfg, config_path.as_deref(), &ctx, Some(&target)).await?;
             let thread_id = args
                 .thread
                 .as_deref()
@@ -1513,10 +1651,10 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::ExportName(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let (addr, _pk, tok) = require_brain_and_token(&cfg, &ctx, "export-name")?;
+            let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "export-name")?;
             let op = match cmd.sub {
                 ExportNameSub::Set { name, revset } => {
-                    let cid = resolve_change_uuid(&cfg, &ctx, revset.as_deref())?;
+                    let cid = resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, revset.as_deref()).await?;
                     WireOp::ExportNameSet {
                         repo: ctx.repo_id.clone(),
                         name,
@@ -1531,7 +1669,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     name,
                 },
             };
-            let (data, _) = call_brain_op(&addr, Some(&tok), "export-name", op, Vec::new()).await?;
+            let (data, _) = call_brain_op(&addr, pk, Some(&tok), "export-name", op, Vec::new()).await?;
             print_json_or_pretty(&data, json_out);
             Ok(())
         }
@@ -1541,7 +1679,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let target = args.revset.or(args.rev).ok_or_else(|| {
                 CliError::syntax("Specify a change to hand off.", "wot handoff <revset> --to <principal>")
             })?;
-            let cid = resolve_change_uuid(&cfg, &ctx, Some(&target))?;
+            let cid = resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, Some(&target)).await?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain
                 .handoff(&tok, &ctx.repo_id, cid, &args.to, args.note.as_deref())
@@ -1581,7 +1719,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 BundleSub::Create { revset, rev, out } => {
                     let raw_target = revset.or(rev).unwrap_or_else(|| "@".to_owned());
                     let resolved_revset = if raw_target.trim() == "@" {
-                        resolve_change_uuid(&cfg, &ctx, Some("@"))?.to_k_to_z()
+                        resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, Some("@"))
+                            .await?
+                            .to_k_to_z()
                     } else {
                         raw_target
                     };
@@ -1611,7 +1751,8 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             ensure_not_agent_token("wot approve")?;
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "approve")?;
-            let (cid, rev_id) = resolve_approve_target(&cfg, &ctx, &addr, pk, &tok, &args).await?;
+            let (cid, rev_id) =
+                resolve_approve_target(&cfg, config_path.as_deref(), &ctx, &addr, pk, &tok, &args).await?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain
                 .approve(&tok, &ctx.repo_id, cid, rev_id, args.verdict.into())
@@ -1629,7 +1770,10 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         },
         Some(Commands::Flaky(cmd)) => handle_flaky(&cfg, cmd, json_out).await,
         Some(Commands::Pin(args)) => {
-            let (addr, _pk, tok) = require_brain_only(&cfg, "pin")?;
+            if is_plain_invocation(ws_override.as_deref(), plain_flag) {
+                return Err(plain_brain_unreachable_err("pin"));
+            }
+            let (addr, pk, tok) = require_brain_only(&cfg, "pin")?;
             let target_ids: Vec<ObjectId> = args
                 .targets
                 .iter()
@@ -1641,6 +1785,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 .collect::<Result<_, _>>()?;
             let (data, _) = call_brain_op(
                 &addr,
+                pk,
                 Some(&tok),
                 "pin",
                 WireOp::Pin {
@@ -1654,9 +1799,13 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             Ok(())
         }
         Some(Commands::Unpin(args)) => {
-            let (addr, _pk, tok) = require_brain_only(&cfg, "unpin")?;
+            if is_plain_invocation(ws_override.as_deref(), plain_flag) {
+                return Err(plain_brain_unreachable_err("unpin"));
+            }
+            let (addr, pk, tok) = require_brain_only(&cfg, "unpin")?;
             let (data, _) = call_brain_op(
                 &addr,
+                pk,
                 Some(&tok),
                 "unpin",
                 WireOp::Unpin {
@@ -1675,7 +1824,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out).await,
         Some(Commands::Token(cmd)) => {
             ensure_not_agent_token("wot token create")?;
-            let (addr, _pk, tok) = require_brain_only(&cfg, "token create")?;
+            let (addr, pk, tok) = require_brain_only(&cfg, "token create")?;
             let TokenSub::Create {
                 for_user,
                 grant,
@@ -1685,6 +1834,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let grant_b64 = base64::engine::general_purpose::STANDARD.encode(grant_bytes);
             let (data, _) = call_brain_op(
                 &addr,
+                pk,
                 Some(&tok),
                 "token create",
                 WireOp::SessionDelegate {
@@ -1771,17 +1921,14 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
 
 async fn handle_flaky(cfg: &WorkstationConfig, cmd: FlakyCmd, json_out: bool) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin flaky clear")?;
-    let (addr, _pk, tok) = require_brain_only(cfg, "admin flaky")?;
+    let (addr, pk, tok) = require_brain_only(cfg, "admin flaky")?;
     let FlakySub::Clear { repo, check_name } = cmd.sub;
     let (data, _) = call_brain_op(
         &addr,
+        pk,
         Some(&tok),
         "flaky clear",
-        WireOp::ApiCall {
-            method: "flaky_clear".to_owned(),
-            caller_principal: format!("user:{}", cfg.user.user_id),
-            args: serde_json::json!({ "repo": repo, "check_name": check_name }),
-        },
+        WireOp::FlakyClear { repo, check_name },
         Vec::new(),
     )
     .await?;
@@ -1791,7 +1938,7 @@ async fn handle_flaky(cfg: &WorkstationConfig, cmd: FlakyCmd, json_out: bool) ->
 
 async fn handle_release(cfg: &WorkstationConfig, cmd: ReleaseCmd, json_out: bool) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin release cherry-pick")?;
-    let (addr, _pk, tok) = require_brain_only(cfg, "admin release cherry-pick")?;
+    let (addr, pk, tok) = require_brain_only(cfg, "admin release cherry-pick")?;
     let ReleaseSub::CherryPick {
         repo,
         release,
@@ -1806,6 +1953,7 @@ async fn handle_release(cfg: &WorkstationConfig, cmd: ReleaseCmd, json_out: bool
     })?;
     let (data, _) = call_brain_op(
         &addr,
+        pk,
         Some(&tok),
         "release cherry-pick",
         WireOp::ReleaseCherryPick {
@@ -1826,7 +1974,7 @@ async fn handle_git_bridge(
     json_out: bool,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin git")?;
-    let (addr, _pk, tok) = require_brain_only(cfg, "admin git")?;
+    let (addr, pk, tok) = require_brain_only(cfg, "admin git")?;
     let op = match cmd.sub {
         GitBridgeSub::Import {
             repo,
@@ -1849,14 +1997,14 @@ async fn handle_git_bridge(
             force_with_lease,
         },
     };
-    let (data, _) = call_brain_op(&addr, Some(&tok), "git", op, Vec::new()).await?;
+    let (data, _) = call_brain_op(&addr, pk, Some(&tok), "git", op, Vec::new()).await?;
     print_json_or_pretty(&data, json_out);
     Ok(())
 }
 
 async fn handle_purge(cfg: &WorkstationConfig, args: PurgeArgs, json_out: bool) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin purge")?;
-    let (addr, _pk, tok) = require_brain_only(cfg, "admin purge")?;
+    let (addr, pk, tok) = require_brain_only(cfg, "admin purge")?;
     let blob_id: ObjectId = args.blake3.parse().map_err(|e| {
         CliError::syntax(
             format!("Invalid blake3 ID '{}': {e}", args.blake3),
@@ -1869,6 +2017,7 @@ async fn handle_purge(cfg: &WorkstationConfig, args: PurgeArgs, json_out: bool) 
         .unwrap_or(1);
     let (data, _) = call_brain_op(
         &addr,
+        pk,
         Some(&tok),
         "purge",
         WireOp::PurgeBlob {
@@ -1890,7 +2039,7 @@ async fn handle_machine(
     json_out: bool,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin machine")?;
-    let (addr, _pk, tok) = require_brain_only(cfg, "admin machine")?;
+    let (addr, pk, tok) = require_brain_only(cfg, "admin machine")?;
     let op = match cmd.sub {
         MachineSub::Pair {
             machine_id,
@@ -1919,14 +2068,14 @@ async fn handle_machine(
         MachineSub::Revoke { machine_id } => WireOp::MachineRevoke { machine_id },
         MachineSub::List => WireOp::MachineList {},
     };
-    let (data, _) = call_brain_op(&addr, Some(&tok), "machine", op, Vec::new()).await?;
+    let (data, _) = call_brain_op(&addr, pk, Some(&tok), "machine", op, Vec::new()).await?;
     print_json_or_pretty(&data, json_out);
     Ok(())
 }
 
 async fn handle_user(cfg: &WorkstationConfig, cmd: UserCmd, json_out: bool) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin user")?;
-    let (addr, _pk, tok) = require_brain_only(cfg, "admin user")?;
+    let (addr, pk, tok) = require_brain_only(cfg, "admin user")?;
     let op = match cmd.sub {
         UserSub::Add {
             user_id,
@@ -1951,12 +2100,32 @@ async fn handle_user(cfg: &WorkstationConfig, cmd: UserCmd, json_out: bool) -> R
         }
         UserSub::Disable { user_id } => WireOp::UserDisable { user_id },
     };
-    let (data, _) = call_brain_op(&addr, Some(&tok), "user", op, Vec::new()).await?;
+    let (data, _) = call_brain_op(&addr, pk, Some(&tok), "user", op, Vec::new()).await?;
     print_json_or_pretty(&data, json_out);
     Ok(())
 }
 
 // ─────────────────────────────── Workspace Context & Helpers ───────────────────────────────
+
+fn is_plain_invocation(ws_override: Option<&str>, plain_flag: bool) -> bool {
+    if plain_flag {
+        return true;
+    }
+    let cwd = env::current_dir().ok();
+    let found = if let Some(ws) = ws_override {
+        let p = Path::new(ws);
+        if p.exists() {
+            find_workspace_root(p)
+        } else {
+            cwd.as_deref().and_then(find_workspace_root)
+        }
+    } else if let Some(env_ws) = env::var_os("WOT_WORKSPACE").filter(|v| !v.is_empty()) {
+        find_workspace_root(Path::new(&env_ws)).or_else(|| cwd.as_deref().and_then(find_workspace_root))
+    } else {
+        cwd.as_deref().and_then(find_workspace_root)
+    };
+    found.is_some_and(|(_, m)| m.mode == WorkspaceMarkerMode::Plain)
+}
 
 struct WorkspaceContext {
     ws_root: PathBuf,
@@ -2183,7 +2352,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
                     sess.user_id,
                     sess.key_kind,
                     sess.hw_flags,
-                    &sess.brain_spki_sha256[..16]
+                    sess.brain_spki_sha256.get(..16).unwrap_or(&sess.brain_spki_sha256)
                 );
             }
             Ok(())
@@ -2216,7 +2385,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
                             sess.key_kind,
                             sess.has_user_presence(),
                             sess.has_user_verification(),
-                            &sess.brain_spki_sha256[..16]
+                            sess.brain_spki_sha256.get(..16).unwrap_or(&sess.brain_spki_sha256)
                         );
                     }
                 }
@@ -2231,6 +2400,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
             Ok(())
         }
         AuthSub::Logout => {
+            ensure_not_agent_token("wot auth logout")?;
             let removed = logout(cfg)?;
             if json_out {
                 println!("{}", serde_json::json!({ "logged_out": removed }));
@@ -2404,29 +2574,58 @@ async fn handle_open(
         .as_ref()
         .map(|s| s.session_token.clone())
         .unwrap_or_default();
-    let brain = TlsBrainClient::new(addr, pk)?;
-    let daemon = Arc::new(WorkstationDaemon::open(cfg.clone())?);
     let sparse_paths: Vec<String> = args
         .sparse_paths
         .iter()
         .map(|p| normalize_cli_repo_path(p))
         .collect();
-    let mode = if args.sparse {
-        OpenWorkspaceMode::Sparse(sparse_paths.clone())
-    } else {
-        OpenWorkspaceMode::LocalFull
-    };
-    let req = OpenWorkspaceRequest {
-        ws_id: ws_id.clone(),
-        repo: repo_id.clone(),
-        dir: dir.clone(),
-        mode,
-        acl_deny_prefixes: Vec::new(),
-        scratch_paths: Vec::new(),
-        clone_policy: ClonePolicy::Auto,
-        symlink_mode: SymlinkMode::default(),
-    };
-    let rep = open_workspace(&daemon, &caller, &brain as &dyn RemoteBrain, &token, req).await?;
+    let mode_str = if args.sparse { "sparse" } else { "local_full" };
+    let rep: OpenWorkspaceReport =
+        match DaemonClient::connect_or_start(cfg, config_path, true).await {
+            Ok(client) => {
+                let open_val = client
+                    .ws_cmd(
+                        WsCmdAction::Open,
+                        serde_json::json!({
+                            "ws_id": ws_id,
+                            "repo": repo_id,
+                            "dir": dir.to_string_lossy(),
+                            "mode": mode_str,
+                            "plain": false,
+                            "sparse_paths": sparse_paths,
+                            "token": token,
+                        }),
+                    )
+                    .await?;
+                serde_json::from_value(open_val).map_err(|e| {
+                    CliError::domain(
+                        format!("Invalid open payload from daemon: {e}"),
+                        Vec::new(),
+                        "wot st",
+                    )
+                })?
+            }
+            Err(_) => {
+                let brain = TlsBrainClient::new(addr, pk)?;
+                let daemon = Arc::new(WorkstationDaemon::open(cfg.clone())?);
+                let mode = if args.sparse {
+                    OpenWorkspaceMode::Sparse(sparse_paths.clone())
+                } else {
+                    OpenWorkspaceMode::LocalFull
+                };
+                let req = OpenWorkspaceRequest {
+                    ws_id: ws_id.clone(),
+                    repo: repo_id.clone(),
+                    dir: dir.clone(),
+                    mode,
+                    acl_deny_prefixes: Vec::new(),
+                    scratch_paths: Vec::new(),
+                    clone_policy: ClonePolicy::Auto,
+                    symlink_mode: SymlinkMode::default(),
+                };
+                open_workspace(&daemon, &caller, &brain as &dyn RemoteBrain, &token, req).await?
+            }
+        };
 
     let marker = WorkspaceMarker {
         ws_id: rep.ws_id.clone(),
@@ -2450,6 +2649,9 @@ async fn handle_open(
             ws_root: fs::canonicalize(&dir).unwrap_or(dir),
             sparse_paths: args.sparse.then_some(sparse_paths),
             scratch_paths: Vec::new(),
+            unmounted_prefixes: rep.opaque_subtrees.clone(),
+            acl_deny_prefixes: rep.refused_paths.clone(),
+            symlink_fallbacks: rep.symlink_fallbacks.clone(),
             main_seq: rep.main_seq,
         },
     )?;
@@ -2517,13 +2719,41 @@ async fn handle_resolve(
         return Ok(());
     }
 
-    let items = collect_conflict_items(cfg, ctx, norm_path.as_deref())?;
+    let list_val = exec_ws_cmd(
+        cfg,
+        config_path,
+        ctx,
+        WsCmdAction::Resolve,
+        serde_json::json!({ "list_conflicts": true }),
+    )
+    .await?;
+    let mut items: Vec<ConflictFileItem> = list_val
+        .get("conflicts")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| {
+            CliError::domain(
+                format!("Invalid conflict list payload: {e}"),
+                Vec::new(),
+                "wot resolve",
+            )
+        })?
+        .unwrap_or_default();
+    if let Some(ref fp) = norm_path {
+        items.retain(|item| &item.path == fp);
+    }
     if items.is_empty() {
-        println!("No unresolved conflicts in @.");
+        if json_out {
+            println!("{}", serde_json::json!({ "resolved": [], "conflicts": [] }));
+        } else {
+            println!("No unresolved conflicts in @.");
+        }
         return Ok(());
     }
 
     if let Some(tool) = resolve_merge_tool(cfg) {
+        let mut resolved_paths = Vec::with_capacity(items.len());
         for item in &items {
             let resolved_bytes = run_external_merge_tool(&tool, item)?;
             let b64 = base64::engine::general_purpose::STANDARD.encode(resolved_bytes);
@@ -2538,9 +2768,21 @@ async fn handle_resolve(
                 }),
             )
             .await?;
+            resolved_paths.push(item.path.clone());
         }
-        println!("Resolved {} conflicted path(s) via '{tool}'.", items.len());
+        if json_out {
+            println!("{}", serde_json::json!({ "resolved": resolved_paths }));
+        } else {
+            println!("Resolved {} conflicted path(s) via '{tool}'.", items.len());
+        }
         return Ok(());
+    }
+
+    if json_out || !io::stdout().is_terminal() {
+        return Err(CliError::syntax(
+            "Interactive conflict resolution requires a terminal; specify --keep-mine, --keep-incoming, --keep-base, or --file.",
+            format!("wot resolve {} --keep-mine", items[0].path),
+        ));
     }
 
     let Some(resolutions) = run_resolve_tui(items)? else {
@@ -2552,11 +2794,7 @@ async fn handle_resolve(
             ConflictResolution::KeepMine => serde_json::json!({ "choice": "keep_mine" }),
             ConflictResolution::KeepIncoming => serde_json::json!({ "choice": "keep_incoming" }),
             ConflictResolution::KeepBase => serde_json::json!({ "choice": "keep_base" }),
-            ConflictResolution::KeepBoth => {
-                let st_file = ctx.ws_root.join(&path);
-                let _ = st_file;
-                serde_json::json!({ "choice": "keep_mine" })
-            }
+            ConflictResolution::KeepBoth => serde_json::json!({ "choice": "keep_both" }),
             ConflictResolution::Edited(s) => {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(s.as_bytes());
                 serde_json::json!({ "choice": "resolved_bytes", "content_b64": b64 })
@@ -2575,72 +2813,267 @@ async fn handle_resolve(
     Ok(())
 }
 
+fn parse_unified_diff_lines(unified: &str) -> Vec<ReviewDiffLine> {
+    let mut lines = Vec::new();
+    let mut old_ln: u32 = 0;
+    let mut new_ln: u32 = 0;
+    for raw in unified.lines() {
+        if raw.starts_with("@@") {
+            let mut old_start = 1u32;
+            let mut new_start = 1u32;
+            for part in raw.split_whitespace() {
+                if let Some(rest) = part.strip_prefix('-')
+                    && let Some(num) = rest.split(',').next().and_then(|s| s.parse::<u32>().ok())
+                {
+                    old_start = num;
+                } else if let Some(rest) = part.strip_prefix('+')
+                    && let Some(num) = rest.split(',').next().and_then(|s| s.parse::<u32>().ok())
+                {
+                    new_start = num;
+                }
+            }
+            old_ln = old_start;
+            new_ln = new_start;
+            lines.push(ReviewDiffLine {
+                old_line: None,
+                new_line: None,
+                tag: '@',
+                text: raw.to_owned(),
+            });
+        } else if raw.starts_with("--- ") || raw.starts_with("+++ ") {
+            continue;
+        } else if let Some(rest) = raw.strip_prefix('+') {
+            let cur = new_ln;
+            new_ln = new_ln.saturating_add(1);
+            lines.push(ReviewDiffLine {
+                old_line: None,
+                new_line: Some(cur),
+                tag: '+',
+                text: rest.to_owned(),
+            });
+        } else if let Some(rest) = raw.strip_prefix('-') {
+            let cur = old_ln;
+            old_ln = old_ln.saturating_add(1);
+            lines.push(ReviewDiffLine {
+                old_line: Some(cur),
+                new_line: None,
+                tag: '-',
+                text: rest.to_owned(),
+            });
+        } else {
+            let text = raw.strip_prefix(' ').unwrap_or(raw).to_owned();
+            let o = old_ln;
+            let n = new_ln;
+            old_ln = old_ln.saturating_add(1);
+            new_ln = new_ln.saturating_add(1);
+            lines.push(ReviewDiffLine {
+                old_line: Some(o),
+                new_line: Some(n),
+                tag: ' ',
+                text,
+            });
+        }
+    }
+    lines
+}
+
+fn parse_review_threads_from_value(val: &serde_json::Value) -> Vec<ReviewThread> {
+    let arr = val
+        .as_array()
+        .or_else(|| val.get("threads").and_then(|v| v.as_array()))
+        .or_else(|| val.get("comments").and_then(|v| v.as_array()));
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+    let mut threads = Vec::new();
+    for item in items {
+        let Some(tid) = item.get("thread_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let cs = item
+            .get("comments")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let path = cs
+            .first()
+            .and_then(|c| c.get("path"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("path").and_then(|v| v.as_str()))
+            .map(str::to_owned);
+        let line = cs
+            .first()
+            .and_then(|c| c.get("line"))
+            .and_then(|v| v.as_u64())
+            .or_else(|| item.get("line").and_then(|v| v.as_u64()))
+            .and_then(|n| u32::try_from(n).ok());
+        let status = cs
+            .last()
+            .and_then(|c| c.get("status"))
+            .and_then(|v| v.as_str())
+            .or_else(|| item.get("status").and_then(|v| v.as_str()))
+            .unwrap_or("open")
+            .to_owned();
+        let comments: Vec<ReviewCommentItem> = cs
+            .iter()
+            .filter_map(|c| {
+                let seq = c.get("seq").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok())?;
+                let by = c.get("by").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                let body = c.get("body").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+                Some(ReviewCommentItem { seq, by, body })
+            })
+            .collect();
+        threads.push(ReviewThread {
+            thread_id: tid.to_owned(),
+            path,
+            line,
+            status,
+            comments,
+        });
+    }
+    threads
+}
+
 async fn handle_review(
     cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
     ctx: &WorkspaceContext,
     args: ReviewArgs,
     json_out: bool,
 ) -> Result<(), CliError> {
-    let store_cfg = if ctx.is_plain() {
-        plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
+    let target = args.revset.or(args.rev);
+    let snapshot_first = target.as_deref().is_none_or(|s| s.trim() == "@");
+    let ref_val = exec_ws_cmd(
+        cfg,
+        config_path,
+        ctx,
+        WsCmdAction::ResolveRef,
+        serde_json::json!({
+            "revset": target,
+            "snapshot": snapshot_first,
+        }),
+    )
+    .await?;
+    let cid_str = ref_val.get("change_id").and_then(|v| v.as_str()).unwrap_or("");
+    let cid: ChangeId = cid_str.parse().map_err(|e| {
+        CliError::domain(format!("Invalid change ID '{cid_str}' from workspace: {e}"), Vec::new(), "wot graph")
+    })?;
+    let rev_str = ref_val.get("rev_id").and_then(|v| v.as_str()).unwrap_or("");
+    let tip: ObjectId = rev_str.parse().map_err(|e| {
+        CliError::domain(format!("Invalid revision ID '{rev_str}' from workspace: {e}"), Vec::new(), "wot graph")
+    })?;
+    let prefix = ref_val
+        .get("change_prefix")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| cid.to_k_to_z()[..cfg.ui.short_change_prefix_min.min(32)].to_owned());
+    let description = ref_val
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_owned();
+    let owner_user_id = ref_val
+        .get("owner_user_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let by = if owner_user_id.is_empty() {
+        format!("user:{}", ctx.user_id)
+    } else if owner_user_id.contains(':') {
+        owner_user_id.to_owned()
     } else {
-        cfg.clone()
+        format!("user:{owner_user_id}")
     };
-    let daemon = WorkstationDaemon::open(store_cfg)?;
-    let store = daemon.local_store().as_ref();
-    let cid = resolve_change_in_store(store, &ctx.repo_id, &ctx.ws_id, args.revset.as_deref())?;
-    let meta = read_change_meta(store, &ctx.repo_id, &cid)?.ok_or_else(|| {
-        CliError::from_wire(
-            WireErrorCode::NotFound,
-            format!("Change {} not found.", cid.to_k_to_z()),
-            Vec::new(),
-            "wot graph",
-        )
-    })?;
-    let tip = meta.tip().ok_or_else(|| {
-        CliError::domain("Change has no revisions.", Vec::new(), "wot st")
-    })?;
-    let rev = load_revision(store, &tip)?;
-    let prefix = cid.to_k_to_z()[..cfg.ui.short_change_prefix_min.min(32)].to_owned();
+
+    let diff_val = exec_ws_cmd(
+        cfg,
+        config_path,
+        ctx,
+        WsCmdAction::Diff,
+        serde_json::json!({ "revset": tip.to_string() }),
+    )
+    .await?;
+    let diff_arr = diff_val
+        .get("changes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let approvals_count = ref_val
+        .get("approvals")
+        .and_then(|v| v.as_array())
+        .map_or(0, Vec::len);
 
     if args.summary || json_out || !io::stdout().is_terminal() {
         let summary = serde_json::json!({
             "change_id": cid.to_string(),
             "prefix": prefix,
             "rev_id": tip.to_string(),
-            "description": meta.description,
-            "by": rev.by.to_principal_string(),
-            "changed_count": rev.changed.len(),
-            "approvals": meta.approvals.len(),
+            "description": description,
+            "by": by,
+            "changed_count": diff_arr.len(),
+            "approvals": approvals_count,
         });
         print_json_or_pretty(&summary, json_out);
         return Ok(());
     }
 
-    let files: Vec<ReviewFileDiff> = rev
-        .changed
+    let files: Vec<ReviewFileDiff> = diff_arr
         .iter()
-        .map(|c| ReviewFileDiff {
-            path: String::from_utf8_lossy(&c.path).into_owned(),
-            op: wot_vcs::changed_op_str(c.op).to_owned(),
-            lines: Vec::new(),
+        .map(|ch| {
+            let path = ch.get("path").and_then(|v| v.as_str()).unwrap_or("").to_owned();
+            let op = ch
+                .get("op")
+                .and_then(|v| v.as_str())
+                .unwrap_or("modified")
+                .to_owned();
+            let lines = ch
+                .get("unified")
+                .and_then(|v| v.as_str())
+                .map(parse_unified_diff_lines)
+                .unwrap_or_default();
+            ReviewFileDiff { path, op, lines }
         })
         .collect();
+
+    let threads = if let Ok((addr, pk, tok)) = require_brain_and_token(cfg, ctx, "review") {
+        if let Ok((c_val, _)) = call_brain_op(
+            &addr,
+            pk,
+            Some(&tok),
+            "comments",
+            WireOp::Comments {
+                repo: ctx.repo_id.clone(),
+                change_id: cid.as_uuid(),
+            },
+            Vec::new(),
+        )
+        .await
+        {
+            parse_review_threads_from_value(&c_val)
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let is_user_session = env::var_os("WOT_AGENT_TOKEN").is_none_or(|v| v.is_empty());
     let state = ReviewState::new(
         cid,
         prefix,
         tip,
-        meta.description,
-        rev.by.to_principal_string(),
+        description,
+        by,
         is_user_session,
         files,
-        Vec::<ReviewThread>::new(),
+        threads,
     );
     let actions = run_review_tui(state)?;
     for act in actions {
         match act {
             ReviewAction::Approve(verdict) => {
+                ensure_not_agent_token("wot approve")?;
                 let (addr, pk, tok) = require_brain_and_token(cfg, ctx, "approve")?;
                 let brain = TlsBrainClient::new(&addr, pk)?;
                 let _ = brain.approve(&tok, &ctx.repo_id, cid, tip, verdict).await?;
@@ -2675,43 +3108,36 @@ async fn handle_review(
     Ok(())
 }
 
-fn interactive_split_picker(
+async fn interactive_split_picker(
     cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
     ctx: &WorkspaceContext,
     revset: Option<&str>,
 ) -> Result<Option<SplitSelection>, CliError> {
-    let store_cfg = if ctx.is_plain() {
-        plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
-    } else {
-        cfg.clone()
-    };
-    let daemon = WorkstationDaemon::open(store_cfg)?;
-    let store = daemon.local_store().as_ref();
-    let cid = resolve_change_in_store(store, &ctx.repo_id, &ctx.ws_id, revset)?;
-    let meta = read_change_meta(store, &ctx.repo_id, &cid)?.ok_or_else(|| {
-        CliError::from_wire(WireErrorCode::NotFound, "Change not found.", Vec::new(), "wot st")
-    })?;
-    let tip = meta.tip().ok_or_else(|| {
-        CliError::domain("Change has no tip revision.", Vec::new(), "wot st")
-    })?;
-    let tip_rev = load_revision(store, &tip)?;
-    let parent_tree = match tip_rev.parents.first() {
-        Some(p) => load_revision(store, p)?.tree,
-        None => tip_rev.tree,
-    };
-
-    let mut items = Vec::new();
-    for ch in &tip_rev.changed {
-        let rel = String::from_utf8_lossy(&ch.path).into_owned();
-        let old_text = read_path_text_from_tree(store, &parent_tree, &rel).unwrap_or_default();
-        let new_text = read_path_text_from_tree(store, &tip_rev.tree, &rel).unwrap_or_default();
-        items.push(SplitFileItem::from_texts(
-            rel,
-            wot_vcs::changed_op_str(ch.op),
-            old_text,
-            new_text,
+    if !io::stdout().is_terminal() {
+        return Err(CliError::syntax(
+            "Interactive split requires a terminal; specify file paths explicitly.",
+            "wot split <paths...>",
         ));
     }
+    let val = exec_ws_cmd(
+        cfg,
+        config_path,
+        ctx,
+        WsCmdAction::Split,
+        serde_json::json!({
+            "list_items": true,
+            "revset": revset,
+        }),
+    )
+    .await?;
+    let items: Vec<SplitFileItem> = val
+        .get("items")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| CliError::domain(format!("Invalid split items payload: {e}"), Vec::new(), "wot st"))?
+        .unwrap_or_default();
     if items.is_empty() {
         return Err(CliError::domain(
             "Nothing to split: the target change has no modified files.",
@@ -2719,215 +3145,73 @@ fn interactive_split_picker(
             "wot st",
         ));
     }
-    let prefix = cid.to_k_to_z()[..cfg.ui.short_change_prefix_min.min(32)].to_owned();
-    run_split_tui(&prefix, items)
+    let prefix = val
+        .get("prefix")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("@");
+    run_split_tui(prefix, items)
 }
 
-fn collect_conflict_items(
+async fn resolve_change_uuid(
     cfg: &WorkstationConfig,
-    ctx: &WorkspaceContext,
-    filter_path: Option<&str>,
-) -> Result<Vec<ConflictFileItem>, CliError> {
-    let store_cfg = if ctx.is_plain() {
-        plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
-    } else {
-        cfg.clone()
-    };
-    let daemon = WorkstationDaemon::open(store_cfg)?;
-    let store = daemon.local_store().as_ref();
-    let cid = resolve_change_in_store(store, &ctx.repo_id, &ctx.ws_id, None)?;
-    let meta = read_change_meta(store, &ctx.repo_id, &cid)?.ok_or_else(|| {
-        CliError::from_wire(WireErrorCode::NotFound, "Active @ change not found.", Vec::new(), "wot st")
-    })?;
-    let tip = meta.tip().ok_or_else(|| {
-        CliError::domain("Active @ change has no tip.", Vec::new(), "wot st")
-    })?;
-    let rev = load_revision(store, &tip)?;
-    let short = cid.to_k_to_z()[..cfg.ui.short_change_prefix_min.min(32)].to_owned();
-    let mut items = Vec::new();
-    for ch in &rev.changed {
-        if ch.new_kind != Some(EntryKind::Conflict) {
-            continue;
-        }
-        let path = String::from_utf8_lossy(&ch.path).into_owned();
-        if filter_path.is_some_and(|fp| fp != path) {
-            continue;
-        }
-        if let Some(EntryId::Wot(conflict_id)) = lookup_entry_id(store, &rev.tree, &path)
-            && let Ok(c) = load_conflict(store, &conflict_id)
-        {
-            let your_content = c
-                .adds
-                .first()
-                .and_then(|s| match s.id {
-                    EntryId::Wot(id) => read_blob_bytes(store, &id).ok(),
-                    EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
-                })
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let incoming_content = c
-                .adds
-                .get(1)
-                .and_then(|s| match s.id {
-                    EntryId::Wot(id) => read_blob_bytes(store, &id).ok(),
-                    EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
-                })
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let base_content = c
-                .removes
-                .first()
-                .and_then(|s| match s.id {
-                    EntryId::Wot(id) => read_blob_bytes(store, &id).ok(),
-                    EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
-                })
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            items.push(ConflictFileItem {
-                path,
-                your_label: format!("your change: {short}"),
-                base_label: "base".to_owned(),
-                incoming_label: "incoming".to_owned(),
-                your_content,
-                base_content,
-                incoming_content,
-                is_sidecar: false,
-                sidecar_kind: None,
-                resolution: None,
-            });
-        }
-    }
-    Ok(items)
-}
-
-pub fn collect_conflict_items_unused_stub() {}
-
-fn lookup_entry_id(store: &dyn wot_store::StoreBackend, tree_id: &ObjectId, rel: &str) -> Option<EntryId> {
-    let mut cur_tree = *tree_id;
-    let parts: Vec<&str> = rel.split('/').collect();
-    for (i, part) in parts.iter().enumerate() {
-        let t = load_tree(store, &cur_tree).ok()?;
-        let entry = t.entries.into_iter().find(|e| e.name == part.as_bytes())?;
-        if i + 1 == parts.len() {
-            return Some(entry.id);
-        }
-        match entry.id {
-            EntryId::Wot(sub) => cur_tree = sub,
-            EntryId::GitOid(_) | EntryId::GitSha256(_) => return None,
-        }
-    }
-    None
-}
-
-fn read_path_text_from_tree(
-    store: &dyn wot_store::StoreBackend,
-    tree_id: &ObjectId,
-    rel: &str,
-) -> Option<String> {
-    let EntryId::Wot(id) = lookup_entry_id(store, tree_id, rel)? else {
-        return None;
-    };
-    let bytes = read_blob_bytes(store, &id).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn resolve_change_in_store(
-    store: &dyn wot_store::StoreBackend,
-    repo: &str,
-    ws_id: &str,
-    revset_opt: Option<&str>,
-) -> Result<ChangeId, CliError> {
-    let raw = revset_opt.map(str::trim).filter(|s| !s.is_empty());
-    if raw.is_none() || raw == Some("@") {
-        let key = wot_store::fjall_kv::ws_rec_key(ws_id);
-        if let Some(bytes) = store.kv_get(wot_store::KvPartition::WsRec, &key).map_err(|e| {
-            CliError::domain(format!("Store error: {e}"), Vec::new(), "wot st")
-        })? {
-            let val = wot_model::CborValue::decode(&bytes).map_err(|e| {
-                CliError::domain(format!("CBOR decode error: {e}"), Vec::new(), "wot st")
-            })?;
-            let mut r = wot_model::IntMapReader::from_value(&val).map_err(|e| {
-                CliError::domain(format!("Invalid ws_rec: {e}"), Vec::new(), "wot st")
-            })?;
-            if let Some(wot_model::CborValue::Bytes(b)) = r.take_opt(2)
-                && let Ok(cid) = ChangeId::from_slice(b)
-            {
-                return Ok(cid);
-            }
-        }
-        return Err(CliError::from_wire(
-            WireErrorCode::NotFound,
-            format!("Workspace '{ws_id}' has no active @ change."),
-            Vec::new(),
-            "wot start",
-        ));
-    }
-    let query = raw.expect("checked");
-    if let Ok(cid) = query.parse::<ChangeId>() {
-        return Ok(cid);
-    }
-    let metas = scan_change_metas(store, repo).map_err(|e| {
-        CliError::domain(format!("Failed to scan changes: {e}"), Vec::new(), "wot graph")
-    })?;
-    let matches: Vec<ChangeId> = metas
-        .into_iter()
-        .filter(|(cid, _)| cid.to_k_to_z().starts_with(query))
-        .map(|(cid, _)| cid)
-        .collect();
-    match matches.as_slice() {
-        [only] => Ok(*only),
-        [] => Err(CliError::from_wire(
-            WireErrorCode::NotFound,
-            format!("No change matched '{query}'."),
-            Vec::new(),
-            "wot graph",
-        )),
-        _ => Err(CliError::from_wire(
-            WireErrorCode::AmbiguousPrefix,
-            format!("Prefix '{query}' matches multiple changes."),
-            Vec::new(),
-            "wot graph",
-        )),
-    }
-}
-
-fn resolve_change_uuid(
-    cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
     ctx: &WorkspaceContext,
     revset_opt: Option<&str>,
 ) -> Result<ChangeId, CliError> {
-    let store_cfg = if ctx.is_plain() {
-        plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
-    } else {
-        cfg.clone()
-    };
-    let daemon = WorkstationDaemon::open(store_cfg)?;
-    resolve_change_in_store(daemon.local_store().as_ref(), &ctx.repo_id, &ctx.ws_id, revset_opt)
+    let val = exec_ws_cmd(
+        cfg,
+        config_path,
+        ctx,
+        WsCmdAction::ResolveRef,
+        serde_json::json!({
+            "revset": revset_opt,
+            "snapshot": true,
+        }),
+    )
+    .await?;
+    let cid_str = val.get("change_id").and_then(|v| v.as_str()).unwrap_or("");
+    cid_str.parse().map_err(|e| {
+        CliError::domain(
+            format!("Invalid change ID '{cid_str}' returned by workspace: {e}"),
+            Vec::new(),
+            "wot graph",
+        )
+    })
 }
 
-fn resolve_change_and_tip(
+async fn resolve_change_and_tip(
     cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
     ctx: &WorkspaceContext,
     revset_opt: Option<&str>,
 ) -> Result<(ChangeId, ObjectId), CliError> {
-    let store_cfg = if ctx.is_plain() {
-        plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
-    } else {
-        cfg.clone()
-    };
-    let daemon = WorkstationDaemon::open(store_cfg)?;
-    let store = daemon.local_store().as_ref();
-    let cid = resolve_change_in_store(store, &ctx.repo_id, &ctx.ws_id, revset_opt)?;
-    let meta = read_change_meta(store, &ctx.repo_id, &cid)?.ok_or_else(|| {
-        CliError::from_wire(
-            WireErrorCode::NotFound,
-            format!("Change {} not found.", cid.to_k_to_z()),
+    let val = exec_ws_cmd(
+        cfg,
+        config_path,
+        ctx,
+        WsCmdAction::ResolveRef,
+        serde_json::json!({
+            "revset": revset_opt,
+            "snapshot": true,
+        }),
+    )
+    .await?;
+    let cid_str = val.get("change_id").and_then(|v| v.as_str()).unwrap_or("");
+    let cid: ChangeId = cid_str.parse().map_err(|e| {
+        CliError::domain(
+            format!("Invalid change ID '{cid_str}' returned by workspace: {e}"),
             Vec::new(),
             "wot graph",
         )
     })?;
-    let tip = meta.tip().ok_or_else(|| {
-        CliError::domain("Change has no tip revision.", Vec::new(), "wot st")
+    let rev_str = val.get("rev_id").and_then(|v| v.as_str()).unwrap_or("");
+    let tip: ObjectId = rev_str.parse().map_err(|e| {
+        CliError::domain(
+            format!("Invalid revision ID '{rev_str}' returned by workspace: {e}"),
+            Vec::new(),
+            "wot st",
+        )
     })?;
     Ok((cid, tip))
 }
@@ -2943,37 +3227,46 @@ fn parse_rev_object_id(raw: &str) -> Result<ObjectId, CliError> {
 
 async fn resolve_change_for_revision(
     cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
     ctx: &WorkspaceContext,
     addr: &str,
+    pk: [u8; 32],
     tok: &str,
     rev_id: &ObjectId,
 ) -> Result<ChangeId, CliError> {
-    let store_cfg = if ctx.is_plain() {
-        plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
-    } else {
-        cfg.clone()
-    };
-    if let Ok(daemon) = WorkstationDaemon::open(store_cfg)
-        && let Ok(rev) = load_revision(daemon.local_store().as_ref(), rev_id)
+    if let Ok(val) = exec_ws_cmd(
+        cfg,
+        config_path,
+        ctx,
+        WsCmdAction::ResolveRef,
+        serde_json::json!({
+            "revset": rev_id.to_string(),
+            "snapshot": false,
+        }),
+    )
+    .await
+        && let Some(cid_s) = val.get("change_id").and_then(|v| v.as_str())
+        && let Ok(cid) = cid_s.parse::<ChangeId>()
     {
-        return Ok(rev.change_id);
+        return Ok(cid);
     }
     if let Ok((data, _)) = call_brain_op(
         addr,
+        pk,
         Some(tok),
         "log",
-        WireOp::ApiCall {
-            method: "log".to_owned(),
-            caller_principal: format!("user:{}", ctx.user_id),
-            args: serde_json::json!({
-                "repo": ctx.repo_id,
-                "revset_or_path": format!("rev:{rev_id}"),
-            }),
+        WireOp::Log {
+            repo: ctx.repo_id.clone(),
+            revset_or_path: format!("rev:{rev_id}"),
+            range: None,
         },
         Vec::new(),
     )
     .await
-        && let Some(arr) = data.as_array()
+        && let Some(arr) = data
+            .get("entries")
+            .and_then(|v| v.as_array())
+            .or_else(|| data.as_array())
     {
         let rev_str = rev_id.to_string();
         for item in arr {
@@ -2995,9 +3288,10 @@ async fn resolve_change_for_revision(
 
 async fn resolve_approve_target(
     cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
     ctx: &WorkspaceContext,
     addr: &str,
-    _pk: [u8; 32],
+    pk: [u8; 32],
     tok: &str,
     args: &ApproveArgs,
 ) -> Result<(ChangeId, ObjectId), CliError> {
@@ -3009,11 +3303,11 @@ async fn resolve_approve_target(
     ) {
         (Some(pos), Some(r), None) => {
             if is_rev_literal(r) && !is_rev_literal(pos) {
-                let cid = resolve_change_uuid(cfg, ctx, Some(pos))?;
+                let cid = resolve_change_uuid(cfg, config_path, ctx, Some(pos)).await?;
                 let rev_id = parse_rev_object_id(r)?;
                 Ok((cid, rev_id))
             } else if is_rev_literal(pos) && !is_rev_literal(r) {
-                let cid = resolve_change_uuid(cfg, ctx, Some(r))?;
+                let cid = resolve_change_uuid(cfg, config_path, ctx, Some(r)).await?;
                 let rev_id = parse_rev_object_id(pos)?;
                 Ok((cid, rev_id))
             } else {
@@ -3038,23 +3332,23 @@ async fn resolve_approve_target(
             let cid = match target {
                 Some(t) if is_rev_literal(t) => {
                     let rev_id = parse_rev_object_id(t)?;
-                    resolve_change_for_revision(cfg, ctx, addr, tok, &rev_id).await?
+                    resolve_change_for_revision(cfg, config_path, ctx, addr, pk, tok, &rev_id).await?
                 }
-                Some(t) => resolve_change_uuid(cfg, ctx, Some(t))?,
-                None => resolve_change_for_revision(cfg, ctx, addr, tok, &exp_rev).await?,
+                Some(t) => resolve_change_uuid(cfg, config_path, ctx, Some(t)).await?,
+                None => resolve_change_for_revision(cfg, config_path, ctx, addr, pk, tok, &exp_rev).await?,
             };
             Ok((cid, exp_rev))
         }
         (Some(t), None, None) | (None, Some(t), None) => {
             if is_rev_literal(t) {
                 let rev_id = parse_rev_object_id(t)?;
-                let cid = resolve_change_for_revision(cfg, ctx, addr, tok, &rev_id).await?;
+                let cid = resolve_change_for_revision(cfg, config_path, ctx, addr, pk, tok, &rev_id).await?;
                 Ok((cid, rev_id))
             } else {
-                resolve_change_and_tip(cfg, ctx, Some(t))
+                resolve_change_and_tip(cfg, config_path, ctx, Some(t)).await
             }
         }
-        (None, None, None) => resolve_change_and_tip(cfg, ctx, None),
+        (None, None, None) => resolve_change_and_tip(cfg, config_path, ctx, None).await,
     }
 }
 
@@ -3124,13 +3418,14 @@ async fn handle_verify(
 
     let report: wot_store::VerifyReport = if args.brain {
         ensure_not_agent_token("wot verify --brain")?;
-        let (addr, _pk, tok) = require_brain_only(cfg, "verify")?;
+        let (addr, pk, tok) = require_brain_only(cfg, "verify")?;
         let mut ov_map = BTreeMap::new();
         for (k, v) in &opts.overrides {
             ov_map.insert(k.to_string(), v.to_string());
         }
         let (data, _) = call_brain_op(
             &addr,
+            pk,
             Some(&tok),
             "verify",
             WireOp::StoreVerify {
@@ -3257,12 +3552,64 @@ impl Drop for TerminalGuard {
 
 fn enter_tui() -> Result<(Terminal<CrosstermBackend<io::Stdout>>, TerminalGuard), CliError> {
     enable_raw_mode()?;
+    let guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
-    let guard = TerminalGuard;
     let backend = CrosstermBackend::new(stdout);
     let terminal = Terminal::new(backend)?;
     Ok((terminal, guard))
+}
+
+fn graph_entries_to_tui_nodes(entries: &[GraphEntryView], prefix_min: usize) -> Vec<GraphNode> {
+    entries
+        .iter()
+        .map(|e| {
+            let change_id = e
+                .change_id
+                .parse::<ChangeId>()
+                .unwrap_or_else(|_| ChangeId::new_v7());
+            let rev_id = e
+                .rev
+                .parse::<ObjectId>()
+                .unwrap_or_else(|_| ObjectId::hash_bytes(e.change_id.as_bytes()));
+            let prefix = if !e.change_prefix.is_empty() {
+                e.change_prefix.clone()
+            } else {
+                change_id.to_k_to_z()[..prefix_min.clamp(4, 32)].to_owned()
+            };
+            GraphNode {
+                rev_id,
+                change_id,
+                k_to_z_prefix: prefix,
+                description: e.desc.clone(),
+                by: e.by.clone(),
+                is_working_copy: e.is_current,
+                main_seq: e.seq,
+                depth: usize::from(e.seq.is_none()),
+                has_conflict: e.has_conflicts,
+                unsynced: e.unsynced,
+                radar_warnings: Vec::new(),
+                changed_paths: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+fn run_graph_tui(repo: &str, nodes: Vec<GraphNode>) -> Result<Option<GraphAction>, CliError> {
+    let mut state = LogGraphState::new(repo, nodes);
+    let (mut terminal, _guard) = enter_tui()?;
+    loop {
+        terminal.draw(|f| state.render(f, f.area()))?;
+        if let Event::Key(key) = event::read()? {
+            match state.handle_key(key) {
+                GraphAction::Quit => return Ok(None),
+                act @ (GraphAction::Switch(_) | GraphAction::Diff(_) | GraphAction::Inspect(_)) => {
+                    return Ok(Some(act));
+                }
+                GraphAction::None => {}
+            }
+        }
+    }
 }
 
 fn run_split_tui(
@@ -3476,7 +3823,8 @@ fn print_approve_report(
         return;
     }
     let verdict = val
-        .get("verdict")
+        .pointer("/approval/verdict")
+        .or_else(|| val.get("verdict"))
         .and_then(|v| v.as_str())
         .unwrap_or("recorded");
     let count = val

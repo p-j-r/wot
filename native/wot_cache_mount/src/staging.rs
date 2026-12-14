@@ -19,11 +19,12 @@ pub enum FsyncMode {
     Fsync,
 }
 
+static GLOBAL_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// A directory that holds in-flight `*.part` files.
 #[derive(Debug)]
 pub struct StagingArea {
     dir: PathBuf,
-    counter: AtomicU64,
     mode: FsyncMode,
 }
 
@@ -91,6 +92,115 @@ pub(crate) fn sync_dir_mode(dir: &Path, mode: FsyncMode) -> io::Result<()> {
     }
 }
 
+fn is_cross_device_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        // ERROR_NOT_SAME_DEVICE
+        return true;
+    }
+    false
+}
+
+struct TempCleanup(PathBuf);
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// Move `src` atomically to `dst`, falling back to sibling-staged copy + `fsync` + atomic
+/// rename when `fs::rename` returns `EXDEV` (`CrossesDevices`).
+pub(crate) fn atomic_move_file(src: &Path, dst: &Path, mode: FsyncMode) -> io::Result<()> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(windows)]
+    clear_readonly_if_exists(dst);
+    match fs::rename(src, dst) {
+        Ok(()) => {
+            if let Some(parent) = dst.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                sync_dir_mode(parent, mode)?;
+            }
+            Ok(())
+        }
+        Err(e) if is_cross_device_error(&e) => cross_device_move(src, dst, mode),
+        Err(e) => Err(e),
+    }
+}
+
+fn cross_device_move(src: &Path, dst: &Path, mode: FsyncMode) -> io::Result<()> {
+    let parent = match dst.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let base_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_hint)
+        .unwrap_or_else(|| "file".to_owned());
+    let pid = std::process::id();
+    let (tmp_path, mut tmp_file) = (0..1024)
+        .find_map(|_| {
+            let n = GLOBAL_STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let cand = parent.join(format!(".{base_name}.{pid}-{n}.part"));
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&cand) {
+                Ok(f) => Some(Ok((cand, f))),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => None,
+                Err(e) => Some(Err(e)),
+            }
+        })
+        .unwrap_or_else(|| {
+            Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "exhausted unique cross-device staging names",
+            ))
+        })?;
+    let mut cleanup = TempCleanup(tmp_path.clone());
+    let mut input = File::open(src)?;
+    io::copy(&mut input, &mut tmp_file)?;
+    flush_file(&tmp_file, mode)?;
+    drop(tmp_file);
+    if let Ok(meta) = fs::metadata(src) {
+        #[cfg(unix)]
+        let _ = fs::set_permissions(&tmp_path, meta.permissions());
+        #[cfg(not(unix))]
+        let _ = meta;
+    }
+    #[cfg(windows)]
+    clear_readonly_if_exists(dst);
+    fs::rename(&tmp_path, dst)?;
+    cleanup.0 = PathBuf::new();
+    sync_dir_mode(parent, mode)?;
+    #[cfg(windows)]
+    clear_readonly_if_exists(src);
+    match fs::remove_file(src) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 impl StagingArea {
     /// Open (creating if needed) a staging directory.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self> {
@@ -98,7 +208,6 @@ impl StagingArea {
         fs::create_dir_all(&dir)?;
         Ok(Self {
             dir,
-            counter: AtomicU64::new(0),
             mode: FsyncMode::default(),
         })
     }
@@ -118,23 +227,37 @@ impl StagingArea {
 
     /// Start a new staged file named `<hint>.<pid>-<n>.part`.
     pub fn create(&self, hint: &str) -> Result<StagedFile> {
-        let n = self.counter.fetch_add(1, Ordering::Relaxed);
-        let name = format!("{}.{}-{n}.part", sanitize_hint(hint), std::process::id());
-        let path = self.dir.join(name);
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        let sanitized = sanitize_hint(hint);
+        let pid = std::process::id();
+        for _ in 0..1024 {
+            let n = GLOBAL_STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{sanitized}.{pid}-{n}.part");
+            let path = self.dir.join(name);
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(file) => {
+                    return Ok(StagedFile {
+                        path,
+                        file: Some(file),
+                        len: 0,
+                        mode: self.mode,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-        let file = opts.open(&path)?;
-        Ok(StagedFile {
-            path,
-            file: Some(file),
-            len: 0,
-            mode: self.mode,
-        })
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique staging file attempts",
+        )
+        .into())
     }
 
     /// Stage `data`: write, `fsync`, close. The returned file can be [`StagedFile::commit`]ted.
@@ -231,19 +354,11 @@ impl StagedFile {
     }
 
     /// `fsync` + close (if not done yet), then atomically rename onto `dst` and `fsync` the
-    /// destination directory.
+    /// destination directory. Falls back to atomic sibling-staged copy on cross-device (`EXDEV`).
     pub fn commit(mut self, dst: &Path) -> Result<()> {
         self.finish_in_place()?;
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        #[cfg(windows)]
-        clear_readonly_if_exists(dst);
-        fs::rename(&self.path, dst)?;
-        if let Some(parent) = dst.parent() {
-            sync_dir_mode(parent, self.mode)?;
-        }
-        // Prevent Drop from trying to remove the (already renamed) path.
+        atomic_move_file(&self.path, dst, self.mode)?;
+        // Prevent Drop from trying to remove the (already moved) path.
         self.path = PathBuf::new();
         Ok(())
     }
@@ -341,5 +456,29 @@ mod tests {
         let s = area.stage_bytes("m", b"data").unwrap();
         s.commit(&td.path().join("m.bin")).unwrap();
         assert_eq!(fs::read(td.path().join("m.bin")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn separate_staging_areas_in_same_dir_use_unique_monotonic_counters() {
+        let td = tempfile::tempdir().unwrap();
+        let a1 = StagingArea::open(td.path()).unwrap();
+        let a2 = StagingArea::open(td.path()).unwrap();
+        let s1 = a1.create("same").unwrap();
+        let s2 = a2.create("same").unwrap();
+        assert_ne!(s1.path(), s2.path());
+        s1.abort();
+        s2.abort();
+    }
+
+    #[test]
+    fn cross_device_move_fallback_preserves_content_atomically() {
+        let td = tempfile::tempdir().unwrap();
+        let src = td.path().join("src.part");
+        let dst = td.path().join("nested/dst.bin");
+        fs::write(&src, b"cross-device-payload").unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        cross_device_move(&src, &dst, FsyncMode::Fsync).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"cross-device-payload");
     }
 }

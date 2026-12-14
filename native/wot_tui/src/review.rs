@@ -264,9 +264,9 @@ impl ReviewState {
     }
 
     fn try_verdict(&mut self, verdict: WireVerdict) -> ReviewAction {
-        if verdict == WireVerdict::Approve && !self.is_user_session {
+        if !self.is_user_session {
             self.error_banner = Some(
-                "user_session_required: approvals must come from the user's own session (not an agent session or token)."
+                "user_session_required: review verdicts must come from the user's own session (not an agent session or token)."
                     .to_owned(),
             );
             return ReviewAction::None;
@@ -418,10 +418,12 @@ mod tests {
 
     #[test]
     fn review_enforces_user_session_for_approval_and_supports_inline_comments() {
-        // Agent session cannot approve!
+        // Agent session cannot approve or request changes!
         let mut agent_rev = sample_review(false);
         let act = agent_rev.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
         assert_eq!(act, ReviewAction::None);
+        let x_act = agent_rev.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert_eq!(x_act, ReviewAction::None);
         assert!(agent_rev.approval_verdict.is_none());
         assert!(agent_rev
             .error_banner

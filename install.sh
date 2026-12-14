@@ -153,6 +153,21 @@ find_archive_root() {
   return 1
 }
 
+# Stage to a sibling temporary file before mv -f so running binaries are never overwritten in place
+# (avoids ETXTBSY on Linux and Mach-O signature invalidation on macOS).
+install_atomic() {
+  src="$1"
+  dest="$2"
+  mode="$3"
+  dest_dir=$(dirname "$dest")
+  mkdir -p "$dest_dir"
+  tmp=$(mktemp "${dest}.tmp.XXXXXX")
+  if ! cp "$src" "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$dest"; then
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
 install_from_root() {
   root_dir="$1"
   prefix="$2"
@@ -167,11 +182,8 @@ install_from_root() {
     log "[dry-run] Would install $root_dir/bin/wot -> $prefix/bin/wot"
     log "[dry-run] Would install $root_dir/bin/wot-git-shim -> $prefix/bin/wot-git-shim"
   else
-    mkdir -p "$prefix/bin"
-    cp "$root_dir/bin/wot" "$prefix/bin/wot"
-    chmod 0755 "$prefix/bin/wot"
-    cp "$root_dir/bin/wot-git-shim" "$prefix/bin/wot-git-shim"
-    chmod 0755 "$prefix/bin/wot-git-shim"
+    install_atomic "$root_dir/bin/wot" "$prefix/bin/wot" 0755
+    install_atomic "$root_dir/bin/wot-git-shim" "$prefix/bin/wot-git-shim" 0755
     log "Installed wot and wot-git-shim to $prefix/bin"
   fi
 
@@ -181,8 +193,7 @@ install_from_root() {
       if [ "$dry_run" = "1" ]; then
         log "[dry-run] Would install bash completion -> $dest"
       else
-        mkdir -p "$prefix/share/bash-completion/completions"
-        cp "$root_dir/completions/wot.bash" "$dest"
+        install_atomic "$root_dir/completions/wot.bash" "$dest" 0644
       fi
     fi
     if [ -f "$root_dir/completions/_wot" ]; then
@@ -190,8 +201,7 @@ install_from_root() {
       if [ "$dry_run" = "1" ]; then
         log "[dry-run] Would install zsh completion -> $dest"
       else
-        mkdir -p "$prefix/share/zsh/site-functions"
-        cp "$root_dir/completions/_wot" "$dest"
+        install_atomic "$root_dir/completions/_wot" "$dest" 0644
       fi
     fi
     if [ -f "$root_dir/completions/wot.fish" ]; then
@@ -199,8 +209,7 @@ install_from_root() {
       if [ "$dry_run" = "1" ]; then
         log "[dry-run] Would install fish completion -> $dest"
       else
-        mkdir -p "$prefix/share/fish/vendor_completions.d"
-        cp "$root_dir/completions/wot.fish" "$dest"
+        install_atomic "$root_dir/completions/wot.fish" "$dest" 0644
       fi
     fi
   fi
@@ -211,8 +220,7 @@ install_from_root() {
       [ -f "$man_file" ] || continue
       man_count=$((man_count + 1))
       if [ "$dry_run" = "0" ]; then
-        mkdir -p "$prefix/share/man/man1"
-        cp "$man_file" "$prefix/share/man/man1/"
+        install_atomic "$man_file" "$prefix/share/man/man1/$(basename "$man_file")" 0644
       fi
     done
     if [ "$man_count" -gt 0 ]; then

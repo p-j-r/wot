@@ -25,6 +25,7 @@
 -define(TAB, wot_derive_seq_tab).
 
 -record(waiter, {
+    ref :: reference(),
     repo :: binary(),
     target_seq :: non_neg_integer(),
     from :: gen_server:from(),
@@ -115,22 +116,31 @@ handle_call({derive_step, RepoBin, MainSeq}, _From, State) ->
             {reply, Err, State}
     end;
 handle_call({fence, RepoBin, TargetSeq, TimeoutMs}, From, State) ->
-    Cur = case read_derived_seq_from_engine(State#state.engine_port, RepoBin) of
+    {Cur, Waiters1} = case read_derived_seq_from_engine(State#state.engine_port, RepoBin) of
         {ok, S} ->
             true = ets:insert(?TAB, {RepoBin, S}),
-            S;
+            {S, notify_waiters(RepoBin, S, State#state.waiters)};
         _ ->
-            ets_seq(RepoBin)
+            {ets_seq(RepoBin), State#state.waiters}
     end,
+    State1 = State#state{waiters = Waiters1},
     if
         Cur >= TargetSeq ->
-            {reply, {ok, Cur}, State};
+            {reply, {ok, Cur}, State1};
         TimeoutMs =:= 0 ->
-            {reply, catchup_or_timeout(State#state.engine_port, RepoBin, TargetSeq), State};
+            case catchup_or_timeout(State1#state.engine_port, RepoBin, TargetSeq) of
+                {ok, NewSeq} ->
+                    true = ets:insert(?TAB, {RepoBin, NewSeq}),
+                    Waiters2 = notify_waiters(RepoBin, NewSeq, State1#state.waiters),
+                    {reply, {ok, NewSeq}, State1#state{waiters = Waiters2}};
+                Err ->
+                    {reply, Err, State1}
+            end;
         true ->
-            TRef = erlang:send_after(TimeoutMs, self(), {fence_timeout, From}),
-            W = #waiter{repo = RepoBin, target_seq = TargetSeq, from = From, timer_ref = TRef},
-            {noreply, State#state{waiters = [W | State#state.waiters]}}
+            WRef = erlang:make_ref(),
+            TRef = erlang:send_after(TimeoutMs, self(), {fence_timeout, WRef}),
+            W = #waiter{ref = WRef, repo = RepoBin, target_seq = TargetSeq, from = From, timer_ref = TRef},
+            {noreply, State1#state{waiters = [W | State1#state.waiters]}}
     end;
 handle_call(_Req, _From, State) ->
     {reply, {error, unsupported}, State}.
@@ -138,16 +148,19 @@ handle_call(_Req, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info({fence_timeout, From}, State) ->
-    case lists:keytake(From, #waiter.from, State#state.waiters) of
-        {value, #waiter{repo = RepoBin, target_seq = TargetSeq}, Rest} ->
+handle_info({fence_timeout, WRef}, State) ->
+    case lists:keytake(WRef, #waiter.ref, State#state.waiters) of
+        {value, #waiter{repo = RepoBin, target_seq = TargetSeq, from = From}, Rest} ->
             Reply = catchup_or_timeout(State#state.engine_port, RepoBin, TargetSeq),
-            case Reply of
-                {ok, NewSeq} -> true = ets:insert(?TAB, {RepoBin, NewSeq});
-                _ -> ok
+            Rest1 = case Reply of
+                {ok, NewSeq} ->
+                    true = ets:insert(?TAB, {RepoBin, NewSeq}),
+                    notify_waiters(RepoBin, NewSeq, Rest);
+                _ ->
+                    Rest
             end,
             gen_server:reply(From, Reply),
-            {noreply, State#state{waiters = Rest}};
+            {noreply, State#state{waiters = Rest1}};
         false ->
             {noreply, State}
     end;

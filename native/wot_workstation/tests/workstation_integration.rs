@@ -29,13 +29,15 @@ use wot_workstation::ipc::IpcClient;
 use wot_workstation::local_ops::{list_history, read_active_op_seq};
 use wot_workstation::scm_server::scm_status;
 use wot_workstation::ws_sync::{
-    LoopbackBrainClient, OpenWorkspaceMode, OpenWorkspaceRequest, TlsBrainClient, TlsBrainServer,
-    approve_change, comment_change, describe_change, drop_change, fold_change, handoff_change,
+    LoopbackBrainClient, OpenWorkspaceMode, OpenWorkspaceRequest, SyncRequest, TlsBrainClient,
+    TlsBrainServer, approve_change, comment_change, describe_change, diff_change, drop_change,
+    drop_change_with_brain, drop_change_with_opts, fold_change, handle_ws_cmd, handoff_change,
     move_change, open_workspace, preview_redo_workspace, preview_undo_workspace, recover_list,
     recover_revision, redo_workspace, resolve_conflict, split_change, start_change,
-    status_report, submit_change, switch_change, sync_workspace, undo_workspace,
+    status_report, submit_change, switch_change, sync_workspace, sync_workspace_with_opts,
+    undo_workspace,
 };
-use wot_workstation::{RemoteBrain, WorkstationConfig};
+use wot_workstation::{RemoteBrain, WorkstationConfig, WorkstationError};
 
 fn user_session(uid: &str, name: &str) -> SessionContext {
     SessionContext {
@@ -1101,4 +1103,623 @@ async fn bug1_and_features_1_2_undo_snapshot_dry_run_and_recover() {
         .unwrap();
     let purged_err = recover_revision(&daemon, &alice, "plain-ws", &short_rev, false).unwrap_err();
     assert_eq!(purged_err.wire_code(), WireErrorCode::Purged);
+}
+
+#[test]
+fn root_diff_change_recover_dirty_dry_run_k_to_z_and_io_wire_codes() {
+    // 1. WorkstationError::wire_code accurate IO mapping (CW-24).
+    let io_cases = [
+        (std::io::ErrorKind::StorageFull, WireErrorCode::Enospc),
+        (std::io::ErrorKind::NotFound, WireErrorCode::NotFound),
+        (std::io::ErrorKind::PermissionDenied, WireErrorCode::GrantDenied),
+        (std::io::ErrorKind::AlreadyExists, WireErrorCode::CasMismatch),
+        (std::io::ErrorKind::TimedOut, WireErrorCode::BrainUnreachable),
+        (std::io::ErrorKind::ConnectionRefused, WireErrorCode::BrainUnreachable),
+        (std::io::ErrorKind::ConnectionReset, WireErrorCode::BrainUnreachable),
+        (std::io::ErrorKind::UnexpectedEof, WireErrorCode::BrainUnreachable),
+        (std::io::ErrorKind::BrokenPipe, WireErrorCode::BrainUnreachable),
+        (std::io::ErrorKind::InvalidInput, WireErrorCode::PathInvalid),
+    ];
+    for (kind, expected) in io_cases {
+        let err = WorkstationError::Io(std::io::Error::new(kind, "io"));
+        assert_eq!(err.wire_code(), expected, "kind {kind:?}");
+    }
+
+    // 2. Parentless root change diff_change (CW-14), dry_run split store purity, and
+    //    recover --dry-run on dirty WC + k..z change prefix resolution (CW-10, CW-22).
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = WorkstationDaemon::open(cfg).unwrap();
+    let ws_dir = td.path().join("plain-root");
+    let alice = user_session("alice", "Alice");
+
+    let eng = WotVcsEngine::new(daemon.local_store().as_ref(), VcsConfig::default());
+    let init = eng.change_create(&alice, "demo", "plain-root", "root change", None).unwrap();
+    let root_cid: ChangeId = init.change_id.parse().unwrap();
+
+    let mut rec = wot_model::IntKeyMap::new();
+    rec.insert(0, wot_model::CborValue::text("demo"));
+    rec.insert(1, wot_model::CborValue::uint(1));
+    rec.insert(2, wot_model::CborValue::bytes(root_cid.as_bytes().to_vec()));
+    rec.insert(
+        3,
+        wot_model::CborValue::bytes(wot_proto::ObjectId::ZERO.as_bytes().to_vec()),
+    );
+    daemon
+        .local_store()
+        .kv_put(KvPartition::WsRec, &wot_store::fjall_kv::ws_rec_key("plain-root"), &rec.encode().unwrap())
+        .unwrap();
+
+    fs::create_dir_all(&ws_dir).unwrap();
+    daemon
+        .register_workspace(wot_workstation::daemon::WorkspaceRegistration {
+            ws_id: "plain-root".into(),
+            repo_id: "demo".into(),
+            ws_root: ws_dir.clone(),
+            sparse_paths: None,
+            unmounted_prefixes: vec![],
+            acl_deny_prefixes: vec![],
+            scratch_paths: vec!["target/".into()],
+            base_entries: Default::default(),
+            symlink_fallbacks: vec![],
+            main_seq: 0,
+        })
+        .unwrap();
+
+    fs::write(ws_dir.join("alpha.txt"), b"hello root\n").unwrap();
+    fs::write(ws_dir.join("beta.txt"), b"second file\n").unwrap();
+    let diff = diff_change(&daemon, &alice, "plain-root", None, None).unwrap();
+    assert_eq!(diff.len(), 2, "parentless root change must show added entries");
+
+    // Parentless split --dry-run makes zero mutations in local_store.
+    let ids_before: BTreeSet<_> = daemon.local_store().list_ids().unwrap().into_iter().collect();
+    let (_, _, split_dry) =
+        split_change(&daemon, &alice, "plain-root", None, &["alpha.txt".into()], true).unwrap();
+    assert!(!split_dry.would_mutate);
+    let ids_after: BTreeSet<_> = daemon.local_store().list_ids().unwrap().into_iter().collect();
+    assert_eq!(ids_before, ids_after);
+
+    // Create a superseded revision on a second change `lost_cid` so we can recover it by k..z prefix
+    // while the current workspace has unsnapshotted dirty edits.
+    let lost_cid = start_change(&daemon, &alice, "plain-root", None, "disposable").unwrap();
+    fs::write(ws_dir.join("recovered.txt"), b"from k_to_z\n").unwrap();
+    daemon.snapshot_working_copy("plain-root", &alice).unwrap();
+    // Make `lost_cid` superseded by dropping it, then switch back to root_cid.
+    drop_change(&daemon, &alice, "plain-root", &lost_cid.to_k_to_z(), false).unwrap();
+    switch_change(&daemon, &alice, "plain-root", &root_cid.to_k_to_z()).unwrap();
+
+    // Write unsnapshotted dirty edit on disk right before `recover --dry-run`!
+    fs::write(ws_dir.join("alpha.txt"), b"dirty uncommitted edit\n").unwrap();
+    let rec_dry =
+        recover_revision(&daemon, &alice, "plain-root", &lost_cid.to_k_to_z()[..8], true).unwrap();
+    assert!(rec_dry.dry_run && !rec_dry.would_mutate);
+    assert!(
+        rec_dry
+            .applied_files
+            .iter()
+            .any(|f| f.contains("recovered.txt")),
+        "k..z recover --dry-run with dirty WC must merge cleanly: {rec_dry:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("alpha.txt")).unwrap(),
+        "dirty uncommitted edit\n"
+    );
+}
+
+#[tokio::test]
+async fn sync_no_rebase_and_drop_synced_change_via_brain() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_store = Arc::new(LooseStore::open(td.path().join("brain")).unwrap());
+    let alice = user_session("alice", "Alice");
+    let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+    let m1 = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "demo".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "base.txt".into(),
+                    content: Content::Bytes(b"v1\n".to_vec()),
+                    executable: None,
+                }],
+                description: "m1".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let m1_cid: ChangeId = m1.change_id.parse().unwrap();
+    eng.land(&alice, "demo", &m1_cid, Some(&m1.rev_id)).unwrap();
+    let m1_rev = main_tip(brain_store.as_ref(), "demo").unwrap().unwrap().1.revision;
+
+    let brain = Arc::new(LoopbackBrainClient::new(brain_store.clone(), VcsConfig::default()));
+    brain.register_session("tok-alice", alice.clone());
+
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg).unwrap());
+    let ws_dir = td.path().join("ws");
+
+    let open_rep = open_workspace(
+        &daemon,
+        &alice,
+        brain.as_ref(),
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws-norebase".into(),
+            repo: "demo".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: vec![],
+            scratch_paths: vec!["target/".into()],
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    let cid = open_rep.current_change_id;
+    describe_change(&daemon, &alice, "ws-norebase", None, "work on m1").unwrap();
+    fs::write(ws_dir.join("feat.txt"), b"hello\n").unwrap();
+    daemon.snapshot_working_copy("ws-norebase", &alice).unwrap();
+
+    // Advance brain `main` to `main@2` touching another file.
+    let m2 = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "demo".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "other.txt".into(),
+                    content: Content::Bytes(b"m2\n".to_vec()),
+                    executable: None,
+                }],
+                description: "m2".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let m2_cid: ChangeId = m2.change_id.parse().unwrap();
+    eng.land(&alice, "demo", &m2_cid, Some(&m2.rev_id)).unwrap();
+    let m2_rev = main_tip(brain_store.as_ref(), "demo").unwrap().unwrap().1.revision;
+
+    // 1. `sync --no-rebase` (`rebase_onto_main: false`) pulls main@2 & syncs `cid`, keeping parent `m1_rev`!
+    let rep_no_rebase = sync_workspace_with_opts(
+        &daemon,
+        &alice,
+        Some(brain.as_ref()),
+        "tok-alice",
+        SyncRequest {
+            ws_id: "ws-norebase".into(),
+            dry_run: false,
+            rebase_onto_main: false,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rep_no_rebase.main_tip_seq, 2);
+    let c_meta = wot_vcs::read_change_meta(daemon.local_store().as_ref(), "demo", &cid)
+        .unwrap()
+        .unwrap();
+    let c_rev = wot_merge::load_revision(daemon.local_store().as_ref(), &c_meta.tip().unwrap()).unwrap();
+    assert_eq!(
+        c_rev.parents.first().copied(),
+        Some(m1_rev),
+        "rebase_onto_main: false must keep parent on main@1"
+    );
+
+    // 2. Normal `sync` (`rebase_onto_main: true`) moves `cid` onto `main@2`.
+    // Create a small change synced on brain so we can also test `CW-13` drop on synced change!
+    let cid_sync_drop = start_change(&daemon, &alice, "ws-norebase", Some("main@1"), "to drop").unwrap();
+    fs::write(ws_dir.join("drop_me.txt"), b"tmp\n").unwrap();
+    let rep_rebase = sync_workspace_with_opts(
+        &daemon,
+        &alice,
+        Some(brain.as_ref()),
+        "tok-alice",
+        SyncRequest {
+            ws_id: "ws-norebase".into(),
+            dry_run: false,
+            rebase_onto_main: true,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rep_rebase.main_tip_seq, 2);
+    let d_meta = wot_vcs::read_change_meta(daemon.local_store().as_ref(), "demo", &cid_sync_drop)
+        .unwrap()
+        .unwrap();
+    let d_rev = wot_merge::load_revision(daemon.local_store().as_ref(), &d_meta.tip().unwrap()).unwrap();
+    assert_eq!(d_rev.parents.first().copied(), Some(m2_rev));
+
+    // 3. Disconnected `drop_change_with_brain` on synced change fails cleanly with BrainUnreachable,
+    //    whereas `force_local: true` performs an undoable local drop, and reachable brain drops both!
+    brain.set_connected(false);
+    let off_err = drop_change_with_brain(
+        &daemon,
+        &alice,
+        Some(brain.as_ref()),
+        Some("tok-alice"),
+        "ws-norebase",
+        &cid_sync_drop.to_k_to_z(),
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(off_err.wire_code(), WireErrorCode::BrainUnreachable);
+
+    brain.set_connected(true);
+    let (dropped_cid, _) = drop_change_with_brain(
+        &daemon,
+        &alice,
+        Some(brain.as_ref()),
+        Some("tok-alice"),
+        "ws-norebase",
+        &cid_sync_drop.to_k_to_z(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(dropped_cid, cid_sync_drop);
+    let brain_meta = wot_vcs::read_change_meta(brain_store.as_ref(), "demo", &cid_sync_drop)
+        .unwrap()
+        .unwrap();
+    assert_eq!(brain_meta.status, wot_model::ChangeStatus::Dropped);
+
+    // Offline `force_local: true` on remaining synced change `cid` drops locally + supports undo!
+    brain.set_connected(false);
+    drop_change_with_opts(
+        &daemon,
+        &alice,
+        Some(brain.as_ref()),
+        Some("tok-alice"),
+        "ws-norebase",
+        &cid.to_k_to_z(),
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let local_after_force = wot_vcs::read_change_meta(daemon.local_store().as_ref(), "demo", &cid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(local_after_force.status, wot_model::ChangeStatus::Dropped);
+    undo_workspace(&daemon, &alice, "ws-norebase").unwrap();
+    let restored = wot_vcs::read_change_meta(daemon.local_store().as_ref(), "demo", &cid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.status, wot_model::ChangeStatus::Open);
+}
+
+#[tokio::test]
+async fn tls_chunked_sync_push_pull_over_1mib_and_unix_brain_client() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_store = Arc::new(LooseStore::open(td.path().join("brain")).unwrap());
+    let alice = user_session("alice", "Alice");
+    let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+    let seed = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "big".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "readme.md".into(),
+                    content: Content::Bytes(b"# big\n".to_vec()),
+                    executable: None,
+                }],
+                description: "seed".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let seed_cid: ChangeId = seed.change_id.parse().unwrap();
+    eng.land(&alice, "big", &seed_cid, Some(&seed.rev_id)).unwrap();
+
+    let brain = Arc::new(LoopbackBrainClient::new(brain_store, VcsConfig::default()));
+    brain.register_session("tok-alice", alice.clone());
+
+    let brain_key = SigningKey::from_bytes(&[77u8; 32]);
+    let srv = TlsBrainServer::start(&brain_key, brain.clone()).await.unwrap();
+    let tls_client = TlsBrainClient::new(srv.addr(), srv.brain_pubkey()).unwrap();
+
+    // Open ws1 via TLS, create incompressible >1.2 MiB binary file -> push via chunked `SyncPush`,
+    // then open ws2 via TLS -> pull >1.2 MiB via chunked `SyncPull`!
+    let cfg1 = test_ws_config(&td.path().join("c1"));
+    let d1 = WorkstationDaemon::open(cfg1).unwrap();
+    let ws1_dir = td.path().join("ws1");
+    let rep1 = open_workspace(
+        &d1,
+        &alice,
+        &tls_client,
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws1".into(),
+            repo: "big".into(),
+            dir: ws1_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: vec![],
+            scratch_paths: vec![],
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Deterministic high-entropy pseudo-random >1.25 MiB payload so pack_stream exceeds MAX_STREAM_CHUNK (1 MiB).
+    let mut big_bytes = vec![0u8; 1_300_000];
+    let mut state = 0x1234_5678_9abc_def0u64;
+    for b in &mut big_bytes {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *b = (state >> 56) as u8;
+    }
+    fs::write(ws1_dir.join("large.bin"), &big_bytes).unwrap();
+    sync_workspace(&d1, &alice, Some(&tls_client), "tok-alice", "ws1", false)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Verify large object pull via chunked `SyncPull` (>1 MiB) reconstructs identical bytes!
+    let pull = tls_client
+        .sync_pull("tok-alice", "big", 0, &[rep1.current_change_id])
+        .await
+        .unwrap();
+    assert!(pull.pack_stream.len() > wot_proto::MAX_STREAM_CHUNK);
+    assert!(!pull.objects.is_empty());
+
+    let cfg2 = test_ws_config(&td.path().join("c2"));
+    let d2 = WorkstationDaemon::open(cfg2).unwrap();
+    let ws2_dir = td.path().join("ws2");
+    open_workspace(
+        &d2,
+        &alice,
+        &tls_client,
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws2".into(),
+            repo: "big".into(),
+            dir: ws2_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: vec![],
+            scratch_paths: vec![],
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    // Pull change directly & inspect decoded pack stream integrity via brain store landing.
+    let tip_rev = brain.submit("tok-alice", "big", rep1.current_change_id, d1.snapshot_working_copy("ws1", &alice).unwrap().rev_id, false).await.unwrap();
+    let _ = tip_rev;
+    srv.shutdown().await;
+
+    // Also test `TlsBrainClient::new_unix` + `call_op_raw` reading multi-chunk `chunks` follow-ups.
+    #[cfg(unix)]
+    {
+        use tokio::io::AsyncWriteExt;
+        use wot_proto::{Frame, FrameLimits, WireReply, WireRequest, try_decode_frame};
+        let sock_path = td.path().join("brain.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let limits = FrameLimits::default();
+            let frame = loop {
+                if let Some((f, consumed)) = try_decode_frame(&buf, limits).unwrap() {
+                    buf.drain(..consumed);
+                    break f;
+                }
+                let mut tmp = [0u8; 4096];
+                let n = tokio::io::AsyncReadExt::read(&mut stream, &mut tmp).await.unwrap();
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let req: WireRequest = frame.header_as().unwrap();
+            assert!(req.token.is_none());
+            let r0 = WireReply::ok(&req.req_id, serde_json::json!({ "chunks": 2 }));
+            let c1 = WireReply::ok(&req.req_id, serde_json::json!({ "chunk_idx": 0, "encoding": "raw" }));
+            let c2 = WireReply::ok(&req.req_id, serde_json::json!({ "chunk_idx": 1, "encoding": "raw" }));
+            for (r, bytes) in [(r0, b"head".to_vec()), (c1, b"-one".to_vec()), (c2, b"-two".to_vec())] {
+                let encoded = Frame::from_header(&r, bytes, limits).unwrap().encode(limits).unwrap();
+                stream.write_all(&encoded).await.unwrap();
+            }
+            stream.flush().await.unwrap();
+        });
+
+        let unix_client = TlsBrainClient::new_unix(&sock_path).unwrap();
+        let (data, raw) = unix_client
+            .call_op_raw(
+                "auth_challenge",
+                None,
+                WireOp::AuthChallenge {
+                    user_id: "alice".into(),
+                    pubkey: "aa".repeat(32),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(data["chunks"], 2);
+        assert_eq!(raw, b"head-one-two");
+        server_task.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn wscmd_open_resolveref_hunk_split_and_resolve_keep_both() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = WorkstationDaemon::open(cfg).unwrap();
+    let alice = user_session("alice", "Alice");
+    let ws_dir = td.path().join("ws-triz");
+
+    // 1. WsCmdAction::Open (`plain: true`).
+    let open_val = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Open,
+        serde_json::json!({
+            "ws_id": "ws-triz",
+            "repo": "triz",
+            "dir": ws_dir.to_string_lossy(),
+            "plain": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(open_val["ws_id"], "ws-triz");
+    assert_eq!(open_val["fallback_to_plain"], true);
+
+    // Seed base commit with a 2-region executable script so we can split 1 hunk out of it.
+    let base_script = "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n";
+    let file_path = ws_dir.join("app.sh");
+    fs::write(&file_path, base_script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    daemon.snapshot_working_copy("ws-triz", &alice).unwrap();
+
+    // Start stacked change modifying both top and bottom of `app.sh`.
+    let work_cid = start_change(&daemon, &alice, "ws-triz", None, "two hunks").unwrap();
+    let two_hunks = "TOP_HUNK\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nBOTTOM_HUNK\n";
+    fs::write(&file_path, two_hunks).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file_path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    daemon.snapshot_working_copy("ws-triz", &alice).unwrap();
+
+    // 2. WsCmdAction::ResolveRef (`@` and `k..z` prefix).
+    let rr = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::ResolveRef,
+        serde_json::json!({
+            "ws_id": "ws-triz",
+            "revset": &work_cid.to_k_to_z()[..8],
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rr["change_id"], work_cid.to_string());
+    assert_eq!(rr["description"], "two hunks");
+
+    // 3. WsCmdAction::Split `list_items: true` -> split only TOP_HUNK using `first_file_contents`!
+    let list_val = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Split,
+        serde_json::json!({
+            "ws_id": "ws-triz",
+            "list_items": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let items = list_val["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["hunks"].as_array().unwrap().len(), 2);
+
+    let first_only_top = "TOP_HUNK\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n";
+    let split_res = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Split,
+        serde_json::json!({
+            "ws_id": "ws-triz",
+            "first_description": "first hunk only",
+            "second_description": "second hunk remainder",
+            "first_file_contents": [["app.sh", first_only_top.as_bytes()]],
+        }),
+    )
+    .await
+    .unwrap();
+    let first_cid: ChangeId = split_res["first"].as_str().unwrap().parse().unwrap();
+    assert_ne!(first_cid, work_cid);
+    // Diff of `first_cid` shows TOP_HUNK only, diff of `work_cid` shows BOTTOM_HUNK diff, +x kept!
+    let first_meta = wot_vcs::read_change_meta(daemon.local_store().as_ref(), "triz", &first_cid)
+        .unwrap()
+        .unwrap();
+    let first_rev = wot_merge::load_revision(daemon.local_store().as_ref(), &first_meta.tip().unwrap()).unwrap();
+    let first_entry = wot_vcs::lookup_entry(daemon.local_store().as_ref(), &first_rev.tree, &["app.sh"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_entry.kind, wot_model::EntryKind::Exec);
+
+    // 4. Create a real merge conflict via `move_change`, inspect via `WsCmdAction::Resolve`
+    //    `list_conflicts: true`, and resolve with `choice: "keep_both"`!
+    let side_a = start_change(&daemon, &alice, "ws-triz", None, "side a").unwrap();
+    fs::write(ws_dir.join("note.txt"), b"base\n").unwrap();
+    daemon.snapshot_working_copy("ws-triz", &alice).unwrap();
+    let base_snap_cid = start_change(&daemon, &alice, "ws-triz", None, "branch a").unwrap();
+    fs::write(ws_dir.join("note.txt"), b"mine line\n").unwrap();
+    daemon.snapshot_working_copy("ws-triz", &alice).unwrap();
+    let branch_b = start_change(&daemon, &alice, "ws-triz", Some(&side_a.to_k_to_z()), "branch b").unwrap();
+    fs::write(ws_dir.join("note.txt"), b"incoming line\n").unwrap();
+    daemon.snapshot_working_copy("ws-triz", &alice).unwrap();
+
+    switch_change(&daemon, &alice, "ws-triz", &base_snap_cid.to_k_to_z()).unwrap();
+    let (_, conflicts, _) = move_change(
+        &daemon,
+        &alice,
+        "ws-triz",
+        &base_snap_cid.to_k_to_z(),
+        &branch_b.to_k_to_z(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(conflicts, vec!["note.txt".to_string()]);
+
+    let cl = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Resolve,
+        serde_json::json!({
+            "ws_id": "ws-triz",
+            "list_conflicts": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let c_items = cl["conflicts"].as_array().unwrap();
+    assert_eq!(c_items.len(), 1);
+    assert_eq!(c_items[0]["path"], "note.txt");
+    assert_eq!(c_items[0]["your_content"], "mine line\n");
+    assert_eq!(c_items[0]["incoming_content"], "incoming line\n");
+    let dumped = serde_json::to_string(&cl).unwrap();
+    assert!(!dumped.contains("ours") && !dumped.contains("theirs"));
+
+    handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Resolve,
+        serde_json::json!({
+            "ws_id": "ws-triz",
+            "path": "note.txt",
+            "choice": "keep_both",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("note.txt")).unwrap(),
+        "mine line\nincoming line\n"
+    );
 }

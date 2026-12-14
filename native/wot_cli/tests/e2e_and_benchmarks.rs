@@ -737,8 +737,8 @@ fn e2e_full_cli_daemon_ipc_tls_lifecycle_and_zero_git_vocabulary() {
     let (sync_out, _) = run_wot_checked(&cfg_path, &state_dir, &ws_dir, &["sync"]);
     assert!(sync_out.contains("Synced up to main@1"), "sync_out: {sync_out}");
 
-    // Grab active `@` change ID after sync, stop `_daemon` cleanly so `wot submit` can read
-    // `local_store` and submit over TLS 1.3 to `TlsBrainServer`.
+    // 11. Grab active `@` change ID after sync, run `wot submit` over TLS 1.3 while `_daemon`
+    //     stays live (`WsCmdAction::ResolveRef` avoids local_store lock contention), then stop `_daemon`.
     let (st_final_str, _) = run_wot_checked(&cfg_path, &state_dir, &ws_dir, &["--json", "st"]);
     let final_cid: ChangeId = serde_json::from_str::<serde_json::Value>(&st_final_str).unwrap()
         ["current_change_id"]
@@ -747,12 +747,12 @@ fn e2e_full_cli_daemon_ipc_tls_lifecycle_and_zero_git_vocabulary() {
         .parse()
         .unwrap();
 
-    daemon_guard.stop();
-
-    // 11. `wot submit` over TLS 1.3 -> marks change `landing` on brain; then land stack onto `main`.
+    // `wot submit` resolves `@` via `_daemon` IPC and submits over TLS 1.3 -> marks change `landing` on brain.
     let (submit_out, _) = run_wot_checked(&cfg_path, &state_dir, &ws_dir, &["--json", "submit", "@"]);
     let submit_val: serde_json::Value = serde_json::from_str(&submit_out).unwrap();
     assert_eq!(submit_val["state"].as_str(), Some("landing"));
+
+    daemon_guard.stop();
 
     let brain_eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
     let _ = brain_eng

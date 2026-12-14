@@ -41,10 +41,10 @@ Split distribution so users, server operators, and build-node operators only dow
 - [x] **Source-build CLI & server targets (`Makefile`):** Added `build-cli` (`cargo build --release -p wot_cli`), `install-cli`, and `release-server` (`cargo build --release -p wot_engine -p wot_git` + `rebar3 as prod release`), and separated User vs. Operator/Developer targets in `make help`.
 
 ### Feature 2: Categorized CLI Help & Admin Demarcation
-Make `wot --help` immediately legible for first-time humans and non-admin agents while preserving Wot's strict HCI constraints (zero Git mutating verbs like `clone`/`add`/`checkout`/`stash`, zero `ours`/`theirs` labels, zero `.git` colocation).
+Make `wot --help` immediately legible for first-time humans and non-admin agents while preserving Wot's strict HCI constraints (zero Git mutating verbs like `clone`/`add`/`checkout`/`stash`, zero legacy Git conflict labels, zero `.git` colocation).
 
-- [x] **Grouped CLI help layout (`native/wot_cli/src/schema.rs`, `commands.rs`, `main.rs`):** Organizes all 45 visible subcommands under six clear categories via `build_grouped_help_template()` while preserving byte-for-byte identity between `wot --help` and `wot -h` and full `clap_complete` / `clap_mangen` support:
-  - *Workspace & Editing:* `open`, `start`, `switch`, `st`, `diff`, `desc`, `resolve`, `undo`, `redo`, `history`
+- [x] **Grouped CLI help layout (`native/wot_cli/src/schema.rs`, `commands.rs`, `main.rs`):** Organizes all 46 visible subcommands under six clear categories via `build_grouped_help_template()` while preserving byte-for-byte identity between `wot --help` and `wot -h` and full `clap_complete` / `clap_mangen` support:
+  - *Workspace & Editing:* `open`, `start`, `switch`, `st`, `diff`, `desc`, `resolve`, `undo`, `redo`, `recover`, `history`
   - *Stacks & Graph:* `graph` (`log`), `split`, `fold`, `move`, `drop`, `inspect`, `radar`
   - *Review, Checks & Landing:* `build`, `check`, `submit`, `review`, `comment`, `approve`, `handoff`
   - *Sync, Auth & Offline:* `auth`, `sync`, `bundle`, `token`, `export-name`, `pin`, `unpin`

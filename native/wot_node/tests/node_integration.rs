@@ -461,3 +461,120 @@ async fn benchmark_1000_agent_ws_snapshots_p99_under_50ms() {
         );
     }
 }
+
+#[tokio::test]
+async fn ws_id_traversal_ws_sync_read_allowlist_and_ws_snapshot_write_grant() {
+    use std::collections::BTreeSet;
+    use wot_model::RepoScope;
+    use wot_proto::WireErrorCode;
+
+    let td = tempfile::tempdir().unwrap();
+    let brain = Arc::new(LoopbackBrain::new());
+    let dev_key = SigningKey::from_bytes(&[88u8; 32]);
+    let dev_path = td.path().join("node.key");
+    write_key(&dev_path, &dev_key);
+
+    let (base_rev, _) = store_rev(
+        &brain,
+        vec![
+            ("ro_dir/pub.txt", b"v1_ro\n", false),
+            ("rw_dir/work.txt", b"v1_rw\n", false),
+            ("unlisted/secret.txt", b"v1_hidden\n", false),
+        ],
+    );
+    let (target_rev, _) = store_rev(
+        &brain,
+        vec![
+            ("ro_dir/pub.txt", b"v2_ro\n", false),
+            ("rw_dir/work.txt", b"v1_rw\n", false),
+            ("unlisted/secret.txt", b"v2_hidden\n", false),
+            ("unlisted/new_secret.txt", b"new_hidden\n", false),
+        ],
+    );
+
+    let cfg = make_cfg(
+        td.path(),
+        "127.0.0.1:9443",
+        dev_key.verifying_key().to_bytes(),
+        &dev_path,
+    );
+    let node = WotNode::open(
+        cfg,
+        [MachineCapability::Host],
+        Arc::new(InProcessBrainClient::new(brain)),
+    )
+    .unwrap();
+
+    // 1. Traversal ws_id must fail cleanly.
+    let bad_open = node
+        .ws_open(WsOpenParams {
+            ws_id: Some("../escape".into()),
+            repo: "app".into(),
+            base_rev,
+            ..WsOpenParams::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(bad_open, NodeError::Workspace(..)));
+
+    // 2. Grant only allows `ro_dir/` for read and `rw_dir/` for read+write (`unlisted/` is NOT in allowlist).
+    let grant = DelegationGrant {
+        repos: RepoScope::Allow(BTreeSet::from(["app".into()])),
+        ro_prefixes: BTreeSet::from(["ro_dir/".into()]),
+        rw_prefixes: BTreeSet::from(["rw_dir/".into()]),
+        deny_prefixes: BTreeSet::new(),
+        ..DelegationGrant::full_user_grant()
+    };
+
+    let opened = node
+        .ws_open(WsOpenParams {
+            ws_id: Some("ws-grant-check".into()),
+            repo: "app".into(),
+            base_rev,
+            grant,
+            mode: WorkspaceMode::AgentManaged,
+            ..WsOpenParams::default()
+        })
+        .await
+        .unwrap();
+
+    assert!(opened.mount_path.join("ro_dir/pub.txt").exists());
+    assert!(opened.mount_path.join("rw_dir/work.txt").exists());
+    assert!(!opened.mount_path.join("unlisted/secret.txt").exists());
+
+    // 3. ws_sync must also enforce ro_prefixes/rw_prefixes (never leak unlisted/ after sync!).
+    let sync = node.ws_sync("ws-grant-check", target_rev, None).await.unwrap();
+    assert!(sync.updated_paths.iter().any(|p| p == "ro_dir/pub.txt"));
+    assert_eq!(
+        fs::read(opened.mount_path.join("ro_dir/pub.txt")).unwrap(),
+        b"v2_ro\n"
+    );
+    assert!(!opened.mount_path.join("unlisted/secret.txt").exists());
+    assert!(!opened.mount_path.join("unlisted/new_secret.txt").exists());
+
+    // 4. Editing writable `rw_dir/work.txt` succeeds and keeps mtime_ledger strictly monotonic even
+    // when filesystem mtime is set backwards.
+    let prev_ts = opened.mtime_map["ro_dir/pub.txt"];
+    let rw_file = opened.mount_path.join("rw_dir/work.txt");
+    fs::write(&rw_file, b"v2_rw\n").unwrap();
+    {
+        let f = fs::File::options().write(true).open(&rw_file).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100)))
+            .unwrap();
+    }
+    let snap = node.ws_snapshot("ws-grant-check").unwrap();
+    assert_eq!(snap.entries.len(), 1);
+    let rw_disk_ns = fs::metadata(&rw_file)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    assert!(rw_disk_ns > prev_ts, "mtime_ledger must never regress");
+
+    // 5. Editing read-only `ro_dir/pub.txt` must fail ws_snapshot with GrantDenied!
+    fs::write(opened.mount_path.join("ro_dir/pub.txt"), b"illegal_edit\n").unwrap();
+    let err = node.ws_snapshot("ws-grant-check").unwrap_err();
+    assert_eq!(err.wire_code(), WireErrorCode::GrantDenied);
+}

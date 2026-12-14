@@ -9,7 +9,7 @@ use wot_model::{
     IntMapReader, PrincipalKind, RevisionObject, ViaEntry, WotObject,
 };
 use wot_proto::ObjectId;
-use wot_store::{KvPartition, StoreBackend, WriteBatch};
+use wot_store::{KvPartition, StoreBackend, StoreError, WriteBatch};
 
 use crate::ancestry::read_ancestry_record;
 use crate::history::blake3_trunc8;
@@ -75,7 +75,7 @@ pub fn blame_at_main_seq(
 ) -> Result<Vec<BlameLine>, DerivedError> {
     let cache_key = blame_cache_key(store_repo_norm(repo), path, main_seq);
     if let Some(cached_bytes) = store.kv_get(KvPartition::Derived, &cache_key)?
-        && let Some(lines) = decode_cached_blame(&cached_bytes, path)?
+        && let Some(lines) = decode_cached_blame(store, &cached_bytes, path)?
     {
         return Ok(lines);
     }
@@ -84,10 +84,12 @@ pub fn blame_at_main_seq(
         return Err(DerivedError::NotFound(format!("main@{main_seq}")));
     };
 
-    let lines = compute_blame_first_parent(store, repo, path, entry.revision_id, Some(main_seq))?;
+    let (lines, target_blob_id) =
+        compute_blame_first_parent(store, repo, path, entry.revision_id, Some(main_seq))?;
 
-    // Persist in `KvPartition::Derived` (`kind = 2`, `path_id(8)|seq(8)`).
-    let encoded = encode_cached_blame(path, &lines)?;
+    // Persist span metadata + `blob_id` in `KvPartition::Derived` (`kind = 2`).
+    // Plaintext file contents are NEVER written to `fjall` (hydrated from pack CAS on read).
+    let encoded = encode_cached_blame(path, &lines, &target_blob_id)?;
     store.kv_put(KvPartition::Derived, &cache_key, &encoded)?;
     Ok(lines)
 }
@@ -104,7 +106,8 @@ pub fn blame_at_revision(
     if let Some(&seq) = rev_to_seq.get(&start_rev_id) {
         return blame_at_main_seq(store, repo, path, seq);
     }
-    compute_blame_first_parent(store, repo, path, start_rev_id, None)
+    let (lines, _) = compute_blame_first_parent(store, repo, path, start_rev_id, None)?;
+    Ok(lines)
 }
 
 fn store_repo_norm(repo: &str) -> &str {
@@ -145,7 +148,7 @@ fn compute_blame_first_parent(
     initial_path: &str,
     start_rev_id: ObjectId,
     start_seq_hint: Option<u64>,
-) -> Result<Vec<BlameLine>, DerivedError> {
+) -> Result<(Vec<BlameLine>, ObjectId), DerivedError> {
     let rev_to_seq = build_rev_to_main_seq_map(store, repo)?;
     let start_rev = load_revision(store, &start_rev_id)?;
 
@@ -159,7 +162,7 @@ fn compute_blame_first_parent(
     let target_bytes = load_full_blob_bytes(store, &start_blob_id)?;
     let target_lines = split_lines_lossy(&target_bytes);
     if target_lines.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), start_blob_id));
     }
 
     let n_lines = target_lines.len();
@@ -213,7 +216,18 @@ fn compute_blame_first_parent(
             continue;
         }
 
-        let parent_bytes = load_full_blob_bytes(store, &parent_blob_id)?;
+        let parent_bytes = match load_full_blob_bytes(store, &parent_blob_id) {
+            Ok(b) => b,
+            Err(DerivedError::Store(StoreError::Purged(_))) => {
+                // Historical ancestor was purged: attribute remaining unresolved lines to `curr_rev`.
+                for (orig_idx, _) in active.drain(..) {
+                    attributions[orig_idx] =
+                        Some((curr_seq, curr_rev_id, curr_rev.by.clone()));
+                }
+                break;
+            }
+            Err(e) => return Err(e),
+        };
         let parent_lines = split_lines_lossy(&parent_bytes);
 
         // Compute line-to-line correspondence (`curr_idx -> Option<parent_idx>`) via anchored Myers/LCS.
@@ -251,7 +265,7 @@ fn compute_blame_first_parent(
             text,
         });
     }
-    Ok(out)
+    Ok((out, start_blob_id))
 }
 
 fn find_rename_old_path(rev: &RevisionObject, curr_path: &str) -> Option<String> {
@@ -370,6 +384,40 @@ fn match_unchanged_lines(old_lines: &[String], new_lines: &[String]) -> Vec<Opti
     mapping
 }
 
+fn run_dp_lcs(
+    old_lines: &[String],
+    old_start: usize,
+    m0: usize,
+    new_lines: &[String],
+    new_start: usize,
+    n0: usize,
+    mapping: &mut [Option<usize>],
+) {
+    let cols = n0 + 1;
+    let mut dp = vec![0u32; (m0 + 1) * cols];
+    for i in (0..m0).rev() {
+        for j in (0..n0).rev() {
+            dp[i * cols + j] = if old_lines[old_start + i] == new_lines[new_start + j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < m0 && j < n0 {
+        if old_lines[old_start + i] == new_lines[new_start + j] {
+            mapping[new_start + j] = Some(old_start + i);
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+}
+
 fn match_slice_range(
     old_lines: &[String],
     mut old_start: usize,
@@ -379,42 +427,7 @@ fn match_slice_range(
     mut new_end: usize,
     mapping: &mut [Option<usize>],
 ) {
-    let m0 = old_end - old_start;
-    let n0 = new_end - new_start;
-    if m0 == 0 || n0 == 0 {
-        return;
-    }
-
-    // 1. Direct DP LCS when subproblem fits comfortably in memory (`m * n <= 250_000`),
-    //    preserving earliest natural line matches (so closing braces stay bound to their original function).
-    if m0.saturating_mul(n0) <= 250_000 {
-        let cols = n0 + 1;
-        let mut dp = vec![0u32; (m0 + 1) * cols];
-        for i in (0..m0).rev() {
-            for j in (0..n0).rev() {
-                dp[i * cols + j] = if old_lines[old_start + i] == new_lines[new_start + j] {
-                    dp[(i + 1) * cols + (j + 1)] + 1
-                } else {
-                    dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
-                };
-            }
-        }
-        let (mut i, mut j) = (0, 0);
-        while i < m0 && j < n0 {
-            if old_lines[old_start + i] == new_lines[new_start + j] {
-                mapping[new_start + j] = Some(old_start + i);
-                i += 1;
-                j += 1;
-            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
-                i += 1;
-            } else {
-                j += 1;
-            }
-        }
-        return;
-    }
-
-    // 2. For huge files (`m * n > 250_000`), trim identical leading/trailing lines and split on unique anchors.
+    // 1. Trim identical leading lines first (preserves earliest natural matches).
     while old_start < old_end
         && new_start < new_end
         && old_lines[old_start] == new_lines[new_start]
@@ -424,6 +437,29 @@ fn match_slice_range(
         new_start += 1;
     }
 
+    let mut m0 = old_end - old_start;
+    let mut n0 = new_end - new_start;
+    if m0 == 0 || n0 == 0 {
+        return;
+    }
+
+    // 2. Direct DP LCS when subproblem fits comfortably in memory (`m * n <= 250_000`),
+    //    preserving earliest natural line matches (so closing braces stay bound to their original function).
+    if m0.saturating_mul(n0) <= 250_000 {
+        run_dp_lcs(
+            old_lines,
+            old_start,
+            m0,
+            new_lines,
+            new_start,
+            n0,
+            mapping,
+        );
+        return;
+    }
+
+    // 3. For oversized hunks (`m * n > 250_000`), trim matching suffix borders too so
+    //    large insertions in the middle can still shrink into DP budget.
     while old_start < old_end
         && new_start < new_end
         && old_lines[old_end - 1] == new_lines[new_end - 1]
@@ -433,7 +469,21 @@ fn match_slice_range(
         new_end -= 1;
     }
 
-    if old_start >= old_end || new_start >= new_end {
+    m0 = old_end - old_start;
+    n0 = new_end - new_start;
+    if m0 == 0 || n0 == 0 {
+        return;
+    }
+    if m0.saturating_mul(n0) <= 250_000 {
+        run_dp_lcs(
+            old_lines,
+            old_start,
+            m0,
+            new_lines,
+            new_start,
+            n0,
+            mapping,
+        );
         return;
     }
 
@@ -496,19 +546,38 @@ fn match_slice_range(
             prev_n = an + 1;
         }
         match_slice_range(old_lines, prev_o, old_end, new_lines, prev_n, new_end, mapping);
+    } else {
+        // Monotonic in-order greedy fallback for huge repetitive slices with no unique anchors.
+        let mut pos_by_line: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, line) in old_lines.iter().enumerate().take(old_end).skip(old_start) {
+            pos_by_line.entry(line.as_str()).or_default().push(idx);
+        }
+        let mut min_old = old_start;
+        for (new_idx, line) in new_lines.iter().enumerate().take(new_end).skip(new_start) {
+            if let Some(positions) = pos_by_line.get(line.as_str()) {
+                let p = positions.partition_point(|&o| o < min_old);
+                if let Some(&o_idx) = positions.get(p) {
+                    mapping[new_idx] = Some(o_idx);
+                    min_old = o_idx + 1;
+                }
+            }
+        }
     }
 }
 
 // ── Deterministic CBOR Encoding for Cached Blame Spans (`kind = 2`) ─────────
 
-fn encode_cached_blame(path: &str, lines: &[BlameLine]) -> Result<Vec<u8>, CborError> {
-    // Encode compactly as `{ 0: path_tstr, 1: revisions [{0: main_seq, 1: rev_id, 2: by}], 2: spans [{0: start_line, 1: count, 2: rev_table_idx}], 3: texts [tstr] }`.
+fn encode_cached_blame(
+    path: &str,
+    lines: &[BlameLine],
+    blob_id: &ObjectId,
+) -> Result<Vec<u8>, CborError> {
+    // Encode span metadata WITHOUT plaintext lines so `fjall` never stores file content (§5.2):
+    // `{ 0: path_tstr, 1: revisions [{0: main_seq, 1: rev_id, 2: by}], 2: spans [{0: start_line, 1: count, 2: rev_table_idx}], 3: blob_id_bstr(32) }`.
     let mut rev_table: Vec<(u64, ObjectId, ByChain)> = Vec::new();
     let mut spans: Vec<(u32, u32, u32)> = Vec::new();
-    let mut texts: Vec<CborValue> = Vec::with_capacity(lines.len());
 
     for line in lines {
-        texts.push(CborValue::text(line.text.as_str()));
         let key = (line.main_seq, line.rev_id, line.by_chain.clone());
         let r_idx = if let Some(pos) = rev_table.iter().position(|r| r == &key) {
             pos as u32
@@ -553,11 +622,12 @@ fn encode_cached_blame(path: &str, lines: &[BlameLine]) -> Result<Vec<u8>, CborE
     root.insert(0, CborValue::text(path));
     root.insert(1, CborValue::Array(rev_arr));
     root.insert(2, CborValue::Array(span_arr));
-    root.insert(3, CborValue::Array(texts));
+    root.insert(3, CborValue::bytes(blob_id.as_bytes().as_slice()));
     root.encode()
 }
 
 fn decode_cached_blame(
+    store: &dyn StoreBackend,
     bytes: &[u8],
     expected_path: &str,
 ) -> Result<Option<Vec<BlameLine>>, DerivedError> {
@@ -603,15 +673,35 @@ fn decode_cached_blame(
             "blame spans must be CBOR array".to_owned(),
         ));
     };
-    let CborValue::Array(raw_texts) = r.take_req(3).map_err(DerivedError::CorruptData)? else {
-        return Err(DerivedError::CorruptData(
-            "blame texts must be CBOR array".to_owned(),
-        ));
+    let blob_id = match r.take_req(3).map_err(DerivedError::CorruptData)? {
+        CborValue::Bytes(id_b) if id_b.len() == 32 => {
+            ObjectId::from_slice(id_b).map_err(|e| DerivedError::CorruptData(e.to_string()))?
+        }
+        // Legacy cached entries storing inline texts array: treat as miss and recompute without plaintext in KV.
+        CborValue::Array(_) => return Ok(None),
+        _ => {
+            return Err(DerivedError::CorruptData(
+                "blame blob_id must be 32-byte bytes".to_owned(),
+            ));
+        }
     };
     r.finish().map_err(DerivedError::CorruptData)?;
 
-    let mut out = Vec::with_capacity(raw_texts.len());
-    let mut text_iter = raw_texts.iter();
+    // Hydrate plaintext lines on demand from pack CAS (enforces `StoreError::Purged` fail-closed).
+    let raw_bytes = load_full_blob_bytes(store, &blob_id)?;
+    let raw_lines = split_lines_lossy(&raw_bytes);
+
+    let total_span_lines: usize = raw_spans
+        .iter()
+        .filter_map(|sp| IntMapReader::from_value(sp).ok()?.take_req(1).ok()?.as_u32().ok())
+        .map(|c| c as usize)
+        .sum();
+    if total_span_lines != raw_lines.len() {
+        return Ok(None);
+    }
+
+    let mut out = Vec::with_capacity(raw_lines.len());
+    let mut line_iter = raw_lines.into_iter();
     for sp in raw_spans {
         let mut sr =
             IntMapReader::from_value(sp).map_err(|e| DerivedError::CorruptData(e.to_owned()))?;
@@ -635,17 +725,15 @@ fn decode_cached_blame(
             ));
         };
         for offset in 0..count {
-            let Some(CborValue::Text(t)) = text_iter.next() else {
-                return Err(DerivedError::CorruptData(
-                    "blame text count mismatch".to_owned(),
-                ));
+            let Some(t) = line_iter.next() else {
+                return Ok(None);
             };
             out.push(BlameLine {
                 line_no: start + offset,
                 main_seq: *seq,
                 rev_id: *rev_id,
                 by_chain: by.clone(),
-                text: t.clone(),
+                text: t,
             });
         }
     }

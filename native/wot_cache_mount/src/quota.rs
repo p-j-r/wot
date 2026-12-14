@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -123,38 +123,262 @@ pub fn dir_usage_bytes(dir: &Path, measure: UsageMeasure) -> u64 {
     total
 }
 
-/// `killpg(pgid, SIGKILL)`.
-pub fn kill_process_group(pgid: i32) -> std::io::Result<()> {
+#[cfg(windows)]
+#[allow(non_snake_case)]
+mod win32_quota {
+    use windows_sys::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcess, TerminateProcess,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn TerminateJobObject(hjob: HANDLE, uexitcode: u32) -> i32;
+    }
+
+    pub fn process_creation_time(pid: i32) -> Option<(u64, u64)> {
+        let pid_u32 = u32::try_from(pid).ok().filter(|&p| p > 0)?;
+        // SAFETY: Win32 handle is closed before returning.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid_u32);
+            if h.is_null() {
+                return None;
+            }
+            let mut creation = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut exit = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+            let ok = GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user);
+            let _ = CloseHandle(h);
+            if ok == 0 {
+                return None;
+            }
+            Some((u64::from(creation.dwHighDateTime), u64::from(creation.dwLowDateTime)))
+        }
+    }
+
+    pub fn terminate_pid(pid: i32) -> std::io::Result<()> {
+        let pid_u32 = u32::try_from(pid)
+            .map_err(|_| std::io::Error::other("refusing invalid Windows pid <= 0"))?;
+        if pid_u32 == 0 || pid_u32 == std::process::id() {
+            return Err(std::io::Error::other("refusing to terminate self or idle pid"));
+        }
+        // SAFETY: OpenProcess/TerminateProcess/CloseHandle are valid Win32 calls.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid_u32);
+            if h.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let ok = TerminateProcess(h, 1);
+            let err = std::io::Error::last_os_error();
+            let _ = CloseHandle(h);
+            if ok == 0 { Err(err) } else { Ok(()) }
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct OwnedJobHandle(pub isize);
+
+    impl OwnedJobHandle {
+        pub fn duplicate_from_raw(raw: isize) -> std::io::Result<Self> {
+            if raw == 0 || raw == -1 {
+                return Err(std::io::Error::other("invalid null job handle"));
+            }
+            // SAFETY: duplicates the caller's Job Object handle into an owned handle.
+            unsafe {
+                let mut dup: HANDLE = std::ptr::null_mut();
+                let proc_h = GetCurrentProcess();
+                let ok = DuplicateHandle(
+                    proc_h,
+                    raw as HANDLE,
+                    proc_h,
+                    &mut dup,
+                    0,
+                    0,
+                    DUPLICATE_SAME_ACCESS,
+                );
+                if ok == 0 || dup.is_null() {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(Self(dup as isize))
+            }
+        }
+
+        pub fn terminate(&self) -> std::io::Result<()> {
+            // SAFETY: `self.0` is an owned Win32 Job Object handle.
+            unsafe {
+                if TerminateJobObject(self.0 as HANDLE, 1) == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    impl Drop for OwnedJobHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 && self.0 != -1 {
+                // SAFETY: closes the owned duplicated handle on drop.
+                unsafe {
+                    let _ = CloseHandle(self.0 as HANDLE);
+                }
+            }
+        }
+    }
+}
+
+fn is_self_process_or_group(pgid: i32) -> bool {
+    if pgid <= 1 {
+        return true;
+    }
     #[cfg(unix)]
     {
-        if pgid <= 1 {
-            return Err(std::io::Error::other("refusing to kill pgid <= 1"));
-        }
-        // SAFETY: plain syscall with integer arguments.
-        let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
-        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        // SAFETY: `getpid` and `getpgrp` take no arguments and never fail.
+        let self_pid = unsafe { libc::getpid() };
+        let self_pgrp = unsafe { libc::getpgrp() };
+        pgid == self_pid || pgid == self_pgrp
     }
     #[cfg(not(unix))]
     {
+        u32::try_from(pgid).is_ok_and(|p| p == std::process::id())
+    }
+}
+
+/// Capture an opaque process start-time token (`(sec, usec)` or kernel ticks) to detect PID
+/// recycling before signalling a tracked PGID/PID.
+#[must_use]
+pub(crate) fn process_start_token(pid: i32) -> Option<(u64, u64)> {
+    if pid <= 1 {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: zeroed `proc_bsdinfo` filled by `proc_pidinfo` when return equals struct size.
+        unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let sz = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let got = libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&raw mut info).cast::<libc::c_void>(),
+                sz,
+            );
+            if got == sz {
+                return Some((info.pbi_start_tvsec, info.pbi_start_tvusec));
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let rest = stat.get(rparen + 1..)?.trim_start();
+        // Field 3 (state) is index 0 after `(comm)`; field 22 (starttime) is index 19.
+        let starttime: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+        Some((starttime, 0))
+    }
+    #[cfg(windows)]
+    {
+        win32_quota::process_creation_time(pid)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn unix_pgid_alive(pgid: i32) -> bool {
+    if is_self_process_or_group(pgid) {
+        return false;
+    }
+    // SAFETY: signal 0 only probes whether any member of `pgid` exists.
+    let rc = unsafe { libc::killpg(pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // `EPERM` means the process group exists (owned by another credential); `ESRCH` means gone.
+    matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::EPERM)
+    )
+}
+
+/// `killpg(pgid, SIGKILL)` on Unix, or `TerminateProcess` on Windows, refusing `pgid <= 1` and
+/// the current process/process-group.
+pub fn kill_process_group(pgid: i32) -> std::io::Result<()> {
+    if is_self_process_or_group(pgid) {
+        return Err(std::io::Error::other(
+            "refusing to kill pgid <= 1 or current process/group",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: plain syscall with integer arguments after self/init guard.
+        let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+    #[cfg(windows)]
+    {
+        win32_quota::terminate_pid(pgid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
         let _ = pgid;
-        Err(std::io::Error::other("killpg is not available on this platform"))
+        Err(std::io::Error::other("process termination is not available on this platform"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TrackedPgid {
+    pgid: i32,
+    start_token: Option<(u64, u64)>,
+}
+
+impl TrackedPgid {
+    fn verify_same_instance(&self) -> bool {
+        if is_self_process_or_group(self.pgid) {
+            return false;
+        }
+        if let (Some(recorded), Some(current)) = (self.start_token, process_start_token(self.pgid))
+            && recorded != current
+        {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            unix_pgid_alive(self.pgid)
+        }
+        #[cfg(not(unix))]
+        true
     }
 }
 
 #[derive(Debug)]
 struct Tracked {
+    generation: u64,
     mode: WorkspaceMode,
     overlay_dir: PathBuf,
     scratch_dir: Option<PathBuf>,
-    pgids: Vec<i32>,
+    pgids: Vec<TrackedPgid>,
+    #[cfg(windows)]
+    jobs: Vec<win32_quota::OwnedJobHandle>,
     hard_tripped: bool,
     last_used: u64,
+    /// Bytes admitted by `enforce_write` since the last authoritative measurement so concurrent
+    /// writers cannot race past `hard_bytes` between polls.
+    reserved_bytes: u64,
 }
 
 /// Tracks workspaces and enforces the quota policy.
 #[derive(Debug)]
 pub struct QuotaMonitor {
     cfg: QuotaConfig,
+    next_generation: AtomicU64,
     tracked: Mutex<HashMap<String, Tracked>>,
 }
 
@@ -164,6 +388,7 @@ impl QuotaMonitor {
     pub fn new(cfg: QuotaConfig) -> Self {
         Self {
             cfg,
+            next_generation: AtomicU64::new(1),
             tracked: Mutex::new(HashMap::new()),
         }
     }
@@ -196,15 +421,20 @@ impl QuotaMonitor {
         overlay_dir: impl Into<PathBuf>,
         scratch_dir: Option<PathBuf>,
     ) {
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         self.tracked.lock().expect("quota lock").insert(
             ws_id.to_owned(),
             Tracked {
+                generation,
                 mode,
                 overlay_dir: overlay_dir.into(),
                 scratch_dir,
                 pgids: Vec::new(),
+                #[cfg(windows)]
+                jobs: Vec::new(),
                 hard_tripped: false,
                 last_used: 0,
+                reserved_bytes: 0,
             },
         );
     }
@@ -214,13 +444,35 @@ impl QuotaMonitor {
         self.tracked.lock().expect("quota lock").remove(ws_id);
     }
 
-    /// Associate a running process group with `ws_id` (killed on a hard breach).
+    /// Associate a running process group (or Windows PID) with `ws_id` (killed on a hard breach).
+    ///
+    /// Refuses `pgid <= 1` and the current process/process-group, and snapshots the leader's
+    /// start time so recycled PIDs are never signalled later.
     pub fn attach_process_group(&self, ws_id: &str, pgid: i32) {
-        if let Some(t) = self.tracked.lock().expect("quota lock").get_mut(ws_id)
-            && !t.pgids.contains(&pgid)
-        {
-            t.pgids.push(pgid);
+        if is_self_process_or_group(pgid) {
+            return;
         }
+        let start_token = process_start_token(pgid);
+        if let Some(t) = self.tracked.lock().expect("quota lock").get_mut(ws_id) {
+            if let Some(existing) = t.pgids.iter_mut().find(|p| p.pgid == pgid) {
+                existing.start_token = start_token;
+            } else {
+                t.pgids.push(TrackedPgid { pgid, start_token });
+            }
+        }
+    }
+
+    /// On Windows, associate a Job Object handle with `ws_id` so hard quota breaches terminate the
+    /// entire process tree via `TerminateJobObject`.
+    #[cfg(windows)]
+    pub fn attach_windows_job(&self, ws_id: &str, raw_job_handle: isize) -> std::io::Result<()> {
+        let owned = win32_quota::OwnedJobHandle::duplicate_from_raw(raw_job_handle)?;
+        let mut g = self.tracked.lock().expect("quota lock");
+        let t = g.get_mut(ws_id).ok_or_else(|| {
+            std::io::Error::other(format!("workspace {ws_id} not tracked"))
+        })?;
+        t.jobs.push(owned);
+        Ok(())
     }
 
     /// Record externally measured usage and evaluate it (no disk walk).
@@ -237,6 +489,7 @@ impl QuotaMonitor {
         let used = overlay_bytes.saturating_add(scratch_bytes);
         let verdict = self.evaluate(t.mode, used);
         t.last_used = used;
+        t.reserved_bytes = 0;
         t.hard_tripped = matches!(verdict, QuotaVerdict::HardExceeded(_));
         Ok(QuotaReport {
             ws_id: ws_id.to_owned(),
@@ -249,22 +502,57 @@ impl QuotaMonitor {
         })
     }
 
-    /// Measure the workspace's directories and evaluate.
-    pub fn poll_once(&self, ws_id: &str) -> Result<QuotaReport> {
-        let (overlay, scratch) = {
+    fn poll_once_with_gen(&self, ws_id: &str) -> Result<(u64, QuotaReport)> {
+        let (generation, overlay, scratch, reserved_before) = {
             let g = self.tracked.lock().expect("quota lock");
             let t = g
                 .get(ws_id)
                 .ok_or_else(|| CacheMountError::State(format!("workspace {ws_id} not tracked")))?;
-            (t.overlay_dir.clone(), t.scratch_dir.clone())
+            (
+                t.generation,
+                t.overlay_dir.clone(),
+                t.scratch_dir.clone(),
+                t.reserved_bytes,
+            )
         };
         let o = dir_usage_bytes(&overlay, self.cfg.measure);
         let s = scratch.map_or(0, |d| dir_usage_bytes(&d, self.cfg.measure));
-        self.check_with_usage(ws_id, o, s)
+        let mut g = self.tracked.lock().expect("quota lock");
+        let t = g
+            .get_mut(ws_id)
+            .ok_or_else(|| CacheMountError::State(format!("workspace {ws_id} not tracked")))?;
+        if t.generation != generation {
+            return Err(CacheMountError::State(format!(
+                "workspace {ws_id} replaced during poll"
+            )));
+        }
+        let used = o.saturating_add(s);
+        let verdict = self.evaluate(t.mode, used);
+        t.last_used = used;
+        t.reserved_bytes = t.reserved_bytes.saturating_sub(reserved_before);
+        t.hard_tripped = matches!(verdict, QuotaVerdict::HardExceeded(_));
+        Ok((
+            generation,
+            QuotaReport {
+                ws_id: ws_id.to_owned(),
+                mode: t.mode,
+                overlay_bytes: o,
+                scratch_bytes: s,
+                used_bytes: used,
+                soft_exceeded: used >= self.cfg.soft_bytes,
+                verdict,
+            },
+        ))
     }
 
-    /// Poll every tracked workspace; for hard breaches call `kill(pgid)` for each attached
-    /// process group. Returns every report.
+    /// Measure the workspace's directories and evaluate.
+    pub fn poll_once(&self, ws_id: &str) -> Result<QuotaReport> {
+        self.poll_once_with_gen(ws_id).map(|(_, r)| r)
+    }
+
+    /// Poll every tracked workspace; for hard breaches call `kill(pgid)` for each verified attached
+    /// process group (plus terminate any Windows Job Objects attached to the workspace). Returns
+    /// every report.
     pub fn poll_all(&self, kill: &dyn Fn(i32)) -> Vec<QuotaReport> {
         let ids: Vec<String> = self
             .tracked
@@ -275,16 +563,38 @@ impl QuotaMonitor {
             .collect();
         let mut out = Vec::new();
         for id in ids {
-            let Ok(report) = self.poll_once(&id) else { continue };
+            let Ok((generation, report)) = self.poll_once_with_gen(&id) else {
+                continue;
+            };
             if matches!(report.verdict, QuotaVerdict::HardExceeded(_)) {
-                let pgids = self
-                    .tracked
-                    .lock()
-                    .expect("quota lock")
-                    .get(&id)
-                    .map(|t| t.pgids.clone())
-                    .unwrap_or_default();
-                for pg in pgids {
+                let mut targets: Vec<i32> = Vec::new();
+                #[cfg(windows)]
+                {
+                    let mut g = self.tracked.lock().expect("quota lock");
+                    if let Some(t) = g.get_mut(&id)
+                        && t.generation == generation
+                    {
+                        for job in &t.jobs {
+                            let _ = job.terminate();
+                        }
+                    }
+                }
+                {
+                    let mut g = self.tracked.lock().expect("quota lock");
+                    if let Some(t) = g.get_mut(&id)
+                        && t.generation == generation
+                    {
+                        let mut kept = Vec::with_capacity(t.pgids.len());
+                        for entry in t.pgids.drain(..) {
+                            if entry.verify_same_instance() {
+                                targets.push(entry.pgid);
+                                kept.push(entry);
+                            }
+                        }
+                        t.pgids = kept;
+                    }
+                }
+                for pg in targets {
                     kill(pg);
                 }
             }
@@ -294,16 +604,20 @@ impl QuotaMonitor {
     }
 
     /// Gate a write of `incoming` bytes: agents over the hard limit get `ENOSPC`;
-    /// user workstations always pass.
+    /// user workstations always pass. Reserves `incoming` atomically under the lock until the
+    /// next authoritative measurement so concurrent writes cannot bypass `hard_bytes`.
     pub fn enforce_write(&self, ws_id: &str, incoming: u64) -> Result<()> {
-        let g = self.tracked.lock().expect("quota lock");
+        let mut g = self.tracked.lock().expect("quota lock");
         let t = g
-            .get(ws_id)
+            .get_mut(ws_id)
             .ok_or_else(|| CacheMountError::State(format!("workspace {ws_id} not tracked")))?;
         if t.mode == WorkspaceMode::UserWorkstation {
             return Ok(());
         }
-        let projected = t.last_used.saturating_add(incoming);
+        let projected = t
+            .last_used
+            .saturating_add(t.reserved_bytes)
+            .saturating_add(incoming);
         if t.hard_tripped || projected >= self.cfg.hard_bytes {
             return Err(CacheMountError::Enospc {
                 ws_id: ws_id.to_owned(),
@@ -311,11 +625,13 @@ impl QuotaMonitor {
                 hard: self.cfg.hard_bytes,
             });
         }
+        t.reserved_bytes = t.reserved_bytes.saturating_add(incoming);
         Ok(())
     }
 
-    /// Spawn the background poller (`quota_poll_ms`). Hard breaches `killpg` the attached
-    /// process groups and invoke `on_report` for every report. Stops when the handle drops.
+    /// Spawn the background poller (`quota_poll_ms`). Hard breaches `killpg` (or terminate on
+    /// Windows) the attached process groups and invoke `on_report` for every report. Stops when
+    /// the handle drops.
     #[must_use]
     pub fn spawn_poller(
         self: &Arc<Self>,
@@ -513,5 +829,72 @@ mod tests {
         assert_eq!(r.scratch_bytes, 500);
         assert_eq!(r.used_bytes, 1500);
         assert_eq!(r.verdict, QuotaVerdict::Ok);
+    }
+
+    #[test]
+    fn concurrent_enforce_write_reserves_bytes_against_race() {
+        let cfg = QuotaConfig {
+            soft_bytes: 500,
+            hard_bytes: 1000,
+            ..QuotaConfig::default()
+        };
+        let m = Arc::new(QuotaMonitor::new(cfg));
+        m.register("a", WorkspaceMode::AgentManaged, "/nonexistent", None);
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let m = Arc::clone(&m);
+                std::thread::spawn(move || m.enforce_write("a", 250).is_ok())
+            })
+            .collect();
+        let admitted: usize = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&ok| ok)
+            .count();
+        // Reserved bytes enforce strict projection < 1000 => at most 3 * 250 = 750 admitted.
+        assert_eq!(admitted, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_recycling_and_self_pgid_are_refused() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+        assert!(kill_process_group(1).is_err());
+        assert!(kill_process_group(unsafe { libc::getpid() }).is_err());
+        assert!(kill_process_group(unsafe { libc::getpgrp() }).is_err());
+
+        let td = tempfile::tempdir().unwrap();
+        let o = td.path().join("o");
+        std::fs::create_dir_all(&o).unwrap();
+        std::fs::write(o.join("big"), vec![0u8; 2000]).unwrap();
+
+        let cfg = QuotaConfig {
+            soft_bytes: 500,
+            hard_bytes: 1000,
+            measure: UsageMeasure::Apparent,
+            ..QuotaConfig::default()
+        };
+        let m = QuotaMonitor::new(cfg);
+        m.register("a", WorkspaceMode::AgentManaged, &o, None);
+
+        let mut proc_child = Command::new("sleep").arg("30").process_group(0).spawn().unwrap();
+        let pgid = proc_child.id() as i32;
+        // Inject a mismatched start_token to simulate OS PID recycling.
+        {
+            let mut g = m.tracked.lock().unwrap();
+            g.get_mut("a").unwrap().pgids.push(TrackedPgid {
+                pgid,
+                start_token: Some((0, 0)),
+            });
+        }
+        let killed = std::sync::atomic::AtomicUsize::new(0);
+        m.poll_all(&|_| {
+            killed.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(killed.load(Ordering::Relaxed), 0, "recycled pgid must not be killed");
+        assert!(proc_child.try_wait().unwrap().is_none());
+        proc_child.kill().unwrap();
+        proc_child.wait().unwrap();
     }
 }

@@ -18,8 +18,9 @@ The `wot` client binary bundles the CLI, terminal UI (`ratatui`), `--plain` loca
 
 ```bash
 # Linux / macOS:
+curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
+# Or run from a local checkout / downloaded archive:
 ./install.sh
-# Or install from a downloaded archive / custom prefix:
 ./install.sh --from-archive wot-client-*.tar.gz --prefix ~/.local
 ```
 
@@ -32,13 +33,11 @@ irm https://raw.githubusercontent.com/p-j-r/wot/main/install.ps1 | iex
 
 Verifies the archive SHA-256 checksum and installs `wot` (`wot.exe`), `wot-git-shim` (`wot-git-shim.exe`), shell completions (`bash`, `zsh`, `fish`, `powershell`), and roff manpages. See [`install.sh`](install.sh) and [`install.ps1`](install.ps1) for all flags (`--version`/`-Version`, `--no-completions`/`-NoCompletions`, `--dry-run`/`-DryRun`).
 
-### Option 2: Homebrew
+### Option 2: Cargo, GitHub Releases & Homebrew Formula
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
-```
-
-Or install from crates / source (`cargo install --git https://github.com/p-j-r/wot wot_cli`) or download prebuilt archives for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/p-j-r/wot/releases) (`packaging/homebrew/wot.rb` contains the Homebrew formula).
+- **Cargo:** `cargo install --git https://github.com/p-j-r/wot wot_cli`
+- **GitHub Releases:** Download prebuilt archives for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/p-j-r/wot/releases).
+- **Homebrew:** [`packaging/homebrew/wot.rb`](packaging/homebrew/wot.rb) provides the Homebrew formula for the `wot-client` release tarballs on macOS and Linux.
 
 ### Option 3: Build Just the CLI from Source
 

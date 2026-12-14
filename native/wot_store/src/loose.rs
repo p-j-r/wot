@@ -279,21 +279,31 @@ impl StoreBackend for LooseStore {
 
     fn kv_put(&self, partition: KvPartition, key: &[u8], value: &[u8]) -> Result<(), StoreError> {
         let mut guard = self.kv_state.write().expect("kv rwlock poisoned");
-        guard
-            .entry(partition)
+        let mut next = guard.clone();
+        next.entry(partition)
             .or_default()
             .insert(key.to_vec(), value.to_vec());
-        self.persist_partitions(&guard, &[partition])
+        self.persist_partitions(&next, &[partition])?;
+        *guard = next;
+        Ok(())
     }
 
     fn kv_delete(&self, partition: KvPartition, key: &[u8]) -> Result<bool, StoreError> {
         let mut guard = self.kv_state.write().expect("kv rwlock poisoned");
-        let existed = guard
+        if !guard
+            .get(&partition)
+            .is_some_and(|m| m.contains_key(key))
+        {
+            return Ok(false);
+        }
+        let mut next = guard.clone();
+        let existed = next
             .get_mut(&partition)
             .and_then(|m| m.remove(key))
             .is_some();
         if existed {
-            self.persist_partitions(&guard, &[partition])?;
+            self.persist_partitions(&next, &[partition])?;
+            *guard = next;
         }
         Ok(existed)
     }
@@ -318,20 +328,22 @@ impl StoreBackend for LooseStore {
                 current: current.cloned(),
             });
         }
+        let mut next = guard.clone();
         match new_value {
             Some(val) => {
-                guard
-                    .entry(partition)
+                next.entry(partition)
                     .or_default()
                     .insert(key.to_vec(), val.to_vec());
             }
             None => {
-                if let Some(m) = guard.get_mut(&partition) {
+                if let Some(m) = next.get_mut(&partition) {
                     m.remove(key);
                 }
             }
         }
-        self.persist_partitions(&guard, &[partition])
+        self.persist_partitions(&next, &[partition])?;
+        *guard = next;
+        Ok(())
     }
 
     fn kv_prefix_scan(
@@ -358,6 +370,7 @@ impl StoreBackend for LooseStore {
             return Ok(());
         }
         let mut guard = self.kv_state.write().expect("kv rwlock poisoned");
+        let mut next = guard.clone();
         let mut dirty = Vec::new();
         for op in batch.ops {
             let part = match &op {
@@ -372,16 +385,18 @@ impl StoreBackend for LooseStore {
                     key,
                     value,
                 } => {
-                    guard.entry(partition).or_default().insert(key, value);
+                    next.entry(partition).or_default().insert(key, value);
                 }
                 BatchOp::Delete { partition, key } => {
-                    if let Some(m) = guard.get_mut(&partition) {
+                    if let Some(m) = next.get_mut(&partition) {
                         m.remove(&key);
                     }
                 }
             }
         }
-        self.persist_partitions(&guard, &dirty)
+        self.persist_partitions(&next, &dirty)?;
+        *guard = next;
+        Ok(())
     }
 }
 

@@ -727,10 +727,16 @@ fn tree_merge_modes_renames_nested_conflicts_sidecars_labels_and_resolution() {
         other => panic!("expected inline markers, got {other:?}"),
     }
 
-    // Same ConflictObject rendered for another user viewing the change -> "agent: <k..z>"!
+    // Same ConflictObject rendered for another user viewing the peer's human change -> "change: <k..z>"!
     for side in &text_conflict_rec.conflict.adds {
         let lbl = format_conflict_side_label(side, &other_user_view);
         assert_no_forbidden_git_conflict_words(&lbl);
+        if side.role == ConflictRole::RebasedChange {
+            assert!(
+                lbl.starts_with("change: "),
+                "expected peer human label `change: ...`, got `{lbl}`"
+            );
+        }
     }
 
     // Check Markdown Setext heading does NOT trigger `has_unresolved_conflict_markers`, while partial markers DO
@@ -1230,4 +1236,130 @@ fn q1_benchmark_1000_queued_rebases_p99_under_2s_and_zero_missed_conflicts() {
         "Q1 per-rebase p99 {:.3} ms exceeded 2.0 s target",
         p99_us as f64 / 1000.0
     );
+}
+
+#[test]
+fn divergent_rename_and_rename_delete_preserve_conflicts() {
+    let store = MemStore::default();
+    let t_base = build_tree_from_spec(
+        &store,
+        &[
+            ("a.txt", EntryKind::File, b"line1\nline2\n"),
+            ("keep.txt", EntryKind::File, b"keep\n"),
+        ],
+    );
+    let t_r_div = build_tree_from_spec(
+        &store,
+        &[
+            ("b.txt", EntryKind::File, b"line1\nline2\n"),
+            ("keep.txt", EntryKind::File, b"keep\n"),
+        ],
+    );
+    let t_o_div = build_tree_from_spec(
+        &store,
+        &[
+            ("c.txt", EntryKind::File, b"line1\nline2\n"),
+            ("keep.txt", EntryKind::File, b"keep\n"),
+        ],
+    );
+
+    let div_res = three_way_merge_trees(
+        &store,
+        MergeBaseSpec::Tree(t_base),
+        RevisionOrTree::Tree(t_r_div),
+        RevisionOrTree::Tree(t_o_div),
+        MergeContext::default(),
+    )
+    .unwrap();
+    assert_eq!(div_res.conflicts.len(), 2);
+    let div_paths: BTreeSet<&[u8]> = div_res.conflicts.iter().map(|c| c.path.as_slice()).collect();
+    assert!(div_paths.contains(b"b.txt".as_slice()));
+    assert!(div_paths.contains(b"c.txt".as_slice()));
+
+    // Rename vs delete: rebased renames a.txt -> b.txt, onto deletes a.txt
+    let t_o_del = build_tree_from_spec(&store, &[("keep.txt", EntryKind::File, b"keep\n")]);
+    let rnd_res = three_way_merge_trees(
+        &store,
+        MergeBaseSpec::Tree(t_base),
+        RevisionOrTree::Tree(t_r_div),
+        RevisionOrTree::Tree(t_o_del),
+        MergeContext::default(),
+    )
+    .unwrap();
+    assert_eq!(rnd_res.conflicts.len(), 1);
+    assert_eq!(rnd_res.conflicts[0].path, b"b.txt");
+    assert_eq!(rnd_res.conflicts[0].conflict.removes.len(), 1);
+    assert_eq!(rnd_res.conflicts[0].conflict.adds.len(), 1);
+}
+
+#[test]
+fn explicit_merge_base_revision_not_overridden_by_older_lca() {
+    let store = MemStore::default();
+    let t0 = build_tree_from_spec(&store, &[("base.txt", EntryKind::File, b"v0\n")]);
+    let t1 = build_tree_from_spec(
+        &store,
+        &[
+            ("base.txt", EntryKind::File, b"v0\n"),
+            ("main_only.txt", EntryKind::File, b"from_main1\n"),
+        ],
+    );
+    let t2 = build_tree_from_spec(
+        &store,
+        &[
+            ("base.txt", EntryKind::File, b"v0\n"),
+            ("main_only.txt", EntryKind::File, b"from_main2\n"),
+        ],
+    );
+    let by = ByChain::user("alice", "Alice", "alice@wot.test");
+    let ts = Timestamps {
+        author_ns: 1,
+        author_tz_min: 0,
+        commit_ns: 1,
+        commit_tz_min: 0,
+    };
+    let make_rev = |tree: ObjectId, parents: Vec<ObjectId>, preds: Vec<ObjectId>| {
+        let rev = RevisionObject {
+            tree,
+            parents,
+            changed: Vec::new(),
+            change_id: ChangeId::new_v7(),
+            description: "rev".to_owned(),
+            by: by.clone(),
+            provenance: Provenance::default(),
+            timestamps: ts,
+            git_meta_hash: None,
+            co_authors: Vec::new(),
+            predecessors: preds,
+            git_author: None,
+        };
+        store.put_model_object(&WotObject::Revision(rev)).unwrap()
+    };
+    // History: r0 -> r1 (explicit move base) -> r2 (onto)
+    let r0 = make_rev(t0, vec![], vec![]);
+    let r1 = make_rev(t1, vec![r0], vec![]);
+    let r2 = make_rev(t2, vec![r1], vec![]);
+    // Amended change originally based at r0 (`predecessors = [r_old]`), with unrelated r_old -> r0 LCA.
+    let r_old = make_rev(t0, vec![r0], vec![]);
+    let t_rebased = build_tree_from_spec(
+        &store,
+        &[
+            ("base.txt", EntryKind::File, b"v0\n"),
+            ("main_only.txt", EntryKind::File, b"from_main1\n"),
+            ("feat.txt", EntryKind::File, b"feat\n"),
+        ],
+    );
+    let r_rebased = make_rev(t_rebased, vec![r1], vec![r_old]);
+
+    // Explicitly rebase relative to r1 onto r2: because r0 (LCA of r_old and r2) is OLDER than r1,
+    // `MergeBaseSpec::Revision(r1)` must keep r1 rather than regressing to r0.
+    let res = three_way_merge_trees(
+        &store,
+        MergeBaseSpec::Revision(r1),
+        RevisionOrTree::Revision(r_rebased),
+        RevisionOrTree::Revision(r2),
+        MergeContext::default(),
+    )
+    .unwrap();
+    assert_eq!(res.base_rev_id, Some(r1));
+    assert!(res.is_clean(), "expected clean rebase without conflict");
 }

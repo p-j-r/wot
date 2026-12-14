@@ -250,7 +250,19 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, LexError> {
             }
             _ if is_ident_start(b) => {
                 let start = i;
-                while i < len && is_ident_continue(bytes[i]) {
+                while i < len {
+                    let cur_word = &input[start..i];
+                    if (cur_word == "rev" || cur_word == "change") && bytes[i] == b':' {
+                        break;
+                    }
+                    let ch = bytes[i];
+                    let cont = is_ident_continue(ch)
+                        || (ch == b':' && bytes.get(i + 1) != Some(&b':'))
+                        || (ch == b'.' && bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric))
+                        || (ch == b'-' && bytes.get(i + 1).is_some_and(u8::is_ascii_alphanumeric));
+                    if !cont {
+                        break;
+                    }
                     i += 1;
                 }
                 let word = &input[start..i];

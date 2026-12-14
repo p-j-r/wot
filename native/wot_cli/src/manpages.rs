@@ -4,18 +4,17 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
-use clap::CommandFactory;
 use clap_mangen::Man;
 
 use crate::CliError;
-use crate::commands::Cli;
+use crate::commands::cli_command;
 
 /// Generate roff manpages using `clap_mangen`.
 ///
 /// When `out_dir` is `Some(dir)`, writes `wot.1` and subcommand manpages (`wot-<subcmd>.1`)
 /// into `dir` and returns the list of generated filenames. When `None`, writes `wot.1` to stdout.
 pub fn generate_manpages(out_dir: Option<&Path>) -> Result<Vec<String>, CliError> {
-    let cmd = Cli::command();
+    let cmd = cli_command();
     match out_dir {
         Some(dir) => {
             fs::create_dir_all(dir)?;

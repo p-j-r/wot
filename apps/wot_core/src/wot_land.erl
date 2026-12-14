@@ -13,6 +13,7 @@
     start_link/1,
     submit/5,
     status/2,
+    status/3,
     set_mode/2,
     get_mode/1,
     flaky_clear/2,
@@ -36,6 +37,7 @@
 ]).
 
 -define(ACTIVE_INTENTS_KEY, <<0:8, 0:16, "__active_intents__">>).
+-define(NEXT_BATCH_ID_KEY, <<0:8, 0:16, "__next_batch_id__">>).
 -define(ZERO32, <<0:256>>).
 
 -record(sub_item, {
@@ -45,11 +47,13 @@
     parent_cid :: binary() | undefined,
     caller :: term(),
     tree_id :: binary() | undefined,
-    submitted_ns :: integer()
+    submitted_ns :: integer(),
+    batch_id :: pos_integer() | undefined
 }).
 
 -record(batch_job, {
     batch_id :: pos_integer(),
+    source_batch_ids = [] :: [pos_integer()],
     repo :: binary(),
     items :: [#sub_item{}],
     spec_base_rev :: binary(),
@@ -76,7 +80,6 @@
 
 -record(state, {
     engine_port :: atom() | pid(),
-    git_port :: atom() | pid(),
     next_batch_id = 1 :: pos_integer(),
     repos = #{} :: #{binary() => #repo_state{}},
     opts = #{} :: map()
@@ -108,10 +111,14 @@ submit(Repo, ChangeId, ExpectedRev, Stack, Caller) when is_boolean(Stack); is_ma
 
 -spec status(binary() | string(), binary() | string()) -> {ok, map()} | {error, term()}.
 status(Repo, ChangeId) ->
+    status(Repo, ChangeId, undefined).
+
+-spec status(binary() | string(), binary() | string(), term()) -> {ok, map()} | {error, term()}.
+status(Repo, ChangeId, Caller) ->
     RepoBin = wot_ref:to_bin(Repo),
     CidBin = wot_ref:to_bin(ChangeId),
     try
-        gen_server:call(?MODULE, {status, RepoBin, CidBin}, 15000)
+        gen_server:call(?MODULE, {status, RepoBin, CidBin, Caller}, 15000)
     catch
         exit:Reason -> {error, Reason}
     end.
@@ -269,11 +276,8 @@ sync_wait_loop(_RepoBin, 0) ->
 init(Opts) ->
     EnginePort = maps:get(engine_port, Opts,
         application:get_env(wot_core, engine_port, wot_engine_port)),
-    GitPort = maps:get(git_port, Opts,
-        application:get_env(wot_core, git_port, wot_git_port)),
     State = #state{
         engine_port = EnginePort,
-        git_port = GitPort,
         opts = Opts
     },
     {ok, State, {continue, recover_intents}}.
@@ -284,13 +288,16 @@ handle_continue(recover_intents, State) ->
 
 handle_call({submit, RepoBin, CidBin, ExpRevStr, Stack, Caller}, _From, State) ->
     case lock_change_for_landing(State#state.engine_port, RepoBin, CidBin, ExpRevStr, Stack, Caller, State#state.opts) of
-        {ok, ItemsToQueue} ->
+        {ok, ItemsToQueue0} ->
             BatchId = State#state.next_batch_id,
+            ItemsToQueue = [I#sub_item{batch_id = BatchId} || I <- ItemsToQueue0],
             ok = write_land_intent(State#state.engine_port, RepoBin, BatchId, 0, ItemsToQueue),
+            NextId = BatchId + 1,
+            ok = persist_next_batch_id(State#state.engine_port, NextId),
             RS0 = get_repo_state(RepoBin, State),
             Queue1 = RS0#repo_state.queue ++ ItemsToQueue,
             RS1 = RS0#repo_state{queue = Queue1},
-            State1 = put_repo_state(RepoBin, RS1, State#state{next_batch_id = BatchId + 1}),
+            State1 = put_repo_state(RepoBin, RS1, State#state{next_batch_id = NextId}),
             State2 = maybe_dispatch_repo(RepoBin, State1),
             {reply, {ok, #{
                 <<"state">> => <<"landing">>,
@@ -303,15 +310,21 @@ handle_call({submit, RepoBin, CidBin, ExpRevStr, Stack, Caller}, _From, State) -
         {error, _} = Err ->
             {reply, Err, State}
     end;
-handle_call({status, RepoBin, CidBin}, _From, State) ->
+handle_call({status, RepoBin, CidBin, Caller}, _From, State) ->
     RS = get_repo_state(RepoBin, State),
     LocalOutcome = maps:get(CidBin, RS#repo_state.recent_outcomes, undefined),
-    EngineStatus = fetch_engine_change_status(State#state.engine_port, RepoBin, CidBin),
+    EngineStatus = fetch_engine_change_status(State#state.engine_port, RepoBin, CidBin, Caller),
     Reply = case {EngineStatus, LocalOutcome} of
         {{ok, Map}, undefined} ->
             {ok, Map#{<<"landing_mode">> => atom_to_binary(RS#repo_state.mode, utf8)}};
         {{ok, Map}, Out} ->
             {ok, maps:merge(Map, Out#{<<"landing_mode">> => atom_to_binary(RS#repo_state.mode, utf8)})};
+        {{error, acl_denied} = Err, _} ->
+            Err;
+        {{error, grant_denied} = Err, _} ->
+            Err;
+        {{error, unauthenticated} = Err, _} ->
+            Err;
         {{error, _}, Out} when Out =/= undefined ->
             {ok, Out#{<<"landing_mode">> => atom_to_binary(RS#repo_state.mode, utf8)}};
         {Err, undefined} ->
@@ -584,14 +597,14 @@ dispatch_batch_now(RepoBin, State) ->
                     State;
                 {Q, true} ->
                     {BatchItems, RestQ} = take_up_to(MaxBatch, Q),
-                    BatchId = State#state.next_batch_id,
-                    SpecBase = speculative_base_rev(RepoBin, RS, State),
-                    Job = spawn_batch_worker(BatchId, RepoBin, BatchItems, SpecBase, State),
+                    {BatchId, ExtraSourceIds, StateAllocated} = resolve_batch_id(BatchItems, State),
+                    SpecBase = speculative_base_rev(RepoBin, RS, StateAllocated),
+                    Job = spawn_batch_worker(BatchId, ExtraSourceIds, RepoBin, BatchItems, SpecBase, StateAllocated),
                     RS1 = RS#repo_state{
                         queue = RestQ,
                         in_flight = RS#repo_state.in_flight ++ [Job]
                     },
-                    State1 = put_repo_state(RepoBin, RS1, State#state{next_batch_id = BatchId + 1}),
+                    State1 = put_repo_state(RepoBin, RS1, StateAllocated),
                     %% If more items remain and parallel slots remain, dispatch immediately!
                     case {RestQ, length(RS1#repo_state.in_flight) < MaxParallel} of
                         {[_ | _], true} -> dispatch_batch_now(RepoBin, State1);
@@ -601,7 +614,19 @@ dispatch_batch_now(RepoBin, State) ->
             end
     end.
 
-spawn_batch_worker(BatchId, RepoBin, Items, SpecBase, State) ->
+resolve_batch_id(Items, State) ->
+    RawIds = lists:usort([B || #sub_item{batch_id = B} <- Items, is_integer(B)]),
+    case RawIds of
+        [FirstId | RestIds] ->
+            {FirstId, RestIds, State};
+        [] ->
+            Bid = State#state.next_batch_id,
+            NextId = Bid + 1,
+            ok = persist_next_batch_id(State#state.engine_port, NextId),
+            {Bid, [], State#state{next_batch_id = NextId}}
+    end.
+
+spawn_batch_worker(BatchId, SourceBatchIds, RepoBin, Items, SpecBase, State) ->
     Self = self(),
     EnginePort = State#state.engine_port,
     Opts = State#state.opts,
@@ -611,6 +636,7 @@ spawn_batch_worker(BatchId, RepoBin, Items, SpecBase, State) ->
     end),
     #batch_job{
         batch_id = BatchId,
+        source_batch_ids = SourceBatchIds,
         repo = RepoBin,
         items = Items,
         spec_base_rev = SpecBase,
@@ -663,7 +689,7 @@ drain_completed_head_batches(RepoBin, State) ->
             State
     end.
 
-commit_head_batch(RepoBin, #batch_job{batch_id = BatchId} = Head, {ok, Survivors, Dropped, EndRev}, LaterJobs, State) ->
+commit_head_batch(RepoBin, #batch_job{batch_id = BatchId, source_batch_ids = ExtraIds} = Head, {ok, Survivors, Dropped, EndRev}, LaterJobs, State) ->
     RS0 = get_repo_state(RepoBin, State),
     Outcomes1 = lists:foldl(
         fun({#sub_item{change_id = Cid, caller = Caller}, Reason}, Acc) ->
@@ -677,9 +703,11 @@ commit_head_batch(RepoBin, #batch_job{batch_id = BatchId} = Head, {ok, Survivors
     {Outcomes2, StateAfterCommit} = case Survivors of
         [] ->
             _ = write_land_intent(State#state.engine_port, RepoBin, BatchId, 2, []),
+            finalize_coalesced_intents(State#state.engine_port, RepoBin, ExtraIds),
             {Outcomes1, State};
         _ ->
             _ = write_land_intent(State#state.engine_port, RepoBin, BatchId, 1, Survivors),
+            finalize_coalesced_intents(State#state.engine_port, RepoBin, ExtraIds),
             LandItems = [
                 #{
                     revision_id => maps:get(rev_id, S),
@@ -722,10 +750,21 @@ commit_head_batch(RepoBin, #batch_job{batch_id = BatchId} = Head, {ok, Survivors
         (hd(LaterJobs))#batch_job.spec_base_rev =/= EndRev),
     _ = Head,
     {State1, NeedRebuild};
-commit_head_batch(RepoBin, #batch_job{batch_id = BatchId, items = Items}, {error, Reason}, LaterJobs, State) ->
+commit_head_batch(RepoBin, #batch_job{batch_id = BatchId, source_batch_ids = ExtraIds, items = Items}, {error, Reason}, LaterJobs, State) ->
     Dropped = [{I, Reason} || I <- Items],
-    commit_head_batch(RepoBin, #batch_job{batch_id = BatchId, repo = RepoBin, items = Items, spec_base_rev = ?ZERO32},
+    commit_head_batch(RepoBin, #batch_job{batch_id = BatchId, source_batch_ids = ExtraIds, repo = RepoBin, items = Items, spec_base_rev = ?ZERO32},
                       {ok, [], Dropped, ?ZERO32}, LaterJobs, State).
+
+finalize_coalesced_intents(_EnginePort, _RepoBin, []) ->
+    ok;
+finalize_coalesced_intents(EnginePort, RepoBin, ExtraIds) ->
+    lists:foreach(
+        fun(ExtraBid) ->
+            _ = write_land_intent(EnginePort, RepoBin, ExtraBid, 2, [])
+        end,
+        ExtraIds
+    ),
+    ok.
 
 rebuild_later_batches(RepoBin, LaterJobs, State) ->
     %% Cancel only later speculative workers and rebuild them on the new main@tip!
@@ -907,15 +946,15 @@ check_item_owners(EnginePort, RepoBin, #sub_item{change_id = Cid, expected_rev =
         Fun when is_function(Fun, 3) ->
             Fun(RepoBin, Cid, Caller);
         undefined ->
-            case fetch_engine_change_status(EnginePort, RepoBin, Cid) of
+            case fetch_engine_change_status(EnginePort, RepoBin, Cid, Caller) of
                 {ok, StatusMap} ->
                     Missing = maps:get(<<"missing_approvals">>, StatusMap, []),
                     case check_owners_with_submitter(EnginePort, RepoBin, RevStr, StatusMap, Missing, Caller) of
                         ok -> ok;
                         Err -> Err
                     end;
-                _ ->
-                    ok
+                {error, _} = Err ->
+                    Err
             end
     end.
 
@@ -1205,8 +1244,10 @@ run_checks_on_items(EnginePort, RepoBin, ReadyPairs, Checks, Opts) ->
                             ok;
                         {ok, #{<<"ok">> := true, <<"data">> := #{<<"passed">> := false}}, _, _} ->
                             {fail, <<"ratified_check">>};
+                        {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->
+                            {fail, maps:get(<<"msg">>, Err, <<"check_error">>)};
                         _ ->
-                            ok
+                            {fail, <<"check_error">>}
                     end
             end
     end.
@@ -1233,10 +1274,17 @@ dispatch_mode_b_now(RepoBin, State) ->
             ),
             case Ready of
                 [] ->
+                    lists:foreach(
+                        fun(#sub_item{batch_id = Bid}) when is_integer(Bid) ->
+                                _ = write_land_intent(State#state.engine_port, RepoBin, Bid, 2, []);
+                           (_) -> ok
+                        end,
+                        Items
+                    ),
                     RS1 = RS0#repo_state{queue = [], recent_outcomes = Outcomes1},
                     put_repo_state(RepoBin, RS1, State);
                 _ ->
-                    BatchId = State#state.next_batch_id,
+                    {BatchId, ExtraIds, State0} = resolve_batch_id([I || {I, _} <- Ready], State),
                     LandItems = [
                         #{
                             revision_id => maps:get(rev_id, M),
@@ -1247,10 +1295,11 @@ dispatch_mode_b_now(RepoBin, State) ->
                         }
                         || {_, M} <- Ready
                     ],
-                    _ = write_land_intent(State#state.engine_port, RepoBin, BatchId, 1, [I || {I, _} <- Ready]),
+                    _ = write_land_intent(State0#state.engine_port, RepoBin, BatchId, 1, [I || {I, _} <- Ready]),
+                    finalize_coalesced_intents(State0#state.engine_port, RepoBin, ExtraIds),
                     case wot_ref_writer:append_batch(RepoBin, LandItems) of
                         {ok, #{from_seq := FromSeq, to_seq := ToSeq}} ->
-                            _ = write_land_intent(State#state.engine_port, RepoBin, BatchId, 2, [I || {I, _} <- Ready]),
+                            _ = write_land_intent(State0#state.engine_port, RepoBin, BatchId, 2, [I || {I, _} <- Ready]),
                             safe_derive_step(RepoBin, ToSeq),
                             Outcomes2 = lists:foldl(
                                 fun({{_, M}, Seq}, Acc) ->
@@ -1264,12 +1313,12 @@ dispatch_mode_b_now(RepoBin, State) ->
                                 queue = [],
                                 recent_outcomes = Outcomes2
                             },
-                            State1 = put_repo_state(RepoBin, RS1, State#state{next_batch_id = BatchId + 1}),
+                            State1 = put_repo_state(RepoBin, RS1, State0),
                             spawn_mode_b_checker(RepoBin, FromSeq, ToSeq, Ready, State1),
                             State1;
                         {error, _} ->
                             RS1 = RS0#repo_state{queue = [], recent_outcomes = Outcomes1},
-                            put_repo_state(RepoBin, RS1, State#state{next_batch_id = BatchId + 1})
+                            put_repo_state(RepoBin, RS1, State0)
                     end
             end
     end.
@@ -1430,7 +1479,7 @@ handle_direct_push(RepoBin, HostTip, OverTakenChanges, Opts, RS0, State) ->
         false ->
             clean;
         undefined ->
-            run_git_check_push(State#state.git_port, RepoBin, HostTip, Opts)
+            run_git_check_push(State#state.engine_port, RepoBin, HostTip, Opts)
     end,
     case {Policy, GitCheck} of
         {_, {quarantined, Remediation}} ->
@@ -1492,12 +1541,12 @@ handle_direct_push(RepoBin, HostTip, OverTakenChanges, Opts, RS0, State) ->
             {ReplyOk, RS1}
     end.
 
-run_git_check_push(_GitPort, _RepoBin, HostTip, _Opts) when is_map(HostTip) ->
+run_git_check_push(_EnginePort, _RepoBin, HostTip, _Opts) when is_map(HostTip) ->
     case maps:get(violations, HostTip, []) of
         [] -> clean;
         [_ | _] -> {quarantined, maps:get(remediation, HostTip, default_remediation(HostTip))}
     end;
-run_git_check_push(GitPort, RepoBin, HostTip, Opts) ->
+run_git_check_push(EnginePort, RepoBin, HostTip, Opts) ->
     case maps:get(url, Opts, undefined) of
         undefined ->
             clean;
@@ -1508,7 +1557,7 @@ run_git_check_push(GitPort, RepoBin, HostTip, Opts) ->
                 <<"url">> => wot_ref:to_bin(Url),
                 <<"known_good">> => format_host_tip(HostTip)
             },
-            case wot_port:call(GitPort, Req, <<>>, 15000) of
+            case wot_port:call(EnginePort, Req, <<>>, 15000) of
                 {ok, #{<<"ok">> := true, <<"data">> := #{<<"quarantined">> := true} = Data}, _, _} ->
                     {quarantined, maps:get(<<"remediation">>, Data, default_remediation(HostTip))};
                 _ ->
@@ -1613,27 +1662,60 @@ do_recover_intents(#state{engine_port = EnginePort} = State) ->
         false ->
             State;
         true ->
+            StoredNext = load_next_batch_id(EnginePort),
+            State0 = State#state{next_batch_id = max(State#state.next_batch_id, StoredNext)},
             case wot_ref:engine_kv_get(EnginePort, <<"land_intent">>, ?ACTIVE_INTENTS_KEY) of
                 {ok, Bin} when is_binary(Bin) ->
                     try wot_ref:cbor_decode(Bin) of
                         List when is_list(List) ->
-                            lists:foldl(
+                            MaxActive = lists:foldl(
+                                fun(#{1 := Bid}, Acc) when is_integer(Bid) -> max(Acc, Bid);
+                                   (_, Acc) -> Acc
+                                end,
+                                0,
+                                List
+                            ),
+                            State1 = lists:foldl(
                                 fun(#{0 := RepoBin, 1 := BatchId}, AccState) ->
                                     recover_one_intent(RepoBin, BatchId, AccState);
                                    (_, AccState) ->
                                     AccState
                                 end,
-                                State,
+                                State0,
                                 List
-                            );
+                            ),
+                            NextFinal = max(State1#state.next_batch_id, MaxActive + 1),
+                            _ = persist_next_batch_id(EnginePort, NextFinal),
+                            State1#state{next_batch_id = NextFinal};
                         _ ->
-                            State
+                            State0
                     catch
-                        _:_ -> State
+                        _:_ -> State0
                     end;
                 _ ->
-                    State
+                    State0
             end
+    end.
+
+load_next_batch_id(EnginePort) ->
+    case wot_ref:engine_kv_get(EnginePort, <<"land_intent">>, ?NEXT_BATCH_ID_KEY) of
+        {ok, Bin} when is_binary(Bin) ->
+            try wot_ref:cbor_decode(Bin) of
+                N when is_integer(N), N >= 1 -> N;
+                _ -> 1
+            catch
+                _:_ -> 1
+            end;
+        _ ->
+            1
+    end.
+
+persist_next_batch_id(EnginePort, NextId) ->
+    case is_port_registered_alive(EnginePort) of
+        false -> ok;
+        true ->
+            _ = wot_ref:engine_kv_put(EnginePort, <<"land_intent">>, ?NEXT_BATCH_ID_KEY, wot_ref:cbor_encode(NextId)),
+            ok
     end.
 
 recover_one_intent(RepoBin, BatchId, #state{engine_port = EnginePort} = State) ->
@@ -1642,55 +1724,87 @@ recover_one_intent(RepoBin, BatchId, #state{engine_port = EnginePort} = State) -
         {ok, ValBin} when is_binary(ValBin) ->
             try wot_ref:cbor_decode(ValBin) of
                 #{0 := 0, 1 := ChangeRevs} ->
-                    %% Queued before crash: unlock stuck landing changes back to open (0)
+                    %% Queued before crash: only unlock items not yet landed!
+                    RecentRevs = collect_recent_main_revs(EnginePort, RepoBin, length(ChangeRevs) + 16),
                     lists:foreach(
-                        fun(#{0 := {bytes, Cid16}}) ->
-                            _ = unlock_change_by_cid16(EnginePort, RepoBin, Cid16);
-                           (_) -> ok
+                        fun(Entry) ->
+                            Cid16 = case Entry of
+                                #{0 := {bytes, C}} -> C;
+                                _ -> undefined
+                            end,
+                            RevRawOpt = case Entry of
+                                #{2 := {bytes, R2}} -> R2;
+                                #{1 := {bytes, R1}} -> R1;
+                                _ -> undefined
+                            end,
+                            AlreadyLanded = (Cid16 =/= undefined andalso is_change_landed(EnginePort, RepoBin, Cid16))
+                                orelse (RevRawOpt =/= undefined andalso sets:is_element(RevRawOpt, RecentRevs)),
+                            case {Cid16 =/= undefined, AlreadyLanded} of
+                                {true, false} ->
+                                    _ = unlock_change_by_cid16(EnginePort, RepoBin, Cid16);
+                                _ ->
+                                    ok
+                            end
                         end,
                         ChangeRevs
                     ),
                     _ = update_active_intents_index(EnginePort, RepoBin, BatchId, 2),
                     State;
                 #{0 := 1, 1 := ChangeRevs} ->
-                    %% Tested (`state = 1`): ensure unlanded items are appended & marked committed (`state = 2`)
-                    CurMainHead = current_main_head_rev(EnginePort, RepoBin),
-                    Items = lists:filtermap(
-                        fun(#{0 := {bytes, Cid16}, 2 := {bytes, NewRev}}) ->
-                            RevStr = wot_ref:format_blake3(NewRev),
-                            case RevStr =:= CurMainHead of
+                    %% Tested (`state = 1`): idempotent per item! Skip any item already landed in
+                    %% `change_meta` or `main_seq` / `ref_heads["main"]` so partial multi-item crashes
+                    %% never re-append earlier items.
+                    RecentRevs = collect_recent_main_revs(EnginePort, RepoBin, length(ChangeRevs) + 16),
+                    {Items, AllAppendOk} = lists:foldl(
+                        fun(#{0 := {bytes, Cid16}, 2 := {bytes, NewRev}}, {AccItems, AccLandedOk}) ->
+                            AlreadyLanded = is_change_landed(EnginePort, RepoBin, Cid16)
+                                orelse sets:is_element(NewRev, RecentRevs),
+                            case AlreadyLanded of
                                 true ->
-                                    false;
+                                    _ = mark_change_landed_by_cid16(EnginePort, RepoBin, Cid16),
+                                    {AccItems, AccLandedOk};
                                 false ->
+                                    RevStr = wot_ref:format_blake3(NewRev),
                                     TreeStr = case fetch_revision_object(EnginePort, RevStr) of
                                         {ok, #{0 := {bytes, TBytes}}} -> wot_ref:format_blake3(TBytes);
                                         _ -> RevStr
                                     end,
-                                    {true, #{
+                                    Item = #{
                                         revision_id => RevStr,
                                         tree_id => TreeStr,
                                         change_id => Cid16,
                                         who => <<"@brain">>,
                                         reason => <<"land_intent_recovery">>
-                                    }}
+                                    },
+                                    {[Item | AccItems], AccLandedOk}
                             end;
-                           (_) -> false
+                           (_, Acc) ->
+                            Acc
                         end,
+                        {[], true},
                         ChangeRevs
                     ),
-                    case Items of
-                        [] -> ok;
+                    RevItems = lists:reverse(Items),
+                    CommittedOk = case RevItems of
+                        [] ->
+                            AllAppendOk;
                         _ ->
-                            case wot_ref_writer:append_batch(RepoBin, Items) of
+                            case wot_ref_writer:append_batch(RepoBin, RevItems) of
                                 {ok, #{to_seq := ToSeq}} ->
                                     safe_derive_step(RepoBin, ToSeq),
-                                    ok;
-                                _ -> ok
+                                    true;
+                                _ ->
+                                    false
                             end
                     end,
-                    Val2 = wot_ref:cbor_encode(#{0 => 2, 1 => ChangeRevs}),
-                    _ = wot_ref:engine_kv_put(EnginePort, <<"land_intent">>, Key, Val2),
-                    _ = update_active_intents_index(EnginePort, RepoBin, BatchId, 2),
+                    case CommittedOk of
+                        true ->
+                            Val2 = wot_ref:cbor_encode(#{0 => 2, 1 => ChangeRevs}),
+                            _ = wot_ref:engine_kv_put(EnginePort, <<"land_intent">>, Key, Val2),
+                            _ = update_active_intents_index(EnginePort, RepoBin, BatchId, 2);
+                        false ->
+                            ok
+                    end,
                     State;
                 _ ->
                     _ = update_active_intents_index(EnginePort, RepoBin, BatchId, 2),
@@ -1700,6 +1814,103 @@ recover_one_intent(RepoBin, BatchId, #state{engine_port = EnginePort} = State) -
             end;
         _ ->
             State
+    end.
+
+is_change_landed(EnginePort, RepoBin, Cid16) ->
+    Key = wot_ref:change_meta_key(RepoBin, Cid16),
+    case wot_ref:engine_kv_get(EnginePort, <<"change_meta">>, Key) of
+        {ok, ValBin} when is_binary(ValBin) ->
+            try wot_ref:cbor_decode(ValBin) of
+                #{5 := 2} -> true;
+                _ -> false
+            catch
+                _:_ -> false
+            end;
+        _ ->
+            false
+    end.
+
+mark_change_landed_by_cid16(EnginePort, RepoBin, Cid16) ->
+    Key = wot_ref:change_meta_key(RepoBin, Cid16),
+    case wot_ref:engine_kv_get(EnginePort, <<"change_meta">>, Key) of
+        {ok, ValBin} when is_binary(ValBin) ->
+            try wot_ref:cbor_decode(ValBin) of
+                Meta when is_map(Meta) ->
+                    case maps:get(5, Meta, 0) of
+                        2 -> ok;
+                        _ ->
+                            _ = wot_ref:engine_kv_put(EnginePort, <<"change_meta">>, Key, wot_ref:cbor_encode(Meta#{5 => 2})),
+                            ok
+                    end;
+                _ -> ok
+            catch
+                _:_ -> ok
+            end;
+        _ -> ok
+    end.
+
+collect_recent_main_revs(EnginePort, RepoBin, Window) ->
+    {RefSeq, HeadRawOpt} = case wot_ref:engine_kv_get(EnginePort, <<"ref_heads">>, wot_ref:ref_heads_key(RepoBin, <<"main">>)) of
+        {ok, RefVal} when is_binary(RefVal) ->
+            try wot_ref:cbor_decode(RefVal) of
+                #{0 := {bytes, HR}, 1 := RS} when byte_size(HR) =:= 32 -> {RS, HR};
+                _ -> {0, undefined}
+            catch
+                _:_ -> {0, undefined}
+            end;
+        _ ->
+            {0, undefined}
+    end,
+    BaseSet = case HeadRawOpt of
+        H when is_binary(H), H =/= ?ZERO32 -> sets:from_list([H]);
+        _ -> sets:new()
+    end,
+    TipSeq = current_main_tip_seq(EnginePort, RepoBin, RefSeq),
+    MinSeq = max(1, TipSeq - Window + 1),
+    lists:foldl(
+        fun(Seq, Acc) ->
+            case wot_ref:engine_kv_get(EnginePort, <<"main_seq">>, wot_ref:main_seq_key(RepoBin, Seq)) of
+                {ok, <<RevRaw:32/binary, _Rest/binary>>} ->
+                    sets:add_element(RevRaw, Acc);
+                _ ->
+                    Acc
+            end
+        end,
+        BaseSet,
+        case TipSeq >= MinSeq of true -> lists:seq(MinSeq, TipSeq); false -> [] end
+    ).
+
+current_main_tip_seq(EnginePort, RepoBin, Guess) ->
+    Req = #{<<"op">> => <<"check_get_ratified">>, <<"repo">> => RepoBin, <<"main_seq">> => 0},
+    case wot_port:call(EnginePort, Req, <<>>, 5000) of
+        {ok, #{<<"ok">> := true, <<"data">> := #{<<"main_seq">> := MainTipSeq}}, _, _} ->
+            MainTipSeq;
+        _ ->
+            probe_land_main_tip(EnginePort, RepoBin, Guess)
+    end.
+
+probe_land_main_tip(EnginePort, RepoBin, Guess) when Guess > 0 ->
+    case wot_ref:engine_kv_get(EnginePort, <<"main_seq">>, wot_ref:main_seq_key(RepoBin, Guess)) of
+        {ok, Val} when is_binary(Val) ->
+            probe_land_up(EnginePort, RepoBin, Guess);
+        _ ->
+            probe_land_down(EnginePort, RepoBin, Guess - 1)
+    end;
+probe_land_main_tip(EnginePort, RepoBin, _) ->
+    probe_land_up(EnginePort, RepoBin, 0).
+
+probe_land_up(EnginePort, RepoBin, Cur) ->
+    case wot_ref:engine_kv_get(EnginePort, <<"main_seq">>, wot_ref:main_seq_key(RepoBin, Cur + 1)) of
+        {ok, Val} when is_binary(Val) -> probe_land_up(EnginePort, RepoBin, Cur + 1);
+        _ -> Cur
+    end.
+
+probe_land_down(_EnginePort, _RepoBin, 0) ->
+    0;
+probe_land_down(EnginePort, RepoBin, Cur) ->
+    case wot_ref:engine_kv_get(EnginePort, <<"main_seq">>, wot_ref:main_seq_key(RepoBin, Cur)) of
+        {ok, Val} when is_binary(Val) -> Cur;
+        _ -> probe_land_down(EnginePort, RepoBin, Cur - 1)
     end.
 
 unlock_dropped_change(EnginePort, RepoBin, CidBin, _Reason, _Caller) ->
@@ -1728,12 +1939,15 @@ unlock_change_by_cid16(EnginePort, RepoBin, Cid16) ->
 %% Helpers
 %%--------------------------------------------------------------------
 
-fetch_engine_change_status(EnginePort, RepoBin, CidBin) ->
-    SysCaller = #{principal_kind => user, user_id => <<"@brain">>},
+fetch_engine_change_status(EnginePort, RepoBin, CidBin, Caller) ->
+    EffectiveCaller = case Caller of
+        undefined -> #{principal_kind => user, user_id => <<"@brain">>};
+        _ -> Caller
+    end,
     Req = #{
         <<"op">> => <<"api_call">>,
         <<"method">> => <<"status">>,
-        <<"caller_principal">> => wot_change:caller_to_principal(SysCaller),
+        <<"caller_principal">> => wot_change:caller_to_principal(EffectiveCaller),
         <<"args">> => #{<<"repo">> => RepoBin, <<"change_id">> => CidBin}
     },
     case wot_port:call(EnginePort, Req, <<>>, 10000) of
@@ -1852,9 +2066,38 @@ demonitor_safe(undefined) -> ok;
 demonitor_safe(Ref) -> _ = erlang:demonitor(Ref, [flush]), ok.
 
 map_err(#{<<"code">> := Code} = Err) ->
-    {binary_to_atom(Code, utf8), Err};
+    {safe_error_code(Code), Err};
 map_err(Other) ->
     Other.
+
+safe_error_code(<<"not_found">>) -> not_found;
+safe_error_code(<<"cas_mismatch">>) -> cas_mismatch;
+safe_error_code(<<"missing_object">>) -> missing_object;
+safe_error_code(<<"grant_denied">>) -> grant_denied;
+safe_error_code(<<"acl_denied">>) -> acl_denied;
+safe_error_code(<<"unauthenticated">>) -> unauthenticated;
+safe_error_code(<<"purged">>) -> purged;
+safe_error_code(<<"lease_rejected">>) -> lease_rejected;
+safe_error_code(<<"purged_content_present">>) -> purged_content_present;
+safe_error_code(<<"path_invalid">>) -> path_invalid;
+safe_error_code(<<"case_collision">>) -> case_collision;
+safe_error_code(<<"size_limit_exceeded">>) -> size_limit_exceeded;
+safe_error_code(<<"exact_match_ambiguous">>) -> exact_match_ambiguous;
+safe_error_code(<<"exact_match_missing">>) -> exact_match_missing;
+safe_error_code(<<"ambiguous_prefix">>) -> ambiguous_prefix;
+safe_error_code(<<"waiting_on_parent">>) -> waiting_on_parent;
+safe_error_code(<<"check_failed">>) -> check_failed;
+safe_error_code(<<"owners_approval_missing">>) -> owners_approval_missing;
+safe_error_code(<<"enospc">>) -> enospc;
+safe_error_code(<<"frame_too_large">>) -> frame_too_large;
+safe_error_code(<<"brain_unreachable">>) -> brain_unreachable;
+safe_error_code(<<"windows_unsafe_path">>) -> windows_unsafe_path;
+safe_error_code(<<"user_session_required">>) -> user_session_required;
+safe_error_code(<<"hardware_key_required">>) -> hardware_key_required;
+safe_error_code(<<"capability_missing">>) -> capability_missing;
+safe_error_code(<<"attribution_mismatch">>) -> attribution_mismatch;
+safe_error_code(<<"not_implemented">>) -> not_implemented;
+safe_error_code(Other) when is_binary(Other) -> Other.
 
 safe_derive_step(RepoBin, Seq) ->
     try

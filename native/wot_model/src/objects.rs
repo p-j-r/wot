@@ -462,12 +462,8 @@ impl ChunkObject {
     }
 
     /// Encode to deterministic CBOR bytes and compute BLAKE3 `ObjectId`.
-    pub fn object_id(&self) -> Result<ObjectId, CborError> {
-        let bytes = CborValue::Array(vec![
-            CborValue::uint(1),
-            CborValue::bytes(self.data.as_slice()),
-        ])
-        .encode()?;
+    pub fn object_id(&self) -> Result<ObjectId, ObjectError> {
+        let bytes = self.to_cbor_value()?.encode()?;
         Ok(ObjectId::hash_bytes(&bytes))
     }
 }
@@ -1344,11 +1340,20 @@ pub struct ConflictSide {
 
 impl ConflictSide {
     fn sort_cmp(a: &Self, b: &Self) -> Ordering {
-        (a.role.to_u8(), a.kind.to_u8(), a.id.as_bytes()).cmp(&(
-            b.role.to_u8(),
-            b.kind.to_u8(),
-            b.id.as_bytes(),
-        ))
+        (
+            a.role.to_u8(),
+            a.kind.to_u8(),
+            a.id.as_bytes(),
+            a.change_id.map(|c| *c.as_bytes()),
+            a.main_seq,
+        )
+            .cmp(&(
+                b.role.to_u8(),
+                b.kind.to_u8(),
+                b.id.as_bytes(),
+                b.change_id.map(|c| *c.as_bytes()),
+                b.main_seq,
+            ))
     }
 }
 
@@ -1594,10 +1599,30 @@ impl ActionObject {
                 ));
             }
         }
-        if self.relative_cwd.starts_with('/') || self.relative_cwd.contains('\0') {
-            return Err(ObjectError::Schema(
-                "Action relative_cwd must be workspace-relative".to_owned(),
-            ));
+        if !self.relative_cwd.is_empty() {
+            if self.relative_cwd.contains('\\')
+                || crate::paths::has_windows_drive_prefix(&self.relative_cwd)
+            {
+                return Err(ObjectError::Schema(
+                    "Action relative_cwd must not contain backslashes or drive prefixes".to_owned(),
+                ));
+            }
+            crate::paths::validate_repo_path(&self.relative_cwd).map_err(|e| {
+                ObjectError::Schema(format!("Action relative_cwd invalid: {e}"))
+            })?;
+        }
+        for out in &self.declared_outputs {
+            if out.is_empty() {
+                continue;
+            }
+            if out.contains('\\') || crate::paths::has_windows_drive_prefix(out) {
+                return Err(ObjectError::Schema(format!(
+                    "Action declared_output `{out}` must not contain backslashes or drive prefixes"
+                )));
+            }
+            crate::paths::validate_repo_path(out).map_err(|e| {
+                ObjectError::Schema(format!("Action declared_output `{out}` invalid: {e}"))
+            })?;
         }
         Ok(())
     }
@@ -2249,7 +2274,7 @@ mod tests {
                 Just(Platform::WindowsX86_64),
                 Just(Platform::WindowsAarch64),
             ],
-            prop::collection::vec("[a-z0-9./]{1,16}", 0..4),
+            prop::collection::vec("[a-z0-9_]{1,6}(/[a-z0-9_]{1,6}){0,2}(\\.[a-z]{1,4})?", 0..4),
             prop::collection::vec("https://[a-z.]{4,16}", 0..3),
         )
             .prop_map(
@@ -2552,5 +2577,37 @@ mod tests {
         };
         assert_eq!(cdecoded.removes[0].id, sha256_id);
         assert_eq!(cdecoded.adds[0].id, sha1_id);
+    }
+
+    #[test]
+    fn action_validate_rejects_traversal_and_unsafe_outputs() {
+        let mut base = ActionObject {
+            kind: ActionKind::Build,
+            argv: vec!["cargo".to_owned(), "test".to_owned()],
+            env: Vec::new(),
+            relative_cwd: String::new(),
+            input_root: ObjectId::hash_bytes(b"in"),
+            toolchain_id: ObjectId::hash_bytes(b"tc"),
+            platform: Platform::LinuxX86_64,
+            declared_outputs: vec!["target/out.bin".to_owned(), String::new()],
+            registry_allowlist: Vec::new(),
+        };
+        base.validate().unwrap();
+
+        base.relative_cwd = "../etc".to_owned();
+        assert!(base.validate().is_err());
+
+        base.relative_cwd = "C:\\Windows".to_owned();
+        assert!(base.validate().is_err());
+
+        base.relative_cwd = "sub".to_owned();
+        base.declared_outputs = vec!["../escape".to_owned()];
+        assert!(base.validate().is_err());
+
+        base.declared_outputs = vec!["/etc/passwd".to_owned()];
+        assert!(base.validate().is_err());
+
+        base.declared_outputs = vec![".WOT-WS/evil".to_owned()];
+        assert!(base.validate().is_err());
     }
 }

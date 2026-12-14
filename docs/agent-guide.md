@@ -41,7 +41,7 @@ sparse_paths = []    # populated when mode == "sparse"
 | **`plain`** | Standalone local repository in `<ws_root>/.wot-ws/local_store`. Local commands (including `wot inspect` on this or another local workspace, and `wot recover`) work offline; brain-only commands (`sync`, `submit`, `build`, `check`, `handoff`, `review` network actions, and remote `inspect <remote_ws>`) return exit `5` (`brain_unreachable`). |
 | **`local_full`** | Full workspace materialized from the central brain (`wotd`) via `wot _daemon`. |
 | **`sparse`** | Partial workspace materializing only `sparse_paths`. |
-| **Not in workspace** | Workspace commands fail with exit `1`, context `cwd: <path>`, and `Run: wot open <repo> [dir] --local-full`. |
+| **Not in workspace** | Unless targeted via `--ws <path_or_id>`, `WOT_WORKSPACE`, or `WOT_WS_ID`, workspace commands fail with exit `1`, context `cwd: <path>`, and `Run: wot open --plain <repo> [dir]` (when no brain is configured) or `Run: wot open <repo> [dir] --local-full` (when `brain_addr` is set). |
 
 You can override workspace selection explicitly via `--ws <path_or_id>`, `--repo <repo_id>`, `WOT_WORKSPACE`, or `--plain`.
 
@@ -108,9 +108,13 @@ wot --json bundle import feature.wotbundle --allow-unrelated
 ### Key JSON Payload Shapes
 
 - **`wot --json st` (`WorkstationStatusReport`):**
-  `ws_id`, `repo`, `current_change_id`, `current_prefix`, `description`, `main_seq`, `unsynced_count`, `files` (`[{path, op, is_conflict, symlink_fallback}]`), `conflicts`, `symlink_fallbacks`, `radar_warnings`, `connected`.
+  `ws_id`, `repo`, `mode` (`"plain" | "local_full" | "sparse"`), `current_change_id`, `current_prefix`, `description`, `main_seq`, `unsynced_count`, `files` (`[{path, op, is_conflict, symlink_fallback}]`), `conflicts`, `symlink_fallbacks`, `radar_warnings`, `connected`.
 - **`--dry-run` (`SyncDryRunReport` on `split`, `fold`, `move`, `drop`, `sync`):**
   `action`, `would_mutate`, `changes_to_move_or_push`, `landed_to_drop`, `conflict_paths`, `refs_to_update`, `summary`.
+- **`undo --dry-run` / `redo --dry-run` (`UndoRedoDryRunReport`):**
+  `action`, `would_mutate`, `summary`, `target_op_seq`, `target_op_id`, `target_cmd`, `cursor_before`, `cursor_after`, `snapshot_op_required`, `at_will_move`, `at_from_prefix`, `at_to_prefix`, `files_to_write`, `files_to_remove`, `post_sync_compensating`.
+- **`recover <rev> --dry-run` (`RecoverApplyReport`):**
+  `dry_run`, `would_mutate`, `recovered_rev`, `change_id`, `change_prefix`, `description`, `applied_files`, `conflicts`, `summary`.
 - **`wot --json verify` (`VerifyReport`):**
   `ok`, `store_kind`, `objects_scanned`, `segments_checked`, `bao_checked`, `refs_checked`, `ref_log_entries_checked`, `purged_tombstones`, `reachable_objects`, `unreachable_objects`, `warning_count`, `error_count`, `findings`.
 
@@ -179,14 +183,14 @@ wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
 
 ### Event Bus & Execution Pool Adapters ([`../apps/wot_cli_bridge/src/wot_events.erl`](../apps/wot_cli_bridge/src/wot_events.erl))
 
-- **7 Canonical §14.1 Events (`supported_events/0`):**
+- **7 Canonical Events (`supported_events/0`):**
   `change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, and `handoff_requested`.
   Subscribers receive `{wot_event, Event, Payload}` (or invoke `fun(Event, Payload)`), and events emit `[wot, event]` telemetry.
 - **Sandboxed Execution & Host Space Adapters:**
   - `exec_action(ActionCbor, InputRoot, TimeoutS)` / `wot_exec_action/3`: Routes to `wot_place`, requiring a paired machine holding `sign_results`.
   - `space_disk_stat(MachineId)` and `space_evict_cache(MachineId, TargetBytes)`: Route to `wot_place` for build-node disk telemetry and cache eviction.
 
-### §2.2 Wire Framing Summary
+### Wire Framing Summary
 
 All port and socket RPCs between `wotd`, `wot-engine`, `wot-git`, `wot-node`, and `wot` clients share the 8-byte binary-framed envelope:
 

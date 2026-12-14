@@ -773,7 +773,14 @@ impl VirtioGuestProjector {
                         message: message.clone(),
                     });
                 }
-                _ => {}
+                GuestReply::Pong { .. }
+                | GuestReply::Changes { .. }
+                | GuestReply::Scratch { .. } => {
+                    return Err(VirtioGuestError::GuestRemote {
+                        code: WireErrorCode::NotFound,
+                        message: format!("unexpected guest reply to apply_purge_tombs: {rep:?}"),
+                    });
+                }
             }
             Some(rep)
         } else {
@@ -1055,5 +1062,32 @@ mod tests {
         }
         assert_eq!(fs::read(guest.upper_dir().join("copied_env.txt")).unwrap(), PURGED_STUB);
         assert_eq!(fs::read(guest.scratch_dir().join("leaked.tmp")).unwrap(), PURGED_STUB);
+    }
+
+    #[test]
+    fn scrub_on_purge_fails_closed_on_unexpected_guest_reply() {
+        use std::io::Cursor;
+
+        let td = tempfile::tempdir().unwrap();
+        let cache = ObjectCache::open(wot_cache_mount::CacheConfig::new(
+            td.path().join("cache"),
+            td.path().join("staging"),
+            16 << 20,
+        ))
+        .unwrap();
+        let bogus_reply = GuestReply::Pong {
+            local_purge_epoch: 99,
+            overlay_bytes: 0,
+            scratch_bytes: 0,
+        };
+        let frame_bytes = Frame::from_header(&bogus_reply, Vec::new(), FrameLimits::default())
+            .unwrap()
+            .encode(FrameLimits::default())
+            .unwrap();
+        let mut r = Cursor::new(frame_bytes);
+        let mut w = Vec::new();
+        let err = VirtioGuestProjector::scrub_on_purge(&cache, 1, &[], &[], Some((&mut w, &mut r)))
+            .unwrap_err();
+        assert!(matches!(err, VirtioGuestError::GuestRemote { .. }));
     }
 }

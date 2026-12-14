@@ -95,6 +95,7 @@ pub fn object_children(obj: &WotObject) -> Vec<ObjectId> {
         }
         WotObject::Action(a) => out.push(a.input_root),
         WotObject::ActionResult(r) => {
+            out.push(r.core.action_id);
             out.push(r.core.stdout);
             out.push(r.core.stderr);
             out.push(r.core.output_tree);

@@ -199,10 +199,14 @@ has_prereq_one() {
     GIT) [ -n "$REAL_GIT" ] && [ -x "$REAL_GIT" ] ;;
     SANDBOX_ENFORCED)
       case "$(uname -s)" in
-        Darwin) [ -x /usr/bin/sandbox-exec ] ;;
-        Linux) command -v bwrap >/dev/null 2>&1 || python3 -c 'import os,sys; sys.exit(0)' ;;
+        Darwin) [ -x /usr/bin/sandbox-exec ] && /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1 ;;
+        Linux) command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / /bin/true >/dev/null 2>&1 ;;
         *) false ;;
       esac
+      ;;
+    OPENSSL_ED25519)
+      command -v openssl >/dev/null 2>&1 &&
+        openssl genpkey -algorithm ed25519 >/dev/null 2>&1
       ;;
     *) false ;;
   esac
@@ -276,6 +280,17 @@ test_path_is_dir() {
 test_path_is_missing() {
   if [ -e "$1" ] || [ -L "$1" ]; then
     say_diag "expected path to be missing, but exists: $1"
+    return 1
+  fi
+}
+
+test_must_be_empty() {
+  if [ ! -f "$1" ]; then
+    say_diag "expected empty file to exist, but missing: $1"
+    return 1
+  fi
+  if [ -s "$1" ]; then
+    say_diag "expected empty file, but non-empty: $1"
     return 1
   fi
 }

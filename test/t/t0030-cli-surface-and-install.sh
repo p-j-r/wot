@@ -50,7 +50,7 @@ test_expect_success PYTHON3 'wot schema works outside any workspace and filters 
     test_json_check "$TRASH_DIRECTORY/schema_agent.json" "
       len(data[\"commands\"]) >= 20
       and all(c[\"safe_for_agents\"] is True for c in data[\"commands\"])
-      and not any(c[\"name\"] in {\"admin\", \"purge\", \"machine\", \"user\", \"flaky\", \"release\", \"git\", \"token\"} for c in data[\"commands\"])
+      and not any(c[\"name\"] in {\"admin\", \"approve\", \"purge\", \"machine\", \"user\", \"flaky\", \"release\", \"git\", \"token\"} for c in data[\"commands\"])
     "
   )
 '
@@ -100,7 +100,20 @@ test_expect_success 'wot admin subcommands expose help and enforce WOT_AGENT_TOK
 
   test_expect_code 3 env WOT_AGENT_TOKEN=agent-session-tok wot purge demo "$ZERO_OID" 2>alias_agt.err &&
   test_grep "WOT_AGENT_TOKEN" alias_agt.err &&
-  test_grep "^Run: " alias_agt.err
+  test_grep "^Run: " alias_agt.err &&
+
+  test_expect_code 3 env WOT_AGENT_TOKEN=agent-session-tok wot auth logout 2>logout_agt.err &&
+  test_grep "WOT_AGENT_TOKEN" logout_agt.err &&
+  test_grep "^Run: " logout_agt.err &&
+
+  test_expect_code 3 env WOT_AGENT_TOKEN=agent-session-tok wot --json auth logout >logout_agt_json.out 2>logout_agt_json.err &&
+  test_must_be_empty logout_agt_json.out &&
+  test_json_check logout_agt_json.err "
+    data[\"ok\"] is False
+    and data[\"exit_code\"] == 3
+    and data[\"error_name\"] == \"user_session_required\"
+    and \"next_cmd\" in data
+  "
 '
 
 test_expect_success 'install.sh --from-archive installs client binaries, completions, and manpages with sha256 verification' '

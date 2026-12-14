@@ -276,6 +276,7 @@ pub enum MachineCapability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WsCmdAction {
+    Open,
     Bundle,
     St,
     Diff,
@@ -288,12 +289,17 @@ pub enum WsCmdAction {
     Move,
     Drop,
     Resolve,
+    ResolveRef,
     Undo,
     Redo,
     History,
     Recover,
     Sync,
     Inspect,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 /// Review verdict string for §7 `approve`.
@@ -358,6 +364,8 @@ pub enum WireOp {
     PutObjStart {
         id: ObjectId,
         total_len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_principal: Option<String>,
     },
     PutObjChunk {
         id: ObjectId,
@@ -636,6 +644,8 @@ pub enum WireOp {
         base_heads: Vec<SyncChangeHead>,
         changes: Vec<serde_json::Value>,
         pack_stream: bool,
+        #[serde(default = "default_true")]
+        rebase_onto_main: bool,
     },
     BundleImport {
         repo: String,
@@ -819,6 +829,19 @@ pub enum WireOp {
     },
     Unpin {
         goal_id: String,
+    },
+    Build {
+        repo: String,
+        #[serde(default)]
+        rev: String,
+    },
+    FlakyClear {
+        repo: String,
+        check_name: String,
+    },
+    SetPushPolicy {
+        repo: String,
+        allow_direct_push: bool,
     },
     ReleaseCherryPick {
         repo: String,

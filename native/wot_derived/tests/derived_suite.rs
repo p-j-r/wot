@@ -1453,3 +1453,95 @@ fn atomic_derive_step_105_landings_ratified_checks_and_fence_helper() {
     let om = read_owners_map(store.as_ref(), repo).unwrap().unwrap();
     assert!(om.is_root_owner("alice", None, &[]));
 }
+
+#[test]
+fn blame_cache_stores_no_plaintext_and_respects_purge_invariants() {
+    let dir = tempdir().unwrap();
+    let store = wot_store::FjallPackStore::open(dir.path()).unwrap();
+    let repo = "blame-purge";
+    let alice = ByChain::user("alice", "Alice", "alice@wot.test");
+
+    let secret_line = "TOP_SECRET_LINE_NEVER_IN_FJALL";
+    let t1 = store_tree(
+        &store,
+        &BTreeMap::from([(
+            "secret.txt".into(),
+            format!("header\n{secret_line}\n").into_bytes(),
+        )]),
+    );
+    let r1 = store_rev(&store, t1, vec![], vec![], alice.clone(), "m1");
+    put_main_seq_entry(&store, repo, 1, &r1, &t1, 10).unwrap();
+
+    let t2 = store_tree(
+        &store,
+        &BTreeMap::from([(
+            "secret.txt".into(),
+            format!("header\n{secret_line}\nfooter\n").into_bytes(),
+        )]),
+    );
+    let r2 = store_rev(
+        &store,
+        t2,
+        vec![r1],
+        vec![ChangedEntry {
+            path: b"secret.txt".to_vec(),
+            op: ChangedOp::Mod,
+            new_kind: None,
+            new_id: None,
+            old_kind: None,
+            old_path: None,
+        }],
+        alice,
+        "m2",
+    );
+    put_main_seq_entry(&store, repo, 2, &r2, &t2, 20).unwrap();
+
+    // Populate blame cache at main@2.
+    let blame2 = blame_at_main_seq(&store, repo, "secret.txt", 2).unwrap();
+    assert_eq!(blame2.len(), 3);
+    assert_eq!(blame2[1].main_seq, 1);
+    assert_eq!(blame2[2].main_seq, 2);
+
+    // Raw cached CBOR value in `KvPartition::Derived` must contain ZERO plaintext substrings.
+    let cached_raw = store
+        .kv_get(
+            KvPartition::Derived,
+            &blame_cache_key(repo, "secret.txt", 2),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        !cached_raw
+            .windows(secret_line.len())
+            .any(|w| w == secret_line.as_bytes()),
+        "cached blame entry leaked plaintext into fjall!"
+    );
+
+    // Purge only ancestor blob at main@1 while cache misses at uncached main@2 copy:
+    let tree1_obj = match store.get_model_object(&t1).unwrap() {
+        WotObject::Tree(t) => t,
+        _ => unreachable!(),
+    };
+    let EntryId::Wot(blob1_id) = tree1_obj.entries[0].id else {
+        unreachable!();
+    };
+    store.purge_blob_with_chunks(&blob1_id, 100).unwrap();
+    purge_blame_cache(&store, repo, Some("secret.txt")).unwrap();
+    // Uncached walk from main@2 (whose blob2 is NOT purged) halts gracefully at purged ancestor.
+    let after_ancestor_purge = blame_at_main_seq(&store, repo, "secret.txt", 2).unwrap();
+    assert_eq!(after_ancestor_purge.len(), 3);
+
+    // Purge target blob at main@2 (WITHOUT clearing blame cache) -> cache hit MUST still fail closed with Purged!
+    let tree2_obj = match store.get_model_object(&t2).unwrap() {
+        WotObject::Tree(t) => t,
+        _ => unreachable!(),
+    };
+    let EntryId::Wot(blob2_id) = tree2_obj.entries[0].id else {
+        unreachable!();
+    };
+    store.purge_blob_with_chunks(&blob2_id, 200).unwrap();
+    assert!(matches!(
+        blame_at_main_seq(&store, repo, "secret.txt", 2),
+        Err(wot_derived::DerivedError::Store(wot_store::StoreError::Purged(_)))
+    ));
+}

@@ -143,18 +143,13 @@ impl PromptStatus {
         let cid = ChangeId::from_slice(&bytes[off..off + 16])
             .map_err(|e| WorkstationError::Model(e.to_string()))?;
         off += 16;
-        let dirty_count = u32::from_be_bytes(bytes[off..off + 4].try_into().expect("4"));
-        off += 4;
-        let conflict_count = u32::from_be_bytes(bytes[off..off + 4].try_into().expect("4"));
-        off += 4;
-        let unsynced_count = u32::from_be_bytes(bytes[off..off + 4].try_into().expect("4"));
-        off += 4;
-        let main_seq = u64::from_be_bytes(bytes[off..off + 8].try_into().expect("8"));
-        off += 8;
+        let dirty_count = take_u32(bytes, &mut off)?;
+        let conflict_count = take_u32(bytes, &mut off)?;
+        let unsynced_count = take_u32(bytes, &mut off)?;
+        let main_seq = take_u64(bytes, &mut off)?;
         let connected = bytes[off] != 0;
         off += 1;
-        let updated_ns = i64::from_be_bytes(bytes[off..off + 8].try_into().expect("8"));
-        off += 8;
+        let updated_ns = take_i64(bytes, &mut off)?;
         let ws_id = take_str16(bytes, &mut off)?;
         let repo_id = take_str16(bytes, &mut off)?;
         let change_prefix = take_str16(bytes, &mut off)?;
@@ -175,6 +170,33 @@ impl PromptStatus {
     }
 }
 
+fn take_u32(bytes: &[u8], off: &mut usize) -> Result<u32> {
+    let arr: [u8; 4] = bytes
+        .get(*off..*off + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| WorkstationError::Model("truncated u32 in prompt file".into()))?;
+    *off += 4;
+    Ok(u32::from_be_bytes(arr))
+}
+
+fn take_u64(bytes: &[u8], off: &mut usize) -> Result<u64> {
+    let arr: [u8; 8] = bytes
+        .get(*off..*off + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| WorkstationError::Model("truncated u64 in prompt file".into()))?;
+    *off += 8;
+    Ok(u64::from_be_bytes(arr))
+}
+
+fn take_i64(bytes: &[u8], off: &mut usize) -> Result<i64> {
+    let arr: [u8; 8] = bytes
+        .get(*off..*off + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| WorkstationError::Model("truncated i64 in prompt file".into()))?;
+    *off += 8;
+    Ok(i64::from_be_bytes(arr))
+}
+
 fn push_str16(out: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
     let len = u16::try_from(bytes.len().min(u16::MAX as usize)).unwrap_or(u16::MAX);
@@ -183,10 +205,11 @@ fn push_str16(out: &mut Vec<u8>, s: &str) {
 }
 
 fn take_str16(bytes: &[u8], off: &mut usize) -> Result<String> {
-    if *off + 2 > bytes.len() {
-        return Err(WorkstationError::Model("truncated string length in prompt file".into()));
-    }
-    let len = u16::from_be_bytes(bytes[*off..*off + 2].try_into().expect("2")) as usize;
+    let len_bytes: [u8; 2] = bytes
+        .get(*off..*off + 2)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| WorkstationError::Model("truncated string length in prompt file".into()))?;
+    let len = u16::from_be_bytes(len_bytes) as usize;
     *off += 2;
     if *off + len > bytes.len() {
         return Err(WorkstationError::Model("truncated string payload in prompt file".into()));
@@ -382,7 +405,44 @@ impl WorkstationDaemon {
 
     /// Register a materialized workspace with the daemon, cache purge registry, quota monitor,
     /// and `notify` dirty-hint watcher.
-    pub fn register_workspace(&self, reg: WorkspaceRegistration) -> Result<()> {
+    pub fn register_workspace(&self, mut reg: WorkspaceRegistration) -> Result<()> {
+        if let Ok(Some(saved)) =
+            read_persisted_workspace_runtime(self.local_store.as_ref(), &reg.ws_id)
+        {
+            if reg.unmounted_prefixes.is_empty() && !saved.unmounted_prefixes.is_empty() {
+                reg.unmounted_prefixes = saved.unmounted_prefixes;
+            }
+            if reg.acl_deny_prefixes.is_empty() && !saved.acl_deny_prefixes.is_empty() {
+                reg.acl_deny_prefixes = saved.acl_deny_prefixes;
+            }
+            if reg.symlink_fallbacks.is_empty() && !saved.symlink_fallbacks.is_empty() {
+                reg.symlink_fallbacks = saved.symlink_fallbacks;
+            }
+            if reg.sparse_paths.is_none() && saved.sparse_paths.is_some() {
+                reg.sparse_paths = saved.sparse_paths;
+            }
+            if reg.scratch_paths.is_empty() && !saved.scratch_paths.is_empty() {
+                reg.scratch_paths = saved.scratch_paths;
+            }
+            if reg.main_seq == 0 && saved.main_seq > 0 {
+                reg.main_seq = saved.main_seq;
+            }
+        }
+        if reg.base_entries.is_empty()
+            && let Ok(hydrated) = scan_existing_base_entries(
+                self.local_store.as_ref(),
+                &reg.ws_id,
+                &reg.repo_id,
+                &reg.ws_root,
+                reg.sparse_paths.as_deref(),
+                &reg.unmounted_prefixes,
+                &reg.acl_deny_prefixes,
+            )
+            && !hydrated.is_empty()
+        {
+            reg.base_entries = hydrated;
+        }
+
         let scratch = if reg.scratch_paths.is_empty() {
             DEFAULT_SCRATCH_PATHS.iter().map(|s| (*s).to_owned()).collect()
         } else {
@@ -414,10 +474,20 @@ impl WorkstationDaemon {
         let watcher = WorkspaceWatcher::new(
             &reg.ws_id,
             &reg.ws_root,
-            scratch,
+            scratch.clone(),
             self.config.workstation.change_notify_hint,
             lock,
         );
+
+        let persisted = PersistedWorkspaceRuntime {
+            unmounted_prefixes: reg.unmounted_prefixes.clone(),
+            acl_deny_prefixes: reg.acl_deny_prefixes.clone(),
+            symlink_fallbacks: reg.symlink_fallbacks.clone(),
+            sparse_paths: reg.sparse_paths.clone(),
+            scratch_paths: scratch,
+            main_seq: reg.main_seq,
+            ws_root: Some(reg.ws_root.clone()),
+        };
 
         let rt = WorkspaceRuntime {
             ws_id: reg.ws_id.clone(),
@@ -431,17 +501,22 @@ impl WorkstationDaemon {
             main_seq: reg.main_seq,
             watcher,
         };
+        let ws_id = reg.ws_id;
         self.workspaces
             .lock()
-            .expect("workspaces lock")
-            .insert(reg.ws_id, rt);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(ws_id.clone(), rt);
+        let _ = persist_workspace_runtime(self.local_store.as_ref(), &ws_id, &persisted);
         Ok(())
     }
 
     /// Look up `ws_id` by workspace root path (canonical or exact).
     pub fn find_workspace_by_root(&self, ws_root: &Path) -> Option<String> {
         let canon = fs::canonicalize(ws_root).unwrap_or_else(|_| ws_root.to_path_buf());
-        let map = self.workspaces.lock().expect("workspaces lock");
+        let map = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         map.values()
             .find(|rt| {
                 rt.ws_root == ws_root
@@ -453,7 +528,10 @@ impl WorkstationDaemon {
     /// Read a copy of the registered workspace's `base_entries`, `repo_id`, `ws_root`, `main_seq`,
     /// `unmounted_prefixes`, `acl_deny_prefixes`, `sparse_paths`, `symlink_fallbacks`.
     pub fn workspace_info(&self, ws_id: &str) -> Result<WorkspaceInfo> {
-        let map = self.workspaces.lock().expect("workspaces lock");
+        let map = self
+            .workspaces
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rt = map.get(ws_id).ok_or_else(|| {
             WorkstationError::domain(
                 WireErrorCode::NotFound,
@@ -488,8 +566,11 @@ impl WorkstationDaemon {
                 manifest.insert(p.clone(), *id);
             }
         }
-        {
-            let mut map = self.workspaces.lock().expect("workspaces lock");
+        let persisted = {
+            let mut map = self
+                .workspaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let rt = map.get_mut(ws_id).ok_or_else(|| {
                 WorkstationError::domain(
                     WireErrorCode::NotFound,
@@ -499,8 +580,18 @@ impl WorkstationDaemon {
             rt.base_entries = base_entries;
             rt.symlink_fallbacks = symlink_fallbacks;
             rt.main_seq = main_seq;
-        }
+            PersistedWorkspaceRuntime {
+                unmounted_prefixes: rt.unmounted_prefixes.clone(),
+                acl_deny_prefixes: rt.acl_deny_prefixes.clone(),
+                symlink_fallbacks: rt.symlink_fallbacks.clone(),
+                sparse_paths: rt.sparse_paths.clone(),
+                scratch_paths: rt.watcher.scratch_paths().to_vec(),
+                main_seq: rt.main_seq,
+                ws_root: Some(rt.ws_root.clone()),
+            }
+        };
         let _ = self.object_cache.update_manifest(ws_id, manifest);
+        let _ = persist_workspace_runtime(self.local_store.as_ref(), ws_id, &persisted);
         Ok(())
     }
 
@@ -660,8 +751,19 @@ impl WorkstationDaemon {
         ws_id: &str,
         caller: &SessionContext,
     ) -> Result<SnapshotOutcome> {
-        let (ws_root, repo_id, base_entries, unmounted_prefixes, symlink_fallbacks, scan) = {
-            let map = self.workspaces.lock().expect("workspaces lock");
+        let (
+            ws_root,
+            repo_id,
+            base_entries,
+            unmounted_prefixes,
+            symlink_fallbacks,
+            main_seq,
+            scan,
+        ) = {
+            let map = self
+                .workspaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let rt = map.get(ws_id).ok_or_else(|| {
                 WorkstationError::domain(
                     WireErrorCode::NotFound,
@@ -677,6 +779,7 @@ impl WorkstationDaemon {
                 rt.base_entries.clone(),
                 rt.unmounted_prefixes.clone(),
                 rt.symlink_fallbacks.clone(),
+                rt.main_seq,
                 scan,
             )
         };
@@ -847,7 +950,7 @@ impl WorkstationDaemon {
 
         let new_tree = build_tree_from_flat(self.local_store.as_ref(), &tree_map)?;
         if new_tree == tip_rev.tree {
-            self.update_workspace_runtime(ws_id, next_base, symlink_fallbacks.clone(), 0)?;
+            self.update_workspace_runtime(ws_id, next_base, symlink_fallbacks.clone(), main_seq)?;
             return Ok(SnapshotOutcome {
                 change_id: cid,
                 rev_id: tip,
@@ -932,7 +1035,10 @@ impl WorkstationDaemon {
         write_ws_state(self.local_store.as_ref(), ws_id, &ws_state)?;
 
         let main_seq = {
-            let mut map = self.workspaces.lock().expect("workspaces lock");
+            let mut map = self
+                .workspaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(rt) = map.get_mut(ws_id) {
                 rt.base_entries = next_base.clone();
                 rt.main_seq
@@ -1020,6 +1126,205 @@ pub struct WorkspaceInfo {
     pub symlink_fallbacks: Vec<String>,
     pub main_seq: u64,
     pub scratch_paths: Vec<String>,
+}
+
+/// Persisted workspace runtime metadata stored in keys `6..=12` of `KvPartition::WsRec` so
+/// daemon restarts preserve `unmounted_prefixes`, `acl_deny_prefixes`, `symlink_fallbacks`,
+/// `sparse_paths`, `scratch_paths`, and `main_seq` (`CW-18`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWorkspaceRuntime {
+    pub unmounted_prefixes: Vec<String>,
+    pub acl_deny_prefixes: Vec<String>,
+    pub symlink_fallbacks: Vec<String>,
+    pub sparse_paths: Option<Vec<String>>,
+    pub scratch_paths: Vec<String>,
+    pub main_seq: u64,
+    pub ws_root: Option<PathBuf>,
+}
+
+fn cbor_string_list(items: &[String]) -> wot_model::CborValue {
+    wot_model::CborValue::Array(
+        items
+            .iter()
+            .map(|s| wot_model::CborValue::text(s.as_str()))
+            .collect(),
+    )
+}
+
+fn read_cbor_string_list(val: Option<&wot_model::CborValue>) -> Result<Vec<String>> {
+    let Some(v) = val else {
+        return Ok(Vec::new());
+    };
+    let wot_model::CborValue::Array(arr) = v else {
+        return Err(WorkstationError::Model(
+            "expected CBOR array of strings in ws_rec".into(),
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let wot_model::CborValue::Text(s) = item else {
+            return Err(WorkstationError::Model(
+                "expected text string in ws_rec list".into(),
+            ));
+        };
+        out.push(s.clone());
+    }
+    Ok(out)
+}
+
+/// Read persisted workstation runtime metadata from `KvPartition::WsRec` (`CW-18`).
+pub fn read_persisted_workspace_runtime(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+) -> Result<Option<PersistedWorkspaceRuntime>> {
+    let Some(raw) = store.kv_get(KvPartition::WsRec, &ws_rec_key(ws_id))? else {
+        return Ok(None);
+    };
+    let val = wot_model::CborValue::decode(&raw)?;
+    let mut r = wot_model::IntMapReader::from_value(&val)
+        .map_err(|e| WorkstationError::Model(e.to_owned()))?;
+    let unmounted_prefixes = read_cbor_string_list(r.take_opt(6))?;
+    let acl_deny_prefixes = read_cbor_string_list(r.take_opt(7))?;
+    let symlink_fallbacks = read_cbor_string_list(r.take_opt(8))?;
+    let ws_root = match r.take_opt(9) {
+        Some(wot_model::CborValue::Text(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+        _ => None,
+    };
+    let sparse_paths = match r.take_opt(10) {
+        Some(wot_model::CborValue::Array(_)) => Some(read_cbor_string_list(r.take_opt(10))?),
+        _ => None,
+    };
+    let scratch_paths = read_cbor_string_list(r.take_opt(11))?;
+    let main_seq = match r.take_opt(12) {
+        Some(v) => v.as_u64().unwrap_or(0),
+        None => 0,
+    };
+    Ok(Some(PersistedWorkspaceRuntime {
+        unmounted_prefixes,
+        acl_deny_prefixes,
+        symlink_fallbacks,
+        sparse_paths,
+        scratch_paths,
+        main_seq,
+        ws_root,
+    }))
+}
+
+/// Persist workstation runtime metadata into keys `6..=12` of an existing `KvPartition::WsRec`
+/// row, preserving existing `0..=5` keys cleanly.
+pub fn persist_workspace_runtime(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    runtime: &PersistedWorkspaceRuntime,
+) -> Result<()> {
+    let key = ws_rec_key(ws_id);
+    let Some(raw) = store.kv_get(KvPartition::WsRec, &key)? else {
+        return Ok(());
+    };
+    let val = wot_model::CborValue::decode(&raw)?;
+    let wot_model::CborValue::Map(mut entries) = val else {
+        return Err(WorkstationError::Model("ws_rec must be a CBOR map".into()));
+    };
+    entries.retain(|(k, _)| {
+        !matches!(k.as_u64().ok(), Some(6..=12))
+    });
+    entries.push((
+        wot_model::CborValue::uint(6),
+        cbor_string_list(&runtime.unmounted_prefixes),
+    ));
+    entries.push((
+        wot_model::CborValue::uint(7),
+        cbor_string_list(&runtime.acl_deny_prefixes),
+    ));
+    entries.push((
+        wot_model::CborValue::uint(8),
+        cbor_string_list(&runtime.symlink_fallbacks),
+    ));
+    if let Some(root) = &runtime.ws_root {
+        entries.push((
+            wot_model::CborValue::uint(9),
+            wot_model::CborValue::text(root.to_string_lossy().as_ref()),
+        ));
+    }
+    if let Some(sparse) = &runtime.sparse_paths {
+        entries.push((wot_model::CborValue::uint(10), cbor_string_list(sparse)));
+    }
+    entries.push((
+        wot_model::CborValue::uint(11),
+        cbor_string_list(&runtime.scratch_paths),
+    ));
+    entries.push((
+        wot_model::CborValue::uint(12),
+        wot_model::CborValue::uint(runtime.main_seq),
+    ));
+    entries.sort_by_key(|(k, _)| k.as_u64().unwrap_or(u64::MAX));
+    store.kv_put(KvPartition::WsRec, &key, &wot_model::CborValue::Map(entries).encode()?)?;
+    Ok(())
+}
+
+/// Reconstruct [`BaseEntry`] baseline metadata on daemon startup from `@`'s tip tree in
+/// `local_store` (`CW-18`).
+///
+/// Uses `mtime_ns: None` so the first `scan_workspace` hashes live working-copy files once to
+/// detect both offline edits and offline deletions cleanly, while skipping `unmounted_prefixes`,
+/// `acl_deny_prefixes`, and paths outside `sparse_paths`.
+pub fn scan_existing_base_entries(
+    store: &dyn StoreBackend,
+    ws_id: &str,
+    repo_id: &str,
+    _ws_root: &Path,
+    sparse_paths: Option<&[String]>,
+    unmounted_prefixes: &[String],
+    acl_deny_prefixes: &[String],
+) -> Result<BTreeMap<String, BaseEntry>> {
+    let (cid_opt, _) = read_ws_change_and_base(store, ws_id)?;
+    let Some(cid) = cid_opt else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(meta) = read_change_meta(store, repo_id, &cid)? else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(tip) = meta.tip() else {
+        return Ok(BTreeMap::new());
+    };
+    let tip_rev = wot_merge::load_revision(store, &tip)?;
+    let flat = flatten_tree_entries(store, &tip_rev.tree, "")?;
+    let mut out = BTreeMap::new();
+    for (rel, entry) in flat {
+        if is_under_any(&rel, unmounted_prefixes) || is_under_any(&rel, acl_deny_prefixes) {
+            continue;
+        }
+        if let Some(sparse) = sparse_paths
+            && !sparse.is_empty()
+            && !is_under_any(&rel, sparse)
+        {
+            continue;
+        }
+        let EntryId::Wot(oid) = entry.id else {
+            continue;
+        };
+        match entry.kind {
+            EntryKind::File | EntryKind::Exec => {
+                out.insert(
+                    rel,
+                    BaseEntry::File {
+                        id: oid,
+                        size: entry.size,
+                        exec: entry.kind == EntryKind::Exec,
+                        mtime_ns: None,
+                    },
+                );
+            }
+            EntryKind::Symlink => {
+                if let Ok(bytes) = wot_merge::read_blob_bytes(store, &oid) {
+                    let target = String::from_utf8_lossy(&bytes).into_owned();
+                    out.insert(rel, BaseEntry::Symlink { target });
+                }
+            }
+            EntryKind::Tree | EntryKind::Gitlink | EntryKind::Conflict => {}
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn read_ws_change_and_base(
@@ -1418,5 +1723,185 @@ mod tests {
             .unwrap();
         assert_eq!(report.mode, WorkspaceMode::UserWorkstation);
         assert_eq!(report.verdict, QuotaVerdict::SoftExceeded);
+    }
+
+    #[test]
+    fn unchanged_snapshot_preserves_main_seq_and_restart_persists_runtime_metadata() {
+        let td = tempfile::tempdir().unwrap();
+        let cfg = test_config(td.path());
+        let ws_root = td.path().join("ws-cw11");
+        fs::create_dir_all(ws_root.join("src")).unwrap();
+        fs::write(ws_root.join("src/kept.txt"), b"v1\n").unwrap();
+        fs::write(ws_root.join("src/deleted_offline.txt"), b"bye\n").unwrap();
+
+        let caller = alice();
+        let cid = ChangeId::new_v7();
+        {
+            let daemon = WorkstationDaemon::open(cfg.clone()).unwrap();
+            let (kept_id, kept_sz) = write_blob_bytes(daemon.local_store.as_ref(), b"v1\n").unwrap();
+            let (del_id, del_sz) =
+                write_blob_bytes(daemon.local_store.as_ref(), b"bye\n").unwrap();
+            let src_tree = TreeObject::new(
+                vec![
+                    TreeEntry {
+                        name: b"deleted_offline.txt".to_vec(),
+                        kind: EntryKind::File,
+                        id: EntryId::Wot(del_id),
+                        size: del_sz,
+                    },
+                    TreeEntry {
+                        name: b"kept.txt".to_vec(),
+                        kind: EntryKind::File,
+                        id: EntryId::Wot(kept_id),
+                        size: kept_sz,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+            let src_tree_id = daemon
+                .local_store
+                .put_model_object(&WotObject::Tree(src_tree))
+                .unwrap();
+            let root_tree = TreeObject::new(
+                vec![TreeEntry {
+                    name: b"src".to_vec(),
+                    kind: EntryKind::Tree,
+                    id: EntryId::Wot(src_tree_id),
+                    size: kept_sz + del_sz,
+                }],
+                None,
+            )
+            .unwrap();
+            let root_tree_id = daemon
+                .local_store
+                .put_model_object(&WotObject::Tree(root_tree))
+                .unwrap();
+            let init_rev = RevisionObject {
+                tree: root_tree_id,
+                parents: vec![],
+                changed: vec![],
+                change_id: cid,
+                description: "work".into(),
+                by: caller.to_by_chain(),
+                provenance: Provenance::default(),
+                timestamps: Timestamps {
+                    author_ns: 1,
+                    author_tz_min: 0,
+                    commit_ns: 1,
+                    commit_tz_min: 0,
+                },
+                git_meta_hash: None,
+                co_authors: vec![],
+                predecessors: vec![],
+                git_author: None,
+            };
+            let rev_id = daemon
+                .local_store
+                .put_model_object(&WotObject::Revision(init_rev))
+                .unwrap();
+            let meta = ChangeMeta {
+                revisions: vec![rev_id],
+                description: "work".into(),
+                owner_user_id: "alice".into(),
+                owner_via: vec![],
+                approvals: vec![],
+                split_parent: None,
+                status: ChangeStatus::Open,
+                imported_from: None,
+            };
+            let mut txn = RefTxn::new(daemon.local_store.as_ref());
+            txn.advance("repo", &change_ref_name(&cid), rev_id, "user:alice", 1, "init")
+                .unwrap();
+            stage_change_meta(&mut txn.batch, "repo", &cid, &meta).unwrap();
+            let mut ws_rec = wot_model::IntKeyMap::new();
+            ws_rec.insert(0, wot_model::CborValue::text("repo"));
+            ws_rec.insert(1, wot_model::CborValue::uint(1));
+            ws_rec.insert(2, wot_model::CborValue::bytes(cid.as_bytes().to_vec()));
+            ws_rec.insert(
+                3,
+                wot_model::CborValue::bytes(ObjectId::ZERO.as_bytes().to_vec()),
+            );
+            txn.batch
+                .put(KvPartition::WsRec, ws_rec_key("ws-cw"), ws_rec.encode().unwrap());
+            daemon.local_store.kv_write_batch(txn.batch).unwrap();
+
+            let mut base_entries = BTreeMap::new();
+            base_entries.insert(
+                "src/kept.txt".into(),
+                BaseEntry::File {
+                    id: kept_id,
+                    size: kept_sz,
+                    exec: false,
+                    mtime_ns: None,
+                },
+            );
+            base_entries.insert(
+                "src/deleted_offline.txt".into(),
+                BaseEntry::File {
+                    id: del_id,
+                    size: del_sz,
+                    exec: false,
+                    mtime_ns: None,
+                },
+            );
+            daemon
+                .register_workspace(WorkspaceRegistration {
+                    ws_id: "ws-cw".into(),
+                    repo_id: "repo".into(),
+                    ws_root: ws_root.clone(),
+                    sparse_paths: None,
+                    unmounted_prefixes: vec!["restricted/".into()],
+                    acl_deny_prefixes: vec!["secret/".into()],
+                    scratch_paths: vec!["target/".into()],
+                    base_entries,
+                    symlink_fallbacks: vec!["link.txt".into()],
+                    main_seq: 42,
+                })
+                .unwrap();
+
+            // `mtime_ns` is None -> `snapshot_working_copy` rehashes unchanged files and hits
+            // `new_tree == tip_rev.tree`. Must still preserve `main_seq == 42` (`CW-11`).
+            let snap = daemon.snapshot_working_copy("ws-cw", &caller).unwrap();
+            assert!(!snap.amended);
+            assert_eq!(daemon.workspace_info("ws-cw").unwrap().main_seq, 42);
+        }
+
+        // Delete a file while daemon is offline, then restart daemon and register with empty
+        // runtime lists / `main_seq: 0` / empty `base_entries` (`CW-18`).
+        fs::remove_file(ws_root.join("src/deleted_offline.txt")).unwrap();
+        let daemon2 = WorkstationDaemon::open(cfg).unwrap();
+        daemon2
+            .register_workspace(WorkspaceRegistration {
+                ws_id: "ws-cw".into(),
+                repo_id: "repo".into(),
+                ws_root: ws_root.clone(),
+                sparse_paths: None,
+                unmounted_prefixes: vec![],
+                acl_deny_prefixes: vec![],
+                scratch_paths: vec![],
+                base_entries: BTreeMap::new(),
+                symlink_fallbacks: vec![],
+                main_seq: 0,
+            })
+            .unwrap();
+        let info2 = daemon2.workspace_info("ws-cw").unwrap();
+        assert_eq!(info2.main_seq, 42);
+        assert_eq!(info2.unmounted_prefixes, vec!["restricted/".to_string()]);
+        assert_eq!(info2.acl_deny_prefixes, vec!["secret/".to_string()]);
+        assert_eq!(info2.symlink_fallbacks, vec!["link.txt".to_string()]);
+        assert!(info2.base_entries.contains_key("src/deleted_offline.txt"));
+
+        // Next snapshot must detect the offline deletion because `scan_existing_base_entries`
+        // hydrated the baseline from `@`.
+        let snap2 = daemon2.snapshot_working_copy("ws-cw", &caller).unwrap();
+        assert!(snap2.amended);
+        assert!(
+            snap2
+                .changed_files
+                .iter()
+                .any(|p| p == "src/deleted_offline.txt")
+        );
+        assert_eq!(daemon2.workspace_info("ws-cw").unwrap().main_seq, 42);
     }
 }

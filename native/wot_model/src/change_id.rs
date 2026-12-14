@@ -262,8 +262,32 @@ impl<'de> Deserialize<'de> for ChangeId {
             let s = String::deserialize(deserializer)?;
             Self::from_str(&s).map_err(de::Error::custom)
         } else {
-            let bytes: Vec<u8> = Deserialize::deserialize(deserializer)?;
-            Self::from_slice(&bytes).map_err(de::Error::custom)
+            struct BytesVisitor;
+            impl<'de> de::Visitor<'de> for BytesVisitor {
+                type Value = ChangeId;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("16-byte UUIDv7 change id")
+                }
+                fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                    ChangeId::from_slice(v).map_err(de::Error::custom)
+                }
+                fn visit_seq<A: de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut buf = [0u8; 16];
+                    for (i, slot) in buf.iter_mut().enumerate() {
+                        *slot = seq
+                            .next_element()?
+                            .ok_or_else(|| de::Error::invalid_length(i, &"16 bytes"))?;
+                    }
+                    if seq.next_element::<u8>()?.is_some() {
+                        return Err(de::Error::invalid_length(17, &"16 bytes"));
+                    }
+                    Ok(ChangeId::from_bytes(buf))
+                }
+            }
+            deserializer.deserialize_bytes(BytesVisitor)
         }
     }
 }

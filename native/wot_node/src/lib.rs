@@ -5,10 +5,11 @@
 //! Plan references: §5.1, §5.3, §8.1–8.2, §9.1, §10, §13, §14.1–14.3, §15, §21.1–21.2, §22.1.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
 use std::future::Future;
+use std::io::Read;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -36,7 +37,7 @@ use wot_model::{
     ActionKind, ActionObject, ActionResultCore, ActionResultObject, DelegationGrant, EntryId,
     EntryKind, ProtectedPathMatcher, TreeEntry, TreeObject, WotObject,
 };
-use wot_proto::bao::{BaoStreamVerifier, encode_all_chunks};
+use wot_proto::bao::{BaoStreamVerifier, encode_all_chunks, total_chunk_groups};
 use wot_proto::ops::{MachineHelloResp, MissedTomb};
 use wot_proto::{
     BaoChunkPacket, Frame, FrameError, FrameLimits, MachineCapability, ObjectId, WireError,
@@ -534,6 +535,11 @@ pub struct MtlsBrainClient {
     limits: FrameLimits,
 }
 
+/// Maximum payload accepted from `fetch_obj` (matches `MAX_BLOB_BYTES`, 256 MiB).
+const MAX_FETCH_OBJ_BYTES: u64 = wot_model::MAX_BLOB_BYTES as u64;
+/// Initial buffer allocation cap for streaming `fetch_obj` (4 MiB).
+const FETCH_INITIAL_ALLOC_CAP: usize = 4 * 1024 * 1024;
+
 impl MtlsBrainClient {
     /// Create a new mTLS client pinned to `brain_pubkey`.
     pub fn new(
@@ -586,6 +592,12 @@ impl MtlsBrainClient {
             .ok_or_else(|| NodeError::BrainUnreachable("brain closed mTLS stream".into()))?;
         let reply: WireReply<serde_json::Value> = resp_frame.header_as()?;
         reply.validate().map_err(|e| NodeError::Object(e.to_string()))?;
+        if reply.req_id != req_id {
+            return Err(NodeError::Object(format!(
+                "reply req_id `{}` did not match expected `{req_id}`",
+                reply.req_id
+            )));
+        }
         if !reply.ok {
             let err = reply.err.unwrap_or_else(|| {
                 WireError::new(WireErrorCode::BrainUnreachable, "unknown brain error")
@@ -636,6 +648,12 @@ impl BrainNodeClient for MtlsBrainClient {
                 .ok_or_else(|| NodeError::BrainUnreachable("brain closed stream on fetch_obj".into()))?;
             let reply: WireReply<serde_json::Value> = first.header_as()?;
             reply.validate().map_err(|e| NodeError::Object(e.to_string()))?;
+            if reply.req_id != req_id {
+                return Err(NodeError::Object(format!(
+                    "fetch_obj reply req_id `{}` did not match expected `{req_id}`",
+                    reply.req_id
+                )));
+            }
             if !reply.ok {
                 let err = reply.err.unwrap_or_else(|| {
                     WireError::new(WireErrorCode::MissingObject, "fetch_obj failed")
@@ -651,8 +669,22 @@ impl BrainNodeClient for MtlsBrainClient {
             let total_len = data["total_len"]
                 .as_u64()
                 .ok_or_else(|| NodeError::Object("fetch_obj missing total_len".into()))?;
+            if total_len > MAX_FETCH_OBJ_BYTES {
+                return Err(NodeError::Wire {
+                    code: WireErrorCode::SizeLimitExceeded,
+                    message: format!(
+                        "fetch_obj total_len {total_len} exceeds max {MAX_FETCH_OBJ_BYTES}"
+                    ),
+                });
+            }
             let chunks = data["chunks"].as_u64().unwrap_or(0);
-            if chunks == 0 && !first.raw_payload.is_empty() {
+            if chunks == 0 {
+                if first.raw_payload.len() as u64 != total_len {
+                    return Err(NodeError::Object(format!(
+                        "fetch_obj inline payload len {} != total_len {total_len}",
+                        first.raw_payload.len()
+                    )));
+                }
                 if ObjectId::hash_bytes(&first.raw_payload) != id {
                     return Err(NodeError::CacheMount(CacheMountError::DigestMismatch {
                         expected: id,
@@ -661,8 +693,18 @@ impl BrainNodeClient for MtlsBrainClient {
                 }
                 return Ok(first.raw_payload);
             }
-            let mut verifier = BaoStreamVerifier::new(id, total_len);
-            let mut assembled = Vec::with_capacity(usize::try_from(total_len).unwrap_or(0));
+            let expected_chunks = total_chunk_groups(total_len);
+            if chunks != expected_chunks {
+                return Err(NodeError::Object(format!(
+                    "fetch_obj chunk count {chunks} != expected {expected_chunks}"
+                )));
+            }
+            let mut verifier = BaoStreamVerifier::try_new(id, total_len)
+                .map_err(|e| NodeError::CacheMount(CacheMountError::Bao(e)))?;
+            let init_cap = usize::try_from(total_len)
+                .unwrap_or(FETCH_INITIAL_ALLOC_CAP)
+                .min(FETCH_INITIAL_ALLOC_CAP);
+            let mut assembled = Vec::with_capacity(init_cap);
             for _ in 0..chunks {
                 let cf = read_async_frame(&mut stream, &mut buf, self.limits)
                     .await?
@@ -672,10 +714,22 @@ impl BrainNodeClient for MtlsBrainClient {
                 verifier
                     .push_chunk(&pkt, &mut assembled)
                     .map_err(|e| NodeError::CacheMount(CacheMountError::Bao(e)))?;
+                if (assembled.len() as u64) > total_len {
+                    return Err(NodeError::Wire {
+                        code: WireErrorCode::SizeLimitExceeded,
+                        message: "fetch_obj streamed payload exceeded declared total_len".into(),
+                    });
+                }
             }
             verifier
                 .finish()
                 .map_err(|e| NodeError::CacheMount(CacheMountError::Bao(e)))?;
+            if assembled.len() as u64 != total_len {
+                return Err(NodeError::Object(format!(
+                    "fetch_obj reassembled {} bytes, expected {total_len}",
+                    assembled.len()
+                )));
+            }
             Ok(assembled)
         })
     }
@@ -1257,24 +1311,21 @@ impl WotNode {
         &self.protected
     }
 
-    /// Open a job-scoped [`SccacheProxy`] rooted under `<scratch_dir>/sccache`.
+    /// Open a job-scoped [`SccacheProxy`] rooted under `<scratch_dir>/sccache`, sharing the
+    /// node's live [`CapabilitySet`] so capability revocations apply immediately.
     pub fn sccache_proxy_for_job(
         &self,
         acl_domain_hash: ObjectId,
         ctx: BuildContext,
     ) -> Result<SccacheProxy, NodeError> {
-        let caps = self
-            .caps
-            .read()
-            .map(|g| g.iter().copied().collect::<Vec<_>>())
-            .unwrap_or_default();
         Ok(SccacheProxy::new(
             self.cfg.scratch_dir.join("sccache"),
             Arc::clone(&self.shared_sccache),
-            caps,
+            Vec::<MachineCapability>::new(),
             acl_domain_hash,
             ctx,
-        )?)
+        )?
+        .with_live_caps(Arc::clone(&self.caps)))
     }
 
     /// Perform `machine_hello` against the brain and run the `purge_epoch` scrubber across the
@@ -1433,6 +1484,7 @@ impl WotNode {
             .ws_id
             .clone()
             .unwrap_or_else(|| next_unique_id("ws"));
+        validate_ws_id(&ws_id)?;
         let entries = self.resolve_tree_entries(params.base_rev).await?;
 
         let mut allowed_entries = Vec::new();
@@ -1553,6 +1605,7 @@ impl WotNode {
     }
 
     fn get_ws(&self, ws_id: &str) -> Result<Arc<Mutex<WsRuntime>>, NodeError> {
+        validate_ws_id(ws_id)?;
         self.workspaces
             .read()
             .expect("ws lock")
@@ -1581,13 +1634,19 @@ impl WotNode {
         let mut manifest_changed = false;
 
         for ch in &report.changes {
-            if g.persisted.mode == WorkspaceMode::AgentManaged
-                && self.protected.is_protected(&ch.path)
+            let is_agent = g.persisted.mode == WorkspaceMode::AgentManaged;
+            if (is_agent && self.protected.is_protected(&ch.path))
+                || !g.persisted.grant.allows_write(
+                    &g.persisted.repo,
+                    &ch.path,
+                    is_agent,
+                    &self.protected,
+                )
             {
                 return Err(NodeError::Wire {
                     code: WireErrorCode::GrantDenied,
                     message: format!(
-                        "protected path `{}` is read-only for agent sessions (§4.3)",
+                        "path `{}` is not writable under session delegation grant",
                         ch.path
                     ),
                 });
@@ -1630,13 +1689,28 @@ impl WotNode {
                         let blob_id = if ch.kind == ChangeKind::ModeChanged {
                             ch.new_id.unwrap_or(ObjectId::ZERO)
                         } else {
-                            let bytes = fs::read(g.root.join(&ch.path))?;
+                            let (bytes, _) = read_regular_nofollow_under(
+                                &g.root,
+                                &ch.path,
+                                MAX_FETCH_OBJ_BYTES,
+                            )?;
                             self.cache.ingest_content(&bytes)?
                         };
-                        let mtime = ch.mtime_ns.unwrap_or_else(|| {
-                            g.persisted.mtime_ledger.stamp_changed(&ch.path, now)
-                        });
-                        g.persisted.mtime_ledger.observe(&ch.path, mtime);
+                        let high_water = g.persisted.mtime_ledger.high_water_ns();
+                        let mtime = match ch.mtime_ns {
+                            Some(fs_ns) if fs_ns > high_water => {
+                                g.persisted.mtime_ledger.stamp_changed(&ch.path, fs_ns)
+                            }
+                            _ => {
+                                let stamped =
+                                    g.persisted.mtime_ledger.stamp_changed(&ch.path, now);
+                                let _ = g
+                                    .persisted
+                                    .mtime_ledger
+                                    .apply_to_fs(&g.root, [ch.path.as_str()]);
+                                stamped
+                            }
+                        };
                         g.persisted.current_entries.insert(
                             ch.path.clone(),
                             MaterializedState::File {
@@ -1766,9 +1840,16 @@ impl WotNode {
             return Ok(root);
         }
 
-        // Ensure all blobs referenced by `current_entries` are available (skip purged ones).
+        // Ensure all readable blobs referenced by `current_entries` are available (skip purged
+        // or grant-denied ones).
         let mut mount_entries = Vec::with_capacity(persisted.current_entries.len());
+        let mut wake_deny_prefixes: Vec<String> =
+            persisted.grant.deny_prefixes.iter().cloned().collect();
         for (p, st) in &persisted.current_entries {
+            if !persisted.grant.allows_read(&persisted.repo, p) {
+                wake_deny_prefixes.push(p.clone());
+                continue;
+            }
             match st {
                 MaterializedState::File { blob, exec, .. } => {
                     if !self.cache.is_purged(blob) {
@@ -1798,7 +1879,7 @@ impl WotNode {
         let opts = MaterializeOptions {
             sparse_paths: persisted.sparse_paths.clone(),
             acl: AclMask {
-                deny_prefixes: persisted.grant.deny_prefixes.iter().cloned().collect(),
+                deny_prefixes: wake_deny_prefixes,
             },
             host: HostFs::detect(&root),
             ..MaterializeOptions::default()
@@ -1835,10 +1916,11 @@ impl WotNode {
         // Snapshot first so `current_entries` reflects latest working-tree edits.
         let _ = self.ws_snapshot(ws_id)?;
 
-        let (base_rev, sparse_paths, grant) = {
+        let (repo, base_rev, sparse_paths, grant) = {
             let ws = self.get_ws(ws_id)?;
             let g = ws.lock().expect("ws rec lock");
             (
+                g.persisted.repo.clone(),
                 g.persisted.base_rev,
                 g.persisted.sparse_paths.clone(),
                 g.persisted.grant.clone(),
@@ -1848,8 +1930,8 @@ impl WotNode {
         let base_entries = self.resolve_tree_entries(base_rev).await?;
         let target_entries = self.resolve_tree_entries(target_rev).await?;
 
-        let base_map = to_state_map(&self.cache, &base_entries, &grant, &sparse_paths)?;
-        let target_map = to_state_map(&self.cache, &target_entries, &grant, &sparse_paths)?;
+        let base_map = to_state_map(&self.cache, &repo, &base_entries, &grant, &sparse_paths)?;
+        let target_map = to_state_map(&self.cache, &repo, &target_entries, &grant, &sparse_paths)?;
 
         let ws = self.get_ws(ws_id)?;
         let mut g = ws.lock().expect("ws rec lock");
@@ -1897,7 +1979,8 @@ impl WotNode {
                         next_entries.insert(path.clone(), st.clone());
                     }
                     None => {
-                        let _ = fs::remove_file(g.root.join(&path));
+                        let full = safe_join_rel(&g.root, &path)?;
+                        let _ = fs::remove_file(full);
                         g.persisted.mtime_ledger.remove(&path);
                     }
                 }
@@ -1962,7 +2045,7 @@ impl WotNode {
                             &inc_label,
                         );
                         let exec = *me || *te;
-                        let dst = g.root.join(&path);
+                        let dst = safe_join_rel(&g.root, &path)?;
                         if let Some(p) = dst.parent() {
                             fs::create_dir_all(p)?;
                         }
@@ -2151,7 +2234,7 @@ impl WotNode {
         let cwd = if action.relative_cwd.is_empty() {
             root.clone()
         } else {
-            root.join(&action.relative_cwd)
+            resolve_dir_nofollow_under(&root, &action.relative_cwd)?
         };
         let mut spec = SandboxSpec::new(&run_id, &root, &control_dir, action.argv.clone());
         spec.cwd = cwd;
@@ -2187,29 +2270,19 @@ impl WotNode {
         let stdout_id = self.cache.ingest_content(&outcome.stdout)?;
         let stderr_id = self.cache.ingest_content(&outcome.stderr)?;
 
-        let mut out_entries = Vec::new();
+        let mut collected_outputs: Vec<(Vec<String>, ObjectId, u64, bool)> = Vec::new();
         for rel in &action.declared_outputs {
-            let p = outcome.root.path().join(rel);
-            if let Ok(meta) = fs::symlink_metadata(&p)
-                && meta.is_file()
-            {
-                let bytes = fs::read(&p)?;
-                let blob_id = self.cache.ingest_content(&bytes)?;
-                out_entries.push(TreeEntry {
-                    name: rel.as_bytes().to_vec(),
-                    kind: EntryKind::File,
-                    id: EntryId::Wot(blob_id),
-                    size: bytes.len() as u64,
-                });
+            let segs = validate_rel_segments(rel)?;
+            match read_regular_nofollow_under(outcome.root.path(), rel, MAX_FETCH_OBJ_BYTES) {
+                Ok((bytes, exec)) => {
+                    let blob_id = self.cache.ingest_content(&bytes)?;
+                    collected_outputs.push((segs, blob_id, bytes.len() as u64, exec));
+                }
+                Err(NodeError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
         }
-        let output_tree = TreeObject::new(out_entries, None)
-            .map_err(|e| NodeError::Object(e.to_string()))?;
-        let output_tree_bytes = WotObject::Tree(output_tree)
-            .to_cbor_bytes()
-            .map_err(|e| NodeError::Object(e.to_string()))?;
-        let output_tree_id = ObjectId::hash_bytes(&output_tree_bytes);
-        self.cache.ingest_object(output_tree_id, &output_tree_bytes)?;
+        let output_tree_id = build_nested_output_tree(&self.cache, &collected_outputs)?;
 
         // Explicitly drop sandbox root after collecting outputs.
         let duration_ms = u64::try_from(outcome.duration.as_millis()).unwrap_or(u64::MAX);
@@ -2264,22 +2337,349 @@ fn save_ws_meta(path: &Path, state: &PersistedWsState) -> Result<(), NodeError> 
     Ok(())
 }
 
+fn validate_ws_id(ws_id: &str) -> Result<(), NodeError> {
+    if ws_id.is_empty()
+        || ws_id == "."
+        || ws_id == ".."
+        || ws_id.contains('/')
+        || ws_id.contains('\\')
+        || ws_id.contains(':')
+        || ws_id.contains('\0')
+    {
+        return Err(NodeError::Workspace(
+            ws_id.to_owned(),
+            "invalid workspace id".into(),
+        ));
+    }
+    let mut comps = Path::new(ws_id).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(NodeError::Workspace(
+            ws_id.to_owned(),
+            "invalid workspace id".into(),
+        )),
+    }
+}
+
+fn validate_rel_segments(rel: &str) -> Result<Vec<String>, NodeError> {
+    if rel.is_empty() || rel.contains('\0') || rel.contains('\\') {
+        return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+            path: rel.to_owned(),
+            reason: "empty or invalid relative path".into(),
+        }));
+    }
+    let mut out = Vec::new();
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                path: rel.to_owned(),
+                reason: "path must be canonical relative POSIX components without `.` or `..`"
+                    .into(),
+            }));
+        }
+        out.push(seg.to_owned());
+    }
+    Ok(out)
+}
+
+fn safe_join_rel(root: &Path, rel: &str) -> Result<PathBuf, NodeError> {
+    let segs = validate_rel_segments(rel)?;
+    let mut cur = root.to_path_buf();
+    for seg in segs {
+        cur.push(seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur)
+            && meta.file_type().is_symlink()
+        {
+            return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                path: rel.to_owned(),
+                reason: "path crosses a symlink component".into(),
+            }));
+        }
+    }
+    Ok(cur)
+}
+
+fn resolve_dir_nofollow_under(root: &Path, rel: &str) -> Result<PathBuf, NodeError> {
+    let segs = validate_rel_segments(rel)?;
+    let mut cur = root.to_path_buf();
+    for seg in segs {
+        cur.push(seg);
+        let meta = fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                path: rel.to_owned(),
+                reason: "directory path traverses a symlink or non-directory".into(),
+            }));
+        }
+    }
+    Ok(cur)
+}
+
+fn read_regular_nofollow_under(
+    root: &Path,
+    rel: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, bool), NodeError> {
+    let segs = validate_rel_segments(rel)?;
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let root_c = CString::new(root.as_os_str().as_bytes()).map_err(|_| {
+            NodeError::CacheMount(CacheMountError::PathRefused {
+                path: rel.to_owned(),
+                reason: "NUL byte in root path".into(),
+            })
+        })?;
+        // SAFETY: `root_c` is valid NUL-terminated.
+        let root_raw = unsafe {
+            libc::open(
+                root_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_raw < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: `root_raw` was just opened.
+        let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+        for seg in &segs[..segs.len() - 1] {
+            let seg_c = CString::new(seg.as_bytes()).map_err(|_| {
+                NodeError::CacheMount(CacheMountError::PathRefused {
+                    path: rel.to_owned(),
+                    reason: "NUL byte in path segment".into(),
+                })
+            })?;
+            // SAFETY: `dir_fd` is an open directory fd and `seg_c` is NUL-terminated.
+            let next = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    seg_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                        path: rel.to_owned(),
+                        reason: "intermediate symlink refused".into(),
+                    }));
+                }
+                return Err(err.into());
+            }
+            // SAFETY: `next` was just opened via `openat`.
+            dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+        }
+
+        let leaf_c = CString::new(segs[segs.len() - 1].as_bytes()).map_err(|_| {
+            NodeError::CacheMount(CacheMountError::PathRefused {
+                path: rel.to_owned(),
+                reason: "NUL byte in file name".into(),
+            })
+        })?;
+        // SAFETY: `dir_fd` is open and `leaf_c` is NUL-terminated; `O_NOFOLLOW` rejects symlinks
+        // and `O_NONBLOCK` prevents stalling on FIFOs/devices prior to `fstat`.
+        let file_raw = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if file_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP) {
+                return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                    path: rel.to_owned(),
+                    reason: "output symlink refused".into(),
+                }));
+            }
+            return Err(err.into());
+        }
+        // SAFETY: `file_raw` was just opened via `openat`.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(file_raw) });
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                path: rel.to_owned(),
+                reason: "path is not a regular file".into(),
+            }));
+        }
+        if meta.len() > max_bytes {
+            return Err(NodeError::Wire {
+                code: WireErrorCode::SizeLimitExceeded,
+                message: format!("file `{rel}` exceeds {max_bytes} bytes"),
+            });
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(max_bytes + 1).read_to_end(&mut buf)?;
+        if (buf.len() as u64) > max_bytes {
+            return Err(NodeError::Wire {
+                code: WireErrorCode::SizeLimitExceeded,
+                message: format!("file `{rel}` grew beyond {max_bytes} bytes during read"),
+            });
+        }
+        let exec = (meta.permissions().mode() & 0o111) != 0;
+        Ok((buf, exec))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cur = root.to_path_buf();
+        for seg in &segs {
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur)?;
+            if meta.file_type().is_symlink() {
+                return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                    path: rel.to_owned(),
+                    reason: "symlink refused".into(),
+                }));
+            }
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            opts.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let file = opts.open(&cur)?;
+        let meta = file.metadata()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(NodeError::CacheMount(CacheMountError::PathRefused {
+                path: rel.to_owned(),
+                reason: "path is not a regular file".into(),
+            }));
+        }
+        if meta.len() > max_bytes {
+            return Err(NodeError::Wire {
+                code: WireErrorCode::SizeLimitExceeded,
+                message: format!("file `{rel}` exceeds {max_bytes} bytes"),
+            });
+        }
+        let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        file.take(max_bytes + 1).read_to_end(&mut buf)?;
+        if (buf.len() as u64) > max_bytes {
+            return Err(NodeError::Wire {
+                code: WireErrorCode::SizeLimitExceeded,
+                message: format!("file `{rel}` grew beyond {max_bytes} bytes during read"),
+            });
+        }
+        Ok((buf, false))
+    }
+}
+
+enum OutTreeNode {
+    File {
+        blob_id: ObjectId,
+        size: u64,
+        exec: bool,
+    },
+    Dir(BTreeMap<String, OutTreeNode>),
+}
+
+fn insert_out_node(
+    dir: &mut BTreeMap<String, OutTreeNode>,
+    segs: &[String],
+    blob_id: ObjectId,
+    size: u64,
+    exec: bool,
+) -> Result<(), NodeError> {
+    let (head, tail) = segs
+        .split_first()
+        .ok_or_else(|| NodeError::Object("empty declared output path".into()))?;
+    if tail.is_empty() {
+        match dir.get(head) {
+            Some(OutTreeNode::Dir(_)) => {
+                return Err(NodeError::Object(format!(
+                    "declared output `{head}` collides with directory of same name"
+                )));
+            }
+            Some(OutTreeNode::File { .. }) => {
+                return Err(NodeError::Object(format!(
+                    "duplicate declared output `{head}`"
+                )));
+            }
+            None => {
+                dir.insert(head.clone(), OutTreeNode::File { blob_id, size, exec });
+                return Ok(());
+            }
+        }
+    }
+    match dir
+        .entry(head.clone())
+        .or_insert_with(|| OutTreeNode::Dir(BTreeMap::new()))
+    {
+        OutTreeNode::Dir(sub) => insert_out_node(sub, tail, blob_id, size, exec),
+        OutTreeNode::File { .. } => Err(NodeError::Object(format!(
+            "declared output `{head}` collides with file of same name"
+        ))),
+    }
+}
+
+fn encode_out_dir(
+    cache: &ObjectCache,
+    dir: &BTreeMap<String, OutTreeNode>,
+) -> Result<ObjectId, NodeError> {
+    let mut entries = Vec::with_capacity(dir.len());
+    for (name, node) in dir {
+        let entry = match node {
+            OutTreeNode::File {
+                blob_id,
+                size,
+                exec,
+            } => TreeEntry {
+                name: name.as_bytes().to_vec(),
+                kind: if *exec { EntryKind::Exec } else { EntryKind::File },
+                id: EntryId::Wot(*blob_id),
+                size: *size,
+            },
+            OutTreeNode::Dir(sub) => {
+                let sub_id = encode_out_dir(cache, sub)?;
+                TreeEntry {
+                    name: name.as_bytes().to_vec(),
+                    kind: EntryKind::Tree,
+                    id: EntryId::Wot(sub_id),
+                    size: 0,
+                }
+            }
+        };
+        entries.push(entry);
+    }
+    let tree = TreeObject::new(entries, None).map_err(|e| NodeError::Object(e.to_string()))?;
+    let bytes = WotObject::Tree(tree)
+        .to_cbor_bytes()
+        .map_err(|e| NodeError::Object(e.to_string()))?;
+    let id = ObjectId::hash_bytes(&bytes);
+    cache.ingest_object(id, &bytes)?;
+    Ok(id)
+}
+
+fn build_nested_output_tree(
+    cache: &ObjectCache,
+    files: &[(Vec<String>, ObjectId, u64, bool)],
+) -> Result<ObjectId, NodeError> {
+    let mut root = BTreeMap::new();
+    for (segs, blob_id, size, exec) in files {
+        insert_out_node(&mut root, segs, *blob_id, *size, *exec)?;
+    }
+    encode_out_dir(cache, &root)
+}
+
 fn to_state_map(
     cache: &ObjectCache,
+    repo: &str,
     entries: &[MountEntry],
     grant: &DelegationGrant,
     sparse: &Option<Vec<String>>,
 ) -> Result<BTreeMap<String, MaterializedState>, NodeError> {
     let mut map = BTreeMap::new();
     for e in entries {
-        if !grant.allows_read("", &e.path) && !matches!(grant.repos, wot_model::RepoScope::Allow(_)) {
-            // Check path access below anyway.
-        }
-        let path_denied = grant.deny_prefixes.iter().any(|p| {
-            let p = p.trim_end_matches('/');
-            !p.is_empty() && (e.path == p || e.path.starts_with(&format!("{p}/")))
-        });
-        if path_denied {
+        if !grant.allows_read(repo, &e.path) {
             continue;
         }
         if let Some(sp) = sparse {
@@ -2326,7 +2726,7 @@ fn apply_state_to_disk(
     rel: &str,
     st: &MaterializedState,
 ) -> Result<(), NodeError> {
-    let dst = root.join(rel);
+    let dst = safe_join_rel(root, rel)?;
     if let Some(p) = dst.parent() {
         fs::create_dir_all(p)?;
     }
@@ -2479,7 +2879,7 @@ fn write_sidecar(
         }
         _ => sidecar_name,
     };
-    let full = root.join(&sidecar_rel);
+    let full = safe_join_rel(root, &sidecar_rel)?;
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -2563,5 +2963,70 @@ mod tests {
             cfg.sccache_sock,
             PathBuf::from("/var/run/wot-node/sccache.sock")
         );
+    }
+
+    #[tokio::test]
+    async fn mtls_client_rejects_req_id_mismatch_and_oversized_fetch_total_len() {
+        let brain_key = SigningKey::from_bytes(&[71u8; 32]);
+        let dev_key = SigningKey::from_bytes(&[72u8; 32]);
+        let srv_cfg = Arc::new(
+            build_mtls_server_config(&brain_key, vec![dev_key.verifying_key().to_bytes()]).unwrap(),
+        );
+        let acceptor = TlsAcceptor::from(srv_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let limits = FrameLimits::default();
+            for mode in [0u8, 1u8] {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(tcp).await.unwrap();
+                let mut buf = Vec::new();
+                let frame = read_async_frame(&mut tls, &mut buf, limits)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let req = frame.header_as::<WireRequest>().unwrap();
+                let reply = match mode {
+                    // 0: mismatched req_id on machine_hello
+                    0 => WireReply::ok(
+                        "wrong-req-id",
+                        serde_json::json!({
+                            "brain_purge_epoch": 0u64,
+                            "missed_tombs": [],
+                        }),
+                    ),
+                    // 1: valid req_id on fetch_obj but abusive 500 MiB total_len
+                    _ => WireReply::ok(
+                        &req.req_id,
+                        serde_json::json!({
+                            "total_len": 500u64 * 1024 * 1024,
+                            "chunks": 1u64,
+                        }),
+                    ),
+                };
+                let f = Frame::from_header(&reply, Vec::new(), limits).unwrap();
+                write_async_frame(&mut tls, &f, limits).await.unwrap();
+            }
+        });
+
+        let client = MtlsBrainClient::new(
+            addr.to_string(),
+            &dev_key,
+            "m-test",
+            brain_key.verifying_key().to_bytes(),
+        )
+        .unwrap();
+
+        let err1 = client.machine_hello("m-test", 0, 1024).await.unwrap_err();
+        assert!(err1.to_string().contains("req_id"), "unexpected error: {err1}");
+
+        let err2 = client
+            .fetch_obj(ObjectId::hash_bytes(b"anything"))
+            .await
+            .unwrap_err();
+        assert_eq!(err2.wire_code(), WireErrorCode::SizeLimitExceeded);
+
+        srv.await.unwrap();
     }
 }

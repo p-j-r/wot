@@ -33,7 +33,10 @@
     %% framing codec (exposed for tests and internal connection handlers)
     encode_frame/2,
     decode_frame/1,
-    %% listener worker entrypoints
+    %% listener & connection supervisor entrypoints
+    start_conn_sup/0,
+    start_conn_worker/2,
+    conn_entry_proc/2,
     start_tls_listener/1,
     start_unix_listener/1,
     tls_listener_init/2,
@@ -42,6 +45,7 @@
 
 -define(MAX_CONTROL_FRAME, 4194304).  %% 4 MiB (§21.1)
 -define(MAX_STREAM_CHUNK, 1048576).   %% 1 MiB (§21.1)
+-define(MAX_FOLLOWUP_FRAMES, 256).    %% 256 chunks / <=256 MiB per streamed request
 -define(ETF_VERSION, 131).            %% Erlang External Term Format magic byte
 -define(PT_TLS_PORT, {wot_api_sup, tls_port}).
 -define(PT_UNIX_PATH, {wot_api_sup, unix_socket_path}).
@@ -122,6 +126,21 @@ brain_cert_der() ->
 %% `supervisor` Callback
 %%--------------------------------------------------------------------
 
+init(conn_sup) ->
+    SupFlags = #{
+        strategy => simple_one_for_one,
+        intensity => 100,
+        period => 10
+    },
+    ConnSpec = #{
+        id => wot_api_conn,
+        start => {?MODULE, start_conn_worker, []},
+        restart => temporary,
+        shutdown => 5000,
+        type => worker,
+        modules => [?MODULE]
+    },
+    {ok, {SupFlags, [ConnSpec]}};
 init(Opts) ->
     _ = ensure_brain_cert(Opts),
     SupFlags = #{
@@ -153,6 +172,14 @@ init(Opts) ->
             shutdown => 5000,
             type => worker,
             modules => [wot_api_srv]
+        },
+        #{
+            id => wot_api_conn_sup,
+            start => {?MODULE, start_conn_sup, []},
+            restart => permanent,
+            shutdown => infinity,
+            type => supervisor,
+            modules => [?MODULE]
         }
     ],
     TlsChildren = case maps:get(enable_tls, Opts, application:get_env(wot_api, enable_tls, true)) of
@@ -241,20 +268,25 @@ load_or_generate_ed25519_key(KeyPath) when is_list(KeyPath), KeyPath =/= "" ->
             case byte_size(Trimmed) of
                 64 ->
                     try binary:decode_hex(Trimmed) of
-                        Seed -> crypto:generate_key(eddsa, ed25519, Seed)
+                        Seed when byte_size(Seed) =:= 32 ->
+                            crypto:generate_key(eddsa, ed25519, Seed);
+                        _ ->
+                            erlang:error({brain_key_corrupt, KeyPath})
                     catch
-                        _:_ -> generate_and_maybe_persist_seed(KeyPath)
+                        _:_ -> erlang:error({brain_key_corrupt, KeyPath})
                     end;
                 _ ->
                     try base64:decode(Trimmed) of
                         <<Seed:32/binary>> -> crypto:generate_key(eddsa, ed25519, Seed);
-                        _ -> generate_and_maybe_persist_seed(KeyPath)
+                        _ -> erlang:error({brain_key_corrupt, KeyPath})
                     catch
-                        _:_ -> generate_and_maybe_persist_seed(KeyPath)
+                        _:_ -> erlang:error({brain_key_corrupt, KeyPath})
                     end
             end;
-        {error, _} ->
-            generate_and_maybe_persist_seed(KeyPath)
+        {error, enoent} ->
+            generate_and_maybe_persist_seed(KeyPath);
+        {error, Reason} ->
+            erlang:error({brain_key_unreadable, KeyPath, Reason})
     end;
 load_or_generate_ed25519_key(_) ->
     crypto:generate_key(eddsa, ed25519).
@@ -263,13 +295,21 @@ generate_and_maybe_persist_seed(KeyPath) ->
     {Pub32, Priv32} = crypto:generate_key(eddsa, ed25519),
     case KeyPath of
         "/etc/wotd/brain.key" ->
-            %% Default unconfigured FHS path: only persist if `/etc/wotd` already exists and is writable.
+            %% Default unconfigured FHS path: persist only if `/etc/wotd` already exists; fail closed on write error.
             case filelib:is_dir("/etc/wotd") of
-                true -> _ = write_private_seed(KeyPath, Priv32);
-                false -> ok
+                true ->
+                    case write_private_seed(KeyPath, Priv32) of
+                        ok -> ok;
+                        {error, Reason} -> erlang:error({brain_key_unwritable, KeyPath, Reason})
+                    end;
+                false ->
+                    ok
             end;
         _ ->
-            _ = write_private_seed(KeyPath, Priv32)
+            case write_private_seed(KeyPath, Priv32) of
+                ok -> ok;
+                {error, Reason} -> erlang:error({brain_key_unwritable, KeyPath, Reason})
+            end
     end,
     {Pub32, Priv32}.
 
@@ -358,12 +398,52 @@ tls_owner_loop(Parent, ListenSock, Acceptor) ->
             tls_owner_loop(Parent, ListenSock, Acceptor)
     end.
 
+start_conn_sup() ->
+    supervisor:start_link({local, wot_api_conn_sup}, ?MODULE, conn_sup).
+
+start_conn_worker(Kind, Sock) ->
+    {ok, proc_lib:spawn_link(?MODULE, conn_entry_proc, [Kind, Sock])}.
+
+conn_entry_proc(tls, TransportSock) ->
+    tls_conn_entry(TransportSock);
+conn_entry_proc(unix, ClientSock) ->
+    unix_conn_entry(ClientSock).
+
+start_supervised_conn(Kind, Sock) ->
+    case whereis(wot_api_conn_sup) of
+        Sup when is_pid(Sup) ->
+            case supervisor:start_child(Sup, [Kind, Sock]) of
+                {ok, Pid} ->
+                    handoff_conn_sock(Kind, Sock, Pid);
+                {error, _} ->
+                    close_raw_sock(Kind, Sock)
+            end;
+        undefined ->
+            Pid = spawn(fun() -> conn_entry_proc(Kind, Sock) end),
+            handoff_conn_sock(Kind, Sock, Pid)
+    end.
+
+handoff_conn_sock(Kind, Sock, Pid) ->
+    CtrlRes = case Kind of
+        tls -> ssl:controlling_process(Sock, Pid);
+        unix -> gen_tcp:controlling_process(Sock, Pid)
+    end,
+    case CtrlRes of
+        ok ->
+            Pid ! go,
+            ok;
+        {error, _} ->
+            Pid ! cancel,
+            close_raw_sock(Kind, Sock)
+    end.
+
+close_raw_sock(tls, Sock) -> _ = ssl:close(Sock), ok;
+close_raw_sock(unix, Sock) -> _ = gen_tcp:close(Sock), ok.
+
 tls_accept_loop(ListenSock) ->
     case ssl:transport_accept(ListenSock, 1000) of
         {ok, TransportSock} ->
-            Pid = spawn(fun() -> tls_conn_entry(TransportSock) end),
-            _ = ssl:controlling_process(TransportSock, Pid),
-            Pid ! go,
+            ok = start_supervised_conn(tls, TransportSock),
             tls_accept_loop(ListenSock);
         {error, timeout} ->
             tls_accept_loop(ListenSock);
@@ -376,24 +456,27 @@ tls_accept_loop(ListenSock) ->
 
 tls_conn_entry(TransportSock) ->
     receive
-        go -> ok
+        go ->
+            case ssl:handshake(TransportSock, 10000) of
+                {ok, SslSock} ->
+                    ConnCaller = inspect_tls_peer_cert(SslSock),
+                    case ConnCaller of
+                        {reject_peer_cert, _} ->
+                            _ = ssl:close(SslSock),
+                            ok;
+                        _ ->
+                            conn_frame_loop({ssl, SslSock}, tls, ConnCaller, <<>>)
+                    end;
+                {error, _} ->
+                    _ = ssl:close(TransportSock),
+                    ok
+            end;
+        cancel ->
+            _ = ssl:close(TransportSock),
+            ok
     after 5000 ->
         _ = ssl:close(TransportSock),
         exit(normal)
-    end,
-    case ssl:handshake(TransportSock, 10000) of
-        {ok, SslSock} ->
-            ConnCaller = inspect_tls_peer_cert(SslSock),
-            case ConnCaller of
-                {reject_peer_cert, _} ->
-                    _ = ssl:close(SslSock),
-                    ok;
-                _ ->
-                    conn_frame_loop({ssl, SslSock}, tls, ConnCaller, <<>>)
-            end;
-        {error, _} ->
-            _ = ssl:close(TransportSock),
-            ok
     end.
 
 inspect_tls_peer_cert(SslSock) ->
@@ -448,7 +531,24 @@ try_listen_unix(Path) ->
     case filelib:ensure_dir(Path) of
         ok ->
             _ = file:delete(Path),
-            gen_tcp:listen(0, [{ifaddr, {local, Path}}, binary, {active, false}]);
+            case gen_tcp:listen(0, [{ifaddr, {local, Path}}, binary, {active, false}]) of
+                {ok, Sock} ->
+                    case os:type() of
+                        {win32, nt} ->
+                            {ok, Sock};
+                        _ ->
+                            case file:change_mode(Path, 8#0600) of
+                                ok ->
+                                    {ok, Sock};
+                                {error, ModeErr} ->
+                                    _ = gen_tcp:close(Sock),
+                                    _ = file:delete(Path),
+                                    {error, ModeErr}
+                            end
+                    end;
+                Err ->
+                    Err
+            end;
         {error, Reason} ->
             {error, Reason}
     end.
@@ -491,9 +591,7 @@ unix_owner_loop(Parent, ListenSock, BoundPath, Acceptor) ->
 unix_accept_loop(ListenSock) ->
     case gen_tcp:accept(ListenSock, 1000) of
         {ok, ClientSock} ->
-            Pid = spawn(fun() -> unix_conn_entry(ClientSock) end),
-            _ = gen_tcp:controlling_process(ClientSock, Pid),
-            Pid ! go,
+            ok = start_supervised_conn(unix, ClientSock),
             unix_accept_loop(ListenSock);
         {error, timeout} ->
             unix_accept_loop(ListenSock);
@@ -506,12 +604,15 @@ unix_accept_loop(ListenSock) ->
 
 unix_conn_entry(ClientSock) ->
     receive
-        go -> ok
+        go ->
+            conn_frame_loop({tcp, ClientSock}, unix, undefined, <<>>);
+        cancel ->
+            _ = gen_tcp:close(ClientSock),
+            ok
     after 5000 ->
         _ = gen_tcp:close(ClientSock),
         exit(normal)
-    end,
-    conn_frame_loop({tcp, ClientSock}, unix, undefined, <<>>).
+    end.
 
 cleanup_unix_socket() ->
     case persistent_term:get(?PT_UNIX_PATH, <<>>) of
@@ -527,32 +628,82 @@ cleanup_unix_socket() ->
 %%--------------------------------------------------------------------
 
 conn_frame_loop(Sock, Transport, ConnCaller, Buf0) ->
-    case read_one_frame(Sock, Buf0) of
-        {ok, HeaderMap, RawPayload, RestBuf} ->
-            FollowUpCount = wot_api_srv:expected_followup_frames(HeaderMap),
-            case read_n_frames(Sock, FollowUpCount, RestBuf, []) of
-                {ok, ExtraInFrames, NextBuf} ->
-                    ReplyFrames = wot_api_srv:handle_wire_request(
-                        ConnCaller,
-                        Transport,
-                        HeaderMap,
-                        RawPayload,
-                        ExtraInFrames
-                    ),
-                    case send_frames(Sock, ReplyFrames) of
-                        ok -> conn_frame_loop(Sock, Transport, ConnCaller, NextBuf);
-                        {error, _} -> sock_close(Sock)
-                    end;
-                {error, FrameErr} ->
-                    maybe_send_frame_error(Sock, FrameErr),
-                    sock_close(Sock)
-            end;
-        eof ->
-            sock_close(Sock);
-        {error, FrameErr} ->
-            maybe_send_frame_error(Sock, FrameErr),
+    try
+        case read_one_frame(Sock, Buf0) of
+            {ok, HeaderMap, RawPayload, RestBuf} ->
+                ReqId = to_bin_safe(maps:get(<<"req_id">>, HeaderMap, <<>>)),
+                FollowUpCount = wot_api_srv:expected_followup_frames(HeaderMap),
+                case validate_followup_budget(ConnCaller, Transport, HeaderMap, FollowUpCount) of
+                    ok ->
+                        case read_n_frames(Sock, FollowUpCount, RestBuf, []) of
+                            {ok, ExtraInFrames, NextBuf} ->
+                                ReplyFrames = wot_api_srv:handle_wire_request(
+                                    ConnCaller,
+                                    Transport,
+                                    HeaderMap,
+                                    RawPayload,
+                                    ExtraInFrames
+                                ),
+                                case send_frames(Sock, ReplyFrames) of
+                                    ok -> conn_frame_loop(Sock, Transport, ConnCaller, NextBuf);
+                                    {error, _} -> sock_close(Sock)
+                                end;
+                            {error, FrameErr} ->
+                                maybe_send_frame_error(Sock, ReqId, FrameErr),
+                                sock_close(Sock)
+                        end;
+                    {error, ErrCode} ->
+                        maybe_send_frame_error(Sock, ReqId, ErrCode),
+                        sock_close(Sock)
+                end;
+            eof ->
+                sock_close(Sock);
+            {error, FrameErr} ->
+                maybe_send_frame_error(Sock, <<>>, FrameErr),
+                sock_close(Sock)
+        end
+    catch
+        Class:Reason:_Stack ->
+            _ = maybe_send_frame_error(
+                Sock,
+                <<>>,
+                {internal_error, Class, Reason}
+            ),
             sock_close(Sock)
     end.
+
+validate_followup_budget(_ConnCaller, _Transport, _HeaderMap, 0) ->
+    ok;
+validate_followup_budget(_ConnCaller, _Transport, _HeaderMap, FollowUpCount)
+  when FollowUpCount > ?MAX_FOLLOWUP_FRAMES ->
+    {error, frame_too_large};
+validate_followup_budget(ConnCaller, Transport, HeaderMap, _FollowUpCount) ->
+    case maps:get(<<"op">>, HeaderMap, <<>>) of
+        Op when Op =:= <<"auth_challenge">>; Op =:= <<"auth_verify">> ->
+            {error, frame_too_large};
+        _ when is_map(ConnCaller) ->
+            ok;
+        _ ->
+            case maps:get(<<"token">>, HeaderMap, undefined) of
+                Tok when is_binary(Tok), byte_size(Tok) > 0 ->
+                    AuthRes = case Transport of
+                        unix -> wot_auth:authenticate_unix_token(Tok);
+                        tls -> wot_auth:authenticate_token(Tok)
+                    end,
+                    case AuthRes of
+                        {ok, _} -> ok;
+                        _ -> {error, unauthenticated}
+                    end;
+                _ ->
+                    {error, unauthenticated}
+            end
+    end.
+
+to_bin_safe(B) when is_binary(B) -> B;
+to_bin_safe(L) when is_list(L) -> unicode:characters_to_binary(L);
+to_bin_safe(A) when is_atom(A) -> atom_to_binary(A, utf8);
+to_bin_safe(I) when is_integer(I) -> integer_to_binary(I);
+to_bin_safe(_) -> <<>>.
 
 read_n_frames(_Sock, 0, Buf, Acc) ->
     {ok, lists:reverse(Acc), Buf};
@@ -589,19 +740,43 @@ read_one_frame(Sock, Buf) ->
             end
     end.
 
-maybe_send_frame_error(Sock, frame_too_large) ->
+maybe_send_frame_error(Sock, ReqId, frame_too_large) ->
     ErrHeader = #{
         <<"v">> => 1,
-        <<"req_id">> => <<>>,
+        <<"req_id">> => ReqId,
         <<"ok">> => false,
         <<"err">> => #{
             <<"code">> => <<"frame_too_large">>,
-            <<"msg">> => <<"wire frame exceeded MAX_CONTROL_FRAME (4 MiB) or MAX_STREAM_CHUNK (1 MiB)">>
+            <<"msg">> => <<"wire frame exceeded MAX_CONTROL_FRAME (4 MiB), MAX_STREAM_CHUNK (1 MiB), or chunk budget">>
         }
     },
     _ = sock_send(Sock, encode_frame(ErrHeader, <<>>)),
     ok;
-maybe_send_frame_error(_Sock, _OtherErr) ->
+maybe_send_frame_error(Sock, ReqId, unauthenticated) ->
+    ErrHeader = #{
+        <<"v">> => 1,
+        <<"req_id">> => ReqId,
+        <<"ok">> => false,
+        <<"err">> => #{
+            <<"code">> => <<"unauthenticated">>,
+            <<"msg">> => <<"streamed follow-up frames require valid authentication">>
+        }
+    },
+    _ = sock_send(Sock, encode_frame(ErrHeader, <<>>)),
+    ok;
+maybe_send_frame_error(Sock, ReqId, {internal_error, _, _}) ->
+    ErrHeader = #{
+        <<"v">> => 1,
+        <<"req_id">> => ReqId,
+        <<"ok">> => false,
+        <<"err">> => #{
+            <<"code">> => <<"brain_unreachable">>,
+            <<"msg">> => <<"internal frame handler error">>
+        }
+    },
+    _ = sock_send(Sock, encode_frame(ErrHeader, <<>>)),
+    ok;
+maybe_send_frame_error(_Sock, _ReqId, _OtherErr) ->
     ok.
 
 send_frames(_Sock, []) ->
@@ -615,7 +790,8 @@ send_frames(Sock, [{HeaderMap, RawPayload} | Rest]) ->
             end
     catch
         error:{frame_too_large, _, _} ->
-            maybe_send_frame_error(Sock, frame_too_large),
+            ReqId = to_bin_safe(maps:get(<<"req_id">>, HeaderMap, <<>>)),
+            maybe_send_frame_error(Sock, ReqId, frame_too_large),
             {error, frame_too_large}
     end.
 

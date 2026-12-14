@@ -436,7 +436,10 @@ apply_single_ref_cas(Repo, RefName, ExpSeq, ExpHeadOpt, NewRevRaw, Who, WhenNs, 
                         <<"old_rev">> => wot_ref:format_blake3(?ZERO32),
                         <<"new_rev">> => wot_ref:format_blake3(?ZERO32),
                         <<"prev_sha256">> => wot_ref:format_sha256(?ZERO32),
-                        <<"entry_sha256">> => wot_ref:format_sha256(GenSha)
+                        <<"entry_sha256">> => wot_ref:format_sha256(GenSha),
+                        <<"who">> => <<"system">>,
+                        <<"when_ns">> => WhenNs,
+                        <<"reason">> => <<"genesis">>
                     },
                     EntrySha = ref_log_entry_sha256(1, GenSha, Who, WhenNs, Reason, ?ZERO32, NewRevRaw),
                     UpdRow = #{
@@ -446,7 +449,10 @@ apply_single_ref_cas(Repo, RefName, ExpSeq, ExpHeadOpt, NewRevRaw, Who, WhenNs, 
                         <<"old_rev">> => wot_ref:format_blake3(?ZERO32),
                         <<"new_rev">> => wot_ref:format_blake3(NewRevRaw),
                         <<"prev_sha256">> => wot_ref:format_sha256(GenSha),
-                        <<"entry_sha256">> => wot_ref:format_sha256(EntrySha)
+                        <<"entry_sha256">> => wot_ref:format_sha256(EntrySha),
+                        <<"who">> => Who,
+                        <<"when_ns">> => WhenNs,
+                        <<"reason">> => Reason
                     },
                     Refs1 = maps:put({Repo, RefName}, #{head => NewRevRaw, seq => 1, log_tip => EntrySha}, State#wot_ra_state.refs),
                     Logs1 = maps:put({Repo, RefName, 0}, GenRow,
@@ -472,7 +478,10 @@ apply_single_ref_cas(Repo, RefName, ExpSeq, ExpHeadOpt, NewRevRaw, Who, WhenNs, 
                         <<"old_rev">> => wot_ref:format_blake3(CurHead),
                         <<"new_rev">> => wot_ref:format_blake3(NewRevRaw),
                         <<"prev_sha256">> => wot_ref:format_sha256(LogTip),
-                        <<"entry_sha256">> => wot_ref:format_sha256(EntrySha)
+                        <<"entry_sha256">> => wot_ref:format_sha256(EntrySha),
+                        <<"who">> => Who,
+                        <<"when_ns">> => WhenNs,
+                        <<"reason">> => Reason
                     },
                     Refs1 = maps:put({Repo, RefName}, #{head => NewRevRaw, seq => NextSeq, log_tip => EntrySha}, State#wot_ra_state.refs),
                     Logs1 = maps:put({Repo, RefName, NextSeq}, UpdRow, State#wot_ra_state.ref_logs),
@@ -576,7 +585,13 @@ persist_to_engine(EnginePort, Ops) ->
 -spec sync_leader_to_engine(#wot_ra_state{}) -> ok.
 sync_leader_to_engine(#wot_ra_state{engine_port = undefined}) ->
     ok;
-sync_leader_to_engine(#wot_ra_state{engine_port = Port, kv = Kv}) ->
+sync_leader_to_engine(#wot_ra_state{
+    engine_port = Port,
+    refs = Refs,
+    ref_logs = RefLogs,
+    main_seq = MainSeqs,
+    kv = Kv
+}) ->
     case is_port_alive(Port) of
         false ->
             ok;
@@ -587,6 +602,58 @@ sync_leader_to_engine(#wot_ra_state{engine_port = Port, kv = Kv}) ->
                 end,
                 Kv
             ),
+            maps:foreach(
+                fun({Repo, RefName}, #{head := HeadRaw, seq := Seq, log_tip := LogTipRaw}) ->
+                    try
+                        Val = wot_ref:cbor_encode(#{
+                            0 => {bytes, HeadRaw},
+                            1 => Seq,
+                            2 => {bytes, LogTipRaw}
+                        }),
+                        wot_ref:engine_kv_put(Port, <<"ref_heads">>, wot_ref:ref_heads_key(Repo, RefName), Val)
+                    catch
+                        _:_ -> ok
+                    end
+                end,
+                Refs
+            ),
+            maps:foreach(
+                fun({Repo, RefName, Seq}, RowMap) ->
+                    try
+                        PrevSha = wot_ref:parse_sha256(maps:get(<<"prev_sha256">>, RowMap, ?ZERO32)),
+                        EntrySha = wot_ref:parse_sha256(maps:get(<<"entry_sha256">>, RowMap, ?ZERO32)),
+                        OldRev = wot_ref:parse_blake3(maps:get(<<"old_rev">>, RowMap, ?ZERO32)),
+                        NewRev = wot_ref:parse_blake3(maps:get(<<"new_rev">>, RowMap, ?ZERO32)),
+                        Who = wot_ref:to_bin(maps:get(<<"who">>, RowMap, <<"system">>)),
+                        WhenNs = maps:get(<<"when_ns">>, RowMap, 0),
+                        Reason = wot_ref:to_bin(maps:get(<<"reason">>, RowMap, <<>>)),
+                        Val = wot_ref:cbor_encode(#{
+                            0 => {bytes, PrevSha},
+                            1 => Who,
+                            2 => WhenNs,
+                            3 => Reason,
+                            4 => {bytes, OldRev},
+                            5 => {bytes, NewRev},
+                            6 => {bytes, EntrySha}
+                        }),
+                        wot_ref:engine_kv_put(Port, <<"ref_logs">>, wot_ref:ref_logs_key(Repo, RefName, Seq), Val)
+                    catch
+                        _:_ -> ok
+                    end
+                end,
+                RefLogs
+            ),
+            maps:foreach(
+                fun({Repo, Seq}, #{revision := RevRaw, tree := TreeRaw, landed_ns := LandedNs}) ->
+                    try
+                        Val = <<RevRaw:32/binary, TreeRaw:32/binary, LandedNs:64/signed-big>>,
+                        wot_ref:engine_kv_put(Port, <<"main_seq">>, wot_ref:main_seq_key(Repo, Seq), Val)
+                    catch
+                        _:_ -> ok
+                    end
+                end,
+                MainSeqs
+            ),
             ok
     end.
 
@@ -596,7 +663,8 @@ persist_one_op(EnginePort, {kv_put, Part, Key, Val}) ->
 persist_one_op(EnginePort, {kv_cas, Part, Key, Expected, Val}) ->
     _ = wot_ref:engine_kv_cas(EnginePort, Part, Key, Expected, Val),
     ok;
-persist_one_op(_EnginePort, {kv_delete, _Part, _Key}) ->
+persist_one_op(EnginePort, {kv_delete, Part, Key}) ->
+    _ = wot_ref:engine_kv_delete(EnginePort, Part, Key),
     ok;
 persist_one_op(EnginePort, {ref_cas, U}) ->
     Repo = wot_ref:to_bin(get_u(U, <<"repo">>, repo, <<>>)),

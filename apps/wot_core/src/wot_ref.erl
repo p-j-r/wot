@@ -17,6 +17,9 @@
     cas/2,
     cas/3,
     refresh/2,
+    notify_committed/5,
+    validate_repo_id/1,
+    blake3_hash/1,
     %% Shared §19.1/§20.1 CBOR & KV helpers used across wot_core
     cbor_encode/1,
     cbor_decode/1,
@@ -38,6 +41,8 @@
     engine_kv_put/4,
     engine_kv_cas/4,
     engine_kv_cas/5,
+    engine_kv_delete/2,
+    engine_kv_delete/3,
     to_bin/1
 ]).
 
@@ -72,7 +77,13 @@ start_link(Repo, RefName) ->
 
 -spec start_link(binary(), binary(), map()) -> {ok, pid()} | {error, term()}.
 start_link(Repo, RefName, Opts) when is_map(Opts) ->
-    gen_statem:start_link(?MODULE, [to_bin(Repo), to_bin(RefName), Opts], []).
+    RepoBin = to_bin(Repo),
+    case validate_repo_id(RepoBin) of
+        ok ->
+            gen_statem:start_link(?MODULE, [RepoBin, to_bin(RefName), Opts], []);
+        {error, _} = Err ->
+            Err
+    end.
 
 -spec head(pid()) -> {ok, map()} | {error, term()}.
 head(Pid) when is_pid(Pid) ->
@@ -100,22 +111,80 @@ cas(Repo, RefName, UpdateMap) when is_map(UpdateMap) ->
 
 -spec refresh(binary() | string(), binary() | string()) -> ok.
 refresh(Repo, RefName) ->
-    case wot_ref_reg:lookup(Repo, RefName) of
-        {ok, Pid} ->
-            try
-                _ = gen_statem:call(Pid, refresh, 5000),
-                ok
-            catch
-                exit:_ -> ok
+    case validate_repo_id(Repo) of
+        ok ->
+            case wot_ref_reg:lookup(Repo, RefName) of
+                {ok, Pid} ->
+                    try
+                        _ = gen_statem:call(Pid, refresh, 5000),
+                        ok
+                    catch
+                        exit:_ -> ok
+                    end;
+                undefined ->
+                    ok
             end;
-        undefined ->
+        {error, _} ->
             ok
     end.
 
+%% @doc Non-blocking monotonic commit notification emitted by `wot_ref_writer`
+%% (`gen_statem:cast`) so `wot_ref` updates without circular synchronous calls.
+-spec notify_committed(
+    binary() | string(),
+    binary() | string(),
+    non_neg_integer(),
+    binary() | string(),
+    binary() | string() | undefined
+) -> ok.
+notify_committed(Repo, RefName, Seq, RevId, TipOrTreeId) ->
+    case validate_repo_id(Repo) of
+        ok ->
+            case wot_ref_reg:lookup(Repo, RefName) of
+                {ok, Pid} ->
+                    gen_statem:cast(Pid, {notify_committed, Seq, RevId, TipOrTreeId});
+                undefined ->
+                    ok
+            end;
+        {error, _} ->
+            ok
+    end.
+
+%% @doc Enforce strict repository ID grammar (`^[A-Za-z0-9._-]{1,128}$`,
+%% rejecting `.` and `..`) without modifying `wot-ref-genesis-v1`.
+-spec validate_repo_id(term()) -> ok | {error, path_invalid}.
+validate_repo_id(Repo0) ->
+    try to_bin(Repo0) of
+        <<>> -> {error, path_invalid};
+        <<".">> -> {error, path_invalid};
+        <<"..">> -> {error, path_invalid};
+        Repo when byte_size(Repo) > 128 -> {error, path_invalid};
+        Repo ->
+            case lists:all(
+                fun(C) ->
+                    (C >= $a andalso C =< $z) orelse
+                    (C >= $A andalso C =< $Z) orelse
+                    (C >= $0 andalso C =< $9) orelse
+                    C =:= $. orelse C =:= $_ orelse C =:= $-
+                end,
+                binary_to_list(Repo)
+            ) of
+                true -> ok;
+                false -> {error, path_invalid}
+            end
+    catch
+        _:_ -> {error, path_invalid}
+    end.
+
 call_ref(Repo, RefName, Msg) ->
-    RepoBin = to_bin(Repo),
-    RefBin = to_bin(RefName),
-    call_ref_retry(RepoBin, RefBin, Msg, 1).
+    case validate_repo_id(Repo) of
+        ok ->
+            RepoBin = to_bin(Repo),
+            RefBin = to_bin(RefName),
+            call_ref_retry(RepoBin, RefBin, Msg, 1);
+        {error, _} = Err ->
+            Err
+    end.
 
 call_ref_retry(RepoBin, RefBin, Msg, RetriesLeft) ->
     case wot_ref_reg:get_or_start(RepoBin, RefBin) of
@@ -154,24 +223,87 @@ init([Repo, RefName, Opts]) ->
         idle_ttl_ms = IdleTtl,
         engine_port = EnginePort
     },
-    {ok, cold, Data}.
+    {ok, cold, Data, [{state_timeout, IdleTtl, idle_timeout}]}.
 
 cold({call, From}, Msg, Data) ->
     case load_head(Data) of
         {ok, Data1} ->
             handle_ready(From, Msg, Data1);
         {error, _} = Err ->
-            {keep_state, Data, [{reply, From, Err}]}
+            {keep_state, Data, [
+                {reply, From, Err},
+                {state_timeout, Data#data.idle_ttl_ms, idle_timeout}
+            ]}
     end;
+cold(cast, {notify_committed, Seq, RevId, TipOrTreeId}, #data{seq = CurSeq} = Data) ->
+    case is_integer(Seq) andalso Seq > CurSeq of
+        true ->
+            case parse_notify_rev(RevId) of
+                {ok, NewRevRaw} ->
+                    NewLogTip = maybe_parse_log_tip(TipOrTreeId, Data#data.log_tip_raw),
+                    Data1 = Data#data{
+                        head_raw = NewRevRaw,
+                        seq = Seq,
+                        log_tip_raw = NewLogTip
+                    },
+                    {next_state, ready, Data1, [{state_timeout, Data1#data.idle_ttl_ms, idle_timeout}]};
+                error ->
+                    {keep_state, Data, [{state_timeout, Data#data.idle_ttl_ms, idle_timeout}]}
+            end;
+        false ->
+            {keep_state, Data, [{state_timeout, Data#data.idle_ttl_ms, idle_timeout}]}
+    end;
+cold(state_timeout, idle_timeout, Data) ->
+    {stop, normal, Data};
 cold(_EventType, _EventContent, Data) ->
-    {keep_state, Data}.
+    {keep_state, Data, [{state_timeout, Data#data.idle_ttl_ms, idle_timeout}]}.
 
 ready({call, From}, Msg, Data) ->
     handle_ready(From, Msg, Data);
+ready(cast, {notify_committed, Seq, RevId, TipOrTreeId}, #data{seq = CurSeq} = Data) ->
+    case is_integer(Seq) andalso Seq > CurSeq of
+        true ->
+            case parse_notify_rev(RevId) of
+                {ok, NewRevRaw} ->
+                    NewLogTip = maybe_parse_log_tip(TipOrTreeId, Data#data.log_tip_raw),
+                    Data1 = Data#data{
+                        head_raw = NewRevRaw,
+                        seq = Seq,
+                        log_tip_raw = NewLogTip
+                    },
+                    {keep_state, Data1, [{state_timeout, Data1#data.idle_ttl_ms, idle_timeout}]};
+                error ->
+                    {keep_state, Data, [{state_timeout, Data#data.idle_ttl_ms, idle_timeout}]}
+            end;
+        false ->
+            {keep_state, Data, [{state_timeout, Data#data.idle_ttl_ms, idle_timeout}]}
+    end;
 ready(state_timeout, idle_timeout, Data) ->
     {stop, normal, Data};
 ready(_EventType, _EventContent, Data) ->
     {keep_state, Data, [{state_timeout, Data#data.idle_ttl_ms, idle_timeout}]}.
+
+parse_notify_rev(RevId) ->
+    try parse_blake3(RevId) of
+        Raw -> {ok, Raw}
+    catch
+        _:_ -> error
+    end.
+
+maybe_parse_log_tip(undefined, CurTip) ->
+    CurTip;
+maybe_parse_log_tip(<<"sha256:", _/binary>> = Tip, _CurTip) ->
+    parse_sha256_or_zero(Tip);
+maybe_parse_log_tip(Tip, CurTip) ->
+    case Tip of
+        <<"blake3:", _/binary>> -> CurTip;
+        _ ->
+            try parse_sha256(Tip) of
+                Raw -> Raw
+            catch
+                _:_ -> CurTip
+            end
+    end.
 
 terminate(_Reason, _State, _Data) ->
     ok.
@@ -373,6 +505,23 @@ engine_kv_get(Port, Part, Key) when is_binary(Key) ->
             {error, Err};
         {error, _} = Err ->
             Err
+    end.
+
+-spec engine_kv_delete(binary() | string(), binary()) -> ok | {error, term()}.
+engine_kv_delete(Part, Key) ->
+    engine_kv_delete(wot_engine_port, Part, Key).
+
+-spec engine_kv_delete(atom() | pid(), binary() | string(), binary()) -> ok | {error, term()}.
+engine_kv_delete(Port, Part, Key) when is_binary(Key) ->
+    Req = #{
+        <<"op">> => <<"kv_delete">>,
+        <<"part">> => to_bin(Part),
+        <<"key_b64">> => base64:encode(Key)
+    },
+    case wot_port:call(Port, Req, <<>>, 10000) of
+        {ok, #{<<"ok">> := true}, _, _} -> ok;
+        {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} -> {error, Err};
+        {error, _} = Err -> Err
     end.
 
 -spec engine_kv_put(binary() | string(), binary(), binary()) -> ok | {error, term()}.
@@ -675,3 +824,142 @@ get_u(Map, BinKey, AtomKey, Default) ->
 to_bin(B) when is_binary(B) -> B;
 to_bin(L) when is_list(L) -> unicode:characters_to_binary(L);
 to_bin(A) when is_atom(A) -> atom_to_binary(A, utf8).
+
+%%--------------------------------------------------------------------
+%% Pure-Erlang BLAKE3 (32-byte digest)
+%%--------------------------------------------------------------------
+
+-define(B3_IV0, 16#6A09E667).
+-define(B3_IV1, 16#BB67AE85).
+-define(B3_IV2, 16#3C6EF372).
+-define(B3_IV3, 16#A54FF53A).
+-define(B3_IV4, 16#510E527F).
+-define(B3_IV5, 16#9B05688C).
+-define(B3_IV6, 16#1F83D9AB).
+-define(B3_IV7, 16#5BE0CD19).
+-define(B3_FLAG_CHUNK_START, 1).
+-define(B3_FLAG_CHUNK_END, 2).
+-define(B3_FLAG_PARENT, 4).
+-define(B3_FLAG_ROOT, 8).
+
+-spec blake3_hash(binary()) -> binary().
+blake3_hash(Bin) when is_binary(Bin) ->
+    case byte_size(Bin) =< 1024 of
+        true ->
+            b3_chunk_cv(Bin, 0, ?B3_FLAG_ROOT);
+        false ->
+            CVs = b3_split_1k_chunks(Bin, 0, []),
+            b3_reduce_root_cvs(CVs)
+    end.
+
+b3_split_1k_chunks(<<>>, _Counter, Acc) ->
+    lists:reverse(Acc);
+b3_split_1k_chunks(Bin, Counter, Acc) when byte_size(Bin) =< 1024 ->
+    lists:reverse([b3_chunk_cv(Bin, Counter, 0) | Acc]);
+b3_split_1k_chunks(<<Chunk:1024/binary, Rest/binary>>, Counter, Acc) ->
+    b3_split_1k_chunks(Rest, Counter + 1, [b3_chunk_cv(Chunk, Counter, 0) | Acc]).
+
+b3_reduce_root_cvs([Single]) ->
+    Single;
+b3_reduce_root_cvs(CVs) ->
+    {Left, Right} = b3_split_left_pow2(CVs),
+    LCv = b3_reduce_nonroot_cvs(Left),
+    RCv = b3_reduce_nonroot_cvs(Right),
+    b3_parent_cv(LCv, RCv, ?B3_FLAG_ROOT).
+
+b3_reduce_nonroot_cvs([Single]) ->
+    Single;
+b3_reduce_nonroot_cvs(CVs) ->
+    {Left, Right} = b3_split_left_pow2(CVs),
+    LCv = b3_reduce_nonroot_cvs(Left),
+    RCv = b3_reduce_nonroot_cvs(Right),
+    b3_parent_cv(LCv, RCv, 0).
+
+b3_split_left_pow2(List) ->
+    LeftLen = b3_largest_pow2_lt(length(List), 1),
+    lists:split(LeftLen, List).
+
+b3_largest_pow2_lt(N, P) when P * 2 < N ->
+    b3_largest_pow2_lt(N, P * 2);
+b3_largest_pow2_lt(_N, P) ->
+    P.
+
+b3_parent_cv(LCv, RCv, ExtraFlags) ->
+    Block = <<LCv:32/binary, RCv:32/binary>>,
+    IV = {?B3_IV0, ?B3_IV1, ?B3_IV2, ?B3_IV3, ?B3_IV4, ?B3_IV5, ?B3_IV6, ?B3_IV7},
+    b3_compress_32(IV, Block, 0, 64, ?B3_FLAG_PARENT bor ExtraFlags).
+
+b3_chunk_cv(<<>>, Counter, ExtraFlags) ->
+    IV = {?B3_IV0, ?B3_IV1, ?B3_IV2, ?B3_IV3, ?B3_IV4, ?B3_IV5, ?B3_IV6, ?B3_IV7},
+    b3_compress_32(IV, <<0:512>>, Counter, 0, ?B3_FLAG_CHUNK_START bor ?B3_FLAG_CHUNK_END bor ExtraFlags);
+b3_chunk_cv(Chunk, Counter, ExtraFlags) ->
+    IV = {?B3_IV0, ?B3_IV1, ?B3_IV2, ?B3_IV3, ?B3_IV4, ?B3_IV5, ?B3_IV6, ?B3_IV7},
+    b3_chunk_blocks(Chunk, IV, Counter, 0, ExtraFlags).
+
+b3_chunk_blocks(<<Block:64/binary>>, CV, Counter, BlockIdx, ExtraFlags) ->
+    StartFlag = case BlockIdx =:= 0 of true -> ?B3_FLAG_CHUNK_START; false -> 0 end,
+    b3_compress_32(CV, Block, Counter, 64, StartFlag bor ?B3_FLAG_CHUNK_END bor ExtraFlags);
+b3_chunk_blocks(Bin, CV, Counter, BlockIdx, ExtraFlags) when byte_size(Bin) < 64 ->
+    Len = byte_size(Bin),
+    PadBits = (64 - Len) * 8,
+    StartFlag = case BlockIdx =:= 0 of true -> ?B3_FLAG_CHUNK_START; false -> 0 end,
+    b3_compress_32(CV, <<Bin/binary, 0:PadBits>>, Counter, Len, StartFlag bor ?B3_FLAG_CHUNK_END bor ExtraFlags);
+b3_chunk_blocks(<<Block:64/binary, Rest/binary>>, CV, Counter, BlockIdx, ExtraFlags) ->
+    StartFlag = case BlockIdx =:= 0 of true -> ?B3_FLAG_CHUNK_START; false -> 0 end,
+    CV1 = b3_compress_words(CV, Block, Counter, 64, StartFlag),
+    b3_chunk_blocks(Rest, CV1, Counter, BlockIdx + 1, ExtraFlags).
+
+b3_compress_32(CV, Block, Counter, BlockLen, Flags) ->
+    {O0, O1, O2, O3, O4, O5, O6, O7} = b3_compress_words(CV, Block, Counter, BlockLen, Flags),
+    <<O0:32/little, O1:32/little, O2:32/little, O3:32/little,
+      O4:32/little, O5:32/little, O6:32/little, O7:32/little>>.
+
+b3_compress_words({H0, H1, H2, H3, H4, H5, H6, H7}, Block, Counter, BlockLen, Flags) ->
+    <<M0:32/little, M1:32/little, M2:32/little, M3:32/little,
+      M4:32/little, M5:32/little, M6:32/little, M7:32/little,
+      M8:32/little, M9:32/little, M10:32/little, M11:32/little,
+      M12:32/little, M13:32/little, M14:32/little, M15:32/little>> = Block,
+    S0 = {H0, H1, H2, H3, H4, H5, H6, H7,
+          ?B3_IV0, ?B3_IV1, ?B3_IV2, ?B3_IV3,
+          Counter band 16#ffffffff, (Counter bsr 32) band 16#ffffffff, BlockLen, Flags},
+    M = {M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14, M15},
+    S1 = b3_round(S0, M), MP1 = b3_perm(M),
+    S2 = b3_round(S1, MP1), MP2 = b3_perm(MP1),
+    S3 = b3_round(S2, MP2), MP3 = b3_perm(MP2),
+    S4 = b3_round(S3, MP3), MP4 = b3_perm(MP3),
+    S5 = b3_round(S4, MP4), MP5 = b3_perm(MP4),
+    S6 = b3_round(S5, MP5), MP6 = b3_perm(MP5),
+    S7 = b3_round(S6, MP6),
+    {V0, V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15} = S7,
+    {(V0 bxor V8) band 16#ffffffff, (V1 bxor V9) band 16#ffffffff,
+     (V2 bxor V10) band 16#ffffffff, (V3 bxor V11) band 16#ffffffff,
+     (V4 bxor V12) band 16#ffffffff, (V5 bxor V13) band 16#ffffffff,
+     (V6 bxor V14) band 16#ffffffff, (V7 bxor V15) band 16#ffffffff}.
+
+b3_perm({M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14, M15}) ->
+    {M2, M6, M3, M10, M7, M0, M4, M13, M1, M11, M12, M5, M9, M14, M15, M8}.
+
+b3_round(S, {M0, M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13, M14, M15}) ->
+    S1 = b3_g(S, 1, 5, 9, 13, M0, M1),
+    S2 = b3_g(S1, 2, 6, 10, 14, M2, M3),
+    S3 = b3_g(S2, 3, 7, 11, 15, M4, M5),
+    S4 = b3_g(S3, 4, 8, 12, 16, M6, M7),
+    S5 = b3_g(S4, 1, 6, 11, 16, M8, M9),
+    S6 = b3_g(S5, 2, 7, 12, 13, M10, M11),
+    S7 = b3_g(S6, 3, 8, 9, 14, M12, M13),
+    b3_g(S7, 4, 5, 10, 15, M14, M15).
+
+b3_g(S, IA, IB, IC, ID, MX, MY) ->
+    A0 = element(IA, S), B0 = element(IB, S), C0 = element(IC, S), D0 = element(ID, S),
+    A1 = (A0 + B0 + MX) band 16#ffffffff,
+    D1 = b3_rotr32(D0 bxor A1, 16),
+    C1 = (C0 + D1) band 16#ffffffff,
+    B1 = b3_rotr32(B0 bxor C1, 12),
+    A2 = (A1 + B1 + MY) band 16#ffffffff,
+    D2 = b3_rotr32(D1 bxor A2, 8),
+    C2 = (C1 + D2) band 16#ffffffff,
+    B2 = b3_rotr32(B1 bxor C2, 7),
+    setelement(ID, setelement(IC, setelement(IB, setelement(IA, S, A2), B2), C2), D2).
+
+b3_rotr32(X, N) ->
+    ((X bsr N) bor (X bsl (32 - N))) band 16#ffffffff.

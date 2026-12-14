@@ -11,6 +11,7 @@ wot_model.workspace = true
 wot_store.workspace = true
 wot_vcs.workspace = true
 blake3.workspace = true
+ed25519-dalek.workspace = true
 hex.workspace = true
 prost.workspace = true
 serde.workspace = true

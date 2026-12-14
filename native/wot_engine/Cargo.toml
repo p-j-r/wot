@@ -18,6 +18,8 @@ wot_revset.workspace = true
 wot_search.workspace = true
 wot_derived.workspace = true
 wot_vcs.workspace = true
+wot_git = { path = "../wot_git" }
+toml.workspace = true
 bao-tree.workspace = true
 base64.workspace = true
 blake3.workspace = true

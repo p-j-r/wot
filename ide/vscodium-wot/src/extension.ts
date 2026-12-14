@@ -1,8 +1,7 @@
-// VSCodium / VS Code native Source Control extension for Project Wot (`ide/vscodium-wot`,
-// Plan v7 §§8.2, 18.1, 21.1–21.2, 23 G4b).
+// VSCodium / VS Code native Source Control extension for Project Wot (`ide/vscodium-wot`).
 //
 // Connects to `wot _daemon`'s local `scm-server` (`~/.local/state/wot/scm.sock` on Linux/macOS
-// or `\\.\pipe\wot-<user>-scm` on Windows) authenticated by local cookie token, with zero `.git`
+// or `\\.\pipe\wot-scm-<user>` on Windows) authenticated by local cookie token, with zero `.git`
 // dependency and full Open VSX compatibility.
 
 import type {
@@ -153,21 +152,22 @@ export function resolveStateDir(): string {
   return path.join(os.homedir(), ".local", "state", "wot");
 }
 
+function sanitizePipeUser(raw: string): string {
+  const sanitized = raw.replace(/[^A-Za-z0-9_-]/g, "_");
+  return sanitized.length > 0 ? sanitized : "user";
+}
+
 export function resolveDefaultScmSocketPath(): string {
   const envSock = process.env["WOT_SCM_SOCK"];
   if (envSock && envSock.trim().length > 0) {
     return envSock.trim();
   }
   if (process.platform === "win32") {
-    const user =
+    const rawUser =
       process.env["USERNAME"] ??
       process.env["USER"] ??
       safeUsername();
-    const ipcPipe = `\\\\.\\pipe\\wot-scm-${user}`;
-    if (fs.existsSync(ipcPipe)) {
-      return ipcPipe;
-    }
-    return `\\\\.\\pipe\\wot-${user}-scm`;
+    return `\\\\.\\pipe\\wot-scm-${sanitizePipeUser(rawUser)}`;
   }
   return path.join(resolveStateDir(), "scm.sock");
 }
@@ -243,15 +243,40 @@ export function findWotWorkspaceRoot(startPath: string): string {
   }
 }
 
-export function toWorkspaceRelativePosix(wsRoot: string, filePath: string): string | undefined {
-  const rel = path.relative(wsRoot, filePath);
-  if (!rel || rel.startsWith("..") || path.resolve(wsRoot, rel) !== path.resolve(filePath)) {
-    return undefined;
-  }
-  return rel.split(path.sep).join("/");
+function isWindowsPathStyle(p: string): boolean {
+  return (
+    process.platform === "win32" ||
+    /^[A-Za-z]:[\\/]/.test(p) ||
+    p.startsWith("\\\\")
+  );
 }
 
-// ── §2.2 Binary Framing + JSON-Line Wire Codec ───────────────────────────────
+export function toWorkspaceRelativePosix(wsRoot: string, filePath: string): string | undefined {
+  const winMode = isWindowsPathStyle(wsRoot) || isWindowsPathStyle(filePath);
+  const pMod = winMode ? path.win32 : path;
+  const rel = pMod.relative(wsRoot, filePath);
+  if (
+    !rel ||
+    rel === "." ||
+    rel === ".." ||
+    rel.startsWith("../") ||
+    rel.startsWith("..\\") ||
+    pMod.isAbsolute(rel)
+  ) {
+    return undefined;
+  }
+  const resolvedFromRoot = pMod.resolve(wsRoot, rel);
+  const resolvedTarget = pMod.resolve(filePath);
+  const samePath = winMode
+    ? resolvedFromRoot.toLowerCase() === resolvedTarget.toLowerCase()
+    : resolvedFromRoot === resolvedTarget;
+  if (!samePath) {
+    return undefined;
+  }
+  return rel.split(winMode ? "\\" : pMod.sep).join("/");
+}
+
+// ── Binary Framing + JSON-Line Wire Codec ────────────────────────────────────
 
 export function encodeScmFrame(
   headerObj: Record<string, unknown>,
@@ -317,7 +342,7 @@ export function tryDecodeScmMessage(buf: Buffer): DecodedWireMessage | undefined
     };
   }
 
-  // §2.2 binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
+  // Binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
   if (buf.length < 4) {
     return undefined;
   }
@@ -630,11 +655,15 @@ export class ScmSocketClient {
     });
   }
 
-  scmBlame(wsRoot: string, relPath: string): Promise<ScmBlameData> {
-    return this.request<ScmBlameData>("scm_blame", {
+  async scmBlame(wsRoot: string, relPath: string): Promise<ScmBlameData> {
+    const raw = await this.request<ScmBlameData | ScmBlameLine[]>("scm_blame", {
       ws_root: wsRoot,
       path: relPath,
     });
+    if (Array.isArray(raw)) {
+      return { lines: raw };
+    }
+    return { lines: Array.isArray(raw?.lines) ? raw.lines : [] };
   }
 }
 
@@ -642,21 +671,39 @@ export class ScmSocketClient {
 
 type VscodeApi = VscodeModule;
 
+function encodePathSegments(relPath: string): string {
+  const trimmed = relPath.replace(/^\/+/, "");
+  return (
+    "/" +
+    trimmed
+      .split("/")
+      .map((segment) => encodeURIComponent(segment))
+      .join("/")
+  );
+}
+
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 function encodeBaseUri(vscode: VscodeApi, wsRoot: string, relPath: string): Uri {
-  const safePath = relPath.startsWith("/") ? relPath : `/${relPath}`;
   return vscode.Uri.parse(
-    `${WOT_BASE_SCHEME}:${encodeURI(safePath)}?ws=${encodeURIComponent(wsRoot)}`
+    `${WOT_BASE_SCHEME}:${encodePathSegments(relPath)}?ws=${encodeURIComponent(wsRoot)}`
   );
 }
 
 function decodeBaseUri(uri: Uri): { wsRoot: string; relPath: string } | undefined {
-  const relPath = decodeURIComponent(uri.path).replace(/^\/+/, "");
+  const relPath = safeDecodeURIComponent(uri.path).replace(/^\/+/, "");
   const match = /(?:^|&)ws=([^&]+)/.exec(uri.query);
   if (!match || !match[1] || !relPath) {
     return undefined;
   }
   return {
-    wsRoot: decodeURIComponent(match[1]),
+    wsRoot: safeDecodeURIComponent(match[1]),
     relPath,
   };
 }
@@ -716,7 +763,7 @@ export class WotScmController {
     );
     this.statusBar.command = "wot.refresh";
     this.statusBar.text = "$(git-branch) @ … | main";
-    this.statusBar.tooltip = "Wot workspace status (click to refresh)";
+    this.statusBar.tooltip = "Wot workspace status (connecting to scm-server; click to refresh)";
     this.statusBar.show();
 
     this.radarDiagnostics =
@@ -821,14 +868,16 @@ export class WotScmController {
   }
 
   async refresh(): Promise<void> {
-    this.client.updateEndpoint(this.readEndpointFromConfig());
+    const endpoint = this.readEndpointFromConfig();
+    this.client.updateEndpoint(endpoint);
     try {
       const status = await this.client.scmStatus(this.wsRoot);
       this.applyStatus(status);
       await this.updateActiveEditorBlame(this.vscode.window.activeTextEditor);
-    } catch {
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
       this.statusBar.text = "$(warning) Wot: daemon offline";
-      this.statusBar.tooltip = `Cannot reach wot _daemon scm-server at ${resolveDefaultScmSocketPath()}`;
+      this.statusBar.tooltip = `Cannot reach wot _daemon scm-server at ${endpoint.socketPath} (${detail}). Click to refresh.`;
     }
   }
 
@@ -871,7 +920,7 @@ export class WotScmController {
     }
     this.changedGroup.resourceStates = changedStates;
 
-    // 2. Conflicted resources (origin labels: your change / base / incoming, never ours/theirs)
+    // 2. Conflicted resources (origin labels: your change / base / incoming, never legacy Git labels)
     const conflictStates: SourceControlResourceState[] = [];
     for (const raw of status.conflicts ?? []) {
       const cPath = typeof raw === "string" ? raw : raw.path;
@@ -924,11 +973,11 @@ export class WotScmController {
       status.change_prefix ??
       (status.change_id ? status.change_id.slice(0, 8) : "working");
     const mainLabel =
-      typeof status.main_seq === "number" ? `main@${status.main_seq}` : "main@0";
+      typeof status.main_seq === "number" ? `main@${status.main_seq}` : "main";
     const radar = status.radar ?? status.radar_warnings ?? [];
     this.latestRadar = radar;
     const conflictBadge =
-      conflictStates.length > 0 ? ` $( alert ) ${conflictStates.length}` : "";
+      conflictStates.length > 0 ? ` $(alert) ${conflictStates.length}` : "";
     const radarBadge = radar.length > 0 ? ` $(broadcast) ${radar.length}` : "";
     this.statusBar.text = `$(git-branch) @ ${changeLabel} | ${mainLabel}${conflictBadge}${radarBadge}`;
     this.statusBar.tooltip = status.description

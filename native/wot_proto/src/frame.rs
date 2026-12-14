@@ -105,6 +105,7 @@ impl Frame {
     ) -> Result<Self, FrameError> {
         let json_header =
             serde_json::to_vec(header).map_err(|e| FrameError::InvalidJsonHeader(e.to_string()))?;
+        validate_json_object_bytes(&json_header)?;
         let frame = Self {
             json_header,
             raw_payload,
@@ -283,10 +284,13 @@ pub fn read_frame<R: Read>(
     limits: FrameLimits,
 ) -> Result<Option<Frame>, FrameError> {
     let mut first = [0u8; 1];
-    match reader.read(&mut first) {
-        Ok(0) => return Ok(None),
-        Ok(_) => {}
-        Err(e) => return Err(FrameError::Io(e)),
+    loop {
+        match reader.read(&mut first) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(FrameError::Io(e)),
+        }
     }
     // Check ETF immediately on the very first byte before reading or allocating anything.
     if first[0] == ERLANG_ETF_VERSION {

@@ -24,7 +24,7 @@ Wot repositories have **no `.git` directory**. Locate the nearest ancestor conta
 - **`plain`**: Standalone local repository stored in `.wot-ws/local_store`. No brain connection; commands requiring a brain (`sync`, `submit`, `check`, `build`, `review` network actions, `handoff`, and inspecting unknown remote workspaces with `inspect <remote_ws>`) fail deterministically with exit `5` (`brain_unreachable`). Plain and brain workspaces share `.gitignore`, `.wotignore`, `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), with `.wotignore` able to re-include (`!pattern`).
 - **`local_full`**: Brain-connected full tree checkout managed via `wot _daemon`.
 - **`sparse`**: Brain-connected partial tree checkout (`sparse_paths` materialized; unmounted subtrees omitted).
-- **Outside a workspace**: Any workspace command exits `1` (`Not inside a Wot workspace`) with `Run: wot open <repo> [dir] --local-full`.
+- **Outside a workspace**: Unless targeted explicitly via `--ws <path_or_id>`, `WOT_WORKSPACE`, or `WOT_WS_ID`, any workspace command exits `1` (`Not inside a Wot workspace (no .wot-ws/workspace.toml found).`) with `Run: wot open --plain <repo> [dir]` (when no brain is configured) or `Run: wot open <repo> [dir] --local-full` (when `brain_addr` is configured).
 
 ### Core Non-Interactive Agent Loop
 Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$EDITOR`:
@@ -55,8 +55,8 @@ Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$E
    wot --json check --affected        # Brain-connected ratified checks
    wot --json verify --local          # Local object-store integrity
    ```
-5. **Resolve conflicts with origin labels (NEVER `ours`/`theirs`):**
-   Wot labels conflict origins strictly as `your change: <prefix>`, `base`, and `incoming` (and writes `.wot-conflict.<name>` sidecars for binary or modify-vs-delete conflicts). Wot **rejects** `ours`/`theirs` terminology everywhere.
+5. **Resolve conflicts with origin labels (never legacy Git conflict labels):**
+   Wot labels conflict origins strictly as `your change: <prefix>`, `base`, and `incoming` (and writes `.wot-conflict.<name>` sidecars for binary or modify-vs-delete conflicts). Wot **rejects** legacy Git conflict terminology everywhere.
    ```bash
    wot resolve <path> --keep-mine
    wot resolve <path> --keep-incoming
@@ -118,7 +118,7 @@ Agent sessions (e.g., `WOT_AGENT_TOKEN` or brain `tokens_file` bearer tokens) ar
 
 ## 2. Contributing to the Wot Monorepo
 
-When modifying Wot itself (`/Volumes/exMAC/Documents/wot` or a clone):
+When modifying the Wot monorepo itself:
 
 - **Architecture layout:**
   - `apps/` — Erlang/OTP 27+ brain (`wot_core`, `wot_api`, `wot_cli_bridge`)
@@ -134,11 +134,11 @@ When modifying Wot itself (`/Volumes/exMAC/Documents/wot` or a clone):
   make stage-bins && prove -j4 test/t/t[0-9]*.sh
   ```
 - **Hard codebase invariants:**
-  1. Never emit `"ours"` or `"theirs"` in CLI output, TUI screens, conflict markers, or errors (`test_assert_clean_wot_language` enforces this).
+  1. Only emit `your change:` / `base:` / `incoming:` conflict labels—never legacy Git conflict labels—in CLI output, TUI screens, conflict markers, or errors (`test_assert_clean_wot_language` enforces this).
   2. Never add Git mutating CLI verbs (`clone`, `add`, `checkout`, `stash`) to `wot`.
   3. Never colocate `.git` inside Wot workspaces or create hardlinks in `wot_cache_mount` (use CoW reflink/clonefile or plain copy).
   4. Keep `shard_for_ref(repo_id, ref_name)` identical across Rust and Erlang (`sha256(<<(len):16/big, repo_id, ref_name>>)[0] & 63`).
-  5. Keep §2.2 binary framing fail-closed (`4 MiB` control, `1 MiB` stream, reject ETF byte `131`).
+  5. Keep 8-byte binary framing fail-closed (`4 MiB` control, `1 MiB` stream, reject ETF byte `131`).
   6. Record architectural deviations or measurements in [`DECISIONS.md`](DECISIONS.md) and separation/exposure updates in [`FEATURES.md`](FEATURES.md).
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for toolchain versions and additional targets.

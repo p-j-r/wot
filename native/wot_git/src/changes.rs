@@ -8,6 +8,7 @@ use wot_model::{ChangedEntry, ChangedOp, EntryId, EntryKind, TreeEntry, TreeObje
 use wot_proto::ObjectId;
 use wot_store::StoreBackend;
 
+use crate::sanitize::MAX_TREE_DEPTH;
 use crate::{GitError, Result};
 
 /// Loads (and memoizes) Wot `Tree` objects.
@@ -72,7 +73,18 @@ struct Differ<'a, 'c> {
 
 impl Differ<'_, '_> {
     /// Every leaf below `entry` (an empty directory is itself a leaf of kind `Tree`).
-    fn leaves(&mut self, entry: &TreeEntry, path: &[u8], out_is_add: bool) -> Result<()> {
+    fn leaves(
+        &mut self,
+        entry: &TreeEntry,
+        path: &[u8],
+        out_is_add: bool,
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(GitError::Invalid(format!(
+                "tree nesting exceeds maximum depth {MAX_TREE_DEPTH}"
+            )));
+        }
         if entry.kind == EntryKind::Tree {
             let EntryId::Wot(id) = entry.id else {
                 return Err(GitError::Invalid("tree entry with git id".into()));
@@ -90,7 +102,7 @@ impl Differ<'_, '_> {
                 return Ok(());
             }
             for e in &t.entries {
-                self.leaves(e, &join(path, &e.name), out_is_add)?;
+                self.leaves(e, &join(path, &e.name), out_is_add, depth + 1)?;
             }
         } else {
             self.push(
@@ -113,7 +125,18 @@ impl Differ<'_, '_> {
         }
     }
 
-    fn diff(&mut self, old: &ObjectId, new: &ObjectId, prefix: &[u8]) -> Result<()> {
+    fn diff(
+        &mut self,
+        old: &ObjectId,
+        new: &ObjectId,
+        prefix: &[u8],
+        depth: usize,
+    ) -> Result<()> {
+        if depth > MAX_TREE_DEPTH {
+            return Err(GitError::Invalid(format!(
+                "tree nesting exceeds maximum depth {MAX_TREE_DEPTH}"
+            )));
+        }
         if old == new {
             return Ok(());
         }
@@ -125,7 +148,7 @@ impl Differ<'_, '_> {
         for ne in &nt.entries {
             let path = join(prefix, &ne.name);
             match old_by_name.get(ne.name.as_slice()) {
-                None => self.leaves(ne, &path, true)?,
+                None => self.leaves(ne, &path, true, depth + 1)?,
                 Some(oe) => {
                     seen.push(ne.name.as_slice());
                     if oe.kind == ne.kind && oe.id == ne.id {
@@ -136,7 +159,7 @@ impl Differ<'_, '_> {
                             let (EntryId::Wot(o), EntryId::Wot(n)) = (oe.id, ne.id) else {
                                 continue;
                             };
-                            self.diff(&o, &n, &path)?;
+                            self.diff(&o, &n, &path, depth + 1)?;
                             let old_empty = self.trees.get(&o)?.entries.is_empty();
                             let new_empty = self.trees.get(&n)?.entries.is_empty();
                             if new_empty && !old_empty {
@@ -154,8 +177,8 @@ impl Differ<'_, '_> {
                             }
                         }
                         (EntryKind::Tree, _) | (_, EntryKind::Tree) => {
-                            self.leaves(oe, &path, false)?;
-                            self.leaves(ne, &path, true)?;
+                            self.leaves(oe, &path, false, depth + 1)?;
+                            self.leaves(ne, &path, true, depth + 1)?;
                         }
                         (ok, nk) => {
                             let same_id = oe.id == ne.id;
@@ -178,7 +201,7 @@ impl Differ<'_, '_> {
         }
         for oe in &ot.entries {
             if !seen.contains(&oe.name.as_slice()) {
-                self.leaves(oe, &join(prefix, &oe.name), false)?;
+                self.leaves(oe, &join(prefix, &oe.name), false, depth + 1)?;
             }
         }
         Ok(())
@@ -198,11 +221,11 @@ pub fn diff_trees(
         others: Vec::new(),
     };
     match old {
-        Some(o) => d.diff(o, new, b"")?,
+        Some(o) => d.diff(o, new, b"", 0)?,
         None => {
             let nt = d.trees.get(new)?;
             for e in &nt.entries {
-                d.leaves(e, &e.name.clone(), true)?;
+                d.leaves(e, &e.name.clone(), true, 1)?;
             }
         }
     }

@@ -123,34 +123,62 @@ test_expect_success 'offline plain sync and inspect exit 5 with Run: fix message
   )
 '
 
-test_expect_success PYTHON3 'budget/quota wire error (enospc) maps to CLI exit code 4' '
+test_expect_success PYTHON3,OPENSSL_ED25519 'budget/quota wire error (enospc) maps to CLI exit code 4' '
   python3 - "$WOT_STATE_DIR" "$TRASH_DIRECTORY/enospc.toml" <<\PYEOF
-import json, os, socket, struct, subprocess, sys, threading
+import hashlib, json, os, socket, ssl, struct, subprocess, sys, threading
 
 state_dir, cfg_path = sys.argv[1], sys.argv[2]
+work_dir = os.path.dirname(cfg_path)
 os.makedirs(state_dir, exist_ok=True)
-sess_path = os.path.join(state_dir, "session.json")
-with open(sess_path, "w", encoding="utf-8") as f:
-    json.dump({
-        "user_id": "alice",
-        "session_token": "tok-mock",
-        "expires_ns": 999999999999999999,
-        "hw_flags": 0,
-        "brain_spki_sha256": "11" * 32,
-        "key_kind": "ssh-ed25519",
-        "pubkey_openssh": "ssh-ed25519 AAAA",
-        "key_fp_hex": "00",
-        "brain_addr": "127.0.0.1:0",
-        "login_ns": 1,
-    }, f)
-os.chmod(sess_path, 0o600)
+
+key_pem = os.path.join(work_dir, "enospc_key.pem")
+cert_pem = os.path.join(work_dir, "enospc_cert.pem")
+subprocess.run(
+    ["openssl", "genpkey", "-algorithm", "ed25519", "-out", key_pem],
+    check=True,
+    capture_output=True,
+)
+subprocess.run(
+    [
+        "openssl", "req", "-x509", "-new",
+        "-key", key_pem,
+        "-out", cert_pem,
+        "-days", "1",
+        "-subj", "/CN=wot-brain",
+        "-addext", "subjectAltName=DNS:wot-brain",
+    ],
+    check=True,
+    capture_output=True,
+)
+spki_der = subprocess.check_output(
+    ["openssl", "pkey", "-in", key_pem, "-pubout", "-outform", "DER"],
+    stderr=subprocess.DEVNULL,
+)
+assert len(spki_der) == 44, f"expected 44-byte Ed25519 SPKI DER, got {len(spki_der)}"
+pub_hex = spki_der[-32:].hex()
+spki_sha256 = hashlib.sha256(spki_der).hexdigest()
 
 srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 srv.bind(("127.0.0.1", 0))
 srv.listen(1)
 port = srv.getsockname()[1]
 
-pub_hex = "11" * 32
+sess_path = os.path.join(state_dir, "session.json")
+with open(sess_path, "w", encoding="utf-8") as f:
+    json.dump({
+        "user_id": "alice",
+        "session_token": "tok-mock",
+        "expires_ns": 4000000000000000000,
+        "hw_flags": 0,
+        "brain_spki_sha256": spki_sha256,
+        "key_kind": "ssh-ed25519",
+        "pubkey_openssh": "ssh-ed25519 AAAA",
+        "key_fp_hex": "00",
+        "brain_addr": f"127.0.0.1:{port}",
+        "login_ns": 1,
+    }, f)
+os.chmod(sess_path, 0o600)
+
 with open(cfg_path, "w", encoding="utf-8") as f:
     f.write(
         "[user]\n"
@@ -164,43 +192,59 @@ with open(cfg_path, "w", encoding="utf-8") as f:
         "change_notify_hint = false\n"
     )
 
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+ctx.set_alpn_protocols(["wot-v1"])
+ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+
+serve_err = []
+
 def serve_once():
-    conn, _ = srv.accept()
-    with conn:
-        hdr = b""
-        while len(hdr) < 8:
-            chunk = conn.recv(8 - len(hdr))
-            if not chunk:
-                return
-            hdr += chunk
-        frame_len, json_len = struct.unpack(">II", hdr)
-        body = b""
-        need = frame_len - 4
-        while len(body) < need:
-            chunk = conn.recv(need - len(body))
-            if not chunk:
-                return
-            body += chunk
-        req = json.loads(body[:json_len].decode("utf-8"))
-        reply = {
-            "v": 1,
-            "req_id": req["req_id"],
-            "ok": False,
-            "err": {"code": "enospc", "msg": "brain disk quota exceeded"},
-        }
-        rb = json.dumps(reply).encode("utf-8")
-        frame = struct.pack(">II", 4 + len(rb), len(rb)) + rb
-        conn.sendall(frame)
+    try:
+        conn, _ = srv.accept()
+        with conn, ctx.wrap_socket(conn, server_side=True) as tls:
+            hdr = b""
+            while len(hdr) < 8:
+                chunk = tls.recv(8 - len(hdr))
+                if not chunk:
+                    return
+                hdr += chunk
+            frame_len, json_len = struct.unpack(">II", hdr)
+            body = b""
+            need = frame_len - 4
+            while len(body) < need:
+                chunk = tls.recv(need - len(body))
+                if not chunk:
+                    return
+                body += chunk
+            req = json.loads(body[:json_len].decode("utf-8"))
+            reply = {
+                "v": 1,
+                "req_id": req["req_id"],
+                "ok": False,
+                "err": {"code": "enospc", "msg": "brain disk quota exceeded"},
+            }
+            rb = json.dumps(reply).encode("utf-8")
+            frame = struct.pack(">II", 4 + len(rb), len(rb)) + rb
+            tls.sendall(frame)
+            try:
+                tls.unwrap()
+            except OSError:
+                pass
+    except BaseException as exc:
+        serve_err.append(repr(exc))
 
 t = threading.Thread(target=serve_once, daemon=True)
 t.start()
 proc = subprocess.run(
-    ["wot", "--config", cfg_path, "--ws", os.path.join(os.getcwd(), "ws0"), "pin", "goal-1", "blake3:" + "00" * 32],
+    ["wot", "--config", cfg_path, "pin", "goal-1", "blake3:" + "00" * 32],
+    cwd=work_dir,
     capture_output=True,
     text=True,
 )
 t.join(timeout=5)
 srv.close()
+assert not serve_err, f"TLS mock server error: {serve_err}"
 assert proc.returncode == 4, f"expected rc=4, got {proc.returncode}: stdout={proc.stdout!r} stderr={proc.stderr!r}"
 assert "Run:" in proc.stderr, f"expected 3-part Run: hint in stderr: {proc.stderr!r}"
 assert "ours" not in proc.stderr.lower() and "theirs" not in proc.stderr.lower()

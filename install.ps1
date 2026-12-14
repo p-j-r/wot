@@ -63,7 +63,7 @@ function Resolve-LatestTag([string]$RepoSlug) {
     } catch {
         Fail "Failed to query latest release from $apiUrl (try -Version <tag> or -FromArchive): $_"
     }
-    if (-not $resp.tag_name) {
+    if (-not ($resp.PSObject.Properties['tag_name']) -or -not $resp.tag_name) {
         Fail "Could not determine latest release tag from $apiUrl."
     }
     return [string]$resp.tag_name
@@ -104,9 +104,9 @@ function Ensure-UserPath([string]$BinDir) {
     $current = [Environment]::GetEnvironmentVariable("Path", "User")
     $parts = @()
     if ($current) {
-        $parts = $current -split ';' | Where-Object { $_ -and $_.Trim().Length -gt 0 }
+        $parts = @($current -split ';' | Where-Object { $_ -and $_.Trim().Length -gt 0 })
     }
-    $normTarget = $BinDir.TrimEnd('\').ToLowerInvariant()
+    $normTarget = $BinDir.Trim().TrimEnd('\').ToLowerInvariant()
     foreach ($p in $parts) {
         if ($p.Trim().TrimEnd('\').ToLowerInvariant() -eq $normTarget) {
             return $false
@@ -114,8 +114,10 @@ function Ensure-UserPath([string]$BinDir) {
     }
     $newPath = if ($parts.Count -gt 0) { ($parts + $BinDir) -join ';' } else { $BinDir }
     [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-    if (($env:Path -split ';' | Where-Object { $_.Trim().TrimEnd('\').ToLowerInvariant() -eq $normTarget }).Count -eq 0) {
-        $env:Path = "$BinDir;$env:Path"
+    $sessionParts = if ($env:Path) { $env:Path -split ';' } else { @() }
+    $sessionMatches = @($sessionParts | Where-Object { $_ -and $_.Trim().TrimEnd('\').ToLowerInvariant() -eq $normTarget })
+    if ($sessionMatches.Count -eq 0) {
+        $env:Path = if ($env:Path) { "$BinDir;$env:Path" } else { $BinDir }
     }
     return $true
 }

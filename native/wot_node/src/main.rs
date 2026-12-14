@@ -94,13 +94,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(parent) = cfg.sccache_sock.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let proxy = Arc::new(SccacheProxy::new(
-            cfg.scratch_dir.join("sccache"),
-            Arc::new(MemorySharedSccache::new()),
-            caps,
-            ObjectId::ZERO,
-            BuildContext::AGENT,
-        )?);
+        let proxy = Arc::new(
+            SccacheProxy::new(
+                cfg.scratch_dir.join("sccache"),
+                Arc::new(MemorySharedSccache::new()),
+                caps,
+                ObjectId::ZERO,
+                BuildContext::AGENT,
+            )?
+            .with_live_caps(Arc::clone(node.capabilities())),
+        );
         wot_cache_mount::serve_unix(proxy, &cfg.sccache_sock)?
     };
 
@@ -135,6 +138,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn parse_ws_open_grant(grant: serde_json::Value) -> Result<DelegationGrant, wot_node::NodeError> {
+    serde_json::from_value(grant).map_err(|e| wot_node::NodeError::Wire {
+        code: WireErrorCode::GrantDenied,
+        message: format!("invalid DelegationGrant in ws_open: {e}"),
+    })
+}
+
 async fn dispatch_op(
     node: &WotNode,
     req: WireRequest,
@@ -155,8 +165,7 @@ async fn dispatch_op(
             paths,
             grant,
         } => {
-            let grant: DelegationGrant = serde_json::from_value(grant)
-                .unwrap_or_else(|_| DelegationGrant::full_user_grant());
+            let grant = parse_ws_open_grant(grant)?;
             let res = node
                 .ws_open(WsOpenParams {
                     repo,
@@ -239,4 +248,70 @@ async fn dispatch_op(
     };
     let reply = WireReply::ok(&req_id, val);
     Ok(Frame::from_header(&reply, Vec::new(), limits)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wot_node::{InProcessBrainClient, LoopbackBrain};
+    use wot_proto::ObjectId;
+
+    fn test_node(td: &std::path::Path) -> WotNode {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[11u8; 32]);
+        let key_path = td.join("device.key");
+        std::fs::write(&key_path, key.to_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let cfg = NodeConfig {
+            machine_id: "m1".into(),
+            brain_addr: "127.0.0.1:0".into(),
+            brain_ed25519_pubkey: String::new(),
+            device_key_path: key_path,
+            exec_signing_key_path: None,
+            staging_dir: td.join("staging"),
+            scratch_dir: td.join("scratch"),
+            cache_dir: td.join("cache"),
+            sccache_sock: td.join("sccache.sock"),
+            cache_max_bytes: 16 << 20,
+            workspace_soft_bytes: 4 << 20,
+            workspace_hard_bytes: 8 << 20,
+            quota_poll_ms: 1000,
+            real_git_bin: PathBuf::from("git"),
+            workspaces_dir: Some(td.join("ws")),
+        };
+        let brain = Arc::new(LoopbackBrain::new());
+        let client = Arc::new(InProcessBrainClient::new(brain));
+        WotNode::open(cfg, [MachineCapability::Host], client).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ws_open_malformed_grant_fails_closed_with_grant_denied() {
+        let td = tempfile::tempdir().unwrap();
+        let node = test_node(td.path());
+
+        for bad_grant in [
+            serde_json::Value::Null,
+            serde_json::json!("full_user_grant"),
+            serde_json::json!({ "unexpected": true }),
+        ] {
+            let req = WireRequest::new(
+                "req-bad-grant",
+                None,
+                WireOp::WsOpen {
+                    repo: "app".into(),
+                    base_rev: ObjectId::ZERO,
+                    paths: None,
+                    grant: bad_grant,
+                },
+            );
+            let err = dispatch_op(&node, req, FrameLimits::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.wire_code(), WireErrorCode::GrantDenied);
+        }
+        assert!(node.cache().registered_workspaces().is_empty());
+    }
 }

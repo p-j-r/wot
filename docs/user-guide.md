@@ -321,7 +321,7 @@ Run `wot watch` (or `wot watch --once`) to refresh workspace snapshots and `prom
 
 ## 10. Verifying Local Store Integrity (`wot verify --local`)
 
-Verify local pack segments (`GRVPACK1`/`GREC`), 64 KiB Bao outboards (`GBAO`), deterministic CBOR schemas, §4.3 paths, ref-log SHA-256 chains, and graph reachability:
+Verify local pack segments (`GRVPACK1`/`GREC`), 64 KiB Bao outboards (`GBAO`), deterministic CBOR schemas, path-safety rules, ref-log SHA-256 chains, and graph reachability:
 
 ```bash
 wot verify --local

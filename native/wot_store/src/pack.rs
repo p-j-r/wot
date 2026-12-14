@@ -15,9 +15,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -581,8 +581,36 @@ impl ActiveSegment {
         let offset = self.pack_len;
         if let Err(e) = self.pack.write_all(&rec.grec) {
             let _ = truncate_file(&self.pack_path, self.pack_len);
+            let _ = self.pack.seek(SeekFrom::Start(self.pack_len));
             return Err(e);
         }
+        let bao_loc = match &rec.gbao {
+            Some(gbao) => {
+                if self.bao.is_none() {
+                    match open_append(&self.bao_path) {
+                        Ok(f) => self.bao = Some(f),
+                        Err(e) => {
+                            let _ = truncate_file(&self.pack_path, self.pack_len);
+                            let _ = self.pack.seek(SeekFrom::Start(self.pack_len));
+                            return Err(e);
+                        }
+                    }
+                }
+                let bao_off = self.bao_len;
+                let f = self.bao.as_mut().expect("bao file");
+                if let Err(e) = f.write_all(gbao) {
+                    let _ = truncate_file(&self.bao_path, self.bao_len);
+                    let _ = f.seek(SeekFrom::Start(self.bao_len));
+                    let _ = truncate_file(&self.pack_path, self.pack_len);
+                    let _ = self.pack.seek(SeekFrom::Start(self.pack_len));
+                    return Err(e);
+                }
+                let bao_len = u32::try_from(gbao.len()).expect("bao record < 4 GiB");
+                self.bao_len += gbao.len() as u64;
+                Some((bao_off, bao_len))
+            }
+            None => None,
+        };
         self.hasher.update(&rec.grec);
         self.pack_len += rec.grec.len() as u64;
         self.entries.push(IndexRec {
@@ -591,25 +619,6 @@ impl ActiveSegment {
             raw_len: rec.raw_len,
             stored_len: rec.stored_len,
         });
-        let bao_loc = match &rec.gbao {
-            Some(gbao) => {
-                if self.bao.is_none() {
-                    self.bao = Some(open_append(&self.bao_path)?);
-                }
-                let bao_off = self.bao_len;
-                let f = self.bao.as_mut().expect("bao file");
-                if let Err(e) = f.write_all(gbao) {
-                    let _ = truncate_file(&self.bao_path, self.bao_len);
-                    return Err(e);
-                }
-                self.bao_len += gbao.len() as u64;
-                Some((
-                    bao_off,
-                    u32::try_from(gbao.len()).expect("bao record < 4 GiB"),
-                ))
-            }
-            None => None,
-        };
         Ok((offset, bao_loc))
     }
 
@@ -670,6 +679,7 @@ pub struct FjallPackStore {
     pub(crate) kv: FjallKvStore,
     pub(crate) cfg: PackConfig,
     pub(crate) shards: Vec<Mutex<ShardState>>,
+    pub(crate) purge_lock: RwLock<()>,
     abandoned: AtomicBool,
     trace: Mutex<Option<Vec<DurabilityEvent>>>,
 }
@@ -695,6 +705,7 @@ impl FjallPackStore {
             shards: (0..SHARD_COUNT)
                 .map(|_| Mutex::new(ShardState::default()))
                 .collect(),
+            purge_lock: RwLock::new(()),
             abandoned: AtomicBool::new(false),
             trace: Mutex::new(None),
         };
@@ -1061,13 +1072,20 @@ impl FjallPackStore {
     /// Store `bytes`, recording `created_ns` in `obj_idx` (used by GC's `min_gc_age`).
     pub fn put_obj_at(&self, bytes: &[u8], created_ns: u64) -> Result<ObjectId, StoreError> {
         let id = ObjectId::hash_bytes(bytes);
-        if self.is_purged(&id)? {
-            return Err(StoreError::Purged(id));
-        }
+        let _purge_guard = self.purge_lock.read().expect("purge rwlock poisoned");
         let shard = shard_of(&id);
         let key = obj_idx_key(&id);
         let mut state = self.lock_shard(shard);
-        if self.kv.get(KvPartition::ObjIdx, &key)?.is_some() {
+        if self.is_purged(&id)? {
+            return Err(StoreError::Purged(id));
+        }
+        if let Some(existing) = self.kv.get(KvPartition::ObjIdx, &key)? {
+            if let Ok(mut entry) = ObjIdxEntry::decode(&existing)
+                && created_ns > entry.created_ns
+            {
+                entry.created_ns = created_ns;
+                self.kv.put(KvPartition::ObjIdx, &key, &entry.encode())?;
+            }
             return Ok(id);
         }
         let rec = prepare_record(&self.cfg, id, bytes)?;
@@ -1218,52 +1236,74 @@ impl FjallPackStore {
 
     /// Fetch an object together with its stored `.bao` outboard (`raw_len >= 64 KiB`).
     pub fn get_obj_with_bao(&self, id: &ObjectId) -> Result<BaoObject, StoreError> {
-        let (entry, data) = self.get_checked(id)?;
-        if !entry.has_bao() {
+        let mut last_err = None;
+        for _ in 0..4 {
+            let (entry, data) = self.get_checked(id)?;
+            if !entry.has_bao() {
+                return Ok(BaoObject {
+                    id: *id,
+                    data,
+                    outboard: None,
+                });
+            }
+            let key = bao_idx_key(id);
+            let Some(bv) = self.kv.get(KvPartition::BaoIdx, &key)? else {
+                last_err = Some(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "bao_idx entry missing during concurrent compaction",
+                ));
+                continue;
+            };
+            let be = BaoIdxEntry::decode(&bv)?;
+            let f = match File::open(self.bao_path(entry.shard, be.seg_id)) {
+                Ok(f) => f,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(StoreError::Io(e)),
+            };
+            let flen = f.metadata()?.len();
+            if be.bao_offset + u64::from(be.bao_len) > flen
+                || u64::from(be.bao_len) < GBAO_FIXED_LEN + CRC_LEN
+            {
+                return Err(StoreError::CorruptObject {
+                    expected: *id,
+                    actual: ObjectId::ZERO,
+                });
+            }
+            let mut buf = vec![0u8; be.bao_len as usize];
+            match read_exact_at(&f, &mut buf, be.bao_offset) {
+                Ok(()) => {}
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || e.kind() == io::ErrorKind::UnexpectedEof =>
+                {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(StoreError::Io(e)),
+            }
+            let body = buf.len() - 4;
+            let ob_len = be32(&buf[36..40]) as usize;
+            let ok = &buf[0..4] == GBAO_MAGIC
+                && &buf[4..36] == id.as_bytes()
+                && ob_len + GBAO_FIXED_LEN as usize + 4 == buf.len()
+                && crc32c::crc32c(&buf[..body]) == be32(&buf[body..])
+                && ob_len as u64 == bao_tree(data.len() as u64).outboard_size();
+            if !ok {
+                return Err(StoreError::CorruptObject {
+                    expected: *id,
+                    actual: ObjectId::ZERO,
+                });
+            }
             return Ok(BaoObject {
                 id: *id,
                 data,
-                outboard: None,
+                outboard: Some(buf[GBAO_FIXED_LEN as usize..body].to_vec()),
             });
         }
-        let key = bao_idx_key(id);
-        let Some(bv) = self.kv.get(KvPartition::BaoIdx, &key)? else {
-            return Err(StoreError::CorruptObject {
-                expected: *id,
-                actual: ObjectId::ZERO,
-            });
-        };
-        let be = BaoIdxEntry::decode(&bv)?;
-        let f = File::open(self.bao_path(entry.shard, be.seg_id))?;
-        let flen = f.metadata()?.len();
-        if be.bao_offset + u64::from(be.bao_len) > flen
-            || u64::from(be.bao_len) < GBAO_FIXED_LEN + CRC_LEN
-        {
-            return Err(StoreError::CorruptObject {
-                expected: *id,
-                actual: ObjectId::ZERO,
-            });
-        }
-        let mut buf = vec![0u8; be.bao_len as usize];
-        read_exact_at(&f, &mut buf, be.bao_offset)?;
-        let body = buf.len() - 4;
-        let ob_len = be32(&buf[36..40]) as usize;
-        let ok = &buf[0..4] == GBAO_MAGIC
-            && &buf[4..36] == id.as_bytes()
-            && ob_len + GBAO_FIXED_LEN as usize + 4 == buf.len()
-            && crc32c::crc32c(&buf[..body]) == be32(&buf[body..])
-            && ob_len as u64 == bao_tree(data.len() as u64).outboard_size();
-        if !ok {
-            return Err(StoreError::CorruptObject {
-                expected: *id,
-                actual: ObjectId::ZERO,
-            });
-        }
-        Ok(BaoObject {
-            id: *id,
-            data,
-            outboard: Some(buf[GBAO_FIXED_LEN as usize..body].to_vec()),
-        })
+        Err(last_err.map_or(StoreError::NotFound(*id), StoreError::Io))
     }
 
     pub(crate) fn kv_prefix_ids(&self) -> Result<Vec<(ObjectId, ObjIdxEntry)>, StoreError> {
@@ -1437,6 +1477,31 @@ impl StoreBackend for FjallPackStore {
 
     fn kv_write_batch(&self, batch: WriteBatch) -> Result<(), StoreError> {
         self.kv.write_batch(&batch, None)
+    }
+
+    fn purge_object(
+        &self,
+        id: &ObjectId,
+        epoch: u64,
+        scrubbed_chunks: &[ObjectId],
+        purged_ns: i64,
+    ) -> Result<(), StoreError> {
+        let _purge_guard = self.purge_lock.write().expect("purge rwlock poisoned");
+        let mut all_ids = Vec::with_capacity(1 + scrubbed_chunks.len());
+        all_ids.push(*id);
+        all_ids.extend_from_slice(scrubbed_chunks);
+        self.write_pending(&all_ids)?;
+        crate::backend::record_purge_tombstones_and_delete(
+            self,
+            id,
+            epoch,
+            scrubbed_chunks,
+            purged_ns,
+        )?;
+        self.kv.persist(PersistMode::SyncAll)?;
+        self.scrub_shards(&all_ids)?;
+        let _ = fs::remove_file(self.root.join("purge.pending"));
+        Ok(())
     }
 }
 

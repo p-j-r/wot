@@ -14,18 +14,28 @@
 //! node when it starts a job — it is **not** a request parameter, so code running inside a
 //! sandbox cannot claim to be a `main` build.
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
+use wot_model::cbor::{CborValue, IntKeyMap};
 use wot_proto::{MachineCapability, ObjectId};
 
 use crate::{CacheMountError, Result};
+
+/// Maximum length in bytes of one text request header line on the proxy socket.
+pub const MAX_REQUEST_LINE_BYTES: usize = 4096;
+/// Maximum payload bytes accepted by a single `PUT` request (`64 MiB`).
+pub const MAX_PUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum initial allocation cap when streaming a `PUT` payload (`64 KiB`).
+const PUT_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+static LOCAL_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Where a job is running.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,8 +167,8 @@ pub enum PutOutcome {
 pub struct SccacheProxy {
     local_dir: PathBuf,
     shared: Arc<dyn SharedSccache>,
-    caps: HashSet<MachineCapability>,
-    acl_domain_hash: Mutex<ObjectId>,
+    caps: Arc<RwLock<HashSet<MachineCapability>>>,
+    acl_domain_hash: Arc<RwLock<ObjectId>>,
     ctx: BuildContext,
 }
 
@@ -166,7 +176,7 @@ impl std::fmt::Debug for SccacheProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SccacheProxy")
             .field("local_dir", &self.local_dir)
-            .field("caps", &self.caps)
+            .field("caps", &self.caps.read().ok())
             .field("ctx", &self.ctx)
             .finish_non_exhaustive()
     }
@@ -174,6 +184,95 @@ impl std::fmt::Debug for SccacheProxy {
 
 fn valid_key(key: &str) -> bool {
     (8..=128).contains(&key.len()) && key.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Compute the BLAKE3 hash over canonical CBOR matching `wot_derived::AclConfig::acl_domain_hash`.
+///
+/// `rules` is `(path_prefix, expanded_read_principals, expanded_write_principals)`.
+#[must_use]
+pub fn canonical_acl_domain_hash(
+    repo_id: &str,
+    acl_epoch: u64,
+    rules: &[(&str, &[&str], &[&str])],
+) -> ObjectId {
+    let mut by_prefix: BTreeMap<&str, (&[&str], &[&str])> = BTreeMap::new();
+    for &(prefix, read, write) in rules {
+        by_prefix.insert(prefix, (read, write));
+    }
+    let rules_cbor: Vec<CborValue> = by_prefix
+        .into_iter()
+        .map(|(prefix, (read, write))| {
+            let sorted_read: BTreeSet<&str> = read.iter().copied().collect();
+            let sorted_write: BTreeSet<&str> = write.iter().copied().collect();
+            let mut rm = IntKeyMap::new();
+            rm.insert(0, CborValue::text(prefix));
+            rm.insert(
+                1,
+                CborValue::Array(sorted_read.into_iter().map(CborValue::text).collect()),
+            );
+            rm.insert(
+                2,
+                CborValue::Array(sorted_write.into_iter().map(CborValue::text).collect()),
+            );
+            rm.into_value()
+        })
+        .collect();
+    let tuple = CborValue::Array(vec![
+        CborValue::text(repo_id),
+        CborValue::uint(acl_epoch),
+        CborValue::Array(rules_cbor),
+    ]);
+    let encoded = tuple.encode().expect("ACL domain tuple is valid CBOR");
+    ObjectId::hash_bytes(&encoded)
+}
+
+fn read_line_bounded<R: BufRead>(r: &mut R, max_bytes: usize) -> std::io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = r.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                r.consume(take);
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "request line exceeds maximum length",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            r.consume(take);
+            break;
+        }
+        let n = avail.len();
+        if buf.len().saturating_add(n) > max_bytes {
+            r.consume(n);
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "request line exceeds maximum length",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        r.consume(n);
+    }
+    let s = String::from_utf8(buf)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "request line is not UTF-8"))?;
+    Ok(Some(s))
+}
+
+struct TmpFileGuard(Option<PathBuf>);
+
+impl Drop for TmpFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 impl SccacheProxy {
@@ -190,29 +289,53 @@ impl SccacheProxy {
         Ok(Self {
             local_dir,
             shared,
-            caps: caps.into_iter().collect(),
-            acl_domain_hash: Mutex::new(acl_domain_hash),
+            caps: Arc::new(RwLock::new(caps.into_iter().collect())),
+            acl_domain_hash: Arc::new(RwLock::new(acl_domain_hash)),
             ctx,
         })
     }
 
+    /// Share a live capability set (e.g. `WotNode`'s dynamic capability snapshot).
+    #[must_use]
+    pub fn with_live_caps(mut self, caps: Arc<RwLock<HashSet<MachineCapability>>>) -> Self {
+        self.caps = caps;
+        self
+    }
+
+    /// Share a live `acl_domain_hash` handle updated across ACL reloads.
+    #[must_use]
+    pub fn with_live_acl_domain_hash(mut self, acl_domain_hash: Arc<RwLock<ObjectId>>) -> Self {
+        self.acl_domain_hash = acl_domain_hash;
+        self
+    }
+
+    /// Refresh the machine capabilities inspected by `shared_write_denial`.
+    pub fn set_caps(&self, caps: impl IntoIterator<Item = MachineCapability>) {
+        *self.caps.write().expect("caps lock") = caps.into_iter().collect();
+    }
+
     /// Update the server-computed `acl_domain_hash` (an `acls.toml` reload bumps `acl_epoch`).
     pub fn set_acl_domain_hash(&self, h: ObjectId) {
-        *self.acl_domain_hash.lock().expect("acl lock") = h;
+        *self.acl_domain_hash.write().expect("acl lock") = h;
     }
 
     fn acl(&self) -> ObjectId {
-        *self.acl_domain_hash.lock().expect("acl lock")
+        *self.acl_domain_hash.read().expect("acl lock")
     }
 
-    fn local_path(&self, key: &str) -> PathBuf {
-        self.local_dir.join(&key[..2]).join(key)
+    fn local_path(&self, acl: &ObjectId, key: &str) -> PathBuf {
+        self.local_dir.join(acl.to_hex()).join(&key[..2]).join(key)
     }
 
     /// Why a shared write would be refused, if it would.
     #[must_use]
     pub fn shared_write_denial(&self) -> Option<SharedDenial> {
-        if !self.caps.contains(&MachineCapability::SignResults) {
+        let has_sign = self
+            .caps
+            .read()
+            .expect("caps lock")
+            .contains(&MachineCapability::SignResults);
+        if !has_sign {
             Some(SharedDenial::NoSignResultsCapability)
         } else if !self.ctx.is_main_build {
             Some(SharedDenial::NotMainBuild)
@@ -223,8 +346,8 @@ impl SccacheProxy {
         }
     }
 
-    /// Look `key` up: local first, then the ACL-scoped shared `main` cache (a shared hit is
-    /// copied into the local cache).
+    /// Look `key` up: local first (scoped by `acl_domain_hash`), then the ACL-scoped shared
+    /// `main` cache (a shared hit is copied into the local cache).
     pub fn get(&self, key: &str) -> Result<Option<(Vec<u8>, HitSource)>> {
         if !valid_key(key) {
             return Err(CacheMountError::PathRefused {
@@ -232,32 +355,45 @@ impl SccacheProxy {
                 reason: "invalid sccache key".into(),
             });
         }
-        if let Ok(b) = fs::read(self.local_path(key)) {
+        let acl = self.acl();
+        if let Ok(b) = fs::read(self.local_path(&acl, key)) {
             return Ok(Some((b, HitSource::Local)));
         }
-        if let Some(b) = self.shared.get(&self.acl(), key) {
-            self.write_local(key, &b)?;
+        if let Some(b) = self.shared.get(&acl, key) {
+            self.write_local(&acl, key, &b)?;
             return Ok(Some((b, HitSource::Shared)));
         }
         Ok(None)
     }
 
-    fn write_local(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        let dst = self.local_path(key);
-        if let Some(p) = dst.parent() {
-            fs::create_dir_all(p)?;
-        }
-        let tmp = dst.with_extension("tmp");
-        {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-        }
-        fs::rename(tmp, dst)?;
+    fn write_local(&self, acl: &ObjectId, key: &str, bytes: &[u8]) -> Result<()> {
+        let dst = self.local_path(acl, key);
+        let parent = dst.parent().expect("local_path always has parent dir");
+        fs::create_dir_all(parent)?;
+        let pid = std::process::id();
+        let (mut file, tmp, mut guard) = loop {
+            let seq = LOCAL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!("{key}.tmp.{pid}.{seq}"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => break (f, candidate.clone(), TmpFileGuard(Some(candidate))),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &dst)?;
+        guard.0 = None;
         Ok(())
     }
 
-    /// Store `bytes` under `key`. Always local; shared only if every gate passes.
+    /// Store `bytes` under `key`. Always local (scoped by `acl_domain_hash`); shared only if
+    /// every gate passes.
     pub fn put(&self, key: &str, bytes: &[u8]) -> Result<PutOutcome> {
         if !valid_key(key) {
             return Err(CacheMountError::PathRefused {
@@ -265,11 +401,12 @@ impl SccacheProxy {
                 reason: "invalid sccache key".into(),
             });
         }
-        self.write_local(key, bytes)?;
+        let acl = self.acl();
+        self.write_local(&acl, key, bytes)?;
         if let Some(d) = self.shared_write_denial() {
             return Ok(PutOutcome::LocalOnly(d));
         }
-        self.shared.put(&self.acl(), key, bytes)?;
+        self.shared.put(&acl, key, bytes)?;
         Ok(PutOutcome::LocalAndShared)
     }
 
@@ -304,8 +441,16 @@ impl SccacheProxy {
     /// Handle one request on a stream: `GET <key>\n` or `PUT <key> <len>\n<bytes>`.
     pub fn handle_stream<S: Read + Write>(&self, stream: S) -> std::io::Result<()> {
         let mut r = BufReader::new(stream);
-        let mut line = String::new();
-        r.read_line(&mut line)?;
+        let line = match read_line_bounded(&mut r, MAX_REQUEST_LINE_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(()),
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                let s = r.get_mut();
+                s.write_all(b"ERR bad request line\n")?;
+                return s.flush();
+            }
+            Err(e) => return Err(e),
+        };
         let parts: Vec<&str> = line.split_whitespace().collect();
         let mut reply: Vec<u8> = Vec::new();
         match parts.as_slice() {
@@ -318,16 +463,30 @@ impl SccacheProxy {
                 Err(e) => reply.extend_from_slice(format!("ERR {e}\n").as_bytes()),
             },
             ["PUT", key, len] => {
-                let Ok(len) = len.parse::<usize>() else {
-                    r.get_mut().write_all(b"ERR bad length\n")?;
-                    return Ok(());
-                };
-                if len > 512 * 1024 * 1024 {
-                    r.get_mut().write_all(b"ERR too large\n")?;
-                    return Ok(());
+                if !valid_key(key) {
+                    let s = r.get_mut();
+                    s.write_all(b"ERR invalid key\n")?;
+                    return s.flush();
                 }
-                let mut buf = vec![0u8; len];
-                r.read_exact(&mut buf)?;
+                let Ok(len) = len.parse::<usize>() else {
+                    let s = r.get_mut();
+                    s.write_all(b"ERR bad length\n")?;
+                    return s.flush();
+                };
+                if len > MAX_PUT_BYTES {
+                    let s = r.get_mut();
+                    s.write_all(b"ERR too large\n")?;
+                    return s.flush();
+                }
+                let mut buf = Vec::with_capacity(len.min(PUT_READ_CHUNK_BYTES));
+                let mut limited = r.by_ref().take(len as u64);
+                limited.read_to_end(&mut buf)?;
+                if buf.len() != len {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "truncated PUT body",
+                    ));
+                }
                 match self.put(key, &buf) {
                     Ok(PutOutcome::LocalOnly(_)) => reply.extend_from_slice(b"OK local\n"),
                     Ok(PutOutcome::LocalAndShared) => reply.extend_from_slice(b"OK shared\n"),
@@ -542,5 +701,164 @@ mod tests {
         assert_eq!(out.trim(), "MISS");
         assert_eq!(shared.write_count(), 0);
         srv.stop();
+    }
+
+    #[test]
+    fn local_cache_is_isolated_by_acl_domain_hash_across_reloads_and_instances() {
+        let td = tempfile::tempdir().unwrap();
+        let shared = Arc::new(MemorySharedSccache::new());
+        let p = proxy(
+            td.path(),
+            &shared,
+            &[MachineCapability::Host],
+            BuildContext::AGENT,
+            acl(1),
+        );
+        p.put(KEY, b"domain-1-secret").unwrap();
+        assert_eq!(p.get(KEY).unwrap().unwrap().0, b"domain-1-secret");
+
+        // Switching ACL domain on the same local_dir must NEVER serve domain-1's local entry.
+        p.set_acl_domain_hash(acl(2));
+        assert!(p.get(KEY).unwrap().is_none());
+
+        // A second proxy pointing at the same local_dir with domain 2 must also miss locally.
+        let p2 = proxy(
+            td.path(),
+            &shared,
+            &[MachineCapability::Host],
+            BuildContext::AGENT,
+            acl(2),
+        );
+        assert!(p2.get(KEY).unwrap().is_none());
+
+        // Switching back to domain 1 recovers domain 1's cached object cleanly.
+        p.set_acl_domain_hash(acl(1));
+        assert_eq!(p.get(KEY).unwrap().unwrap().0, b"domain-1-secret");
+    }
+
+    #[test]
+    fn live_caps_refresh_immediately_revokes_or_grants_shared_writes() {
+        let td = tempfile::tempdir().unwrap();
+        let shared = Arc::new(MemorySharedSccache::new());
+        let live_caps = Arc::new(RwLock::new(
+            [MachineCapability::Host, MachineCapability::SignResults]
+                .into_iter()
+                .collect(),
+        ));
+        let p = SccacheProxy::new(
+            td.path(),
+            Arc::clone(&shared) as Arc<dyn SharedSccache>,
+            Vec::<MachineCapability>::new(),
+            acl(1),
+            BuildContext {
+                is_main_build: true,
+                provenance: SandboxProvenance::LocalSandbox,
+            },
+        )
+        .unwrap()
+        .with_live_caps(Arc::clone(&live_caps));
+        assert_eq!(p.put(KEY, b"v1").unwrap(), PutOutcome::LocalAndShared);
+
+        // Revoking SignResults in the shared CapabilitySet takes effect immediately.
+        live_caps
+            .write()
+            .unwrap()
+            .remove(&MachineCapability::SignResults);
+        assert_eq!(
+            p.put(KEY, b"v2").unwrap(),
+            PutOutcome::LocalOnly(SharedDenial::NoSignResultsCapability)
+        );
+        assert_eq!(shared.write_count(), 1);
+    }
+
+    #[test]
+    fn stream_bounds_reject_oversized_line_and_oversized_put() {
+        use std::io::Cursor;
+
+        struct MemPipe {
+            input: Cursor<Vec<u8>>,
+            output: Vec<u8>,
+        }
+        impl Read for MemPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.input.read(buf)
+            }
+        }
+        impl Write for MemPipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.output.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        let shared = Arc::new(MemorySharedSccache::new());
+        let p = proxy(
+            td.path(),
+            &shared,
+            &[MachineCapability::Host],
+            BuildContext::AGENT,
+            acl(1),
+        );
+
+        let mut pipe = MemPipe {
+            input: Cursor::new(vec![b'A'; MAX_REQUEST_LINE_BYTES + 64]),
+            output: Vec::new(),
+        };
+        p.handle_stream(&mut pipe).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&pipe.output),
+            "ERR bad request line\n"
+        );
+
+        let mut pipe2 = MemPipe {
+            input: Cursor::new(format!("PUT {KEY} {}\n", MAX_PUT_BYTES + 1).into_bytes()),
+            output: Vec::new(),
+        };
+        p.handle_stream(&mut pipe2).unwrap();
+        assert_eq!(String::from_utf8_lossy(&pipe2.output), "ERR too large\n");
+
+        // Declared PUT shorter than header triggers clean UnexpectedEof without big allocation.
+        let mut pipe3 = MemPipe {
+            input: Cursor::new(format!("PUT {KEY} {}\nhi", MAX_PUT_BYTES).into_bytes()),
+            output: Vec::new(),
+        };
+        assert_eq!(
+            p.handle_stream(&mut pipe3).unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn canonical_acl_domain_hash_matches_sorted_cbor_semantics() {
+        let h1 = canonical_acl_domain_hash(
+            "repo/app",
+            3,
+            &[
+                ("src/", &["user:b", "user:a"], &["user:a"]),
+                ("docs/", &["user:c"], &[]),
+            ],
+        );
+        let h2 = canonical_acl_domain_hash(
+            "repo/app",
+            3,
+            &[
+                ("docs/", &["user:c"], &[]),
+                ("src/", &["user:a", "user:b"], &["user:a"]),
+            ],
+        );
+        let h3 = canonical_acl_domain_hash(
+            "repo/app",
+            4,
+            &[
+                ("docs/", &["user:c"], &[]),
+                ("src/", &["user:a", "user:b"], &["user:a"]),
+            ],
+        );
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
     }
 }

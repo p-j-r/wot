@@ -4,24 +4,21 @@
 
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use wot_model::ChangeId;
 use wot_proto::ops::{AuthChallengeResp, AuthVerifyResp};
 use wot_proto::{
-    AUTH_CHALLENGE_DOMAIN, Frame, FrameLimits, LOGIN_NAMESPACE, SK_FLAG_USER_PRESENCE,
-    SK_FLAG_USER_VERIFICATION, WireError, WireErrorCode, WireOp, WireReply, WireRequest,
-    try_decode_frame,
+    AUTH_CHALLENGE_DOMAIN, LOGIN_NAMESPACE, SK_FLAG_USER_PRESENCE, SK_FLAG_USER_VERIFICATION,
+    WireErrorCode, WireOp,
 };
-use wot_workstation::{WorkstationConfig, expand_user_path};
+use wot_workstation::{TlsBrainClient, WorkstationConfig, expand_user_path};
 
-use crate::CliError;
+use crate::{CliError, suggested_next_command};
 
 /// Stored user login session persisted in `<state_dir>/session.json` (`0600`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,10 +264,8 @@ pub fn read_openssh_pubkey_for_key(private_key_path: &Path) -> Result<(String, b
     };
 
     let line = pub_text.trim().to_owned();
-    let is_sk = line.starts_with("sk-ssh-ed25519")
-        || private_key_path
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().contains("sk"));
+    let is_sk = line.starts_with("sk-ssh-ed25519@openssh.com ")
+        || line.starts_with("sk-ssh-ed25519 ");
     if !line.starts_with("ssh-ed25519 ") && !line.starts_with("sk-ssh-ed25519@openssh.com ") {
         return Err(CliError::domain(
             format!(
@@ -284,48 +279,74 @@ pub fn read_openssh_pubkey_for_key(private_key_path: &Path) -> Result<(String, b
     Ok((line, is_sk))
 }
 
-/// Sign `challenge_payload` using `ssh-keygen -Y sign -n wot-login-v1 -f <key_path> <file>`,
-/// supporting both software Ed25519 keys and `sk-` FIDO2 hardware security keys (§9.1).
-pub fn sign_login_challenge_with_ssh_keygen(
+fn run_ssh_keygen_sign(
+    bin: &std::ffi::OsStr,
     key_path: &Path,
     challenge_payload: &[u8],
-) -> Result<String, CliError> {
-    let tmp_dir = env::temp_dir();
-    let nonce_id = ChangeId::new_v7().as_uuid();
-    let challenge_file = tmp_dir.join(format!("wot-login-{nonce_id}.bin"));
-    let sig_file = PathBuf::from(format!("{}.sig", challenge_file.display()));
-    let _ = fs::remove_file(&sig_file);
-    fs::write(&challenge_file, challenge_payload)?;
-
-    let bin = env::var_os("WOT_SSH_KEYGEN_BIN").unwrap_or_else(|| "ssh-keygen".into());
-    let output = Command::new(&bin)
-        .arg("-Y")
+    with_hashalg: bool,
+) -> Result<std::process::Output, CliError> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("-Y")
         .arg("sign")
         .arg("-f")
         .arg(key_path)
         .arg("-n")
-        .arg(LOGIN_NAMESPACE)
-        .arg(&challenge_file)
-        .output();
+        .arg(LOGIN_NAMESPACE);
+    if with_hashalg {
+        cmd.arg("-O").arg("hashalg=sha256");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let _ = fs::remove_file(&challenge_file);
-    let output = match output {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = fs::remove_file(&sig_file);
-            return Err(CliError::domain(
-                format!(
-                    "Failed to invoke '{}' for SSHSIG signing: {e}",
-                    bin.to_string_lossy()
-                ),
+    let mut child = cmd.spawn().map_err(|e| {
+        CliError::domain(
+            format!(
+                "Failed to invoke '{}' for SSHSIG signing: {e}",
+                bin.to_string_lossy()
+            ),
+            vec![key_path.display().to_string()],
+            "wot auth login --ssh-key <path>",
+        )
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(challenge_payload).map_err(|e| {
+            CliError::domain(
+                format!("Failed writing challenge to ssh-keygen stdin: {e}"),
                 vec![key_path.display().to_string()],
                 "wot auth login --ssh-key <path>",
-            ));
+            )
+        })?;
+    }
+    child.wait_with_output().map_err(|e| {
+        CliError::domain(
+            format!("Failed waiting for '{}' SSHSIG signing: {e}", bin.to_string_lossy()),
+            vec![key_path.display().to_string()],
+            "wot auth login --ssh-key <path>",
+        )
+    })
+}
+
+/// Sign `challenge_payload` using `ssh-keygen -Y sign -f <key_path> -n wot-login-v1` over
+/// stdin/stdout (zero temporary files), preferring `-O hashalg=sha256` with legacy fallback (§9.1).
+pub fn sign_login_challenge_with_ssh_keygen(
+    key_path: &Path,
+    challenge_payload: &[u8],
+) -> Result<String, CliError> {
+    let bin = env::var_os("WOT_SSH_KEYGEN_BIN").unwrap_or_else(|| "ssh-keygen".into());
+    let mut output = run_ssh_keygen_sign(&bin, key_path, challenge_payload, true)?;
+    if !output.status.success() {
+        let stderr_lower = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        if stderr_lower.contains("hashalg")
+            || stderr_lower.contains("unknown option")
+            || stderr_lower.contains("invalid option")
+            || stderr_lower.contains("unsupported")
+        {
+            output = run_ssh_keygen_sign(&bin, key_path, challenge_payload, false)?;
         }
-    };
+    }
 
     if !output.status.success() {
-        let _ = fs::remove_file(&sig_file);
         return Err(CliError::permission(
             WireErrorCode::Unauthenticated,
             format!(
@@ -342,21 +363,15 @@ pub fn sign_login_challenge_with_ssh_keygen(
         ));
     }
 
-    let sig_bytes = if sig_file.exists() {
-        let bytes = fs::read(&sig_file)?;
-        let _ = fs::remove_file(&sig_file);
-        bytes
-    } else if !output.stdout.is_empty() {
-        output.stdout
-    } else {
+    if output.stdout.is_empty() {
         return Err(CliError::domain(
             "ssh-keygen produced no SSHSIG signature output.",
             vec![key_path.display().to_string()],
             "wot auth login",
         ));
-    };
+    }
 
-    Ok(base64::engine::general_purpose::STANDARD.encode(sig_bytes))
+    Ok(base64::engine::general_purpose::STANDARD.encode(output.stdout))
 }
 
 /// Authenticate the user against the brain (`wot auth login`, §9.1, §21.1).
@@ -407,6 +422,7 @@ pub async fn login(
 
     let (chal_val, _) = call_brain_op(
         &brain_addr,
+        pinned_pubkey,
         None,
         "auth_challenge",
         WireOp::AuthChallenge {
@@ -450,6 +466,7 @@ pub async fn login(
 
     let (verify_val, _) = call_brain_op(
         &brain_addr,
+        pinned_pubkey,
         None,
         "auth_verify",
         WireOp::AuthVerify {
@@ -499,35 +516,16 @@ pub async fn login(
 
 // ─────────────────────────────── Framed Brain Control Call ───────────────────────────────
 
-/// Send one [`WireOp`] over a framed brain Unix socket (`unix:` / existing socket path) or TCP
-/// control endpoint.
+/// Send one [`WireOp`] via [`wot_workstation::TlsBrainClient`] (TLS 1.3 handshake SPKI-pinned for
+/// TCP, or local Unix domain socket when `addr` is a `unix://` / socket path; zero plaintext TCP).
 pub async fn call_brain_op(
     addr: &str,
+    pinned_pubkey: [u8; 32],
     token: Option<&str>,
     action_name: &str,
     op: WireOp,
     payload: Vec<u8>,
 ) -> Result<(serde_json::Value, Vec<u8>), CliError> {
-    let limits = FrameLimits::default();
-    let req_id = ChangeId::new_v7().as_uuid().to_string();
-    let req = WireRequest::new(req_id, token.map(str::to_owned), op);
-    let frame = Frame::from_header(&req, payload, limits).map_err(|e| {
-        CliError::from_wire(
-            WireErrorCode::FrameTooLarge,
-            format!("Failed to encode request frame: {e}"),
-            Vec::new(),
-            "wot st",
-        )
-    })?;
-    let encoded = frame.encode(limits).map_err(|e| {
-        CliError::from_wire(
-            WireErrorCode::FrameTooLarge,
-            format!("Request frame exceeded limit: {e}"),
-            Vec::new(),
-            "wot st",
-        )
-    })?;
-
     let unix_path = addr
         .strip_prefix("unix://")
         .or_else(|| addr.strip_prefix("unix:"))
@@ -541,105 +539,26 @@ pub async fn call_brain_op(
             }
         });
 
-    let resp = if let Some(sock_path) = unix_path {
-        #[cfg(unix)]
-        {
-            let mut stream = tokio::net::UnixStream::connect(&sock_path).await.map_err(|e| {
-                CliError::from_wire(
-                    WireErrorCode::BrainUnreachable,
-                    format!(
-                        "Cannot reach Wot brain socket '{}' for '{action_name}': {e}",
-                        sock_path.display()
-                    ),
-                    vec![format!("brain: {}", sock_path.display())],
-                    format!("wot {action_name}"),
-                )
-            })?;
-            stream.write_all(&encoded).await?;
-            stream.flush().await?;
-            let mut buf = Vec::new();
-            read_framed(&mut stream, &mut buf, limits).await?
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = sock_path;
-            return Err(CliError::from_wire(
-                WireErrorCode::BrainUnreachable,
-                "Unix sockets are unsupported on this platform.".to_owned(),
-                vec!["Set workstation.brain_addr in ~/.config/wot/workstation.toml.".to_owned()],
-                "wot auth status",
-            ));
-        }
-    } else {
-        let mut stream = TcpStream::connect(addr).await.map_err(|e| {
-            CliError::from_wire(
-                WireErrorCode::BrainUnreachable,
-                format!("Cannot reach Wot brain at '{addr}' for '{action_name}': {e}"),
-                vec![format!("brain: {addr}")],
-                format!("wot {action_name}"),
-            )
-        })?;
-        stream.write_all(&encoded).await?;
-        stream.flush().await?;
-        let mut buf = Vec::new();
-        read_framed(&mut stream, &mut buf, limits).await?
+    let client = match unix_path {
+        Some(sock_path) => TlsBrainClient::new_unix(sock_path).map_err(|e| {
+            let mut err = CliError::from(e);
+            err.context.push(format!("brain: {addr}"));
+            err
+        })?,
+        None => TlsBrainClient::new(addr, pinned_pubkey).map_err(|e| {
+            let mut err = CliError::from(e);
+            err.context.push(format!("brain: {addr}"));
+            err
+        })?,
     };
 
-    let resp = resp.ok_or_else(|| {
-        CliError::from_wire(
-            WireErrorCode::BrainUnreachable,
-            format!("Brain '{addr}' closed connection before replying to '{action_name}'."),
-            vec![format!("brain: {addr}")],
-            format!("wot {action_name}"),
-        )
-    })?;
-    let reply: WireReply<serde_json::Value> = resp.header_as().map_err(|e| {
-        CliError::from_wire(
-            WireErrorCode::BrainUnreachable,
-            format!("Malformed brain reply: {e}"),
-            Vec::new(),
-            "wot st",
-        )
-    })?;
-    if !reply.ok {
-        let err = reply
-            .err
-            .unwrap_or_else(|| WireError::new(WireErrorCode::BrainUnreachable, "unknown error"));
-        let next = crate::suggested_next_command(err.code, &err.msg);
-        return Err(CliError::from_wire(
-            err.code,
-            err.msg,
-            vec![format!("brain: {addr}")],
-            next,
-        ));
-    }
-    Ok((
-        reply.data.unwrap_or(serde_json::Value::Null),
-        resp.raw_payload,
-    ))
-}
-
-async fn read_framed<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    limits: FrameLimits,
-) -> Result<Option<Frame>, CliError> {
-    loop {
-        if let Some((frame, _consumed)) = try_decode_frame(buf, limits).map_err(|e| {
-            CliError::from_wire(
-                WireErrorCode::FrameTooLarge,
-                format!("Wire frame decode error: {e}"),
-                Vec::new(),
-                "wot st",
-            )
-        })? {
-            return Ok(Some(frame));
-        }
-        let mut tmp = [0u8; 8192];
-        let n = reader.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    }
+    client
+        .call_op_raw(action_name, token, op, payload)
+        .await
+        .map_err(|e| {
+            let code = e.wire_code();
+            let reason = e.to_string();
+            let next_cmd = suggested_next_command(code, &reason);
+            CliError::from_wire(code, reason, vec![format!("brain: {addr}")], next_cmd)
+        })
 }

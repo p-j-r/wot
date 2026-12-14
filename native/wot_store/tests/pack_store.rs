@@ -825,7 +825,7 @@ fn compaction_enforces_output_equals_input_minus_swept_minus_purged() {
                 deleted.insert(*id);
             }
             1 => {
-                store.purge_object(id, 1, &[], 1).unwrap();
+                wot_store::record_purge_tombstones_and_delete(&store, id, 1, &[], 1).unwrap();
                 purged.insert(*id);
             }
             2 => {

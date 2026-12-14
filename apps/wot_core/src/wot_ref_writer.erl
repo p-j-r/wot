@@ -100,8 +100,13 @@ handle_call({append_batch, _RepoBin, []}, _From, State) ->
 handle_call({append_batch, RepoBin, Items}, _From, State) ->
     %% Flush any pending CAS updates on this shard first to preserve strict order.
     State1 = do_flush(State),
-    Reply = do_append_batch(State1#state.shard, State1#state.engine_port, RepoBin, Items),
-    wot_ref:refresh(RepoBin, <<"main">>),
+    Reply = case wot_ref:validate_repo_id(RepoBin) of
+        ok ->
+            do_append_batch(State1#state.shard, State1#state.engine_port, RepoBin, Items);
+        {error, _} = Err ->
+            Err
+    end,
+    maybe_notify_append_batch(RepoBin, Reply),
     {reply, Reply, State1};
 handle_call(_Req, _From, State) ->
     {reply, {error, unsupported}, State}.
@@ -219,70 +224,160 @@ do_append_batch(Shard, EnginePort, RepoBin, Items) ->
             do_append_batch_engine(Shard, EnginePort, RepoBin, Items)
     end.
 
+maybe_notify_append_batch(RepoBin, {ok, #{rows := Rows}}) when is_list(Rows), Rows =/= [] ->
+    case lists:last(Rows) of
+        #{<<"seq">> := Seq, <<"new_rev">> := RevId} = LastRow ->
+            TipOrTree = maps:get(<<"entry_sha256">>, LastRow, undefined),
+            wot_ref:notify_committed(RepoBin, <<"main">>, Seq, RevId, TipOrTree);
+        _ ->
+            ok
+    end;
+maybe_notify_append_batch(_, _) ->
+    ok.
+
 do_append_batch_engine(Shard, EnginePort, RepoBin, Items) ->
-    case read_main_tip_and_ref(EnginePort, RepoBin) of
-        {ok, CurMainSeq, CurRefSeq, CurHeadOpt} ->
-            do_append_loop(Shard, EnginePort, RepoBin, Items, CurMainSeq, CurRefSeq, CurHeadOpt, []);
+    case prepare_append_items(Items, []) of
+        {error, _} = Err ->
+            Err;
+        {ok, Prepared} ->
+            case read_main_tip_and_ref(EnginePort, RepoBin) of
+                {ok, CurMainSeq, CurRefSeq, CurHeadOpt} ->
+                    do_append_atomic(Shard, EnginePort, RepoBin, Prepared, CurMainSeq, CurRefSeq, CurHeadOpt);
+                Err ->
+                    Err
+            end
+    end.
+
+prepare_append_items([], AccRev) ->
+    {ok, lists:reverse(AccRev)};
+prepare_append_items([Item | Rest], AccRev) ->
+    try
+        RevRaw = wot_ref:parse_blake3(
+            get_u(Item, <<"revision_id">>, revision_id,
+                get_u(Item, <<"rev_id">>, rev_id, undefined))
+        ),
+        TreeRaw = wot_ref:parse_blake3(
+            get_u(Item, <<"tree_id">>, tree_id, RevRaw)
+        ),
+        RevStr = wot_ref:format_blake3(RevRaw),
+        TreeStr = wot_ref:format_blake3(TreeRaw),
+        Who = wot_ref:to_bin(get_u(Item, <<"who">>, who, <<"@brain">>)),
+        WhenNs = get_u(Item, <<"landed_ns">>, landed_ns,
+            get_u(Item, <<"when_ns">>, when_ns, erlang:system_time(nanosecond))),
+        ReasonOpt = get_u(Item, <<"reason">>, reason, undefined),
+        Prepared = #{
+            rev_raw => RevRaw,
+            tree_raw => TreeRaw,
+            rev_str => RevStr,
+            tree_str => TreeStr,
+            who => Who,
+            when_ns => WhenNs,
+            reason_opt => ReasonOpt,
+            raw_item => Item
+        },
+        prepare_append_items(Rest, [Prepared | AccRev])
+    catch
+        _:Reason -> {error, {invalid_batch_item, Reason}}
+    end.
+
+do_append_atomic(Shard, EnginePort, RepoBin, [Single], CurMainSeq, CurRefSeq, CurHeadOpt) ->
+    NextMainSeq = CurMainSeq + 1,
+    Upd = build_main_update(RepoBin, Single, NextMainSeq, CurRefSeq, CurHeadOpt),
+    MainSpec = build_main_spec(RepoBin, Single, NextMainSeq),
+    case commit_updates(Shard, EnginePort, [Upd], MainSpec) of
+        {ok, #{<<"rows">> := Rows}} ->
+            _ = maybe_mark_change_landed(EnginePort, RepoBin, maps:get(raw_item, Single)),
+            {ok, #{
+                from_seq => NextMainSeq,
+                to_seq => NextMainSeq,
+                rows => Rows
+            }};
         Err ->
+            Err
+    end;
+do_append_atomic(Shard, EnginePort, RepoBin, Prepared, CurMainSeq, CurRefSeq, CurHeadOpt) ->
+    %% Commit ALL `main` ref CAS updates in ONE atomic `cas_batch_ref_commit` call
+    %% so a failure on any item leaves `main` and `ref_logs` completely untouched.
+    {Updates, MainSpecs, LastMainSeq} = build_batch_updates(RepoBin, Prepared, CurMainSeq, CurRefSeq, CurHeadOpt, [], []),
+    Req = #{
+        <<"op">> => <<"cas_batch_ref_commit">>,
+        <<"shard">> => Shard,
+        <<"updates">> => Updates
+    },
+    case wot_port:call(EnginePort, Req, <<>>, 30000) of
+        {ok, #{<<"ok">> := true, <<"data">> := #{<<"rows">> := Rows}}, _, _} ->
+            case persist_main_seq_entries(EnginePort, RepoBin, MainSpecs) of
+                ok ->
+                    lists:foreach(
+                        fun(P) -> _ = maybe_mark_change_landed(EnginePort, RepoBin, maps:get(raw_item, P)) end,
+                        Prepared
+                    ),
+                    FromSeq = CurMainSeq + 1,
+                    {ok, #{
+                        from_seq => FromSeq,
+                        to_seq => LastMainSeq,
+                        rows => Rows
+                    }};
+                Err ->
+                    Err
+            end;
+        {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->
+            {error, map_engine_error(Err)};
+        {error, _} = Err ->
             Err
     end.
 
-do_append_loop(_Shard, _EnginePort, _RepoBin, [], CurMainSeq, _CurRefSeq, _CurHead, AccRowsRev) ->
-    Rows = lists:append(lists:reverse(AccRowsRev)),
-    Count = length([R || R <- Rows, maps:get(<<"seq">>, R, 0) =/= 0]),
-    FromSeq = case Count > 0 of
-        true -> CurMainSeq - Count + 1;
-        false -> CurMainSeq + 1
-    end,
-    {ok, #{
-        from_seq => FromSeq,
-        to_seq => CurMainSeq,
-        rows => Rows
-    }};
-do_append_loop(Shard, EnginePort, RepoBin, [Item | Rest], CurMainSeq, CurRefSeq, CurHeadOpt, AccRowsRev) ->
+build_batch_updates(_RepoBin, [], CurMainSeq, _CurRefSeq, _CurHeadOpt, UpdsRev, SpecsRev) ->
+    {lists:reverse(UpdsRev), lists:reverse(SpecsRev), CurMainSeq};
+build_batch_updates(RepoBin, [P | Rest], CurMainSeq, CurRefSeq, CurHeadOpt, UpdsRev, SpecsRev) ->
     NextMainSeq = CurMainSeq + 1,
-    RevId = wot_ref:format_blake3(wot_ref:parse_blake3(
-        get_u(Item, <<"revision_id">>, revision_id,
-            get_u(Item, <<"rev_id">>, rev_id, undefined))
-    )),
-    TreeId = wot_ref:format_blake3(wot_ref:parse_blake3(
-        get_u(Item, <<"tree_id">>, tree_id, RevId)
-    )),
-    Who = wot_ref:to_bin(get_u(Item, <<"who">>, who, <<"@brain">>)),
-    LandedNs = get_u(Item, <<"landed_ns">>, landed_ns,
-        get_u(Item, <<"when_ns">>, when_ns, erlang:system_time(nanosecond))),
-    Reason = wot_ref:to_bin(get_u(Item, <<"reason">>, reason,
-        iolist_to_binary(io_lib:format("land main@~b", [NextMainSeq])))),
+    Upd = build_main_update(RepoBin, P, NextMainSeq, CurRefSeq, CurHeadOpt),
+    MainSpec = build_main_spec(RepoBin, P, NextMainSeq),
+    NextRefSeq = CurRefSeq + 1,
+    NextHead = maps:get(rev_str, P),
+    build_batch_updates(RepoBin, Rest, NextMainSeq, NextRefSeq, NextHead, [Upd | UpdsRev], [{NextMainSeq, P, MainSpec} | SpecsRev]).
+
+build_main_update(RepoBin, P, NextMainSeq, CurRefSeq, CurHeadOpt) ->
+    Reason = case maps:get(reason_opt, P) of
+        undefined -> iolist_to_binary(io_lib:format("land main@~b", [NextMainSeq]));
+        R -> wot_ref:to_bin(R)
+    end,
     Upd0 = #{
         <<"repo">> => RepoBin,
         <<"ref">> => <<"main">>,
         <<"expected_seq">> => CurRefSeq,
-        <<"new_rev">> => RevId,
-        <<"who">> => Who,
-        <<"when_ns">> => LandedNs,
+        <<"new_rev">> => maps:get(rev_str, P),
+        <<"who">> => maps:get(who, P),
+        <<"when_ns">> => maps:get(when_ns, P),
         <<"reason">> => Reason
     },
-    Upd = case {CurRefSeq > 0, CurHeadOpt} of
+    case {CurRefSeq > 0, CurHeadOpt} of
         {true, HeadBin} when is_binary(HeadBin) ->
             Upd0#{<<"expected_head">> => HeadBin};
         _ ->
             Upd0
-    end,
-    MainSpec = #{
+    end.
+
+build_main_spec(RepoBin, P, NextMainSeq) ->
+    #{
         <<"repo">> => RepoBin,
         <<"main_seq">> => NextMainSeq,
-        <<"revision_id">> => RevId,
-        <<"tree_id">> => TreeId,
-        <<"landed_ns">> => LandedNs
-    },
-    case commit_updates(Shard, EnginePort, [Upd], MainSpec) of
-        {ok, #{<<"rows">> := Rows}} ->
-            _ = maybe_mark_change_landed(EnginePort, RepoBin, Item),
-            LastRow = lists:last(Rows),
-            NewRefSeq = maps:get(<<"seq">>, LastRow, CurRefSeq + 1),
-            do_append_loop(Shard, EnginePort, RepoBin, Rest, NextMainSeq, NewRefSeq, RevId, [Rows | AccRowsRev]);
-        Err ->
-            Err
+        <<"revision_id">> => maps:get(rev_str, P),
+        <<"tree_id">> => maps:get(tree_str, P),
+        <<"landed_ns">> => maps:get(when_ns, P)
+    }.
+
+persist_main_seq_entries(_EnginePort, _RepoBin, []) ->
+    ok;
+persist_main_seq_entries(EnginePort, RepoBin, [{Seq, P, _Spec} | Rest]) ->
+    Key = wot_ref:main_seq_key(RepoBin, Seq),
+    RevRaw = maps:get(rev_raw, P),
+    TreeRaw = maps:get(tree_raw, P),
+    LandedNs = maps:get(when_ns, P),
+    Val = <<RevRaw:32/binary, TreeRaw:32/binary, LandedNs:64/signed-big>>,
+    case wot_ref:engine_kv_put(EnginePort, <<"main_seq">>, Key, Val) of
+        ok -> persist_main_seq_entries(EnginePort, RepoBin, Rest);
+        Err -> Err
     end.
 
 read_main_tip_and_ref(EnginePort, RepoBin) ->
@@ -416,9 +511,38 @@ normalize_update(Item) ->
 map_engine_error(#{<<"code">> := <<"cas_mismatch">>} = Err) ->
     {cas_mismatch, Err};
 map_engine_error(#{<<"code">> := Code} = Err) ->
-    {binary_to_atom(Code, utf8), Err};
+    {safe_error_code(Code), Err};
 map_engine_error(Other) ->
     Other.
+
+safe_error_code(<<"not_found">>) -> not_found;
+safe_error_code(<<"cas_mismatch">>) -> cas_mismatch;
+safe_error_code(<<"missing_object">>) -> missing_object;
+safe_error_code(<<"grant_denied">>) -> grant_denied;
+safe_error_code(<<"acl_denied">>) -> acl_denied;
+safe_error_code(<<"unauthenticated">>) -> unauthenticated;
+safe_error_code(<<"purged">>) -> purged;
+safe_error_code(<<"lease_rejected">>) -> lease_rejected;
+safe_error_code(<<"purged_content_present">>) -> purged_content_present;
+safe_error_code(<<"path_invalid">>) -> path_invalid;
+safe_error_code(<<"case_collision">>) -> case_collision;
+safe_error_code(<<"size_limit_exceeded">>) -> size_limit_exceeded;
+safe_error_code(<<"exact_match_ambiguous">>) -> exact_match_ambiguous;
+safe_error_code(<<"exact_match_missing">>) -> exact_match_missing;
+safe_error_code(<<"ambiguous_prefix">>) -> ambiguous_prefix;
+safe_error_code(<<"waiting_on_parent">>) -> waiting_on_parent;
+safe_error_code(<<"check_failed">>) -> check_failed;
+safe_error_code(<<"owners_approval_missing">>) -> owners_approval_missing;
+safe_error_code(<<"enospc">>) -> enospc;
+safe_error_code(<<"frame_too_large">>) -> frame_too_large;
+safe_error_code(<<"brain_unreachable">>) -> brain_unreachable;
+safe_error_code(<<"windows_unsafe_path">>) -> windows_unsafe_path;
+safe_error_code(<<"user_session_required">>) -> user_session_required;
+safe_error_code(<<"hardware_key_required">>) -> hardware_key_required;
+safe_error_code(<<"capability_missing">>) -> capability_missing;
+safe_error_code(<<"attribution_mismatch">>) -> attribution_mismatch;
+safe_error_code(<<"not_implemented">>) -> not_implemented;
+safe_error_code(Other) when is_binary(Other) -> Other.
 
 cancel_timer_safe(undefined) -> ok;
 cancel_timer_safe(Ref) -> _ = erlang:cancel_timer(Ref), ok.

@@ -1,20 +1,16 @@
 //! Client for `wot _daemon` over `ws_daemon.sock` / Windows named pipe + `0600` cookie,
 //! plus the `wot _daemon` server entrypoint (`daemon_client.rs`, §5.1, §8.2, §21.2, §24.2).
 
-use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wot_cache_mount::plain::BaseEntry;
 use wot_model::SessionContext;
 use wot_proto::{WireErrorCode, WireOp, WsCmdAction};
-use wot_workstation::ipc::{IpcHandler, IpcServer};
-use wot_workstation::scm_server::{scm_blame, scm_hunk_diff, scm_revert_hunk, scm_status};
 use wot_workstation::{
-    IpcClient, IpcEndpoint, RemoteBrain, TlsBrainClient, WorkspaceRegistration,
+    IpcClient, IpcEndpoint, RemoteBrain, ScmServer, TlsBrainClient, WorkspaceRegistration,
     WorkstationConfig, WorkstationDaemon,
 };
 
@@ -169,50 +165,7 @@ pub async fn run_daemon_server(cfg: WorkstationConfig) -> Result<(), CliError> {
     register_persisted_workspaces(&daemon, &cfg);
 
     let ws_handle = daemon.start_daemon_ipc(caller.clone(), brain.clone()).await?;
-    let scm_cookie = cfg.cookie_path();
-    let scm_daemon = Arc::clone(&daemon);
-    let scm_caller = caller;
-    let scm_brain = brain;
-    let scm_tok = token;
-    let scm_handler: IpcHandler = Arc::new(move |_peer, req| {
-        let d = Arc::clone(&scm_daemon);
-        let c = scm_caller.clone();
-        let b = scm_brain.clone();
-        let tok = scm_tok.clone();
-        Box::pin(async move {
-            let req_id = req.req_id.clone();
-            let res: wot_workstation::Result<serde_json::Value> = match req.op {
-                WireOp::ScmStatus { ws_root } => {
-                    scm_status(&d, &c, b.as_deref(), tok.as_deref(), Path::new(&ws_root))
-                        .await
-                        .and_then(|r| Ok(serde_json::to_value(r)?))
-                }
-                WireOp::ScmHunkDiff { ws_root, path } => {
-                    scm_hunk_diff(&d, &c, Path::new(&ws_root), &path)
-                        .and_then(|r| Ok(serde_json::to_value(r)?))
-                }
-                WireOp::ScmRevertHunk {
-                    ws_root,
-                    path,
-                    hunk_idx,
-                } => scm_revert_hunk(&d, &c, Path::new(&ws_root), &path, hunk_idx)
-                    .and_then(|r| Ok(serde_json::to_value(r)?)),
-                WireOp::ScmBlame { ws_root, path } => {
-                    scm_blame(&d, &c, Path::new(&ws_root), &path)
-                        .and_then(|r| Ok(serde_json::to_value(r)?))
-                }
-                other => Err(wot_workstation::WorkstationError::domain(
-                    WireErrorCode::PathInvalid,
-                    format!("unsupported operation on scm.sock: {other:?}"),
-                )),
-            };
-            match res {
-                Ok(v) => wot_proto::WireReply::ok(req_id, v),
-                Err(e) => wot_proto::WireReply::err(req_id, e.to_wire()),
-            }
-        })
-    });
-    let scm_handle = IpcServer::start_reusing_cookie(cfg.scm_endpoint(), scm_cookie, scm_handler).await?;
+    let scm_handle = ScmServer::start(Arc::clone(&daemon), caller, brain, token).await?;
 
     tokio::signal::ctrl_c().await?;
 
@@ -224,31 +177,71 @@ pub async fn run_daemon_server(cfg: WorkstationConfig) -> Result<(), CliError> {
 /// Re-register workspaces from `<state_dir>/workspaces.json` so `wot _daemon` remembers opened
 /// checkouts across restarts.
 pub fn register_persisted_workspaces(daemon: &WorkstationDaemon, cfg: &WorkstationConfig) {
+    let store = daemon.local_store();
     for entry in load_workspace_registry(cfg) {
         if !entry.ws_root.exists() {
             continue;
         }
-        let base_entries = scan_existing_base_entries(&entry.ws_root);
+        let persisted = wot_workstation::daemon::read_persisted_workspace_runtime(
+            store.as_ref(),
+            &entry.ws_id,
+        )
+        .ok()
+        .flatten();
+        let (unmounted_prefixes, acl_deny_prefixes, symlink_fallbacks, main_seq, sparse_paths) =
+            if let Some(rt) = persisted {
+                (
+                    if entry.unmounted_prefixes.is_empty() {
+                        rt.unmounted_prefixes
+                    } else {
+                        entry.unmounted_prefixes.clone()
+                    },
+                    if entry.acl_deny_prefixes.is_empty() {
+                        rt.acl_deny_prefixes
+                    } else {
+                        entry.acl_deny_prefixes.clone()
+                    },
+                    if entry.symlink_fallbacks.is_empty() {
+                        rt.symlink_fallbacks
+                    } else {
+                        entry.symlink_fallbacks.clone()
+                    },
+                    entry.main_seq.max(rt.main_seq),
+                    entry.sparse_paths.clone().or(rt.sparse_paths),
+                )
+            } else {
+                (
+                    entry.unmounted_prefixes.clone(),
+                    entry.acl_deny_prefixes.clone(),
+                    entry.symlink_fallbacks.clone(),
+                    entry.main_seq,
+                    entry.sparse_paths.clone(),
+                )
+            };
+        let base_entries = wot_workstation::daemon::scan_existing_base_entries(
+            store.as_ref(),
+            &entry.ws_id,
+            &entry.repo_id,
+            &entry.ws_root,
+            sparse_paths.as_deref(),
+            &unmounted_prefixes,
+            &acl_deny_prefixes,
+        )
+        .unwrap_or_default();
         let reg = WorkspaceRegistration {
             ws_id: entry.ws_id,
             repo_id: entry.repo_id,
             ws_root: entry.ws_root,
-            sparse_paths: entry.sparse_paths,
-            unmounted_prefixes: Vec::new(),
-            acl_deny_prefixes: Vec::new(),
+            sparse_paths,
+            unmounted_prefixes,
+            acl_deny_prefixes,
             scratch_paths: entry.scratch_paths,
             base_entries,
-            symlink_fallbacks: Vec::new(),
-            main_seq: entry.main_seq,
+            symlink_fallbacks,
+            main_seq,
         };
         let _ = daemon.register_workspace(reg);
     }
-}
-
-fn scan_existing_base_entries(_ws_root: &Path) -> BTreeMap<String, BaseEntry> {
-    // Daemon's snapshot_working_copy uses base_entries against active tip_rev.tree; starting with
-    // empty base_entries or populated on first sync/switch safely detects disk modifications.
-    BTreeMap::new()
 }
 
 /// Optional helper to compute default local workspace store path inside `.wot-ws/`.

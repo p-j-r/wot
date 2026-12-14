@@ -1,7 +1,9 @@
 $ErrorActionPreference = 'Stop'
 
-$engineBin = Join-Path 'apps' (Join-Path 'wot_core' (Join-Path 'priv' (Join-Path 'bin' 'wot-engine.exe')))
-if ((Test-Path $engineBin) -and ($env:WOT_REBUILD_NATIVE -ne '1')) {
+$bins = @('wot-engine', 'wot-git', 'wot-node', 'wot-sandbox-exec', 'wot', 'wot-git-shim')
+$destDir = Join-Path 'apps' (Join-Path 'wot_core' (Join-Path 'priv' 'bin'))
+$missing = @($bins | Where-Object { -not (Test-Path (Join-Path $destDir "$_.exe")) })
+if (($missing.Count -eq 0) -and ($env:WOT_REBUILD_NATIVE -ne '1')) {
     exit 0
 }
 
@@ -15,8 +17,11 @@ try {
     Pop-Location
 }
 
-$destDir = Join-Path 'apps' (Join-Path 'wot_core' (Join-Path 'priv' 'bin'))
 New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-foreach ($b in @('wot-engine', 'wot-git', 'wot-node', 'wot-sandbox-exec', 'wot', 'wot-git-shim')) {
-    Copy-Item (Join-Path 'native' (Join-Path 'target' (Join-Path 'release' "$b.exe"))) (Join-Path $destDir "$b.exe") -Force
+foreach ($b in $bins) {
+    $src = Join-Path 'native' (Join-Path 'target' (Join-Path 'release' "$b.exe"))
+    if (-not (Test-Path $src)) {
+        throw "Expected compiled binary missing: $src"
+    }
+    Copy-Item $src (Join-Path $destDir "$b.exe") -Force
 }

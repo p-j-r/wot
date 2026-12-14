@@ -33,8 +33,8 @@ pub use objects::{
 pub use paths::{
     MAX_TREE_ENTRIES, PathValidationError, ProtectedPathMatcher, SENTINEL_WOT_WS,
     TreeAuditWarnings, WindowsUnsafePath, audit_tree_paths, check_windows_unsafe,
-    is_builtin_protected_path, is_forbidden_git_component, validate_raw_repo_path_bytes,
-    validate_repo_path, validate_symlink_target,
+    is_builtin_protected_path, is_forbidden_git_component, is_forbidden_wot_ws_component,
+    validate_raw_repo_path_bytes, validate_repo_id, validate_repo_path, validate_symlink_target,
 };
 pub use principal::{
     ByChain, DEFAULT_HARDWARE_LOGIN_FRESH_SECS, DelegationGrant, PrincipalError, PrincipalKind,

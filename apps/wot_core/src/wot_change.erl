@@ -13,6 +13,7 @@
     check_owners/4,
     is_protected_path/1,
     is_protected_path/2,
+    repo_protected_paths/1,
     split_by_owner/3,
     export_name_set/4,
     export_name_list/2,
@@ -251,8 +252,16 @@ effective_owner_ok(ReqOwners, UserApprovers, SelfApp, RevBy) ->
         AuthorUid -> [U || U <- UserApprovers, U =/= AuthorUid]
     end,
     case ReqOwners of
-        [] -> Eligible =/= [];
-        _ -> lists:any(fun(O) -> lists:member(O, Eligible) end, ReqOwners)
+        [] ->
+            false;
+        _ ->
+            lists:any(
+                fun
+                    (<<"*">>) -> Eligible =/= [];
+                    (O) -> lists:member(O, Eligible)
+                end,
+                ReqOwners
+            )
     end.
 
 direct_author_uid(#{<<"user_id">> := Uid, <<"via">> := []}) ->
@@ -278,8 +287,8 @@ can_self_approve(Caller, RevBy, ReqOwners, SelfApproveEnabled) ->
         true ->
             CallerUid = caller_user_id(Caller),
             InOwners = case ReqOwners of
-                [] -> is_brain_owner_caller(Caller);
-                _ -> lists:member(CallerUid, ReqOwners)
+                [] -> false;
+                _ -> lists:member(CallerUid, ReqOwners) orelse lists:member(<<"*">>, ReqOwners)
             end,
             RevDirectOk = case RevBy of
                 undefined -> true;
@@ -389,6 +398,33 @@ build_dir_prefixes([H | T], Cur, Acc) ->
     Next = <<Cur/binary, "/", H/binary>>,
     build_dir_prefixes(T, Next, [Next | Acc]).
 
+-spec repo_protected_paths(binary() | string()) -> [binary()].
+repo_protected_paths(<<>>) ->
+    [];
+repo_protected_paths(Repo) ->
+    RepoBin = wot_ref:to_bin(Repo),
+    Cfg = load_tip_repo_config(RepoBin, undefined),
+    FromRepo = [wot_ref:to_bin(P) || P <- maps:get(protected_paths, Cfg, [])],
+    FromMeta = case ets:whereis(wot_auth_meta) of
+        undefined ->
+            [];
+        _ ->
+            PolGlobs = case ets:lookup(wot_auth_meta, {repo_policy, RepoBin}) of
+                [{_, PolMap}] when is_map(PolMap) ->
+                    [wot_ref:to_bin(P) || P <- maps:get(protected_paths, PolMap, [])];
+                _ ->
+                    []
+            end,
+            AclGlobs = case ets:lookup(wot_auth_meta, acls_map) of
+                [{acls_map, #{<<"repos">> := #{RepoBin := RepoEntry}}}] when is_map(RepoEntry) ->
+                    [wot_ref:to_bin(P) || P <- maps:get(<<"protected_paths">>, RepoEntry, [])];
+                _ ->
+                    []
+            end,
+            PolGlobs ++ AclGlobs
+    end,
+    lists:usort(FromRepo ++ FromMeta).
+
 load_tip_repo_config(RepoBin, Caller) ->
     WotToml = case read_tip_toml(RepoBin, <<".wot/config.toml">>, Caller) of
         {ok, M1} -> M1;
@@ -411,22 +447,28 @@ read_tip_toml(RepoBin, Path, _Caller) ->
         user_email => <<"brain@wot.local">>
     },
     case engine_api_call(<<"read">>, Reader, #{<<"repo">> => RepoBin, <<"path">> => Path, <<"at">> => <<"main@tip">>}) of
-        {ok, _Data, Payload} when is_binary(Payload), byte_size(Payload) > 0 ->
-            parse_bao_or_raw_toml(Payload);
-        {ok, _Data, ExtraFrames} when is_list(ExtraFrames), ExtraFrames =/= [] ->
-            TomlBin = iolist_to_binary([extract_bao_data(P) || {_, P} <- ExtraFrames]),
+        {ok, Data, Payload} when is_binary(Payload), byte_size(Payload) > 0 ->
+            IsBao = is_bao_encoded(Data),
+            parse_toml_bin(extract_bao_data(Payload, IsBao));
+        {ok, Data, ExtraFrames} when is_list(ExtraFrames), ExtraFrames =/= [] ->
+            TopBao = is_bao_encoded(Data) orelse maps:is_key(<<"chunks">>, Data) orelse maps:is_key(<<"root">>, Data),
+            TomlBin = iolist_to_binary([
+                extract_bao_data(P, TopBao orelse is_bao_encoded(Hdr))
+                || {Hdr, P} <- ExtraFrames
+            ]),
             parse_toml_bin(TomlBin);
         _ ->
             error
     end.
 
-parse_bao_or_raw_toml(Payload) ->
-    parse_toml_bin(extract_bao_data(Payload)).
+is_bao_encoded(Hdr) when is_map(Hdr) ->
+    maps:get(<<"encoding">>, Hdr, undefined) =:= <<"bao_v1">>;
+is_bao_encoded(_) ->
+    false.
 
-extract_bao_data(<<Flag:8, _Idx:64/big, ProofLen:32/big, _Proof:ProofLen/binary, Data/binary>>)
-  when Flag =:= 0 orelse Flag =:= 1 ->
+extract_bao_data(<<_Flag:8, _Idx:64/big, ProofLen:32/big, _Proof:ProofLen/binary, Data/binary>>, true) ->
     Data;
-extract_bao_data(Payload) when is_binary(Payload) ->
+extract_bao_data(Payload, _) when is_binary(Payload) ->
     Payload.
 
 parse_toml_bin(<<>>) ->
@@ -479,7 +521,7 @@ is_root_owner(Repo, Caller) ->
             case read_tip_toml(RepoBin, <<"OWNERS">>, Caller) of
                 {ok, Rule} ->
                     Owners = expand_owners(maps:get(<<"owners">>, Rule, []), Groups),
-                    (Owners =:= []) orelse lists:member(Uid, Owners);
+                    lists:member(Uid, Owners) orelse lists:member(<<"*">>, Owners);
                 error ->
                     %% Fallback to brain_owner_bool when repository has no root OWNERS (§9.1)
                     is_brain_owner_caller(Caller)
@@ -536,8 +578,9 @@ glob_to_regex(Glob) ->
     "^" ++ glob_to_regex_body(Glob) ++ "$".
 
 glob_to_regex_body([]) -> [];
+glob_to_regex_body([$*, $*, $/ | Rest]) -> "(?:.+/)?" ++ glob_to_regex_body(Rest);
 glob_to_regex_body([$*, $* | Rest]) -> ".*" ++ glob_to_regex_body(Rest);
-glob_to_regex_body([$* | Rest]) -> ".*" ++ glob_to_regex_body(Rest);
+glob_to_regex_body([$* | Rest]) -> "[^/]*" ++ glob_to_regex_body(Rest);
 glob_to_regex_body([$? | Rest]) -> "[^/]" ++ glob_to_regex_body(Rest);
 glob_to_regex_body([C | Rest]) ->
     Esc = case lists:member(C, ".+^$()[]{}|\\") of
@@ -740,6 +783,35 @@ normalize_binary_keys(Map) ->
     ).
 
 map_err(#{<<"code">> := Code} = Err) ->
-    {binary_to_atom(Code, utf8), Err};
+    {safe_error_code(Code), Err};
 map_err(Other) ->
     Other.
+
+safe_error_code(<<"not_found">>) -> not_found;
+safe_error_code(<<"cas_mismatch">>) -> cas_mismatch;
+safe_error_code(<<"missing_object">>) -> missing_object;
+safe_error_code(<<"grant_denied">>) -> grant_denied;
+safe_error_code(<<"acl_denied">>) -> acl_denied;
+safe_error_code(<<"unauthenticated">>) -> unauthenticated;
+safe_error_code(<<"purged">>) -> purged;
+safe_error_code(<<"lease_rejected">>) -> lease_rejected;
+safe_error_code(<<"purged_content_present">>) -> purged_content_present;
+safe_error_code(<<"path_invalid">>) -> path_invalid;
+safe_error_code(<<"case_collision">>) -> case_collision;
+safe_error_code(<<"size_limit_exceeded">>) -> size_limit_exceeded;
+safe_error_code(<<"exact_match_ambiguous">>) -> exact_match_ambiguous;
+safe_error_code(<<"exact_match_missing">>) -> exact_match_missing;
+safe_error_code(<<"ambiguous_prefix">>) -> ambiguous_prefix;
+safe_error_code(<<"waiting_on_parent">>) -> waiting_on_parent;
+safe_error_code(<<"check_failed">>) -> check_failed;
+safe_error_code(<<"owners_approval_missing">>) -> owners_approval_missing;
+safe_error_code(<<"enospc">>) -> enospc;
+safe_error_code(<<"frame_too_large">>) -> frame_too_large;
+safe_error_code(<<"brain_unreachable">>) -> brain_unreachable;
+safe_error_code(<<"windows_unsafe_path">>) -> windows_unsafe_path;
+safe_error_code(<<"user_session_required">>) -> user_session_required;
+safe_error_code(<<"hardware_key_required">>) -> hardware_key_required;
+safe_error_code(<<"capability_missing">>) -> capability_missing;
+safe_error_code(<<"attribution_mismatch">>) -> attribution_mismatch;
+safe_error_code(<<"not_implemented">>) -> not_implemented;
+safe_error_code(Other) when is_binary(Other) -> Other.

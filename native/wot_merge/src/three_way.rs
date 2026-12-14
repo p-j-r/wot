@@ -713,6 +713,32 @@ pub struct MergeContext {
     pub onto: SideOrigin,
 }
 
+fn is_rev_descendant_of(
+    store: &dyn StoreBackend,
+    start: ObjectId,
+    ancestor: ObjectId,
+) -> Result<bool, MergeError> {
+    if start == ancestor {
+        return Ok(true);
+    }
+    let mut visited = HashSet::new();
+    let mut q = VecDeque::new();
+    visited.insert(start);
+    q.push_back(start);
+    while let Some(cur) = q.pop_front() {
+        let rev = load_revision(store, &cur)?;
+        for &next in rev.parents.iter().chain(rev.predecessors.iter()) {
+            if next == ancestor {
+                return Ok(true);
+            }
+            if visited.insert(next) {
+                q.push_back(next);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Base specification passed to `three_way_merge_trees`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeBaseSpec {
@@ -800,13 +826,16 @@ pub fn three_way_merge_trees(
     let (base_rev_id, base_tree_id) = match base_spec {
         MergeBaseSpec::Tree(tid) => (None, tid),
         MergeBaseSpec::Revision(bid) => {
-            // If both sides are revisions and `rebased` has predecessors, check whether
-            // `find_common_base` finds a closer descendant of `bid` (e.g. a moved predecessor).
+            // If both sides are revisions and `rebased` has predecessors, advance `bid` ONLY if
+            // `find_common_base` finds a strictly closer descendant of `bid`.
             let chosen_bid = if let (Some((r_id, r_rev)), Some((o_id, o_rev))) =
                 (&rebased_rev_opt, &onto_rev_opt)
                 && (!r_rev.predecessors.is_empty() || !o_rev.predecessors.is_empty())
+                && let Some(lca) = find_common_base(store, *r_id, *o_id)?
+                && lca != bid
+                && is_rev_descendant_of(store, lca, bid)?
             {
-                find_common_base(store, *r_id, *o_id)?.unwrap_or(bid)
+                lca
             } else {
                 bid
             };
@@ -1804,6 +1833,31 @@ fn set_or_remove_rec(
     Ok((Some(id), size))
 }
 
+fn record_rename_conflict_entry(
+    store: &dyn StoreBackend,
+    removes: Vec<ConflictSide>,
+    adds: Vec<ConflictSide>,
+) -> Result<TreeEntry, MergeError> {
+    let conflict = ConflictObject::new(removes, adds);
+    let conflict_id = store.put_model_object(&WotObject::Conflict(conflict))?;
+    Ok(TreeEntry {
+        name: Vec::new(),
+        kind: EntryKind::Conflict,
+        id: EntryId::Wot(conflict_id),
+        size: 0,
+    })
+}
+
+fn side_from_entry(entry: &TreeEntry, role: ConflictRole, origin: SideOrigin) -> ConflictSide {
+    ConflictSide {
+        kind: entry.kind,
+        id: entry.id,
+        role,
+        change_id: origin.change_id,
+        main_seq: origin.main_seq,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_trees_with_renames(
     store: &dyn StoreBackend,
@@ -1841,43 +1895,73 @@ fn merge_trees_with_renames(
                     )?;
                 }
             } else if let Some(b_e) = get_tree_leaf(store, patched_base, old_p)?
+                && let Some(r_e) = get_tree_leaf(store, patched_rebased, new_r_p)?
+                && let Some(o_e) = get_tree_leaf(store, patched_onto, new_o_p)?
                 && can_place_tree_leaf(store, patched_base, new_r_p)?
                 && can_place_tree_leaf(store, patched_base, new_o_p)?
             {
-                // Divergent rename (`old_p -> new_r_p` vs `old_p -> new_o_p`): remove `old_p`
-                // from base and place `b_e` at both destinations so both surface as conflicts.
+                // Divergent rename (`old_p -> new_r_p` vs `old_p -> new_o_p`):
+                // remove `old_p` from base and place a conflict preserving both sides
+                // at each destination so neither side is silently deleted.
                 patched_base =
                     set_or_remove_tree_leaf(store, patched_base, empty_tree_id, old_p, None)?;
-                patched_base = set_or_remove_tree_leaf(
+                let conflict_entry = record_rename_conflict_entry(
                     store,
-                    patched_base,
+                    vec![side_from_entry(&b_e, ConflictRole::Base, context.base)],
+                    vec![
+                        side_from_entry(&r_e, ConflictRole::RebasedChange, context.rebased),
+                        side_from_entry(&o_e, ConflictRole::OntoTarget, context.onto),
+                    ],
+                )?;
+                patched_rebased = set_or_remove_tree_leaf(
+                    store,
+                    patched_rebased,
                     empty_tree_id,
                     new_r_p,
-                    Some(b_e.clone()),
+                    Some(conflict_entry.clone()),
                 )?;
-                patched_base = set_or_remove_tree_leaf(
+                patched_onto = set_or_remove_tree_leaf(
                     store,
-                    patched_base,
+                    patched_onto,
                     empty_tree_id,
                     new_o_p,
-                    Some(b_e),
+                    Some(conflict_entry),
                 )?;
             }
             handled_sources.insert(old_p.clone());
         } else if can_place_tree_leaf(store, patched_onto, new_r_p)?
             && can_place_tree_leaf(store, patched_base, new_r_p)?
-            && let Some(o_e) = get_tree_leaf(store, patched_onto, old_p)?
             && let Some(b_e) = get_tree_leaf(store, patched_base, old_p)?
         {
-            patched_base =
-                set_or_remove_tree_leaf(store, patched_base, empty_tree_id, old_p, None)?;
-            patched_base =
-                set_or_remove_tree_leaf(store, patched_base, empty_tree_id, new_r_p, Some(b_e))?;
-            patched_onto =
-                set_or_remove_tree_leaf(store, patched_onto, empty_tree_id, old_p, None)?;
-            patched_onto =
-                set_or_remove_tree_leaf(store, patched_onto, empty_tree_id, new_r_p, Some(o_e))?;
-            handled_sources.insert(old_p.clone());
+            if let Some(o_e) = get_tree_leaf(store, patched_onto, old_p)? {
+                patched_base =
+                    set_or_remove_tree_leaf(store, patched_base, empty_tree_id, old_p, None)?;
+                patched_base =
+                    set_or_remove_tree_leaf(store, patched_base, empty_tree_id, new_r_p, Some(b_e))?;
+                patched_onto =
+                    set_or_remove_tree_leaf(store, patched_onto, empty_tree_id, old_p, None)?;
+                patched_onto =
+                    set_or_remove_tree_leaf(store, patched_onto, empty_tree_id, new_r_p, Some(o_e))?;
+                handled_sources.insert(old_p.clone());
+            } else if let Some(r_e) = get_tree_leaf(store, patched_rebased, new_r_p)? {
+                // Rename-vs-delete (`rebased` renamed `old_p -> new_r_p`, `onto` deleted `old_p`):
+                // raise a rename/delete conflict at `new_r_p` instead of dropping the deletion.
+                patched_base =
+                    set_or_remove_tree_leaf(store, patched_base, empty_tree_id, old_p, None)?;
+                let conflict_entry = record_rename_conflict_entry(
+                    store,
+                    vec![side_from_entry(&b_e, ConflictRole::Base, context.base)],
+                    vec![side_from_entry(&r_e, ConflictRole::RebasedChange, context.rebased)],
+                )?;
+                patched_rebased = set_or_remove_tree_leaf(
+                    store,
+                    patched_rebased,
+                    empty_tree_id,
+                    new_r_p,
+                    Some(conflict_entry),
+                )?;
+                handled_sources.insert(old_p.clone());
+            }
         }
     }
 
@@ -1887,22 +1971,39 @@ fn merge_trees_with_renames(
         }
         if can_place_tree_leaf(store, patched_rebased, new_o_p)?
             && can_place_tree_leaf(store, patched_base, new_o_p)?
-            && let Some(r_e) = get_tree_leaf(store, patched_rebased, old_p)?
             && let Some(b_e) = get_tree_leaf(store, patched_base, old_p)?
         {
-            patched_base =
-                set_or_remove_tree_leaf(store, patched_base, empty_tree_id, old_p, None)?;
-            patched_base =
-                set_or_remove_tree_leaf(store, patched_base, empty_tree_id, new_o_p, Some(b_e))?;
-            patched_rebased =
-                set_or_remove_tree_leaf(store, patched_rebased, empty_tree_id, old_p, None)?;
-            patched_rebased = set_or_remove_tree_leaf(
-                store,
-                patched_rebased,
-                empty_tree_id,
-                new_o_p,
-                Some(r_e),
-            )?;
+            if let Some(r_e) = get_tree_leaf(store, patched_rebased, old_p)? {
+                patched_base =
+                    set_or_remove_tree_leaf(store, patched_base, empty_tree_id, old_p, None)?;
+                patched_base =
+                    set_or_remove_tree_leaf(store, patched_base, empty_tree_id, new_o_p, Some(b_e))?;
+                patched_rebased =
+                    set_or_remove_tree_leaf(store, patched_rebased, empty_tree_id, old_p, None)?;
+                patched_rebased = set_or_remove_tree_leaf(
+                    store,
+                    patched_rebased,
+                    empty_tree_id,
+                    new_o_p,
+                    Some(r_e),
+                )?;
+            } else if let Some(o_e) = get_tree_leaf(store, patched_onto, new_o_p)? {
+                // Rename-vs-delete (`onto` renamed `old_p -> new_o_p`, `rebased` deleted `old_p`).
+                patched_base =
+                    set_or_remove_tree_leaf(store, patched_base, empty_tree_id, old_p, None)?;
+                let conflict_entry = record_rename_conflict_entry(
+                    store,
+                    vec![side_from_entry(&b_e, ConflictRole::Base, context.base)],
+                    vec![side_from_entry(&o_e, ConflictRole::OntoTarget, context.onto)],
+                )?;
+                patched_onto = set_or_remove_tree_leaf(
+                    store,
+                    patched_onto,
+                    empty_tree_id,
+                    new_o_p,
+                    Some(conflict_entry),
+                )?;
+            }
         }
     }
 

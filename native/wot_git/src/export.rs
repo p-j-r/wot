@@ -15,7 +15,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use wot_model::{
     BlobObject, ByChain, CborValue, ChangeId, EntryId, EntryKind, IntMapReader, PrincipalKind,
-    RevisionObject, Timestamps, TreeObject, WotObject,
+    RevisionObject, Timestamps, TreeObject, WotObject, validate_repo_id,
 };
 use wot_proto::ObjectId;
 use wot_store::{KvPartition, StoreBackend, WriteBatch};
@@ -566,19 +566,23 @@ pub fn resolve_at(
 }
 
 /// Detect the git hash format (`sha1` vs `sha256`) of `repo` by scanning reverse `git_map`
-/// entries along `tip_rev` and its first-parent chain (up to 64 revisions).
+/// entries across `tip_rev` and its ancestor revisions (first-parent chain prioritized,
+/// without an arbitrary hop cap so `> 64` native commits atop imported SHA-256 history resolve
+/// accurately).
 pub fn detect_repo_hash_kind(
     store: &dyn StoreBackend,
     repo: &str,
     tip_rev: &ObjectId,
 ) -> Result<GitHashKind> {
-    let mut cur = Some(*tip_rev);
+    validate_repo_id(repo).map_err(|e| GitError::Invalid(e.to_string()))?;
+    let mut stack = vec![*tip_rev];
+    let mut seen: HashSet<ObjectId> = HashSet::new();
     let mut saw_sha1 = false;
     let mut saw_sha256 = false;
-    for _ in 0..64 {
-        let Some(rev_id) = cur else {
-            break;
-        };
+    while let Some(rev_id) = stack.pop() {
+        if !seen.insert(rev_id) {
+            continue;
+        }
         let prefix = git_map_reverse_prefix(repo, &rev_id)?;
         for (k, _) in store.kv_prefix_scan(KvPartition::GitMap, &prefix)? {
             match k.len().checked_sub(prefix.len()) {
@@ -591,9 +595,14 @@ pub fn detect_repo_hash_kind(
             break;
         }
         let Ok(rev) = load_revision(store, &rev_id) else {
-            break;
+            continue;
         };
-        cur = rev.parents.first().copied();
+        // Push parents in reverse order so `parents[0]` (first parent) is popped next.
+        for p in rev.parents.into_iter().rev() {
+            if !seen.contains(&p) {
+                stack.push(p);
+            }
+        }
     }
     if saw_sha256 && !saw_sha1 {
         Ok(GitHashKind::Sha256)
@@ -604,6 +613,7 @@ pub fn detect_repo_hash_kind(
 
 /// The git OID `rev` would export to under auto-detected hash format, without writing anything.
 pub fn compute_git_oid(store: &dyn StoreBackend, repo: &str, rev: &ObjectId) -> Result<GitOid> {
+    validate_repo_id(repo).map_err(|e| GitError::Invalid(e.to_string()))?;
     let hash_kind = detect_repo_hash_kind(store, repo, rev)?;
     compute_git_oid_with_hash(store, repo, rev, hash_kind)
 }
@@ -615,6 +625,7 @@ pub fn compute_git_oid_with_hash(
     rev: &ObjectId,
     hash_kind: GitHashKind,
 ) -> Result<GitOid> {
+    validate_repo_id(repo).map_err(|e| GitError::Invalid(e.to_string()))?;
     let resolver = StoreIdentityResolver(store);
     Exporter::with_hash_kind(store, repo, None, &resolver, hash_kind)?.export_revision(rev)
 }
@@ -646,6 +657,7 @@ pub fn export(
     opts: &ExportOptions,
     target: &Path,
 ) -> Result<ExportReport> {
+    validate_repo_id(&opts.repo_id).map_err(|e| GitError::Invalid(e.to_string()))?;
     let (tip_rev, _) = resolve_at(store, &opts.repo_id, &opts.at)?;
     let init_hash = match opts.object_format {
         Some(k) => k,
@@ -791,6 +803,7 @@ pub fn reconcile_direct_push(
     overtaken: &[ChangeId],
     now_ns: i64,
 ) -> Result<ReconcileOutcome> {
+    validate_repo_id(repo).map_err(|e| GitError::Invalid(e.to_string()))?;
     let main = read_main_seq(store, repo)?;
     let (g, main_tip, _, _) = *main
         .last()

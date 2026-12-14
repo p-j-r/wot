@@ -203,3 +203,84 @@ fn missing_store_argument_is_a_usage_error() {
         .unwrap();
     assert_eq!(status.code(), Some(2));
 }
+
+#[test]
+fn cli_loads_config_acls_supports_reload_acls_collect_gc_roots_and_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_dir = dir.path().join("store");
+    let audit_dir = dir.path().join("audit");
+    let cfg_path = dir.path().join("wotd.toml");
+    let acls_path = dir.path().join("acls.toml");
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"[server]
+audit_dir = "{}"
+initial_brain_owners = ["alice"]
+
+[store]
+upload_lease_secs = 120
+"#,
+            audit_dir.display().to_string().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &acls_path,
+        r#"
+[repos.r1]
+rules = [{ path_prefix = "", read = ["alice"], write = ["alice"] }]
+"#,
+    )
+    .unwrap();
+
+    let mut input = frame(&json!({"v": 1, "req_id": "r1", "op": "collect_gc_roots"}));
+    input.extend(frame(&json!({"v": 1, "req_id": "r2", "op": "reload_acls"})));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_wot-engine"))
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("--config")
+        .arg(&cfg_path)
+        .arg("--acls")
+        .arg(&acls_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn wot-engine with config & acls");
+    child.stdin.take().unwrap().write_all(&input).unwrap();
+    let mut out = Vec::new();
+    child.stdout.take().unwrap().read_to_end(&mut out).unwrap();
+    let status = child.wait().unwrap();
+    assert!(status.success(), "status={:?}", status);
+
+    let mut cur = out.as_slice();
+    let mut replies = Vec::new();
+    while let Some(f) = read_frame(&mut cur, FrameLimits::default()).unwrap() {
+        replies.push(f.header_value().unwrap());
+    }
+    assert_eq!(replies.len(), 2);
+    assert_eq!(replies[0]["ok"], true);
+    assert!(replies[0]["data"]["roots"].is_array());
+    assert_eq!(replies[1]["ok"], true);
+    assert_eq!(replies[1]["data"]["ok"], true);
+    assert_eq!(replies[1]["data"]["acl_epoch"], 1);
+
+    let audit_log = std::fs::read_to_string(audit_dir.join("audit.log")).unwrap();
+    assert!(audit_log.contains("reload_acls"), "{audit_log}");
+
+    // Bad --config or missing --acls must fail closed with exit code 2.
+    let bad_cfg = Command::new(env!("CARGO_BIN_EXE_wot-engine"))
+        .arg("--store")
+        .arg(&store_dir)
+        .arg("--config")
+        .arg(dir.path().join("missing.toml"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(bad_cfg.code(), Some(2));
+}

@@ -1909,3 +1909,159 @@ fn v010_bundle_legacy_decode_and_split_description_and_log_entry_fields() {
         2
     );
 }
+
+#[test]
+fn step5a_stack_submit_comment_acl_undo_release_and_bundle_security() {
+    let acls = AclConfig::parse_toml(
+        r#"
+[repos.r]
+rules = [
+  { path_prefix = "", read = ["alice", "bob"], write = ["alice", "bob"] },
+  { path_prefix = "secret", read = ["alice"], write = ["alice"] },
+]
+"#,
+    )
+    .unwrap();
+    let h = Harness::new(VcsConfig {
+        brain_owners: vec!["alice".to_owned()],
+        acls,
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@ex.com", true);
+    h.add_user("bob", "Bob", "bob@ex.com", false);
+    let alice = h.user_session("alice", 0);
+    let bob = h.user_session("bob", 0);
+    let eng = h.engine();
+
+    // 1. Stacked open changes: `c1 -> c2`; `submit(..., stack = true)` locks BOTH.
+    let c1 = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "r".to_owned(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "public.txt".to_owned(),
+                    content: Content::Bytes(b"base\n".to_vec()),
+                    executable: None,
+                }],
+                description: "stack base".to_owned(),
+                provenance: Provenance::default(),
+            },
+        )
+        .unwrap();
+    let c1_cid = ChangeId::from_uuid(c1.change_id.parse().unwrap());
+    let c2 = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "r".to_owned(),
+                base_rev: Some(c1.rev_id),
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "secret/data.txt".to_owned(),
+                    content: Content::Bytes(b"top secret\n".to_vec()),
+                    executable: None,
+                }],
+                description: "stack top".to_owned(),
+                provenance: Provenance::default(),
+            },
+        )
+        .unwrap();
+    let c2_cid = ChangeId::from_uuid(c2.change_id.parse().unwrap());
+
+    // 2. Single-rev open change refuses no-op `undo_change(None)` with `NotFound`.
+    assert_eq!(
+        eng.undo_change(&alice, "r", &c2_cid, None).unwrap_err().code,
+        WireErrorCode::NotFound
+    );
+
+    // 3. `comment`: reject wrong revision_id & `comments` thread-root ACL leak via `path: None`.
+    assert_eq!(
+        eng.comment(
+            &alice,
+            "r",
+            &c2_cid,
+            &c1.rev_id,
+            Some("secret/data.txt"),
+            Some(1),
+            "wrong rev",
+            None,
+        )
+        .unwrap_err()
+        .code,
+        WireErrorCode::NotFound
+    );
+    let secret_thread = eng
+        .comment(
+            &alice,
+            "r",
+            &c2_cid,
+            &c2.rev_id,
+            Some("secret/data.txt"),
+            Some(1),
+            "check secret line",
+            None,
+        )
+        .unwrap();
+    let tid: uuid::Uuid = secret_thread["thread_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Bob cannot attach a `path: None` reply onto a thread rooted on ACL-denied `secret/data.txt`.
+    assert_eq!(
+        eng.comment(&bob, "r", &c2_cid, &c2.rev_id, None, None, "probe", Some(tid))
+            .unwrap_err()
+            .code,
+        WireErrorCode::AclDenied
+    );
+    // Even if Alice adds a follow-up with `path: None`, Bob sees 0 comments from that thread.
+    eng.comment(
+        &alice,
+        "r",
+        &c2_cid,
+        &c2.rev_id,
+        None,
+        None,
+        "alice follow-up",
+        Some(tid),
+    )
+    .unwrap();
+    assert!(eng.comments(&bob, "r", &c2_cid).unwrap().is_empty());
+
+    // 4. `submit(..., stack = true)` marks BOTH `c1` and `c2` as `Landing`.
+    let sub = eng
+        .submit(&alice, "r", &c2_cid, &c2.rev_id, true)
+        .unwrap();
+    assert_eq!(sub["submitted_stack"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        read_change_meta(&*h.store, "r", &c1_cid).unwrap().unwrap().status,
+        ChangeStatus::Landing
+    );
+    assert_eq!(
+        read_change_meta(&*h.store, "r", &c2_cid).unwrap().unwrap().status,
+        ChangeStatus::Landing
+    );
+
+    // 5. `land` both and confirm `release_cherry_pick` validates export names + `bundle_import` refuses Landed overwrite.
+    eng.land(&alice, "r", &c1_cid, Some(&c1.rev_id)).unwrap();
+    eng.land(&alice, "r", &c2_cid, Some(&c2.rev_id)).unwrap();
+    eng.release_create(&alice, "r", "rel-1", 1).unwrap();
+    assert_eq!(
+        eng.release_cherry_pick(&alice, "r", "../escape", 2)
+            .unwrap_err()
+            .code,
+        WireErrorCode::PathInvalid
+    );
+    let bundle = bundle_create(&eng, &alice, "r", &[c1_cid], None).unwrap();
+    assert_eq!(
+        bundle_import_changes(&eng, &alice, "r", &bundle)
+            .unwrap_err()
+            .code,
+        WireErrorCode::CasMismatch
+    );
+}

@@ -53,7 +53,7 @@ update_workspace(WsId, Repo, Paths) when is_list(Paths) ->
 query(Repo, Paths) when is_list(Paths) ->
     RepoBin = wot_ref:to_bin(Repo),
     Wanted = [trim_path(wot_ref:to_bin(P)) || P <- Paths],
-    WindowSecs = application:get_env(wot_core, radar_window_secs, 3600),
+    WindowSecs = current_window_secs(),
     NowS = erlang:system_time(second),
     Cutoff = NowS - WindowSecs,
     Matches = try ets:match_object(?TAB, {{RepoBin, '_'}, '_'}) of
@@ -87,8 +87,10 @@ query(Repo, Paths) when is_list(Paths) ->
 
 init(Opts) ->
     _ = ets:new(?TAB, [named_table, set, protected, {read_concurrency, true}]),
-    WindowSecs = maps:get(radar_window_secs, Opts,
-        application:get_env(wot_core, radar_window_secs, 3600)),
+    WindowSecs = maps:get(window_secs, Opts,
+        maps:get(radar_window_secs, Opts,
+            application:get_env(wot_core, radar_window_secs, 3600))),
+    true = ets:insert(?TAB, {meta_window_secs, WindowSecs}),
     {ok, #state{window_secs = WindowSecs}}.
 
 handle_call({update_workspace, WsBin, RepoBin, []}, _From, State) ->
@@ -114,6 +116,14 @@ terminate(_Reason, _State) ->
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
+
+current_window_secs() ->
+    try ets:lookup(?TAB, meta_window_secs) of
+        [{meta_window_secs, W}] when is_integer(W), W >= 0 -> W;
+        _ -> application:get_env(wot_core, radar_window_secs, 3600)
+    catch
+        error:badarg -> application:get_env(wot_core, radar_window_secs, 3600)
+    end.
 
 prune_expired(Cutoff) ->
     ets:foldl(

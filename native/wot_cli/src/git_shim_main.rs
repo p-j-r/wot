@@ -40,6 +40,7 @@ struct ParsedGitArgs {
     c_dirs: Vec<String>,
     git_dir: Option<String>,
     work_tree: Option<String>,
+    global_version: bool,
     subcommand: Option<String>,
     sub_args: Vec<String>,
     sub_arg_positions_in_passthrough: Vec<String>,
@@ -49,6 +50,7 @@ fn parse_git_args(args: &[String]) -> ParsedGitArgs {
     let mut c_dirs = Vec::new();
     let mut git_dir = None;
     let mut work_tree = None;
+    let mut global_version = false;
     let mut passthrough_global = Vec::new();
     let mut subcommand = None;
     let mut sub_args = Vec::new();
@@ -58,6 +60,11 @@ fn parse_git_args(args: &[String]) -> ParsedGitArgs {
         let a = &args[i];
         if subcommand.is_some() {
             sub_args.push(a.clone());
+            i += 1;
+            continue;
+        }
+        if a == "--version" {
+            global_version = true;
             i += 1;
             continue;
         }
@@ -116,6 +123,7 @@ fn parse_git_args(args: &[String]) -> ParsedGitArgs {
         c_dirs,
         git_dir,
         work_tree,
+        global_version,
         subcommand,
         sub_args,
         sub_arg_positions_in_passthrough: passthrough_global,
@@ -123,15 +131,15 @@ fn parse_git_args(args: &[String]) -> ParsedGitArgs {
 }
 
 fn run_shim(args: &[String]) -> Result<u8, String> {
-    if args.is_empty() || args.iter().any(|a| a == "--version") {
-        if args.iter().any(|a| a == "--version") {
-            println!("git version 2.45.0 (wot-git-shim)");
-            return Ok(0);
-        }
+    if args.is_empty() {
         return Err("missing git subcommand; inside a Wot workspace use 'wot' commands instead.".to_owned());
     }
 
     let parsed = parse_git_args(args);
+    if parsed.subcommand.is_none() && parsed.global_version {
+        println!("git version 2.45.0 (wot-git-shim)");
+        return Ok(0);
+    }
     let cwd = env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?;
 
     // Compute lexical effective directory for workspace detection.
@@ -899,7 +907,85 @@ fn find_default_real_git_bin() -> OsString {
     }
 }
 
+fn is_dangerous_git_config_key(raw_spec: &str) -> bool {
+    let key_part = raw_spec.split_once('=').map_or(raw_spec, |(k, _)| k);
+    let key = key_part.trim().to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "core.hookspath"
+            | "core.fsmonitor"
+            | "core.sshcommand"
+            | "core.askpass"
+            | "credential.helper"
+            | "protocol.ext.allow"
+            | "uploadpack.packobjectshook"
+            | "init.templatedir"
+            | "core.pager"
+            | "core.editor"
+    ) || key.starts_with("alias.")
+}
+
+fn validate_caller_global_config_args(passthrough: &[String]) -> Result<(), String> {
+    let mut i = 0;
+    while i < passthrough.len() {
+        let arg = &passthrough[i];
+        if arg == "-c" || arg == "--config-env" {
+            if let Some(spec) = passthrough.get(i + 1)
+                && is_dangerous_git_config_key(spec)
+            {
+                return Err(format!("refusing dangerous git config override '{spec}'"));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("-c")
+            && !spec.is_empty()
+            && is_dangerous_git_config_key(spec)
+        {
+            return Err(format!("refusing dangerous git config override '{arg}'"));
+        }
+        if let Some(spec) = arg.strip_prefix("--config-env=")
+            && is_dangerous_git_config_key(spec)
+        {
+            return Err(format!("refusing dangerous git config override '{arg}'"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+fn is_local_clone_source(src: &str) -> bool {
+    if src.contains("://") {
+        return false;
+    }
+    // Distinguish SCP syntax (`user@host:path` or `host:path`) from Windows drive paths (`C:\...`).
+    if let Some((before_colon, _)) = src.split_once(':')
+        && !before_colon.is_empty()
+        && !before_colon.contains('/')
+        && !before_colon.contains('\\')
+        && before_colon.len() > 1
+    {
+        return false;
+    }
+    true
+}
+
+fn strip_file_url_path(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("file://")?;
+    #[cfg(windows)]
+    {
+        // `file:///C:/path` -> `C:/path`
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' && bytes[1].is_ascii_alphabetic() {
+            return Some(&rest[1..]);
+        }
+    }
+    Some(rest)
+}
+
 fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
+    validate_caller_global_config_args(&parsed.sub_arg_positions_in_passthrough)?;
+
     let (raw_tmp, canon_tmp) =
         get_tmpdir_roots().ok_or_else(|| "$TMPDIR is unavailable or is a symlink".to_owned())?;
 
@@ -963,13 +1049,139 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
         None => None,
     };
 
-    // For `git init <dir>`, verify positional target dir without following symlinks too.
-    if parsed.subcommand.as_deref() == Some("init") {
-        for arg in &parsed.sub_args {
-            if !arg.starts_with('-') {
+    // For `git init` and `git clone`, enforce `$TMPDIR` + O_NOFOLLOW boundaries on
+    // `--separate-git-dir`, `-c` overrides, and positional source/destination paths.
+    if is_init_or_clone {
+        let is_clone = parsed.subcommand.as_deref() == Some("clone");
+        let mut clone_positionals: Vec<&str> = Vec::new();
+        let mut after_double_dash = false;
+        let mut i = 0;
+        while i < parsed.sub_args.len() {
+            let arg = &parsed.sub_args[i];
+            if !after_double_dash && arg == "--" {
+                after_double_dash = true;
+                i += 1;
+                continue;
+            }
+            if !after_double_dash && arg.starts_with('-') {
+                if arg == "--separate-git-dir" {
+                    let next = parsed
+                        .sub_args
+                        .get(i + 1)
+                        .ok_or_else(|| "missing value for --separate-git-dir".to_owned())?;
+                    let _ = verify_path_under_tmpdir_nofollow(
+                        &active_dir,
+                        Path::new(next),
+                        &raw_tmp,
+                        &canon_tmp,
+                        true,
+                        true,
+                    )?;
+                    i += 2;
+                    continue;
+                }
+                if let Some(sep) = arg.strip_prefix("--separate-git-dir=") {
+                    let _ = verify_path_under_tmpdir_nofollow(
+                        &active_dir,
+                        Path::new(sep),
+                        &raw_tmp,
+                        &canon_tmp,
+                        true,
+                        true,
+                    )?;
+                    i += 1;
+                    continue;
+                }
+                if is_clone && (arg == "-c" || arg == "--config") {
+                    let spec = parsed
+                        .sub_args
+                        .get(i + 1)
+                        .ok_or_else(|| format!("missing value for {arg}"))?;
+                    if is_dangerous_git_config_key(spec) {
+                        return Err(format!("refusing dangerous git config override '{spec}'"));
+                    }
+                    i += 2;
+                    continue;
+                }
+                if is_clone
+                    && let Some(spec) = arg
+                        .strip_prefix("-c")
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| arg.strip_prefix("--config="))
+                    && is_dangerous_git_config_key(spec)
+                {
+                    return Err(format!("refusing dangerous git config override '{arg}'"));
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-o"
+                        | "--origin"
+                        | "-b"
+                        | "--branch"
+                        | "-u"
+                        | "--upload-pack"
+                        | "--reference"
+                        | "--reference-if-able"
+                        | "--depth"
+                        | "--shallow-since"
+                        | "--shallow-exclude"
+                        | "-j"
+                        | "--jobs"
+                        | "--filter"
+                        | "--server-option"
+                        | "--bundle-uri"
+                        | "--template"
+                        | "--initial-branch"
+                        | "--shared"
+                        | "--object-format"
+                        | "--ref-format"
+                ) {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if is_clone {
+                clone_positionals.push(arg.as_str());
+            } else {
                 let _ = verify_path_under_tmpdir_nofollow(
                     &active_dir,
                     Path::new(arg),
+                    &raw_tmp,
+                    &canon_tmp,
+                    true,
+                    true,
+                )?;
+            }
+            i += 1;
+        }
+        if is_clone {
+            if let Some(&src) = clone_positionals.first() {
+                if let Some(file_path) = strip_file_url_path(src) {
+                    let _ = verify_path_under_tmpdir_nofollow(
+                        &active_dir,
+                        Path::new(file_path),
+                        &raw_tmp,
+                        &canon_tmp,
+                        false,
+                        false,
+                    )?;
+                } else if is_local_clone_source(src) {
+                    let _ = verify_path_under_tmpdir_nofollow(
+                        &active_dir,
+                        Path::new(src),
+                        &raw_tmp,
+                        &canon_tmp,
+                        false,
+                        false,
+                    )?;
+                }
+            }
+            if let Some(&dst) = clone_positionals.get(1) {
+                let _ = verify_path_under_tmpdir_nofollow(
+                    &active_dir,
+                    Path::new(dst),
                     &raw_tmp,
                     &canon_tmp,
                     true,
@@ -993,19 +1205,6 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
         }
     }
 
-    // Hardened git configuration flags (§8.2).
-    let hooks_null = if cfg!(windows) {
-        "core.hooksPath=NUL"
-    } else {
-        "core.hooksPath=/dev/null"
-    };
-    cmd.arg("-c")
-        .arg("core.fsmonitor=false")
-        .arg("-c")
-        .arg(hooks_null)
-        .arg("-c")
-        .arg("protocol.ext.allow=never");
-
     for c in &verified_c_dirs {
         cmd.arg("-C").arg(c);
     }
@@ -1018,6 +1217,20 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
     for g in &parsed.sub_arg_positions_in_passthrough {
         cmd.arg(g);
     }
+
+    // Hardened git configuration flags placed LAST so they override any earlier `-c` (§8.2).
+    let hooks_null = if cfg!(windows) {
+        "core.hooksPath=NUL"
+    } else {
+        "core.hooksPath=/dev/null"
+    };
+    cmd.arg("-c")
+        .arg("core.fsmonitor=false")
+        .arg("-c")
+        .arg(hooks_null)
+        .arg("-c")
+        .arg("protocol.ext.allow=never");
+
     if let Some(ref sub) = parsed.subcommand {
         cmd.arg(sub);
     }

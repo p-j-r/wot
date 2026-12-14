@@ -48,6 +48,10 @@ pub enum PathValidationError {
     #[error("blob size {size} exceeds maximum {}", crate::fastcdc::MAX_BLOB_BYTES)]
     BlobTooLarge { size: usize },
 
+    /// Invalid repository identifier (`^[A-Za-z0-9._-]{1,128}$`, not `.` or `..`).
+    #[error("invalid repository identifier `{repo_id}`: {reason}")]
+    InvalidRepoId { repo_id: String, reason: String },
+
     /// Path is unsafe for Windows hosts when strict Windows checking is enabled.
     #[error("path `{path}` is unsafe on Windows: {reason}")]
     WindowsUnsafe { path: String, reason: String },
@@ -87,14 +91,32 @@ pub struct TreeAuditWarnings {
     pub windows_unsafe: Vec<WindowsUnsafePath>,
 }
 
-/// Check if a single path component is `.git` (case-insensitively) or a DOS `.git` alias (`.git~1`, `GIT~1`, etc.).
+fn normalize_sentinel_component(component: &str) -> String {
+    let stripped: String = component
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                *ch,
+                '\u{00AD}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    let before_ads = stripped.split(':').next().unwrap_or("");
+    before_ads.trim_end_matches(['.', ' ']).to_ascii_lowercase()
+}
+
+/// Check if a single path component is `.git` (case-insensitively) or a DOS `.git` alias (`.git~1`, `GIT~1`, etc.),
+/// accounting for trailing dots/spaces, NTFS alternate data streams, and HFS+ ignorable characters.
 #[must_use]
 pub fn is_forbidden_git_component(component: &str) -> bool {
-    let trimmed = component.trim_end_matches(['.', ' ']);
-    if trimmed.eq_ignore_ascii_case(".git") {
+    let lower = normalize_sentinel_component(component);
+    if lower == ".git" {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
     // Match `.git~<digits>` or `git~<digits>` (optionally followed by `.ext` in 8.3 SFN).
     if let Some(rest) = lower
         .strip_prefix(".git~")
@@ -104,6 +126,53 @@ pub fn is_forbidden_git_component(component: &str) -> bool {
         return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
     }
     false
+}
+
+/// Check if a single path component is `.wot-ws` (or a case/ADS/HFS+/8.3 variant).
+#[must_use]
+pub fn is_forbidden_wot_ws_component(component: &str) -> bool {
+    let lower = normalize_sentinel_component(component);
+    if lower == SENTINEL_WOT_WS {
+        return true;
+    }
+    if let Some(rest) = lower
+        .strip_prefix(".wot-w~")
+        .or_else(|| lower.strip_prefix("wot-w~"))
+        .or_else(|| lower.strip_prefix("wotws~"))
+    {
+        let digits = rest.split('.').next().unwrap_or("");
+        return !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+/// Validate a repository identifier (`^[A-Za-z0-9._-]{1,128}$`, rejecting `.` and `..`).
+///
+/// Rejects `/`, `\`, control characters, and ambiguous path segments so unframed `repo_id || ref_name`
+/// genesis hashes remain unambiguous and repo IDs stay safe across filesystem paths and bundles.
+pub fn validate_repo_id(repo_id: &str) -> Result<(), PathValidationError> {
+    if repo_id.is_empty() || repo_id.len() > 128 {
+        return Err(PathValidationError::InvalidRepoId {
+            repo_id: repo_id.to_owned(),
+            reason: "repository identifier must be 1..=128 ASCII bytes".to_owned(),
+        });
+    }
+    if repo_id == "." || repo_id == ".." {
+        return Err(PathValidationError::InvalidRepoId {
+            repo_id: repo_id.to_owned(),
+            reason: "`.` and `..` are forbidden".to_owned(),
+        });
+    }
+    if !repo_id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(PathValidationError::InvalidRepoId {
+            repo_id: repo_id.to_owned(),
+            reason: "allowed characters are A-Za-z0-9._- only".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// Validate a single Wot path component (name inside a `Tree`).
@@ -126,7 +195,7 @@ pub fn validate_component_str(full_path: &str, comp: &str) -> Result<(), PathVal
             reason: "component contains `/` or NUL".to_owned(),
         });
     }
-    if is_forbidden_git_component(comp) || comp == SENTINEL_WOT_WS {
+    if is_forbidden_git_component(comp) || is_forbidden_wot_ws_component(comp) {
         return Err(PathValidationError::ForbiddenComponent {
             path: full_path.to_owned(),
             component: comp.to_owned(),
@@ -195,7 +264,7 @@ pub fn validate_raw_repo_path_bytes(raw_path: &[u8]) -> Result<(), PathValidatio
             });
         }
         let lossy = String::from_utf8_lossy(comp);
-        if is_forbidden_git_component(&lossy) || comp == SENTINEL_WOT_WS.as_bytes() {
+        if is_forbidden_git_component(&lossy) || is_forbidden_wot_ws_component(&lossy) {
             return Err(PathValidationError::ForbiddenComponent {
                 path: String::from_utf8_lossy(raw_path).into_owned(),
                 component: lossy.into_owned(),
@@ -244,7 +313,7 @@ pub fn validate_symlink_target(
                 }
             }
             _ => {
-                if is_forbidden_git_component(comp) || comp == SENTINEL_WOT_WS {
+                if is_forbidden_git_component(comp) || is_forbidden_wot_ws_component(comp) {
                     return Err(PathValidationError::ForbiddenComponent {
                         path: symlink_path.to_owned(),
                         component: comp.to_owned(),
@@ -258,7 +327,7 @@ pub fn validate_symlink_target(
     Ok(())
 }
 
-fn has_windows_drive_prefix(s: &str) -> bool {
+pub(crate) fn has_windows_drive_prefix(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
@@ -429,6 +498,14 @@ mod tests {
             ".git.",
             ".git ",
             ".wot-ws",
+            ".WOT-WS",
+            ".Wot-Ws",
+            ".wot-ws.",
+            ".wot-ws ",
+            ".wot-ws::$DATA",
+            ".git::$DATA",
+            ".\u{200B}git",
+            ".\u{FEFF}wot-ws",
             "sub/.wot-ws/meta",
         ] {
             assert!(
@@ -442,6 +519,16 @@ mod tests {
                 validate_repo_path(good).is_ok(),
                 "expected `{good}` to be valid"
             );
+        }
+    }
+
+    #[test]
+    fn validate_repo_id_rejects_traversal_and_delimiters() {
+        for ok in ["wot", "repo-alpha", "team_1.dev", "a"] {
+            assert!(validate_repo_id(ok).is_ok(), "expected `{ok}` valid");
+        }
+        for bad in ["", ".", "..", "a/b", "a\\b", "a\0b", "a b", "../wot", "repo:1"] {
+            assert!(validate_repo_id(bad).is_err(), "expected `{bad}` invalid");
         }
     }
 

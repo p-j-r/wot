@@ -37,6 +37,10 @@ pub enum FastCdcError {
     /// CBOR encoding error when computing chunk object IDs.
     #[error("chunk encoding error: {0}")]
     Cbor(#[from] crate::cbor::CborError),
+
+    /// Chunk schema/object error.
+    #[error(transparent)]
+    Object(#[from] crate::objects::ObjectError),
 }
 
 /// Output of chunking a blob: the `Blob` object plus any external `Chunk` objects (`> 4 MiB`).

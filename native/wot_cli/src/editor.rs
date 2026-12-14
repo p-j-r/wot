@@ -185,17 +185,80 @@ pub fn run_external_merge_tool(
     Ok(resolved)
 }
 
+pub fn tokenize_shell_command(cmd: &str) -> Result<Vec<String>, CliError> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = cmd.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\'
+                    && let Some(&next) = chars.peek()
+                    && matches!(next, '"' | '\\' | '$' | '`')
+                {
+                    cur.push(chars.next().expect("peeked"));
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => {
+                if c.is_whitespace() {
+                    if in_token {
+                        args.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else if c == '\'' || c == '"' {
+                    in_token = true;
+                    quote = Some(c);
+                } else if c == '\\' && !cfg!(windows) {
+                    in_token = true;
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else {
+                    in_token = true;
+                    cur.push(c);
+                }
+            }
+            Some(_) => unreachable!(),
+        }
+    }
+    if quote.is_some() {
+        return Err(CliError::syntax(
+            "Unterminated quote in configured editor/merge tool command.",
+            "wot desc -m \"message\"",
+        ));
+    }
+    if in_token {
+        args.push(cur);
+    }
+    Ok(args)
+}
+
 fn run_shell_tool(
     cmd_str: &str,
     args: &[&std::ffi::OsStr],
     envs: &[(&str, &std::ffi::OsStr)],
 ) -> Result<std::process::ExitStatus, CliError> {
-    let mut parts = cmd_str.split_whitespace();
-    let bin = parts.next().ok_or_else(|| {
+    let parts = tokenize_shell_command(cmd_str)?;
+    let mut it = parts.into_iter();
+    let bin = it.next().ok_or_else(|| {
         CliError::syntax("Empty editor/merge tool command.", "wot desc -m \"message\"")
     })?;
-    let mut cmd = Command::new(bin);
-    for extra in parts {
+    let mut cmd = Command::new(&bin);
+    for extra in it {
         cmd.arg(extra);
     }
     for a in args {

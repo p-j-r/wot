@@ -2,11 +2,10 @@
 
 use std::io::Write;
 
-use clap::CommandFactory;
 use clap_complete::{Shell, generate};
 
 use crate::CliError;
-use crate::commands::Cli;
+use crate::commands::cli_command;
 
 /// Supported shells for `wot completions`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -31,7 +30,7 @@ impl From<CompletionShell> for Shell {
 
 /// Generate shell completions for `shell` into `writer`.
 pub fn write_completions<W: Write>(shell: CompletionShell, writer: &mut W) -> Result<(), CliError> {
-    let mut cmd = Cli::command();
+    let mut cmd = cli_command();
     generate(Shell::from(shell), &mut cmd, "wot", writer);
     Ok(())
 }

@@ -129,6 +129,9 @@ start_isolated_env(PrivDir, Opts) when is_map(Opts) ->
             ok = file:write_file(WotdPath, WotdContent)
     end,
 
+    _ = application:load(wot_core),
+    _ = application:load(wot_cli_bridge),
+    _ = application:load(wot_api),
     StartPorts = maps:get(start_ports, Opts, true),
     StartApi = maps:get(start_api, Opts, true),
     CoreEnv = [
@@ -147,7 +150,8 @@ start_isolated_env(PrivDir, Opts) when is_map(Opts) ->
         {max_consecutive_red_batches, maps:get(max_consecutive_red_batches, Opts, 3)},
         {hardware_key_for_owner_actions, maps:get(hardware_key_for_owner_actions, Opts, false)},
         {hardware_login_fresh_secs, maps:get(hardware_login_fresh_secs, Opts, 900)},
-        {trusted_bundle_brains, maps:get(trusted_bundle_brains, Opts, [])}
+        {trusted_bundle_brains, maps:get(trusted_bundle_brains, Opts, [])},
+        {allow_ephemeral_audit, maps:get(allow_ephemeral_audit, Opts, true)}
     ],
     lists:foreach(fun({K, V}) -> application:set_env(wot_core, K, V) end, CoreEnv),
 
@@ -164,7 +168,8 @@ start_isolated_env(PrivDir, Opts) when is_map(Opts) ->
         {force_new_cert, true},
         {hardware_key_for_owner_actions, maps:get(hardware_key_for_owner_actions, Opts, false)},
         {hardware_login_fresh_secs, maps:get(hardware_login_fresh_secs, Opts, 900)},
-        {trusted_bundle_brains, maps:get(trusted_bundle_brains, Opts, [])}
+        {trusted_bundle_brains, maps:get(trusted_bundle_brains, Opts, [])},
+        {allow_ephemeral_audit, maps:get(allow_ephemeral_audit, Opts, true)}
     ],
     lists:foreach(fun({K, V}) -> application:set_env(wot_api, K, V) end, ApiEnv),
 
@@ -878,10 +883,15 @@ expected_reply_followups(ReqHdr, #{<<"ok">> := true, <<"data">> := Data}) when i
         <<"read">> -> maps:get(<<"chunks">>, Data, 0);
         <<"fetch_obj">> -> maps:get(<<"chunks">>, Data, 0);
         <<"sync_pull">> ->
-            case maps:get(<<"pack_stream">>, Data, []) of
-                [_ | _] -> 1;
-                Bin when is_binary(Bin), byte_size(Bin) > 0 -> 1;
-                _ -> 0
+            case maps:get(<<"stream_chunks">>, Data, undefined) of
+                N when is_integer(N), N >= 0 ->
+                    N;
+                _ ->
+                    case maps:get(<<"pack_stream">>, Data, []) of
+                        [_ | _] -> 1;
+                        Bin when is_binary(Bin), byte_size(Bin) > 0 -> 1;
+                        _ -> 0
+                    end
             end;
         _ -> 0
     end;

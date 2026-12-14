@@ -1,6 +1,6 @@
 %%%-------------------------------------------------------------------
 %%% @doc Port manager speaking §2.2 binary-framed JSON+payload protocol
-%%% to `wot-engine` and `wot-git`.
+%%% to the single authoritative `wot-engine` store/Git worker.
 %%%
 %%% Wire layout:
 %%% `<<FrameLen:32/big, JsonLen:32/big, JsonHeader:JsonLen/binary, RawPayload/binary>>`
@@ -21,9 +21,6 @@
     start_engine/0,
     start_engine/1,
     start_engine/2,
-    start_git/0,
-    start_git/1,
-    start_git/2,
     stop/1,
     reset/1,
     call/4,
@@ -33,6 +30,8 @@
     engine_bin/0,
     git_bin/0,
     resolve_data_dir/0,
+    resolve_config_path/0,
+    resolve_acls_path/0,
     read_wotd_config/0
 ]).
 
@@ -107,9 +106,24 @@ start_engine() ->
 start_engine(Arg) when is_map(Arg) ->
     Name = maps:get(name, Arg, wot_engine_port),
     DataDir = to_string(maps:get(data_dir, Arg, maps:get(store_dir, Arg, resolve_data_dir()))),
+    ConfigPath = to_string(maps:get(config_path, Arg, resolve_config_path())),
+    AclsPath = to_string(maps:get(acls_path, Arg, resolve_acls_path())),
     Bin = to_string(maps:get(engine_bin, Arg, maps:get(bin, Arg, engine_bin()))),
-    ok = ensure_dir(DataDir),
-    start_link(Name, Bin, ["--store", DataDir]);
+    case ensure_writable_dir(DataDir) of
+        ok ->
+            CliArgs0 = ["--store", DataDir],
+            CliArgs1 = case ConfigPath =/= "" andalso (maps:is_key(config_path, Arg) orelse filelib:is_file(ConfigPath)) of
+                true -> CliArgs0 ++ ["--config", ConfigPath];
+                false -> CliArgs0
+            end,
+            CliArgs2 = case AclsPath =/= "" andalso (maps:is_key(acls_path, Arg) orelse filelib:is_file(AclsPath)) of
+                true -> CliArgs1 ++ ["--acls", AclsPath];
+                false -> CliArgs1
+            end,
+            start_link(Name, Bin, CliArgs2);
+        {error, Reason} ->
+            {error, {data_dir_unwritable, DataDir, Reason}}
+    end;
 start_engine(Name) when is_atom(Name) ->
     start_engine(#{name => Name});
 start_engine(DataDir) when is_binary(DataDir) ->
@@ -123,33 +137,6 @@ start_engine(Arg) when is_list(Arg) ->
 -spec start_engine(atom(), string() | binary()) -> {ok, pid()} | {error, term()}.
 start_engine(Name, DataDir) when is_atom(Name) ->
     start_engine(#{name => Name, data_dir => DataDir}).
-
--spec start_git() -> {ok, pid()} | {error, term()}.
-start_git() ->
-    start_git(#{}).
-
--spec start_git(atom() | string() | binary() | list() | map()) -> {ok, pid()} | {error, term()}.
-start_git(Arg) when is_map(Arg) ->
-    Name = maps:get(name, Arg, wot_git_port),
-    DefaultGitDir = filename:join(resolve_data_dir(), "git_store"),
-    DataDir = to_string(maps:get(git_data_dir, Arg,
-        maps:get(data_dir, Arg, maps:get(store_dir, Arg, DefaultGitDir)))),
-    Bin = to_string(maps:get(git_bin, Arg, maps:get(bin, Arg, git_bin()))),
-    ok = ensure_dir(DataDir),
-    start_link(Name, Bin, ["serve", "--store", DataDir]);
-start_git(Name) when is_atom(Name) ->
-    start_git(#{name => Name});
-start_git(DataDir) when is_binary(DataDir) ->
-    start_git(#{data_dir => DataDir});
-start_git(Arg) when is_list(Arg) ->
-    case io_lib:printable_unicode_list(Arg) of
-        true -> start_git(#{data_dir => Arg});
-        false -> start_git(maps:from_list(Arg))
-    end.
-
--spec start_git(atom(), string() | binary()) -> {ok, pid()} | {error, term()}.
-start_git(Name, DataDir) when is_atom(Name) ->
-    start_git(#{name => Name, data_dir => DataDir}).
 
 -spec stop(atom() | pid()) -> ok.
 stop(PortRef) ->
@@ -288,12 +275,23 @@ resolve_data_dir() ->
             end
     end.
 
--spec read_wotd_config() -> map().
-read_wotd_config() ->
-    Path = case application:get_env(wot_core, config_path) of
+-spec resolve_config_path() -> string().
+resolve_config_path() ->
+    case application:get_env(wot_core, config_path) of
         {ok, P} when P =/= undefined -> to_string(P);
         _ -> "config/wotd.toml"
-    end,
+    end.
+
+-spec resolve_acls_path() -> string().
+resolve_acls_path() ->
+    case application:get_env(wot_core, acls_path) of
+        {ok, P} when P =/= undefined -> to_string(P);
+        _ -> "config/acls.toml"
+    end.
+
+-spec read_wotd_config() -> map().
+read_wotd_config() ->
+    Path = resolve_config_path(),
     case tomerl:read_file(Path) of
         {ok, Map} when is_map(Map) -> Map;
         _ -> #{}
@@ -434,28 +432,37 @@ handle_decoded_frame(HdrMap, Payload, #state{active = undefined} = State) ->
     _ = {HdrMap, Payload},
     State;
 handle_decoded_frame(HdrMap, Payload, #state{active = Act} = State) ->
-    case Act#active_req.first_reply of
-        undefined ->
-            ExtraCount = expected_extra_frames(Act, HdrMap),
-            case ExtraCount of
-                0 ->
-                    finish_active(Act, HdrMap, Payload, [], State);
-                N when N > 0 ->
-                    Act1 = Act#active_req{
-                        first_reply = {HdrMap, Payload},
-                        expected_extra = N,
-                        extra_rev = []
-                    },
-                    State#state{active = Act1}
-            end;
-        {FirstHdr, FirstPayload} ->
-            NewRev = [{HdrMap, Payload} | Act#active_req.extra_rev],
-            case length(NewRev) >= Act#active_req.expected_extra of
-                true ->
-                    finish_active(Act, FirstHdr, FirstPayload, lists:reverse(NewRev), State);
-                false ->
-                    Act1 = Act#active_req{extra_rev = NewRev},
-                    State#state{active = Act1}
+    GotReqId = maps:get(<<"req_id">>, HdrMap, undefined),
+    case GotReqId =:= Act#active_req.req_id of
+        false ->
+            emit_telemetry(State#state.name, Act#active_req.op, 0, {error, {req_id_mismatch, GotReqId}}),
+            State1 = fail_active({port_reset, {req_id_mismatch, GotReqId}}, State),
+            State2 = respawn_port({req_id_mismatch, GotReqId}, State1),
+            dispatch_next(State2);
+        true ->
+            case Act#active_req.first_reply of
+                undefined ->
+                    ExtraCount = expected_extra_frames(Act, HdrMap),
+                    case ExtraCount of
+                        0 ->
+                            finish_active(Act, HdrMap, Payload, [], State);
+                        N when N > 0 ->
+                            Act1 = Act#active_req{
+                                first_reply = {HdrMap, Payload},
+                                expected_extra = N,
+                                extra_rev = []
+                            },
+                            State#state{active = Act1}
+                    end;
+                {FirstHdr, FirstPayload} ->
+                    NewRev = [{HdrMap, Payload} | Act#active_req.extra_rev],
+                    case length(NewRev) >= Act#active_req.expected_extra of
+                        true ->
+                            finish_active(Act, FirstHdr, FirstPayload, lists:reverse(NewRev), State);
+                        false ->
+                            Act1 = Act#active_req{extra_rev = NewRev},
+                            State#state{active = Act1}
+                    end
             end
     end.
 
@@ -467,18 +474,24 @@ finish_active(Act, FirstHdr, FirstPayload, ExtraFrames, State) ->
     gen_server:reply(Act#active_req.from, {ok, FirstHdr, FirstPayload, ExtraFrames}),
     dispatch_next(State#state{active = undefined, fast_crashes = 0}).
 
-expected_extra_frames(#active_req{op = <<"api_call">>, method = <<"read">>}, #{<<"ok">> := true, <<"data">> := Data})
-  when is_map(Data) ->
+expected_extra_frames(#active_req{op = Op, method = Method}, #{<<"ok">> := true, <<"data">> := Data})
+  when is_map(Data) andalso
+       ((Op =:= <<"api_call">> andalso Method =:= <<"read">>) orelse Op =:= <<"read">>) ->
     case maps:get(<<"chunks">>, Data, 0) of
         N when is_integer(N), N > 0 -> N;
         _ -> 0
     end;
-expected_extra_frames(#active_req{op = <<"api_call">>, method = <<"sync_pull">>}, #{<<"ok">> := true, <<"data">> := Data})
-  when is_map(Data) ->
-    case maps:get(<<"pack_stream">>, Data, []) of
-        [_ | _] -> 1;
-        Bin when is_binary(Bin), byte_size(Bin) > 0 -> 1;
-        _ -> 0
+expected_extra_frames(#active_req{op = Op, method = Method}, #{<<"ok">> := true, <<"data">> := Data})
+  when is_map(Data) andalso
+       ((Op =:= <<"api_call">> andalso Method =:= <<"sync_pull">>) orelse Op =:= <<"sync_pull">>) ->
+    case maps:get(<<"stream_chunks">>, Data, undefined) of
+        N when is_integer(N), N > 0 ->
+            N;
+        _ ->
+            case maps:get(<<"chunks">>, Data, 0) of
+                N when is_integer(N), N > 0 -> N;
+                _ -> 0
+            end
     end;
 expected_extra_frames(#active_req{op = <<"git_obj_stream">>, direction = <<"from_git">>}, #{<<"ok">> := true, <<"data">> := Data})
   when is_map(Data) ->
@@ -559,7 +572,8 @@ respawn_port(_Reason, #state{port = OldPort, cmd = Cmd, args = Args} = State) ->
     end,
     if
         FastCrashes > ?MAX_FAST_RESPAWNS ->
-            State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes};
+            drain_queue_error({port_crashed, FastCrashes},
+                State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes});
         true ->
             case open_child_port(Cmd, Args) of
                 {ok, NewPort} ->
@@ -569,8 +583,9 @@ respawn_port(_Reason, #state{port = OldPort, cmd = Cmd, args = Args} = State) ->
                         last_spawn_mono = Now,
                         fast_crashes = FastCrashes
                     };
-                {error, _} ->
-                    State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes}
+                {error, Reason} ->
+                    drain_queue_error({port_spawn_failed, Reason},
+                        State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes})
             end
     end.
 
@@ -580,10 +595,10 @@ maybe_respawn_after_exit(_Status, #state{cmd = Cmd, args = Args} = State) ->
         true -> State#state.fast_crashes + 1;
         false -> 0
     end,
-    HasPending = not queue:is_empty(State#state.queue),
     if
-        FastCrashes > ?MAX_FAST_RESPAWNS andalso not HasPending ->
-            State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes};
+        FastCrashes > ?MAX_FAST_RESPAWNS ->
+            drain_queue_error({port_crashed, FastCrashes},
+                State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes});
         true ->
             case open_child_port(Cmd, Args) of
                 {ok, NewPort} ->
@@ -593,8 +608,9 @@ maybe_respawn_after_exit(_Status, #state{cmd = Cmd, args = Args} = State) ->
                         last_spawn_mono = Now,
                         fast_crashes = FastCrashes
                     };
-                {error, _} ->
-                    State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes}
+                {error, Reason} ->
+                    drain_queue_error({port_spawn_failed, Reason},
+                        State#state{port = undefined, buf = <<>>, fast_crashes = FastCrashes})
             end
     end.
 
@@ -764,8 +780,48 @@ fallback_bin(BinName, Default) ->
         false -> Default
     end.
 
-ensure_dir(Dir) ->
-    filelib:ensure_dir(filename:join(Dir, ".keep")).
+ensure_writable_dir(Dir) ->
+    case ensure_dir_recursive(Dir) of
+        ok ->
+            Probe = filename:join(Dir, ".wot_dir_probe_" ++ integer_to_list(erlang:unique_integer([positive]))),
+            case file:open(Probe, [write, raw, binary]) of
+                {ok, Fd} ->
+                    _ = file:close(Fd),
+                    _ = file:delete(Probe),
+                    ok;
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, _} = Err ->
+            Err
+    end.
+
+ensure_dir_recursive(Dir) ->
+    case filelib:is_dir(Dir) of
+        true ->
+            ok;
+        false ->
+            case filelib:is_regular(Dir) of
+                true ->
+                    {error, eexist};
+                false ->
+                    case filelib:ensure_dir(filename:join(Dir, ".keep")) of
+                        ok ->
+                            case file:make_dir(Dir) of
+                                ok -> ok;
+                                {error, eexist} ->
+                                    case filelib:is_dir(Dir) of
+                                        true -> ok;
+                                        false -> {error, eexist}
+                                    end;
+                                {error, _} = Err ->
+                                    Err
+                            end;
+                        {error, _} = Err ->
+                            Err
+                    end
+            end
+    end.
 
 emit_telemetry(Name, Op, DurUs, Status) ->
     try

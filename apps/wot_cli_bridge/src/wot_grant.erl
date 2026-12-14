@@ -12,6 +12,7 @@
     mandatory_local_fs_deny/0,
     ensure_local_fs_deny/1,
     parse/1,
+    split_token_grant/1,
     normalize/1,
     verify_subset/2,
     validate_and_clamp/2,
@@ -21,6 +22,7 @@
     is_protected_path/1,
     is_protected_path/2,
     is_mutating_method/1,
+    is_forbidden_agent_op/1,
     encode_cbor/1,
     decode_cbor/1,
     to_json_map/1
@@ -97,15 +99,9 @@ ensure_local_fs_deny(Map) when is_map(Map) ->
 %% bytes (`grant_cbor`), or base64-encoded `grant_cbor`.
 -spec parse(term()) -> {ok, grant()} | {error, term()}.
 parse(Bin) when is_binary(Bin) ->
-    case decode_cbor(Bin) of
-        {ok, Grant} ->
-            {ok, Grant};
-        {error, _} ->
-            try base64:decode(Bin) of
-                Raw -> decode_cbor(Raw)
-            catch
-                _:_ -> {error, invalid_grant}
-            end
+    case split_token_grant(Bin) of
+        {ok, _ForUser, Grant} -> {ok, Grant};
+        {error, _} = Err -> Err
     end;
 parse(Map) when is_map(Map) ->
     try
@@ -116,6 +112,87 @@ parse(Map) when is_map(Map) ->
     end;
 parse(_) ->
     {error, invalid_grant}.
+
+%% @doc Parse either a raw grant binary/map or `"{for_user}:{grant_b64}"` produced
+%% by `wot token create`. Returns `{ok, ForUserOrUndefined, Grant}` or `{error, invalid_grant}`.
+-spec split_token_grant(term()) -> {ok, binary() | undefined, grant()} | {error, term()}.
+split_token_grant(Map) when is_map(Map) ->
+    case parse(Map) of
+        {ok, G} -> {ok, undefined, G};
+        Err -> Err
+    end;
+split_token_grant(Bin) when is_binary(Bin) ->
+    case parse_binary_grant(Bin, true) of
+        {ok, G, _Explicit} ->
+            {ok, undefined, G};
+        {error, _} ->
+            case binary:split(Bin, <<":">>) of
+                [ForUser, Payload] when ForUser =/= <<>>, Payload =/= <<>> ->
+                    case is_valid_token_user(ForUser) of
+                        true ->
+                            case parse_binary_grant(Payload, true) of
+                                {ok, G, _Explicit} -> {ok, ForUser, G};
+                                {error, _} -> {error, invalid_grant}
+                            end;
+                        false ->
+                            {error, invalid_grant}
+                    end;
+                _ ->
+                    {error, invalid_grant}
+            end
+    end;
+split_token_grant(_) ->
+    {error, invalid_grant}.
+
+parse_binary_grant(Bin, DefaultRootIfUnset) when is_binary(Bin) ->
+    case decode_cbor_with_explicit(Bin) of
+        {ok, Grant, Explicit} ->
+            {ok, Grant, Explicit};
+        {error, _} ->
+            Trimmed = string:trim(Bin, both),
+            case Trimmed of
+                <<"{", _/binary>> ->
+                    decode_json_grant(Trimmed, DefaultRootIfUnset);
+                _ ->
+                    try base64:decode(Trimmed) of
+                        Raw ->
+                            case decode_cbor_with_explicit(Raw) of
+                                {ok, Grant, Explicit} ->
+                                    {ok, Grant, Explicit};
+                                {error, _} ->
+                                    decode_json_grant(string:trim(Raw, both), DefaultRootIfUnset)
+                            end
+                    catch
+                        _:_ -> {error, invalid_grant}
+                    end
+            end
+    end.
+
+decode_json_grant(<<"{", _/binary>> = JsonBin, DefaultRootIfUnset) ->
+    try json:decode(JsonBin) of
+        Map when is_map(Map) ->
+            Vc = extract_vc_submap(Map),
+            Explicit = explicit_keys_for_map(Vc, Map),
+            {ok, normalize_internal(Map, DefaultRootIfUnset), Explicit};
+        _ ->
+            {error, invalid_grant}
+    catch
+        _:_ -> {error, invalid_grant}
+    end;
+decode_json_grant(_, _) ->
+    {error, invalid_grant}.
+
+is_valid_token_user(Bin) ->
+    Bytes = binary_to_list(Bin),
+    length(Bytes) =< 128 andalso lists:all(
+        fun(C) ->
+            (C >= $a andalso C =< $z) orelse
+            (C >= $A andalso C =< $Z) orelse
+            (C >= $0 andalso C =< $9) orelse
+            C =:= $. orelse C =:= $_ orelse C =:= $- orelse C =:= $@
+        end,
+        Bytes
+    ).
 
 %% @doc Normalize a grant term into canonical `grant()` map form.
 -spec normalize(term()) -> grant().
@@ -247,12 +324,22 @@ is_mutating_method(Method0) ->
         <<"radar">> -> false;
         <<"sync_pull">> -> false;
         <<"check">> -> false;
+        <<"build">> -> false;
         <<"auth_challenge">> -> false;
         <<"auth_verify">> -> false;
         <<"machine_list">> -> false;
         <<"disk_stat">> -> false;
         <<"sccache_get">> -> false;
         <<"ws_usage">> -> false;
+        <<"ws_snapshot">> -> false;
+        <<"fetch_obj">> -> false;
+        <<"get_obj_start">> -> false;
+        <<"get_obj_chunk">> -> false;
+        <<"get_obj_end">> -> false;
+        <<"action_cache_lookup">> -> false;
+        <<"git_export">> -> false;
+        <<"verify">> -> false;
+        <<"store_verify">> -> false;
         _ -> true
     end.
 
@@ -283,20 +370,26 @@ encode_cbor(GrantTerm) ->
 %% @doc Decode `grant_cbor` deterministic CBOR bytes into a normalized `grant()`.
 -spec decode_cbor(binary()) -> {ok, grant()} | {error, invalid_grant}.
 decode_cbor(Bin) when is_binary(Bin) ->
+    case decode_cbor_with_explicit(Bin) of
+        {ok, Grant, _Explicit} -> {ok, Grant};
+        {error, _} = Err -> Err
+    end.
+
+decode_cbor_with_explicit(Bin) when is_binary(Bin) ->
     try
         case cbor_decode_exact(Bin) of
             {map, Pairs} ->
                 M = maps:from_list(Pairs),
-                Repos = case maps:find(0, M) of
-                    error -> all;
-                    {ok, RVal} -> decode_text_list(RVal)
+                {Repos, Exp0} = case maps:find(0, M) of
+                    error -> {all, []};
+                    {ok, RVal} -> {decode_text_list(RVal), [repos]}
                 end,
                 Ro = decode_text_list(maps:get(1, M)),
                 Rw = decode_text_list(maps:get(2, M)),
                 Deny = decode_text_list(maps:get(3, M)),
-                CliAllow = case maps:find(4, M) of
-                    error -> all;
-                    {ok, CVal} -> decode_text_list(CVal)
+                {CliAllow, Exp4} = case maps:find(4, M) of
+                    error -> {all, []};
+                    {ok, CVal} -> {decode_text_list(CVal), [cli_allow]}
                 end,
                 AllowOwners = case maps:get(5, M) of
                     {bool, B} -> B;
@@ -306,7 +399,7 @@ decode_cbor(Bin) when is_binary(Bin) ->
                     {[], [_ | _]} -> read_only;
                     _ -> default
                 end,
-                {ok, #{
+                Grant = #{
                     repos => Repos,
                     ro => [norm_prefix(P) || P <- Ro],
                     rw => [norm_prefix(P) || P <- Rw],
@@ -315,7 +408,8 @@ decode_cbor(Bin) when is_binary(Bin) ->
                     profile => Profile,
                     allow_owners_approval => AllowOwners,
                     fs => #{deny => mandatory_local_fs_deny()}
-                }};
+                },
+                {ok, Grant, Exp0 ++ [ro, rw, deny] ++ Exp4 ++ [allow_owners_approval]};
             _ ->
                 {error, invalid_grant}
         end
@@ -348,17 +442,22 @@ to_json_map(GrantTerm) ->
 %%--------------------------------------------------------------------
 
 parse_preserving_explicit(Bin) when is_binary(Bin) ->
-    case parse(Bin) of
-        {ok, G} -> {ok, G, [repos, ro, rw, deny, cli_allow, allow_owners_approval]};
-        Err -> Err
+    case parse_binary_grant(Bin, false) of
+        {ok, G, Explicit} ->
+            {ok, G, Explicit};
+        {error, _} ->
+            case split_token_grant(Bin) of
+                {ok, _ForUser, Grant} ->
+                    Explicit = explicit_from_grant_defaults(Grant),
+                    {ok, Grant, Explicit};
+                Err ->
+                    Err
+            end
     end;
 parse_preserving_explicit(Map) when is_map(Map) ->
     try
         Vc = extract_vc_submap(Map),
-        Explicit = lists:filter(
-            fun(Key) -> has_explicit_key(Vc, Map, Key) end,
-            [repos, ro, rw, deny, cli_allow, profile, allow_owners_approval]
-        ),
+        Explicit = explicit_keys_for_map(Vc, Map),
         {ok, normalize_internal(Map, false), Explicit}
     catch
         throw:{grant_error, Reason} -> {error, Reason};
@@ -366,6 +465,23 @@ parse_preserving_explicit(Map) when is_map(Map) ->
     end;
 parse_preserving_explicit(_) ->
     {error, invalid_grant}.
+
+explicit_keys_for_map(Vc, Map) ->
+    lists:filter(
+        fun(Key) -> has_explicit_key(Vc, Map, Key) end,
+        [repos, ro, rw, deny, cli_allow, profile, allow_owners_approval]
+    ).
+
+explicit_from_grant_defaults(G) ->
+    [ro, rw, deny, allow_owners_approval] ++
+    case maps:get(repos, G, all) of
+        all -> [];
+        _ -> [repos]
+    end ++
+    case maps:get(cli_allow, G, all) of
+        all -> [];
+        _ -> [cli_allow]
+    end.
 
 has_explicit_key(Vc, Top, repos) ->
     has_any_key(Vc, [repos, <<"repos">>]) orelse has_any_key(Top, [repos, <<"repos">>]);
@@ -376,7 +492,8 @@ has_explicit_key(Vc, _Top, rw) ->
 has_explicit_key(Vc, _Top, deny) ->
     has_any_key(Vc, [deny, <<"deny">>, deny_prefixes, <<"deny_prefixes">>]);
 has_explicit_key(Vc, Top, cli_allow) ->
-    has_any_key(Vc, [cli_allow, <<"cli_allow">>]) orelse has_any_key(Top, [cli_allow, <<"cli_allow">>]);
+    has_any_key(Vc, [cli_allow, <<"cli_allow">>, ops, <<"ops">>])
+        orelse has_any_key(Top, [cli_allow, <<"cli_allow">>, ops, <<"ops">>]);
 has_explicit_key(Vc, Top, profile) ->
     has_any_key(Vc, [profile, <<"profile">>]) orelse has_any_key(Top, [profile, <<"profile">>]);
 has_explicit_key(Vc, Top, allow_owners_approval) ->
@@ -436,8 +553,8 @@ normalize_internal(Map, DefaultRootIfUnset) ->
             {dedup_preserve(RoList0), dedup_preserve(RwList0)}
     end,
 
-    Cli0 = get_opt(Vc, <<"cli_allow">>, cli_allow,
-        get_opt(Map, <<"cli_allow">>, cli_allow, all)),
+    Cli0 = get_first(Vc, [<<"cli_allow">>, cli_allow, <<"ops">>, ops],
+        get_first(Map, [<<"cli_allow">>, cli_allow, <<"ops">>, ops], all)),
     CliAllow = parse_cli_scope(Cli0),
 
     AllowOwners0 = get_opt(Vc, <<"allow_owners_approval">>, allow_owners_approval,
@@ -459,15 +576,31 @@ normalize_internal(Map, DefaultRootIfUnset) ->
     }.
 
 normalize_fs(Fs0) when is_map(Fs0) ->
+    HasRo = has_any_key(Fs0, [ro, <<"ro">>]),
     FsRo0 = parse_bin_list(get_opt(Fs0, <<"ro">>, ro, [])),
     FsDeny0 = parse_bin_list(get_opt(Fs0, <<"deny">>, deny, [])),
     CarryRo = [norm_prefix(P) || P <- FsRo0, is_repo_protected_carry(P)],
     CarryDeny = [norm_prefix(P) || P <- FsDeny0, is_repo_protected_carry(P)],
     Mandatory = mandatory_local_fs_deny(),
     FullFsDeny = dedup_preserve(FsDeny0 ++ Mandatory),
-    {CarryRo, CarryDeny, #{deny => FullFsDeny, ro => dedup_preserve(FsRo0)}};
+    FsNorm0 = #{deny => FullFsDeny},
+    FsNorm = case HasRo of
+        true ->
+            NormRo = dedup_preserve([norm_fs_prefix(P) || P <- FsRo0]),
+            FsNorm0#{ro => filter_fs_ro_not_denied(NormRo, FullFsDeny)};
+        false ->
+            FsNorm0
+    end,
+    {CarryRo, CarryDeny, FsNorm};
 normalize_fs(_) ->
     {[], [], #{deny => mandatory_local_fs_deny()}}.
+
+norm_fs_prefix(<<>>) -> <<>>;
+norm_fs_prefix(<<"/">>) -> <<"/">>;
+norm_fs_prefix(Bin) -> trim_trailing_slashes(Bin).
+
+filter_fs_ro_not_denied(RoList, FsDeny) ->
+    [P || P <- RoList, not lists:member(P, FsDeny)].
 
 is_repo_protected_carry(P0) ->
     P = trim_leading_slashes(P0),
@@ -578,6 +711,17 @@ clamp_grants(Parent, Child) ->
         maps:get(deny, ChildFs, []) ++
         mandatory_local_fs_deny()
     ),
+    FsOut0 = #{deny => FsDeny},
+    FsOut = case {maps:find(ro, ParentFs), maps:find(ro, ChildFs)} of
+        {error, error} ->
+            FsOut0;
+        {error, {ok, CRo}} ->
+            FsOut0#{ro => filter_fs_ro_not_denied(CRo, FsDeny)};
+        {{ok, PRo}, error} ->
+            FsOut0#{ro => filter_fs_ro_not_denied(PRo, FsDeny)};
+        {{ok, PRo}, {ok, CRo}} ->
+            FsOut0#{ro => filter_fs_ro_not_denied(intersect_fs_prefixes(PRo, CRo), FsDeny)}
+    end,
     #{
         repos => Repos,
         ro => Ro,
@@ -586,8 +730,37 @@ clamp_grants(Parent, Child) ->
         cli_allow => CliAllow,
         profile => Profile,
         allow_owners_approval => false,
-        fs => #{deny => FsDeny}
+        fs => FsOut
     }.
+
+intersect_fs_prefixes(ListA, ListB) ->
+    Pairs = [
+        case fs_prefix_contains(A, B) of
+            true -> {true, B};
+            false ->
+                case fs_prefix_contains(B, A) of
+                    true -> {true, A};
+                    false -> false
+                end
+        end
+        || A <- ListA, B <- ListB
+    ],
+    dedup_preserve([P || {true, P} <- Pairs]).
+
+fs_prefix_contains(Parent0, Candidate0) ->
+    P = norm_fs_prefix(Parent0),
+    C = norm_fs_prefix(Candidate0),
+    case P of
+        <<>> ->
+            true;
+        <<"/">> ->
+            binary:first(C) =:= $/;
+        _ ->
+            PSize = byte_size(P),
+            C =:= P orelse
+                (byte_size(C) > PSize andalso
+                 binary:part(C, 0, PSize + 1) =:= <<P/binary, "/">>)
+    end.
 
 intersect_scope(all, Right) -> Right;
 intersect_scope(Left, all) -> Left;
@@ -602,7 +775,8 @@ verify_subset_maps(Parent, Child, ExplicitKeys) ->
         fun() -> check_ro_subset(Parent, Child) end,
         fun() -> check_deny_subset(Parent, Child, ExplicitKeys) end,
         fun() -> check_cli_subset(maps:get(cli_allow, Parent), maps:get(cli_allow, Child), ExplicitKeys) end,
-        fun() -> check_owners_subset(maps:get(allow_owners_approval, Parent), maps:get(allow_owners_approval, Child)) end
+        fun() -> check_owners_subset(maps:get(allow_owners_approval, Parent), maps:get(allow_owners_approval, Child)) end,
+        fun() -> check_fs_subset(Parent, Child) end
     ],
     run_checks(Checks).
 
@@ -681,8 +855,11 @@ check_deny_subset(Parent, Child, ExplicitKeys) ->
 
 check_cli_subset(all, _, _) ->
     ok;
-check_cli_subset(ParentCli, all, _ExplicitKeys) when is_list(ParentCli) ->
-    {error, grant_denied};
+check_cli_subset(ParentCli, all, ExplicitKeys) when is_list(ParentCli) ->
+    case lists:member(cli_allow, ExplicitKeys) of
+        true -> {error, grant_denied};
+        false -> ok
+    end;
 check_cli_subset(ParentCli, ChildCli, _ExplicitKeys) when is_list(ParentCli), is_list(ChildCli) ->
     case lists:all(fun(C) -> lists:member(C, ParentCli) end, ChildCli) of
         true -> ok;
@@ -693,6 +870,36 @@ check_owners_subset(false, true) ->
     {error, grant_denied};
 check_owners_subset(_, _) ->
     ok.
+
+check_fs_subset(Parent, Child) ->
+    ParentFs = maps:get(fs, Parent, #{}),
+    ChildFs = maps:get(fs, Child, #{}),
+    PFSDeny = maps:get(deny, ParentFs, []),
+    CFSDeny = maps:get(deny, ChildFs, []),
+    DenyOk = lists:all(
+        fun(D) -> lists:any(fun(CD) -> fs_prefix_contains(CD, D) end, CFSDeny) end,
+        PFSDeny
+    ),
+    RoOk = case maps:find(ro, ParentFs) of
+        error ->
+            true;
+        {ok, PRo} ->
+            case maps:find(ro, ChildFs) of
+                error -> false;
+                {ok, CRo} ->
+                    lists:all(
+                        fun(C) ->
+                            lists:any(fun(P) -> fs_prefix_contains(P, C) end, PRo)
+                                andalso not lists:any(fun(D) -> fs_prefix_contains(D, C) end, PFSDeny)
+                        end,
+                        CRo
+                    )
+            end
+    end,
+    case DenyOk andalso RoOk of
+        true -> ok;
+        false -> {error, grant_denied}
+    end.
 
 %%--------------------------------------------------------------------
 %% Call Enforcement (`check_call`)
@@ -793,11 +1000,18 @@ check_call_impl(GrantTerm, RepoOpt, Method0, RawPaths, ExtraProtected) ->
             end
     end.
 
-%% §5.1 / §9.1: Agents may never fetch objects by hash or perform user/machine/host admin ops.
+%% §5.1 / §9.1: Agents may never fetch objects by hash or perform user/machine/host/ws/cache admin ops.
 is_forbidden_agent_op(<<"fetch_obj">>) -> true;
 is_forbidden_agent_op(<<"get_obj_start">>) -> true;
 is_forbidden_agent_op(<<"get_obj_chunk">>) -> true;
 is_forbidden_agent_op(<<"get_obj_end">>) -> true;
+is_forbidden_agent_op(<<"exec_run">>) -> true;
+is_forbidden_agent_op(<<"ws_", _/binary>>) -> true;
+is_forbidden_agent_op(<<"action_cache_store">>) -> true;
+is_forbidden_agent_op(<<"action_cache_lookup">>) -> true;
+is_forbidden_agent_op(<<"evict_cache">>) -> true;
+is_forbidden_agent_op(<<"disk_stat">>) -> true;
+is_forbidden_agent_op(<<"notify_direct_push">>) -> true;
 is_forbidden_agent_op(<<"purge">>) -> true;
 is_forbidden_agent_op(<<"purge_blob">>) -> true;
 is_forbidden_agent_op(<<"user_add">>) -> true;
@@ -819,7 +1033,7 @@ check_repo_allowed(all, _RepoOpt) ->
 check_repo_allowed([], _RepoOpt) ->
     false;
 check_repo_allowed(_Allowed, undefined) ->
-    true;
+    false;
 check_repo_allowed(Allowed, Repo) when is_list(Allowed) ->
     lists:member(to_bin(Repo), Allowed).
 

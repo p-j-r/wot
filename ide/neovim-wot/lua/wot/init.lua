@@ -1,8 +1,7 @@
--- Native Neovim Source Control integration for Project Wot (`ide/neovim-wot/lua/wot/init.lua`,
--- Plan v7 §§8.2, 18.1, 21.1–21.2, 23 G4b).
+-- Native Neovim Source Control integration for Project Wot (`ide/neovim-wot/lua/wot/init.lua`).
 --
 -- Connects to `wot _daemon`'s local `scm-server` (`~/.local/state/wot/scm.sock` on Linux/macOS
--- or `\\.\pipe\wot-<user>-scm` on Windows) over `vim.uv.new_pipe(false)` with local cookie auth,
+-- or `\\.\pipe\wot-scm-<user>` on Windows) over `vim.uv.new_pipe(false)` with local cookie auth,
 -- providing signcolumn/extmark gutter hunks (`+`, `~`, `-`), inline blame virtual text,
 -- `<leader>wr` hunk revert, `<leader>ws` interactive status buffer, and `vim.notify` `wot_radar`
 -- collision warnings — with zero `.git` dependency.
@@ -148,12 +147,12 @@ function M.resolve_socket_path()
     return env_sock
   end
   if is_windows() then
-    local user = vim.env.USERNAME or vim.env.USER or "user"
-    local ipc_pipe = "\\\\.\\pipe\\wot-scm-" .. user
-    if file_exists(ipc_pipe) then
-      return ipc_pipe
+    local raw_user = vim.env.USERNAME or vim.env.USER or "user"
+    local user = raw_user:gsub("[^A-Za-z0-9_%-]", "_")
+    if user == "" then
+      user = "user"
     end
-    return "\\\\.\\pipe\\wot-" .. user .. "-scm"
+    return "\\\\.\\pipe\\wot-scm-" .. user
   end
   return join_path(M.resolve_state_dir(), "scm.sock")
 end
@@ -204,23 +203,36 @@ function M.find_workspace_root(start_path)
   return vim.fs.normalize(uv.cwd() or base)
 end
 
+local function is_windows_drive_path(p)
+  return p:match("^[A-Za-z]:[/\\]") ~= nil or p:match("^//") ~= nil or p:match("^\\\\") ~= nil
+end
+
 local function relative_posix_path(ws_root, abs_file)
-  if not ws_root or not abs_file or abs_file == "" then
+  if not ws_root or ws_root == "" or not abs_file or abs_file == "" then
     return nil
   end
-  local norm_root = vim.fs.normalize(ws_root):gsub("/+$", "")
+  local norm_root = vim.fs.normalize(ws_root)
   local norm_file = vim.fs.normalize(abs_file)
-  if norm_file:sub(1, #norm_root + 1) ~= (norm_root .. "/") then
+  local case_insensitive = is_windows() or is_windows_drive_path(norm_root) or is_windows_drive_path(norm_file)
+  if case_insensitive then
+    norm_root = norm_root:gsub("\\", "/")
+    norm_file = norm_file:gsub("\\", "/")
+  end
+  norm_root = norm_root:gsub("/+$", "")
+  local cmp_root = case_insensitive and norm_root:lower() or norm_root
+  local cmp_file = case_insensitive and norm_file:lower() or norm_file
+  local prefix = cmp_root .. "/"
+  if cmp_file:sub(1, #prefix) ~= prefix then
     return nil
   end
   local rel = norm_file:sub(#norm_root + 2)
-  if rel == "" or rel:sub(1, 2) == ".." then
+  if rel == "" or rel == ".." or rel:sub(1, 3) == "../" then
     return nil
   end
   return rel
 end
 
--- ── §2.2 Binary Framing + JSON-Line Wire Codec (Lua 5.1 / LuaJIT Safe) ─────
+-- ── Binary Framing + JSON-Line Wire Codec (Lua 5.1 / LuaJIT Safe) ──────────
 
 local function encode_u32_be(n)
   local b1 = math.floor(n / 16777216) % 256
@@ -277,7 +289,7 @@ function M.try_decode_wire_reply(buf)
     return decoded, rest
   end
 
-  -- §2.2 binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
+  -- Binary frame: `<<FrameLen:32/big, JsonLen:32/big, JsonHeader/binary, RawPayload/binary>>`.
   if #buf < 4 then
     return nil, buf
   end
@@ -704,7 +716,11 @@ function M.update_blame(bufnr)
       return
     end
     local by_line = {}
-    local lines = data.lines or {}
+    local lines = data.lines
+    if type(lines) ~= "table" and type(data) == "table" and data[1] ~= nil then
+      lines = data
+    end
+    lines = lines or {}
     for i = 1, #lines do
       local item = lines[i]
       local lno = item.line_no or item.line or i
@@ -786,7 +802,7 @@ local function render_status_buffer(ws_root, status)
     or "working"
   local main_lbl = type(status.main_seq) == "number"
       and string.format("main@%d", status.main_seq)
-    or "main@0"
+    or "main"
   local desc = (status.description and status.description ~= "")
       and status.description
     or "(no description)"
@@ -938,7 +954,7 @@ function M.statusline()
     return ""
   end
   local cid = st.change_prefix or (st.change_id and st.change_id:sub(1, 8)) or "working"
-  local main_lbl = type(st.main_seq) == "number" and string.format("main@%d", st.main_seq) or "main@0"
+  local main_lbl = type(st.main_seq) == "number" and string.format("main@%d", st.main_seq) or "main"
   return string.format("@ %s | %s", cid, main_lbl)
 end
 
