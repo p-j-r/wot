@@ -5717,7 +5717,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wot_cache_mount"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bao-tree",
  "blake3",
@@ -5739,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "wot_cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -5777,7 +5777,7 @@ dependencies = [
 
 [[package]]
 name = "wot_derived"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "globset",
@@ -5794,7 +5794,7 @@ dependencies = [
 
 [[package]]
 name = "wot_engine"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bao-tree",
  "base64 0.23.1",
@@ -5819,7 +5819,7 @@ dependencies = [
 
 [[package]]
 name = "wot_git"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "blake3",
@@ -5839,7 +5839,7 @@ dependencies = [
 
 [[package]]
 name = "wot_merge"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "proptest",
@@ -5854,7 +5854,7 @@ dependencies = [
 
 [[package]]
 name = "wot_model"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ciborium",
@@ -5875,7 +5875,7 @@ dependencies = [
 
 [[package]]
 name = "wot_node"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bao-tree",
  "base64 0.23.1",
@@ -5909,7 +5909,7 @@ dependencies = [
 
 [[package]]
 name = "wot_proto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bao-tree",
  "base64 0.23.1",
@@ -5928,7 +5928,7 @@ dependencies = [
 
 [[package]]
 name = "wot_reapi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "hex",
@@ -5951,7 +5951,7 @@ dependencies = [
 
 [[package]]
 name = "wot_revset"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "rand 0.10.5",
@@ -5965,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "wot_search"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rand 0.10.5",
  "regex",
@@ -5979,7 +5979,7 @@ dependencies = [
 
 [[package]]
 name = "wot_store"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bao-tree",
  "blake3",
@@ -6002,7 +6002,7 @@ dependencies = [
 
 [[package]]
 name = "wot_tui"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crossterm",
  "ratatui",
@@ -6020,7 +6020,7 @@ dependencies = [
 
 [[package]]
 name = "wot_vcs"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -6048,7 +6048,7 @@ dependencies = [
 
 [[package]]
 name = "wot_workstation"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bao-tree",
  "base64 0.23.1",

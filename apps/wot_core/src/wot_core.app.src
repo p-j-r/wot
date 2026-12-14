@@ -1,6 +1,6 @@
 {application, wot_core,
  [{description, "Wot core OTP brain: ports, per-ref actors, shard flush writers, landing train, derived data, GC, radar, ra cluster"},
-  {vsn, "0.1.1"},
+  {vsn, "0.2.0"},
   {registered, [wot_sup, wot_ref_reg, wot_ref_sup, wot_land, wot_derive, wot_gc, wot_radar, wot_place]},
   {mod, {wot_app, []}},
   {applications, [kernel, stdlib, crypto, telemetry, tomerl, ra]},
