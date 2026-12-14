@@ -1,30 +1,30 @@
 class Wot < Formula
   desc "Distributed, content-addressed, local-first version control CLI"
   homepage "https://github.com/p-j-r/wot"
-  version "0.1.1"
+  version "0.2.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   on_macos do
     on_arm do
       url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "f3e00b615ed2da8aaa02ec24d84ae7a2440a4d9a2dd67320d23aa2ea290616b6"
+      sha256 "85683714acf6b9437879e46a6472fc7bf750bb92331f3cbd06ab2a5842357a3f"
     end
 
     on_intel do
       url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-x86_64-apple-darwin.tar.gz"
-      sha256 "d2ed9ba4ad7634de21dc33ceacc70c3fc468c7060cd58631ce79c669c47b854e"
+      sha256 "136e32427d8f85d490f54d44ede0d8f645e3f85f25a0aabd30a1f86989dc3ae1"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "ad80f56f1f8af5c77002edc585ae27f302a0e1402f8cfaa200daea809dd5bf98"
+      sha256 "4e10f1232e21729bfe59a3f342325f41e3031d795fc3ec1171dad1a7701a8c74"
     end
 
     on_intel do
       url "https://github.com/p-j-r/wot/releases/download/v#{version}/wot-client-#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "c3b0db11bca32e984a6809754e16b0d282c0f521b09d26c78fe941dd923700e6"
+      sha256 "eb2fb9f4e8abdb243a04a40a09f0668b1568fdaad735757b4a1560f4f852fd04"
     end
   end
 
