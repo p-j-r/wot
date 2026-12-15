@@ -930,6 +930,8 @@ mod tests {
 
     #[test]
     fn rejects_hardened_wot_ws_variants_and_excessive_depth_and_oversized_ignore() {
+        assert!(is_forbidden_wot_ws_component(".wot-ws."));
+        assert!(is_forbidden_wot_ws_component(".\u{200B}wot-ws"));
         let td = tempfile::tempdir().unwrap();
         let r = td.path();
         write(r, "ok.txt", b"ok");
@@ -942,18 +944,23 @@ mod tests {
         let rep = scan_workspace_changes(r, &BTreeMap::new(), &ScanOptions::default()).unwrap();
         let rej: BTreeSet<_> = rep.rejected.iter().map(|x| x.path.as_str()).collect();
         assert!(rej.contains(".WOT-WS"), "{rej:?}");
+        #[cfg(unix)]
         assert!(rej.contains("sub/.wot-ws."), "{rej:?}");
+        #[cfg(windows)]
+        assert!(rej.contains("sub/.wot-ws"), "{rej:?}");
         assert!(rej.contains("sub2/.\u{200B}wot-ws"), "{rej:?}");
 
         // Excessive directory depth fails closed with PathRefused.
         let deep_td = tempfile::tempdir().unwrap();
-        let mut cur = deep_td.path().to_path_buf();
+        let deep_base = fs::canonicalize(deep_td.path()).unwrap();
+        let mut cur = deep_base.clone();
         for _ in 0..=(MAX_SCAN_DEPTH + 1) {
             cur.push("d");
         }
         fs::create_dir_all(&cur).unwrap();
-        let err = scan_workspace_changes(deep_td.path(), &BTreeMap::new(), &ScanOptions::default())
+        let err = scan_workspace_changes(&deep_base, &BTreeMap::new(), &ScanOptions::default())
             .unwrap_err();
+        let _ = fs::remove_dir_all(&deep_base);
         assert!(matches!(err, CacheMountError::PathRefused { .. }), "{err:?}");
     }
 }

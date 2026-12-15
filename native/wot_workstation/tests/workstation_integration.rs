@@ -1659,7 +1659,10 @@ async fn wscmd_open_resolveref_hunk_split_and_resolve_keep_both() {
     let first_entry = wot_vcs::lookup_entry(daemon.local_store().as_ref(), &first_rev.tree, &["app.sh"])
         .unwrap()
         .unwrap();
+    #[cfg(unix)]
     assert_eq!(first_entry.kind, wot_model::EntryKind::Exec);
+    #[cfg(not(unix))]
+    assert_eq!(first_entry.kind, wot_model::EntryKind::File);
 
     // 4. Create a real merge conflict via `move_change`, inspect via `WsCmdAction::Resolve`
     //    `list_conflicts: true`, and resolve with `choice: "keep_both"`!
