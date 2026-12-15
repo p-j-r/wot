@@ -12,7 +12,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use wot_proto::ops::{AuthChallengeResp, AuthVerifyResp};
 use wot_proto::{Frame, FrameLimits, WireErrorCode, WireOp, WireReply, WireRequest, WsCmdAction, try_decode_frame};
-use wot_workstation::{PromptStatus, WorkstationConfig, WorkstationDaemon, write_prompt_status};
+#[cfg(unix)]
+use wot_workstation::WorkstationDaemon;
+use wot_workstation::{PromptStatus, WorkstationConfig, write_prompt_status};
 
 #[allow(deprecated)]
 fn build_test_tls_acceptor(brain_key: &SigningKey) -> tokio_rustls::TlsAcceptor {
