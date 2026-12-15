@@ -1,6 +1,6 @@
  {application, wot_cli_bridge,
  [{description, "Wot delegation grant, execution, and event streaming bridge"},
-  {vsn, "0.2.0"},
+  {vsn, "0.2.1"},
   {mod, {wot_cli_bridge_app, []}},
   {registered, [wot_cli_bridge_sup, wot_events]},
   {applications, [kernel, stdlib, telemetry, wot_core]},
