@@ -5,7 +5,9 @@
 //! Plan references: §5.1, §5.3, §8.1–8.2, §9.1, §10, §13, §14.1–14.3, §15, §21.1–21.2, §22.1.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::future::Future;
 use std::io::Read;
 use std::net::SocketAddr;

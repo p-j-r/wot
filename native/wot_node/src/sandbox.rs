@@ -1063,6 +1063,42 @@ fn mac_reset_atimes(dir: &Path) {
 
 // ── the helper process (`wot-sandbox-exec`) ─────────────────────────────────
 
+#[cfg(target_os = "linux")]
+fn collect_matching_basenames(
+    root: &Path,
+    max_depth: usize,
+    basenames: &[String],
+    deny: &mut Vec<PathBuf>,
+) {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if let Some(fname) = dir.file_name().and_then(|n| n.to_str())
+            && basenames.iter().any(|b| b == fname)
+        {
+            deny.push(canon(&dir));
+        }
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let child = ent.path();
+            let Ok(meta) = fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push((child, depth + 1));
+            } else if let Some(fname) = child.file_name().and_then(|n| n.to_str())
+                && basenames.iter().any(|b| b == fname)
+            {
+                deny.push(canon(&child));
+            }
+        }
+    }
+}
+
 /// Resolve a spec into a concrete Linux policy (prefix and basename rules expanded against
 /// searchable mounted roots).
 #[cfg(target_os = "linux")]
@@ -1101,18 +1137,7 @@ fn policy_from_spec(spec: &SandboxSpec) -> linux::LinuxPolicy {
             if !root.exists() {
                 continue;
             }
-            for e in walkdir::WalkDir::new(root)
-                .max_depth(max_depth)
-                .follow_links(false)
-                .into_iter()
-                .flatten()
-            {
-                if let Some(fname) = e.file_name().to_str()
-                    && basenames.iter().any(|b| b == fname)
-                {
-                    deny.push(canon(e.path()));
-                }
-            }
+            collect_matching_basenames(&root, max_depth, &basenames, &mut deny);
         }
     }
     deny.push(canon(&spec.control_dir));

@@ -265,6 +265,7 @@ jobs:
                   const jl = buf.readUInt32BE(4);
                   const hdr = JSON.parse(buf.slice(8, 8 + jl).toString("utf8"));
                   buf = buf.slice(4 + fl);
+                  assert.strictEqual(hdr.token, "0123456789abcdef0123456789abcdef");
                   const data = hdr.op === "scm_blame"
                     ? { lines: [{ line_no: 1, main_seq: 7, rev: "blake3:" + "a".repeat(64), by: "alice" }] }
                     : { ok: true };
@@ -279,10 +280,14 @@ jobs:
             });
             srv.listen(sock, async () => {
               try {
-                const client = new ext.ScmSocketClient(() => ({ transport: "unix", socketPath: sock, cookiePath: cookieFile }));
-                const lines = await client.scmBlame("/ws", "a?b#c.rs");
-                assert.strictEqual(lines.length, 1);
-                assert.strictEqual(lines[0].main_seq, 7);
+                const client = new ext.ScmSocketClient({
+                  socketPath: sock,
+                  cookie: fs.readFileSync(cookieFile, "utf8").trim(),
+                  protocol: "frame",
+                });
+                const blame = await client.scmBlame("/ws", "a?b#c.rs");
+                assert.strictEqual(blame.lines.length, 1);
+                assert.strictEqual(blame.lines[0].main_seq, 7);
               } catch (err) {
                 console.error(err);
                 process.exitCode = 1;

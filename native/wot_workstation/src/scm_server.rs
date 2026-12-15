@@ -308,6 +308,7 @@ fn file_has_open_conflict(
     Ok(fs::symlink_metadata(&sidecar_path).is_ok())
 }
 
+#[cfg(unix)]
 fn lookup_exec_mode_for_path(
     daemon: &WorkstationDaemon,
     ws_id: &str,
