@@ -2021,3 +2021,60 @@ fn feat_2_cli_checkpoint_roundtrip_and_json_output() {
     let del_json: serde_json::Value = serde_json::from_slice(&del.stdout).unwrap();
     assert_eq!(del_json["deleted"], true);
 }
+
+#[test]
+fn verify_local_routes_through_active_plain_daemon_without_lock_error() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws_verify_daemon");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let open = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "repo-ver", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open.status.code(), Some(0));
+
+    fs::write(ws_dir.join("hello.txt"), b"hello verify\n").unwrap();
+
+    // Auto-start the plain daemon (WOT_NO_AUTO_DAEMON removed) with a multi-second idle timeout
+    // so it is definitely still running and holding local_store when `wot verify --local` runs.
+    let st = Command::new(wot_bin())
+        .current_dir(&ws_dir)
+        .env("WOT_STATE_DIR", &state_dir)
+        .env("WOT_PLAIN_DAEMON_IDLE_SECS", "3")
+        .env_remove("WOT_NO_AUTO_DAEMON")
+        .env_remove("WOT_AGENT_TOKEN")
+        .env_remove("WOT_CONFIG")
+        .args(["st"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        st.status.code(),
+        Some(0),
+        "wot st failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let ver = Command::new(wot_bin())
+        .current_dir(&ws_dir)
+        .env("WOT_STATE_DIR", &state_dir)
+        .env_remove("WOT_NO_AUTO_DAEMON")
+        .env_remove("WOT_AGENT_TOKEN")
+        .env_remove("WOT_CONFIG")
+        .args(["--json", "verify", "--local", "--strict"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ver.status.code(),
+        Some(0),
+        "wot verify --local failed while daemon active: {}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    let ver_json: serde_json::Value = serde_json::from_slice(&ver.stdout).unwrap();
+    assert_eq!(ver_json["ok"], true);
+    assert_eq!(ver_json["error_count"], 0);
+
+    // Wait cleanly for the short-lived plain daemon to idle-reap before tempdir drops on Windows.
+    wait_for_store_unlock(&ws_dir.join(".wot-ws/local_store"));
+}

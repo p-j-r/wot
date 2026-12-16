@@ -476,6 +476,41 @@ fn format_unix_secs_utc(commit_ns: i64) -> (i64, u32, u32, u32, u32, u32) {
 fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
     let no_spawn = is_no_spawn_mode();
     let sub = parsed.subcommand.as_deref().unwrap_or("");
+    match sub {
+        // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint BEFORE
+        // touching `wot st` (§8.2).
+        "commit" | "push" | "pull" | "fetch" | "merge" | "rebase" | "checkout" | "switch"
+        | "reset" | "revert" | "cherry-pick" | "add" | "rm" | "mv" | "stash" | "tag"
+        | "init" | "clone" | "am" | "apply" | "clean" | "gc" | "prune" | "remote"
+        | "config" | "branch" => {
+            return Err(format!(
+                "mutating git command '{sub}' is disabled inside a Wot workspace. Use 'wot' commands instead (e.g. 'wot st', 'wot start', 'wot sync', 'wot submit')."
+            ));
+        }
+        "ls-files" => return handle_ls_files(ws_root, &parsed.sub_args),
+        "diff" => {
+            let mut seen_dashdash = false;
+            for arg in &parsed.sub_args {
+                if !seen_dashdash && arg == "--" {
+                    seen_dashdash = true;
+                    continue;
+                }
+                if !seen_dashdash && arg.starts_with("--output") {
+                    return Err(
+                        "mutating 'git diff --output' is disabled inside a Wot workspace. Use 'wot diff' instead."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
+        "rev-parse" | "status" | "log" | "describe" | "show" => {}
+        other => {
+            return Err(format!(
+                "git command '{other}' is not supported inside a Wot workspace; use 'wot' commands instead (run 'wot --help')."
+            ));
+        }
+    }
+
     let env_rev = env::var("WOT_REV").ok().filter(|s| !s.is_empty());
     let live_state = if env_rev.is_some() {
         None
@@ -751,6 +786,7 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             &porcelain_str,
             live_state.is_some(),
             env_porcelain.is_some(),
+            env_rev.is_some(),
             no_spawn,
         ),
         // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint (§8.2).
@@ -877,6 +913,7 @@ fn handle_diff(
     porcelain: &str,
     has_live_state: bool,
     has_env_porcelain: bool,
+    has_env_rev: bool,
     no_spawn: bool,
 ) -> Result<u8, String> {
     let mut name_only = false;
@@ -912,7 +949,7 @@ fn handle_diff(
     }
 
     let raw_diff = env::var("WOT_GIT_DIFF").unwrap_or_default();
-    if !has_live_state && !has_env_porcelain && raw_diff.is_empty() {
+    if !has_live_state && !has_env_porcelain && !has_env_rev && raw_diff.is_empty() {
         return Err(if no_spawn {
             "WOT_SHIM_NO_SPAWN=1 requires WOT_GIT_DIFF, WOT_GIT_STATUS_PORCELAIN, or .wot-ws/shim-state.json for 'git diff'."
                 .to_owned()

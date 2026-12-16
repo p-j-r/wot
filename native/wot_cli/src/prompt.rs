@@ -5,15 +5,22 @@
 
 use std::path::{Path, PathBuf};
 
-use wot_workstation::{PromptStatus, WorkstationConfig, read_prompt_status};
+use wot_model::SENTINEL_WOT_WS;
+use wot_workstation::{PromptStatus, WorkstationConfig, expand_user_path, read_prompt_status};
 
-use crate::{CliError, WorkspaceMarker, find_workspace_root, load_workstation_config};
+use crate::{CliError, WorkspaceMarker, WorkspaceMarkerMode, find_workspace_root, load_workstation_config};
 
-/// Locate `(ws_id, prompts_dir)` without opening `fjall` or touching IPC sockets.
-fn resolve_prompt_target(
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, cand: PathBuf) {
+    if !cand.as_os_str().is_empty() && !dirs.contains(&cand) {
+        dirs.push(cand);
+    }
+}
+
+/// Locate `(ws_id, candidate_prompts_dirs)` without opening `fjall` or touching IPC sockets.
+fn resolve_prompt_candidates(
     ws_arg: Option<&str>,
     config_arg: Option<&Path>,
-) -> Option<(String, PathBuf)> {
+) -> Option<(String, Vec<PathBuf>)> {
     let cwd = std::env::current_dir().ok();
     let mut marker_found: Option<(PathBuf, WorkspaceMarker)> = None;
 
@@ -60,23 +67,49 @@ fn resolve_prompt_target(
         return None;
     };
 
-    let prompts_dir = if let Some(env_dir) = std::env::var_os("WOT_PROMPTS_DIR")
-        .filter(|v| !v.is_empty())
+    let mut dirs = Vec::new();
+    if let Some(env_dir) = std::env::var_os("WOT_PROMPTS_DIR").filter(|v| !v.is_empty()) {
+        push_unique_dir(&mut dirs, PathBuf::from(env_dir));
+    }
+    if let Some((ref ws_root, ref marker)) = marker_found {
+        if let Some(ref p) = marker.prompts_dir {
+            let pb = PathBuf::from(p);
+            let resolved = if pb.is_absolute() { pb } else { ws_root.join(pb) };
+            push_unique_dir(&mut dirs, resolved);
+        }
+        if marker.mode == WorkspaceMarkerMode::Plain {
+            push_unique_dir(&mut dirs, ws_root.join(SENTINEL_WOT_WS).join("prompts"));
+        }
+    }
+    if let Some(raw_store) = std::env::var("WOT_LOCAL_STORE_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
     {
-        PathBuf::from(env_dir)
-    } else if let Some((_, ref marker)) = marker_found
-        && let Some(ref p) = marker.prompts_dir
-    {
-        PathBuf::from(p)
-    } else if let Some(state_dir) = std::env::var_os("WOT_STATE_DIR").filter(|v| !v.is_empty()) {
-        PathBuf::from(state_dir).join("prompts")
-    } else if let Ok(cfg) = load_workstation_config(config_arg) {
-        cfg.prompts_dir()
+        let expanded = expand_user_path(&raw_store);
+        let abs_store = if expanded.is_absolute() {
+            expanded
+        } else if let Some(ref c) = cwd {
+            c.join(expanded)
+        } else {
+            expanded
+        };
+        if let Some(parent) = abs_store.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_unique_dir(&mut dirs, parent.join("prompts"));
+        }
+    }
+    if let Some(state_dir) = std::env::var_os("WOT_STATE_DIR").filter(|v| !v.is_empty()) {
+        push_unique_dir(&mut dirs, PathBuf::from(state_dir).join("prompts"));
+    }
+    if let Ok(cfg) = load_workstation_config(config_arg) {
+        push_unique_dir(&mut dirs, cfg.prompts_dir());
     } else {
-        WorkstationConfig::default().prompts_dir()
-    };
+        push_unique_dir(&mut dirs, WorkstationConfig::default().prompts_dir());
+    }
+    if let Some((ref ws_root, _)) = marker_found {
+        push_unique_dir(&mut dirs, ws_root.join(SENTINEL_WOT_WS).join("prompts"));
+    }
 
-    Some((ws_id, prompts_dir))
+    Some((ws_id, dirs))
 }
 
 /// Directly read `prompts/<ws_id>.bin` without opening `fjall` (§8.3).
@@ -124,11 +157,13 @@ pub fn format_prompt_line(status: &PromptStatus) -> String {
 /// Returns empty string when outside a workspace or when `prompts/<ws_id>.bin` does not yet
 /// exist so shell `PS1`/`PROMPT` integrations never fail noisily.
 pub fn run_prompt(ws_arg: Option<&str>, config_arg: Option<&Path>) -> Result<String, CliError> {
-    let Some((ws_id, prompts_dir)) = resolve_prompt_target(ws_arg, config_arg) else {
+    let Some((ws_id, candidates)) = resolve_prompt_candidates(ws_arg, config_arg) else {
         return Ok(String::new());
     };
-    match read_prompt_fast(&prompts_dir, &ws_id) {
-        Ok(status) => Ok(format_prompt_line(&status)),
-        Err(_) => Ok(String::new()),
+    for prompts_dir in candidates {
+        if let Ok(status) = read_prompt_fast(&prompts_dir, &ws_id) {
+            return Ok(format_prompt_line(&status));
+        }
     }
+    Ok(String::new())
 }

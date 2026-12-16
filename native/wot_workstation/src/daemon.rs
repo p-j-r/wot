@@ -1349,6 +1349,60 @@ impl WorkstationDaemon {
                             Err(e) => IpcReplyFrame::err(req_id, e.to_wire()),
                         }
                     }
+                    WireOp::StoreVerify {
+                        strict,
+                        unreachable,
+                        full,
+                        roots,
+                        overrides,
+                    } => {
+                        if effective_caller.principal_kind != PrincipalKind::User {
+                            return IpcReplyFrame::err_code(
+                                req_id,
+                                WireErrorCode::GrantDenied,
+                                "store verification requires a user session (agent tokens are not permitted)",
+                            );
+                        }
+                        let mut opts = wot_store::VerifyOptions {
+                            strict,
+                            unreachable,
+                            full,
+                            roots,
+                            overrides: BTreeMap::new(),
+                        };
+                        for (k, v) in overrides {
+                            if let Err(e) = opts.apply_override_str(&format!("{k}={v}")) {
+                                return IpcReplyFrame::err_code(
+                                    req_id,
+                                    WireErrorCode::PathInvalid,
+                                    format!("invalid verify override `{k}={v}`: {e}"),
+                                );
+                            }
+                        }
+                        let store = Arc::clone(&d.local_store);
+                        match tokio::task::spawn_blocking(move || {
+                            wot_store::verify_pack_store(store.as_ref(), &opts)
+                        })
+                        .await
+                        {
+                            Ok(Ok(report)) => match serde_json::to_value(&report) {
+                                Ok(val) => IpcReplyFrame::ok(req_id, val),
+                                Err(e) => IpcReplyFrame::err_code(
+                                    req_id,
+                                    WireErrorCode::BrainUnreachable,
+                                    format!("failed to serialize verify report: {e}"),
+                                ),
+                            },
+                            Ok(Err(e)) => {
+                                IpcReplyFrame::err(req_id, WorkstationError::from(e).to_wire())
+                            }
+                            Err(e) => IpcReplyFrame::err_code(
+                                req_id,
+                                WireErrorCode::BrainUnreachable,
+                                format!("store verify task aborted: {e}"),
+                            ),
+                        }
+                    }
                     other => IpcReplyFrame::err_code(
                         req_id,
                         WireErrorCode::PathInvalid,

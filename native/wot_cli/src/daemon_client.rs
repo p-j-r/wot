@@ -200,6 +200,33 @@ impl DaemonClient {
         }
         Ok(resp)
     }
+
+    /// Invoke `WireOp::StoreVerify` on an already-running `wot _daemon`, forwarding
+    /// `WOT_AGENT_TOKEN` if set (so the daemon rejects agent tokens fail-closed).
+    pub async fn store_verify(&self, op: WireOp) -> Result<serde_json::Value, CliError> {
+        let agent_token = current_agent_token_from_env();
+        let reply = self
+            .ipc
+            .call_with_payload(op, Vec::new(), agent_token)
+            .await?
+            .reply;
+        if !reply.ok {
+            let err = reply.err.unwrap_or_else(|| {
+                wot_proto::WireError::new(
+                    WireErrorCode::BrainUnreachable,
+                    "daemon store_verify returned an unknown error",
+                )
+            });
+            let next = suggested_next_command(err.code, &err.msg);
+            return Err(CliError::from_wire(
+                err.code,
+                err.msg,
+                vec![format!("daemon: {}", describe_endpoint(&self.endpoint))],
+                next,
+            ));
+        }
+        Ok(reply.data.unwrap_or(serde_json::Value::Null))
+    }
 }
 
 fn describe_endpoint(ep: &IpcEndpoint) -> String {

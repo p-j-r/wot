@@ -3565,6 +3565,39 @@ fn load_key_material(path_or_key: &str) -> Result<String, CliError> {
     }
 }
 
+fn build_store_verify_op(opts: &wot_store::VerifyOptions) -> WireOp {
+    let mut ov_map = BTreeMap::new();
+    for (k, v) in &opts.overrides {
+        ov_map.insert(k.to_string(), v.to_string());
+    }
+    WireOp::StoreVerify {
+        strict: opts.strict,
+        unreachable: opts.unreachable,
+        full: opts.full,
+        roots: opts.roots.clone(),
+        overrides: ov_map,
+    }
+}
+
+async fn try_daemon_store_verify(
+    target_cfg: &WorkstationConfig,
+    opts: &wot_store::VerifyOptions,
+) -> Result<Option<wot_store::VerifyReport>, CliError> {
+    let client = DaemonClient::for_config(target_cfg);
+    if !client.is_reachable(target_cfg) {
+        return Ok(None);
+    }
+    let data = client.store_verify(build_store_verify_op(opts)).await?;
+    let report: wot_store::VerifyReport = serde_json::from_value(data).map_err(|e| {
+        CliError::domain(
+            format!("Invalid store_verify payload from local daemon: {e}"),
+            Vec::new(),
+            "wot verify --local",
+        )
+    })?;
+    Ok(Some(report))
+}
+
 async fn handle_verify(
     cfg: &WorkstationConfig,
     ws_override: Option<&str>,
@@ -3623,22 +3656,12 @@ async fn handle_verify(
     let report: wot_store::VerifyReport = if args.brain {
         ensure_not_agent_token("wot verify --brain")?;
         let (addr, pk, tok) = require_brain_only(cfg, "verify")?;
-        let mut ov_map = BTreeMap::new();
-        for (k, v) in &opts.overrides {
-            ov_map.insert(k.to_string(), v.to_string());
-        }
         let (data, _) = call_brain_op(
             &addr,
             pk,
             Some(&tok),
             "verify",
-            WireOp::StoreVerify {
-                strict: opts.strict,
-                unreachable: opts.unreachable,
-                full: opts.full,
-                roots: opts.roots.clone(),
-                overrides: ov_map,
-            },
+            build_store_verify_op(&opts),
             Vec::new(),
         )
         .await?;
@@ -3650,36 +3673,61 @@ async fn handle_verify(
             )
         })?
     } else {
-        let store_path = if let Some(p) = args.store {
-            p
+        let (target_cfg, store_path) = if let Some(p) = args.store {
+            let abs = if p.is_relative() {
+                env::current_dir()?.join(&p)
+            } else {
+                p
+            };
+            let mut store_cfg = cfg.clone();
+            store_cfg.workstation.local_store_dir = abs.to_string_lossy().into_owned();
+            store_cfg.workstation.brain_addr = None;
+            (store_cfg, abs)
         } else {
             let ctx = resolve_workspace_context(cfg, ws_override, repo_override, plain_flag)?;
-            if ctx.is_plain() {
-                let pcfg = plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref());
-                wot_workstation::expand_user_path(&pcfg.workstation.local_store_dir)
+            let tcfg = if ctx.is_plain() {
+                plain_config_for_workspace(cfg, &ctx.ws_root, ctx.marker.as_ref())
             } else {
-                wot_workstation::expand_user_path(&cfg.workstation.local_store_dir)
-            }
+                cfg.clone()
+            };
+            let sp = wot_workstation::expand_user_path(&tcfg.workstation.local_store_dir);
+            (tcfg, sp)
         };
-        wot_store::verify_store_path(&store_path, &opts).map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("Locked") || msg.contains("locked") {
-                CliError::domain(
-                    format!("Local object store at {} is currently locked by 'wot _daemon'.", store_path.display()),
-                    vec![
-                        format!("store: {}", store_path.display()),
-                        "Stop the running daemon or inspect the central brain instead.".to_owned(),
-                    ],
-                    "wot verify --brain",
-                )
-            } else {
-                CliError::domain(
-                    format!("Store verification failed to open {}: {msg}", store_path.display()),
-                    vec![format!("store: {}", store_path.display())],
-                    "wot verify --store <PATH>",
-                )
+
+        if let Some(rep) = try_daemon_store_verify(&target_cfg, &opts).await? {
+            rep
+        } else {
+            match wot_store::verify_store_path(&store_path, &opts) {
+                Ok(rep) => rep,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if msg.contains("Locked") || msg.contains("locked") {
+                        if let Some(rep) = try_daemon_store_verify(&target_cfg, &opts).await? {
+                            rep
+                        } else {
+                            return Err(CliError::domain(
+                                format!(
+                                    "Local object store at {} is currently locked by 'wot _daemon'.",
+                                    store_path.display()
+                                ),
+                                vec![
+                                    format!("store: {}", store_path.display()),
+                                    "Stop the running daemon or inspect the central brain instead."
+                                        .to_owned(),
+                                ],
+                                "wot verify --brain",
+                            ));
+                        }
+                    } else {
+                        return Err(CliError::domain(
+                            format!("Store verification failed to open {}: {msg}", store_path.display()),
+                            vec![format!("store: {}", store_path.display())],
+                            "wot verify --store <PATH>",
+                        ));
+                    }
+                }
             }
-        })?
+        }
     };
 
     if json_out {
