@@ -1,6 +1,6 @@
 {application, wot_api,
  [{description, "Wot TLS 1.3 and Unix-socket API listener, auth, sessions, machines, and fail-closed audit"},
-  {vsn, "0.2.1"},
+  {vsn, "0.3.0"},
   {mod, {wot_api_sup, []}},
   {registered, [wot_api_sup, wot_api_srv, wot_auth, wot_audit]},
   {applications, [kernel, stdlib, crypto, public_key, ssl, telemetry, tomerl, wot_core]},

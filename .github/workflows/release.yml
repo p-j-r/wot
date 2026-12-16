@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Optional release version override (defaults to tag name or 0.2.1-<sha>)
+        description: Optional release version override (defaults to tag name or 0.3.0-<sha>)
         type: string
         required: false
 
@@ -58,7 +58,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.2.1-${GITHUB_SHA::7}"
+              raw="0.3.0-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"
@@ -217,7 +217,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.2.1-${GITHUB_SHA::7}"
+              raw="0.3.0-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"
@@ -335,7 +335,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.2.1-${GITHUB_SHA::7}"
+              raw="0.3.0-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"
@@ -427,7 +427,7 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             raw="${{ inputs.version }}"
             if [ -z "$raw" ]; then
-              raw="0.2.1-${GITHUB_SHA::7}"
+              raw="0.3.0-${GITHUB_SHA::7}"
             fi
           else
             raw="${GITHUB_REF_NAME}"

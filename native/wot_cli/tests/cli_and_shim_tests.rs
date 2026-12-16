@@ -1574,6 +1574,20 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
+fn wait_for_store_unlock(local_store_dir: &Path) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if wot_store::FjallPackStore::open(local_store_dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!(
+        "timed out waiting for local store lock release at {}",
+        local_store_dir.display()
+    );
+}
+
 #[test]
 fn bug_1_plain_mode_enforces_agent_token_and_protected_paths_in_process_and_daemon() {
     use std::collections::BTreeSet;
@@ -1624,9 +1638,9 @@ fn bug_1_plain_mode_enforces_agent_token_and_protected_paths_in_process_and_daem
         );
     }
 
-    // Wait briefly so any daemon spawned by no_auto=0 idle-reaps and releases fjall lock before we
+    // Wait until any daemon spawned by no_auto=0 idle-reaps and releases fjall lock before we
     // provision a valid AgentSession token into local_store.
-    std::thread::sleep(std::time::Duration::from_millis(1600));
+    wait_for_store_unlock(&ws_dir.join(".wot-ws/local_store"));
 
     let tok = "valid-plain-agent-token";
     {
@@ -1853,7 +1867,7 @@ fn bug_4_and_feat_4_git_shim_freshness_errors_and_no_spawn_sandbox() {
 
     // Edit workspace file -> `shim-state.json` is now stale; next `wot-git-shim` automatically
     // refreshes state and reports the newly modified file!
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(100));
     fs::write(ws_dir.join("fresh.txt"), b"fresh change\n").unwrap();
     let refreshed_st = Command::new(shim_bin())
         .current_dir(&ws_dir)
@@ -1876,11 +1890,11 @@ fn bug_4_and_feat_4_git_shim_freshness_errors_and_no_spawn_sandbox() {
     );
 
     // Wait for plain idle daemon to exit before testing failure surfacing & NO_SPAWN.
-    std::thread::sleep(std::time::Duration::from_millis(1600));
+    wait_for_store_unlock(&ws_dir.join(".wot-ws/local_store"));
 
     // Backend failure (e.g. invalid WOT_AGENT_TOKEN when refresh is needed) must exit non-zero and
     // NEVER fabricate 0000000000000000000000000000000000000000!
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    std::thread::sleep(std::time::Duration::from_millis(100));
     fs::write(ws_dir.join("trigger_refresh.txt"), b"x\n").unwrap();
     let failed_rev = Command::new(shim_bin())
         .current_dir(&ws_dir)

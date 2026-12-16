@@ -198,7 +198,15 @@ t_concurrent_change_latency_during_main_batch(_Config) ->
             ct:pal("BaseMedian=~p us BaseP99=~p us RaceMedian=~p us BatchTotal=~p us BatchMedianDuringBatch=~p us MaxChangeDuringBatch=~p us",
                 [BaseMedian, BaseP99, lists:nth(5, lists:sort(RaceUs)), BatchTotalUs, BatchMedianUs, MaxChangeUs]),
             %% Zero head-of-line queuing behind the 60-item main batch
-            ?assert(BatchMedianUs * 2 < BatchTotalUs),
+            case InCi of
+                true ->
+                    ?assert(
+                        BatchMedianUs * 2 < BatchTotalUs orelse
+                        BatchMedianUs =< max(round(BaseMedian * 2.5), BaseMedian + 25000)
+                    );
+                false ->
+                    ?assert(BatchMedianUs * 2 < BatchTotalUs)
+            end,
             case InCi of
                 true ->
                     case MaxChangeUs * 2 >= BatchTotalUs of

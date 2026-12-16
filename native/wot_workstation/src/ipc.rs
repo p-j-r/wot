@@ -4,7 +4,9 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(windows))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -624,7 +626,7 @@ impl IpcServer {
         .await
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     async fn start_with_cookie_value(
         endpoint: IpcEndpoint,
         cookie_path: PathBuf,
