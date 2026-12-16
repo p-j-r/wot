@@ -12,6 +12,7 @@ use wot_model::{DelegationGrant, PrincipalKind, SENTINEL_WOT_WS, SessionContext}
 use wot_proto::{ExitCode, WireErrorCode};
 use wot_vcs::VcsError;
 use wot_workstation::{WorkstationConfig, WorkstationError, expand_user_path};
+pub use wot_workstation::{WorkspaceMarker, WorkspaceMarkerMode, read_workspace_marker};
 
 pub mod auth;
 pub mod commands;
@@ -23,33 +24,6 @@ pub mod manpages;
 pub mod overview;
 pub mod prompt;
 pub mod schema;
-
-/// Workspace mode stored in `.wot-ws/workspace.toml`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorkspaceMarkerMode {
-    #[default]
-    LocalFull,
-    Sparse,
-    Plain,
-}
-
-/// Workspace metadata marker stored at `<ws_root>/.wot-ws/workspace.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WorkspaceMarker {
-    pub ws_id: String,
-    pub repo_id: String,
-    #[serde(default)]
-    pub mode: WorkspaceMarkerMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brain_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_store_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompts_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sparse_paths: Vec<String>,
-}
 
 /// Entry persisted in `<state_dir>/workspaces.json` so `wot _daemon` re-registers workspaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

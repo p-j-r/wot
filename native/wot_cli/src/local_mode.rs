@@ -5,26 +5,27 @@
 //! workspace stored under `.wot-ws/` without requiring a remote brain or background daemon.
 
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::path::Path;
 
-use wot_cache_mount::plain::BaseEntry;
-use wot_merge::load_revision;
 use wot_model::{
-    CborValue, ChangeId, ChangeStatus, EntryId, EntryKind, IntKeyMap, IntMapReader, Provenance,
-    RevisionObject, SENTINEL_WOT_WS, SessionContext, Timestamps, TreeObject, WotObject,
+    CborValue, ChangeId, ChangeStatus, IntKeyMap, Provenance, RevisionObject, SENTINEL_WOT_WS,
+    SessionContext, Timestamps, TreeObject, WotObject,
 };
-use wot_proto::{ObjectId, WireErrorCode, WsCmdAction};
+use wot_proto::{WireErrorCode, WsCmdAction};
 use wot_store::fjall_kv::{MainSeqEntry, main_seq_key, ws_rec_key};
 use wot_store::{KvPartition, StoreBackend, shard_for_ref};
 use wot_vcs::{ChangeMeta, RefTxn, change_ref_name, principal_of, read_change_meta, stage_change_meta};
+use wot_workstation::daemon::resolve_agent_session_from_store;
 use wot_workstation::ws_sync::handle_ws_cmd;
 use wot_workstation::{
     ChangeSnapshotState, OpenWorkspaceReport, WorkstationConfig, WorkstationDaemon,
-    WorkspaceRegistration, WsStateSnapshot, now_ns, read_ws_state, write_cursor_snapshot,
-    write_ws_state, local_ops::WsStateRecord,
+    WsStateSnapshot, now_ns, read_ws_state, write_cursor_snapshot, write_ws_state,
+    local_ops::WsStateRecord,
 };
 
+use crate::auth::ensure_not_agent_token;
 use crate::{
     CliError, WorkspaceMarker, WorkspaceMarkerMode, write_workspace_marker,
 };
@@ -40,13 +41,33 @@ pub fn plain_config_for_workspace(
     let sentinel = ws_root.join(SENTINEL_WOT_WS);
     let store_dir = marker
         .and_then(|m| m.local_store_dir.as_deref())
-        .map(Path::new)
-        .map(Path::to_path_buf)
+        .filter(|s| !s.trim().is_empty())
+        .map(|raw| {
+            let p = Path::new(raw);
+            if p.is_relative() {
+                ws_root.join(p)
+            } else {
+                p.to_path_buf()
+            }
+        })
         .unwrap_or_else(|| sentinel.join("local_store"));
     cfg.workstation.local_store_dir = store_dir.to_string_lossy().into_owned();
     cfg.workstation.change_notify_hint = false;
     cfg.workstation.brain_addr = None;
     cfg
+}
+
+fn portable_marker_subpath(ws_root: &Path, default_path: &Path, actual_path: &Path) -> Option<String> {
+    if actual_path == default_path {
+        return None;
+    }
+    if let Ok(rel) = actual_path.strip_prefix(ws_root) {
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !rel_str.is_empty() {
+            return Some(rel_str);
+        }
+    }
+    Some(actual_path.to_string_lossy().into_owned())
 }
 
 /// Initialize a fresh G1 plain local workspace at `ws_root` without a brain.
@@ -57,6 +78,7 @@ pub fn init_plain_workspace(
     ws_id: &str,
     caller: &SessionContext,
 ) -> Result<OpenWorkspaceReport, CliError> {
+    ensure_not_agent_token("wot open --plain")?;
     fs::create_dir_all(ws_root)?;
     let ws_root_abs = fs::canonicalize(ws_root).unwrap_or_else(|_| {
         std::env::current_dir().map_or_else(|_| ws_root.to_path_buf(), |cwd| cwd.join(ws_root))
@@ -186,13 +208,17 @@ pub fn init_plain_workspace(
     };
     write_ws_state(daemon.local_store().as_ref(), ws_id, &ws_state)?;
 
+    let default_store = ws_root_abs.join(SENTINEL_WOT_WS).join("local_store");
+    let default_prompts = ws_root_abs.join(SENTINEL_WOT_WS).join("prompts");
+    let actual_store = cfg.resolved_local_store_dir();
+    let actual_prompts = cfg.prompts_dir();
     let marker = WorkspaceMarker {
         ws_id: ws_id.to_owned(),
         repo_id: repo_id.to_owned(),
         mode: WorkspaceMarkerMode::Plain,
         brain_addr: None,
-        local_store_dir: Some(cfg.resolved_local_store_dir().to_string_lossy().into_owned()),
-        prompts_dir: Some(cfg.prompts_dir().to_string_lossy().into_owned()),
+        local_store_dir: portable_marker_subpath(&ws_root_abs, &default_store, &actual_store),
+        prompts_dir: portable_marker_subpath(&ws_root_abs, &default_prompts, &actual_prompts),
         sparse_paths: Vec::new(),
     };
     write_workspace_marker(&ws_root_abs, &marker)?;
@@ -244,7 +270,10 @@ pub fn init_plain_workspace(
     })
 }
 
-/// Execute one [`WsCmdAction`] against a local plain workspace without a daemon or brain.
+/// Execute one [`WsCmdAction`] directly in-process against a local plain workspace.
+///
+/// Enforces `WOT_AGENT_TOKEN` fail-closed against `KvPartition::Sessions` / `Users` so plain mode
+/// never elevates an agent process to full user privileges (`WOT-BUG-1`).
 pub async fn run_plain_ws_cmd(
     base_cfg: &WorkstationConfig,
     ws_root: &Path,
@@ -255,6 +284,10 @@ pub async fn run_plain_ws_cmd(
 ) -> Result<serde_json::Value, CliError> {
     let cfg = plain_config_for_workspace(base_cfg, ws_root, Some(marker));
     let daemon = WorkstationDaemon::open(cfg)?;
+    let effective_caller = match env::var("WOT_AGENT_TOKEN").ok().filter(|s| !s.is_empty()) {
+        Some(tok) => resolve_agent_session_from_store(daemon.local_store().as_ref(), &tok)?,
+        None => caller.clone(),
+    };
     register_plain_workspace(&daemon, ws_root, marker)?;
 
     if let Some(obj) = args.as_object_mut() {
@@ -262,119 +295,20 @@ pub async fn run_plain_ws_cmd(
             .or_insert_with(|| serde_json::Value::String(marker.ws_id.clone()));
     }
 
-    let val = handle_ws_cmd(&daemon, caller, None, action, args).await?;
+    let val = handle_ws_cmd(&daemon, &effective_caller, None, action, args).await?;
     Ok(val)
 }
 
 /// Register a local workspace with `daemon`, hydrating `base_entries` from the stored tip tree
-/// and on-disk mtimes so unchanged files are not re-hashed on every invocation.
+/// and persisted runtime (defaulting `scratch_paths` to `DEFAULT_SCRATCH_PATHS`).
 pub fn register_plain_workspace(
     daemon: &WorkstationDaemon,
     ws_root: &Path,
     marker: &WorkspaceMarker,
 ) -> Result<(), CliError> {
-    let store = daemon.local_store().as_ref();
-    let base_entries = hydrate_base_entries(store, &marker.ws_id, &marker.repo_id);
-    let main_seq = wot_vcs::main_tip(store, &marker.repo_id)
-        .ok()
-        .flatten()
-        .map_or(0, |(seq, _)| seq);
-    let sparse_paths = if marker.mode == WorkspaceMarkerMode::Sparse && !marker.sparse_paths.is_empty() {
-        Some(marker.sparse_paths.clone())
-    } else {
-        None
-    };
-
-    daemon.register_workspace(WorkspaceRegistration {
-        ws_id: marker.ws_id.clone(),
-        repo_id: marker.repo_id.clone(),
-        ws_root: ws_root.to_path_buf(),
-        sparse_paths,
-        unmounted_prefixes: Vec::new(),
-        acl_deny_prefixes: Vec::new(),
-        scratch_paths: Vec::new(),
-        base_entries,
-        symlink_fallbacks: Vec::new(),
-        main_seq,
-    })?;
-    let _ = read_ws_state(store, &marker.ws_id);
+    daemon.register_workspace_from_marker(ws_root, marker)?;
+    let _ = read_ws_state(daemon.local_store().as_ref(), &marker.ws_id);
     Ok(())
-}
-
-fn hydrate_base_entries(
-    store: &dyn StoreBackend,
-    ws_id: &str,
-    repo_id: &str,
-) -> BTreeMap<String, BaseEntry> {
-    let mut out = BTreeMap::new();
-    let Ok(Some(raw)) = store.kv_get(KvPartition::WsRec, &ws_rec_key(ws_id)) else {
-        return out;
-    };
-    let Ok(val) = CborValue::decode(&raw) else {
-        return out;
-    };
-    let Ok(mut r) = IntMapReader::from_value(&val) else {
-        return out;
-    };
-    let cid = match r.take_opt(2) {
-        Some(CborValue::Bytes(b)) => match ChangeId::from_slice(b) {
-            Ok(c) => c,
-            Err(_) => return out,
-        },
-        _ => return out,
-    };
-    let Ok(Some(meta)) = read_change_meta(store, repo_id, &cid) else {
-        return out;
-    };
-    let Some(tip) = meta.tip() else {
-        return out;
-    };
-    let Ok(rev) = load_revision(store, &tip) else {
-        return out;
-    };
-    collect_base_from_tree(store, &rev.tree, "", &mut out);
-    out
-}
-
-fn collect_base_from_tree(
-    store: &dyn StoreBackend,
-    tree_id: &ObjectId,
-    prefix: &str,
-    out: &mut BTreeMap<String, BaseEntry>,
-) {
-    let Ok(tree) = wot_merge::load_tree(store, tree_id) else {
-        return;
-    };
-    for e in tree.entries {
-        let name = String::from_utf8_lossy(&e.name);
-        let rel = if prefix.is_empty() {
-            name.into_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let EntryId::Wot(eid) = e.id else { continue };
-        match e.kind {
-            EntryKind::Tree => collect_base_from_tree(store, &eid, &rel, out),
-            EntryKind::File | EntryKind::Exec => {
-                out.insert(
-                    rel,
-                    BaseEntry::File {
-                        id: eid,
-                        size: e.size,
-                        exec: e.kind == EntryKind::Exec,
-                        mtime_ns: None,
-                    },
-                );
-            }
-            EntryKind::Symlink => {
-                if let Ok(bytes) = wot_merge::read_blob_bytes(store, &eid) {
-                    let target = String::from_utf8_lossy(&bytes).into_owned();
-                    out.insert(rel, BaseEntry::Symlink { target });
-                }
-            }
-            EntryKind::Conflict | EntryKind::Gitlink => {}
-        }
-    }
 }
 
 /// Refuse brain-only commands in standalone plain mode with `BrainUnreachable` (exit 5).

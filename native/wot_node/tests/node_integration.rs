@@ -578,3 +578,67 @@ async fn ws_id_traversal_ws_sync_read_allowlist_and_ws_snapshot_write_grant() {
     let err = node.ws_snapshot("ws-grant-check").unwrap_err();
     assert_eq!(err.wire_code(), WireErrorCode::GrantDenied);
 }
+
+#[tokio::test]
+async fn ws_snapshot_enforces_protected_paths_when_grant_is_restricted_even_if_user_workstation_mode() {
+    use std::collections::BTreeSet;
+    use wot_model::RepoScope;
+    use wot_proto::WireErrorCode;
+
+    let td = tempfile::tempdir().unwrap();
+    let brain_key = SigningKey::from_bytes(&[83u8; 32]);
+    let dev_key = SigningKey::from_bytes(&[84u8; 32]);
+    let dev_path = td.path().join("node.key");
+    write_key(&dev_path, &dev_key);
+
+    let brain = Arc::new(LoopbackBrain::new());
+    let (base_rev, _) = store_rev(
+        &brain,
+        vec![
+            ("OWNERS", b"root_owners = [\"alice\"]\n", false),
+            ("sub/OWNERS", b"owners = [\"alice\"]\n", false),
+            (".wot/config.toml", b"[checks]\n", false),
+            ("src/lib.rs", b"pub fn ok() {}\n", false),
+        ],
+    );
+
+    let cfg = make_cfg(
+        td.path(),
+        "127.0.0.1:9443",
+        brain_key.verifying_key().to_bytes(),
+        &dev_path,
+    );
+    let node = WotNode::open(
+        cfg,
+        [MachineCapability::Host],
+        Arc::new(InProcessBrainClient::new(brain)),
+    )
+    .unwrap();
+
+    // Even if `mode` is `UserWorkstation`, a restricted/non-owner grant must fail closed on
+    // protected paths (`OWNERS`, `sub/OWNERS`, `.wot/**`).
+    let restricted_grant = DelegationGrant {
+        repos: RepoScope::All,
+        ro_prefixes: BTreeSet::new(),
+        rw_prefixes: BTreeSet::new(),
+        deny_prefixes: BTreeSet::new(),
+        allow_owners_approval: false,
+        ..DelegationGrant::full_user_grant()
+    };
+
+    let opened = node
+        .ws_open(WsOpenParams {
+            ws_id: Some("ws-restricted-user-mode".into()),
+            repo: "app".into(),
+            base_rev,
+            grant: restricted_grant,
+            mode: WorkspaceMode::UserWorkstation,
+            ..WsOpenParams::default()
+        })
+        .await
+        .unwrap();
+
+    fs::write(opened.mount_path.join("OWNERS"), b"root_owners = [\"attacker\"]\n").unwrap();
+    let err = node.ws_snapshot("ws-restricted-user-mode").unwrap_err();
+    assert_eq!(err.wire_code(), WireErrorCode::GrantDenied);
+}

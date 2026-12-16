@@ -293,6 +293,23 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         agent_restrictions: "Listing op log is read-only; --restore mutates workspace state",
         summary: "Show workspace operation history or restore a past state",
     },
+    CommandMeta {
+        name: "checkpoint",
+        canonical: "wot checkpoint",
+        aliases: &[],
+        category: CommandCategory::WorkspaceEditing,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        requires_user_session: false,
+        supports_json: true,
+        supports_dry_run: true,
+        agent_restrictions: "List/show are read-only; create/restore obey delegation grants and protected paths",
+        summary: "Manage non-destructive named working-tree checkpoints",
+    },
     // ── Stacks & Graph ───────────────────────────────────────────────────────
     CommandMeta {
         name: "graph",
@@ -1164,7 +1181,7 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
                 "Conflicts are non-blocking: Wot writes `your change:` / `base:` / `incoming:` markers (plus `.wot-conflict.<name>` sidecars) and never uses legacy conflict labels.",
                 "Interactive resolution: `wot resolve` (opens built-in TUI or configured `[ui].merge_tool`).",
                 "Non-interactive resolution: `wot resolve <path> --keep-mine`, `--keep-incoming`, `--keep-base`, or `--file <resolved_path>`.",
-                "Recovery: `wot undo` restores the prior workspace state and working-copy tree; `wot recover <rev>` restores superseded or dropped local revisions.",
+                "Recovery: `wot undo` restores the prior workspace state and working-copy tree; `wot recover <rev>` restores superseded or dropped local revisions; `wot checkpoint create/restore` manages named snapshots without altering `@`.",
             ],
         },
         GuideSection {

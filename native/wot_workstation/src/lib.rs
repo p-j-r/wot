@@ -25,12 +25,13 @@ use thiserror::Error;
 use wot_cache_mount::CacheMountError;
 use wot_merge::MergeError;
 use wot_model::{CborError, ObjectError, PathValidationError};
-use wot_proto::{FrameError, WireError, WireErrorCode};
+use wot_proto::{BaoError, DigestError, FrameError, WireError, WireErrorCode};
 use wot_revset::RevsetError;
 use wot_store::StoreError;
 use wot_vcs::VcsError;
 
 pub mod bundle;
+pub mod checkpoints;
 pub mod daemon;
 pub mod ipc;
 pub mod local_ops;
@@ -42,14 +43,23 @@ pub use bundle::{
     BundleCreateReport, BundleImportReport, create_bundle_file, create_bundle_from_revset,
     import_bundle_file, import_bundle_file_with_opts,
 };
+pub use checkpoints::{
+    CheckpointDetail, CheckpointDiffEntry, CheckpointMeta, CheckpointRestoreReport,
+    CheckpointTreeItem, checkpoint_create, checkpoint_delete, checkpoint_list,
+    checkpoint_restore, checkpoint_show, validate_checkpoint_name,
+};
 pub use daemon::{
     PROMPT_MAGIC, PersistedWorkspaceRuntime, PromptStatus, ShimState, ShimStatusEntry,
-    WorkspaceRegistration, WorkstationDaemon, persist_workspace_runtime, read_persisted_workspace_runtime,
-    read_prompt_status, scan_existing_base_entries, write_prompt_status, write_shim_state,
+    WorkspaceMarker, WorkspaceMarkerMode, WorkspaceRegistration, WorkstationDaemon,
+    check_agent_write_path, persist_workspace_runtime, protected_matcher_for_repo,
+    read_persisted_workspace_runtime, read_prompt_status, read_workspace_marker,
+    resolve_agent_session_from_store, scan_existing_base_entries, write_prompt_status,
+    write_shim_state,
 };
 pub use ipc::{
-    IpcClient, IpcEndpoint, IpcServer, IpcServerHandle, PeerIdentity, generate_and_write_cookie,
-    is_endpoint_reachable, read_cookie_file,
+    ActivityGuard, ActivityTracker, IpcClient, IpcEndpoint, IpcPayloadHandler, IpcReplyFrame,
+    IpcServer, IpcServerHandle, PeerIdentity, generate_and_write_cookie, is_endpoint_reachable,
+    read_cookie_file,
 };
 pub use local_ops::{
     ChangeSnapshotState, LocalOpEntry, LocalOpRow, LocalRestoreOutcome, UndoRedoDryRunReport,
@@ -211,6 +221,21 @@ impl From<PathValidationError> for WorkstationError {
 
 impl From<serde_json::Error> for WorkstationError {
     fn from(e: serde_json::Error) -> Self {
+        Self::Model(e.to_string())
+    }
+}
+
+impl From<BaoError> for WorkstationError {
+    fn from(e: BaoError) -> Self {
+        Self::Ipc {
+            code: WireErrorCode::BrainUnreachable,
+            msg: e.to_string(),
+        }
+    }
+}
+
+impl From<DigestError> for WorkstationError {
+    fn from(e: DigestError) -> Self {
         Self::Model(e.to_string())
     }
 }

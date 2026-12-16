@@ -1636,7 +1636,9 @@ impl WotNode {
         let mut manifest_changed = false;
 
         for ch in &report.changes {
-            let is_agent = g.persisted.mode == WorkspaceMode::AgentManaged;
+            let is_agent = g.persisted.mode == WorkspaceMode::AgentManaged
+                || !g.persisted.grant.allow_owners_approval
+                || g.persisted.grant != DelegationGrant::full_user_grant();
             if (is_agent && self.protected.is_protected(&ch.path))
                 || !g.persisted.grant.allows_write(
                     &g.persisted.repo,

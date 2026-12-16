@@ -66,10 +66,10 @@ use crate::bundle::{
     create_bundle_from_revset, import_bundle_file_with_opts,
 };
 use crate::daemon::{
-    WorkspaceRegistration, WorkstationDaemon, build_tree_from_flat, flatten_tree_entries,
-    is_conflict_sidecar_path, read_change_tip, read_file_nofollow,
-    read_persisted_workspace_runtime, scan_existing_base_entries, short_k_to_z_prefix,
-    sidecar_rel_path,
+    WorkspaceRegistration, WorkstationDaemon, build_tree_from_flat, check_agent_write_path,
+    flatten_tree_entries, is_conflict_sidecar_path, protected_matcher_for_repo, read_change_tip,
+    read_file_nofollow, read_persisted_workspace_runtime, scan_existing_base_entries,
+    short_k_to_z_prefix, sidecar_rel_path,
 };
 use crate::local_ops::{
     ChangeSnapshotState, LocalRestoreOutcome, UndoRedoDryRunReport, WsStateRecord, WsStateSnapshot,
@@ -3884,7 +3884,7 @@ fn collect_reachable_objects_for_recover(store: &dyn StoreBackend) -> Result<Has
     Ok(visited)
 }
 
-fn inspect_tree_purge_and_missing(
+pub(crate) fn inspect_tree_purge_and_missing(
     store: &dyn StoreBackend,
     root_tree: ObjectId,
 ) -> Result<(Option<ObjectId>, usize)> {
@@ -4970,6 +4970,36 @@ fn parse_split_first_contents(args: &serde_json::Value) -> Result<Vec<(String, V
 
 // ─────────────────────────────── WsCmd IPC dispatcher ───────────────────────────────
 
+fn ws_cmd_cli_name(action: WsCmdAction) -> &'static str {
+    match action {
+        WsCmdAction::Open => "open",
+        WsCmdAction::Bundle => "bundle",
+        WsCmdAction::St => "st",
+        WsCmdAction::Diff => "diff",
+        WsCmdAction::Graph => "graph",
+        WsCmdAction::Start => "start",
+        WsCmdAction::Switch => "switch",
+        WsCmdAction::Desc => "desc",
+        WsCmdAction::Split => "split",
+        WsCmdAction::Fold => "fold",
+        WsCmdAction::Move => "move",
+        WsCmdAction::Drop => "drop",
+        WsCmdAction::Resolve => "resolve",
+        WsCmdAction::ResolveRef => "resolve_ref",
+        WsCmdAction::Undo => "undo",
+        WsCmdAction::Redo => "redo",
+        WsCmdAction::History => "history",
+        WsCmdAction::Recover => "recover",
+        WsCmdAction::Sync => "sync",
+        WsCmdAction::Inspect => "inspect",
+        WsCmdAction::CheckpointCreate
+        | WsCmdAction::CheckpointList
+        | WsCmdAction::CheckpointShow
+        | WsCmdAction::CheckpointRestore
+        | WsCmdAction::CheckpointDelete => "checkpoint",
+    }
+}
+
 /// Dispatch `WireOp::WsCmd { action, args }` from `ws_daemon.sock`.
 pub async fn handle_ws_cmd(
     daemon: &WorkstationDaemon,
@@ -4978,6 +5008,31 @@ pub async fn handle_ws_cmd(
     action: WsCmdAction,
     args: serde_json::Value,
 ) -> Result<serde_json::Value> {
+    if caller.revoked || now_ns() >= caller.expires_ns {
+        return Err(WorkstationError::domain(
+            WireErrorCode::Unauthenticated,
+            "session is revoked or expired",
+        ));
+    }
+    if caller.principal_kind != PrincipalKind::User
+        && let Some(allow) = &caller.grant.cli_allow
+    {
+        let cli_name = ws_cmd_cli_name(action);
+        let permitted = allow.contains(cli_name)
+            || (action == WsCmdAction::ResolveRef
+                && (allow.contains("st")
+                    || allow.contains("diff")
+                    || allow.contains("graph")
+                    || allow.contains("review")
+                    || allow.contains("inspect")));
+        if !permitted {
+            return Err(WorkstationError::domain(
+                WireErrorCode::GrantDenied,
+                format!("command `{cli_name}` is not in this session's cli_allow grant"),
+            ));
+        }
+    }
+
     let ws_id = args
         .get("ws_id")
         .and_then(|v| v.as_str())
@@ -5038,6 +5093,12 @@ pub async fn handle_ws_cmd(
                 symlink_mode: SymlinkMode::Native,
             };
             let report = if plain {
+                if caller.principal_kind != PrincipalKind::User {
+                    return Err(WorkstationError::domain(
+                        WireErrorCode::UserSessionRequired,
+                        "agent sessions cannot initialize new plain workspaces",
+                    ));
+                }
                 open_workspace_plain(daemon, caller, req).await?
             } else {
                 let b = brain.ok_or_else(|| {
@@ -5229,6 +5290,11 @@ pub async fn handle_ws_cmd(
             let mut tip_tree = load_revision(store, &tip)?.tree;
 
             if let Some(items) = args.get("resolutions").and_then(|v| v.as_array()) {
+                let protected = if caller.principal_kind != PrincipalKind::User {
+                    Some(protected_matcher_for_repo(store, &info.repo_id))
+                } else {
+                    None
+                };
                 let mut resolved_paths = Vec::with_capacity(items.len());
                 let mut last_cid = active_cid;
                 for item in items {
@@ -5256,6 +5322,9 @@ pub async fn handle_ws_cmd(
                         let ed = item.get("edited_text").and_then(|v| v.as_str());
                         (p, cv, ed)
                     };
+                    if let Some(ref prot) = protected {
+                        check_agent_write_path(caller, &info.repo_id, item_path, prot)?;
+                    }
                     let choice = parse_resolve_choice_json(
                         store,
                         &tip_tree,
@@ -5278,6 +5347,10 @@ pub async fn handle_ws_cmd(
                 .get("path")
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `path`"))?;
+            if caller.principal_kind != PrincipalKind::User {
+                let protected = protected_matcher_for_repo(store, &info.repo_id);
+                check_agent_write_path(caller, &info.repo_id, path, &protected)?;
+            }
             let choice_val = args.get("resolution").or_else(|| args.get("choice"));
             let edited_text = args.get("edited_text").and_then(|v| v.as_str());
             let choice =
@@ -5400,6 +5473,65 @@ pub async fn handle_ws_cmd(
                 .and_then(|v| v.as_str())
                 .unwrap_or(ws_id);
             inspect_workspace_local_or_brain(daemon, caller, brain, token, target_ws).await
+        }
+        WsCmdAction::CheckpointCreate => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let description = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let meta = crate::checkpoints::checkpoint_create(
+                daemon,
+                caller,
+                ws_id,
+                name,
+                description,
+                force,
+            )?;
+            Ok(serde_json::to_value(meta)?)
+        }
+        WsCmdAction::CheckpointList => {
+            let prefix = args.get("prefix").and_then(|v| v.as_str());
+            let items = crate::checkpoints::checkpoint_list(daemon, caller, prefix)?;
+            Ok(json!({ "checkpoints": items }))
+        }
+        WsCmdAction::CheckpointShow => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let include_diff = args
+                .get("diff")
+                .or_else(|| args.get("include_diff"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ws_override = args.get("ws_id").and_then(|v| v.as_str());
+            let detail = crate::checkpoints::checkpoint_show(
+                daemon,
+                caller,
+                ws_override,
+                name,
+                include_diff,
+            )?;
+            Ok(serde_json::to_value(detail)?)
+        }
+        WsCmdAction::CheckpointRestore => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rep = crate::checkpoints::checkpoint_restore(daemon, caller, ws_id, name, dry_run)?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        WsCmdAction::CheckpointDelete => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let deleted = crate::checkpoints::checkpoint_delete(daemon, caller, name)?;
+            Ok(json!({ "name": name, "deleted": deleted }))
         }
     }
 }
@@ -5867,11 +5999,20 @@ pub(crate) fn sync_working_copy_to_tree_with_seq(
         desired_paths.insert(path.clone());
     }
 
-    // Remove deleted files and stale `.wot-conflict.*` sidecars from `base_entries`.
+    // Remove deleted files and stale `.wot-conflict.*` sidecars from `base_entries` while
+    // preserving `scratch_paths`, `unmounted_prefixes`, and `.wotignore` / `.gitignore` ignored
+    // build/tool artifacts (`WOT-BUG-5`).
+    let ignore_matcher = wot_cache_mount::WorkspaceIgnoreMatcher::from_workspace(&info.ws_root);
+    let effective_scratch: Vec<&str> = if info.scratch_paths.is_empty() {
+        crate::watcher::DEFAULT_SCRATCH_PATHS.to_vec()
+    } else {
+        info.scratch_paths.iter().map(String::as_str).collect()
+    };
     for old_path in info.base_entries.keys() {
         if !desired_paths.contains(old_path)
-            && !info.scratch_paths.iter().any(|p| under_prefix(old_path, p))
+            && !effective_scratch.iter().any(|p| under_prefix(old_path, p))
             && !info.unmounted_prefixes.iter().any(|p| under_prefix(old_path, p))
+            && !ignore_matcher.is_ignored_path(old_path, false)
         {
             let full = info.ws_root.join(old_path);
             let _ = fs::remove_file(&full);
@@ -5988,12 +6129,12 @@ pub(crate) fn sync_working_copy_to_tree_with_seq(
     Ok(())
 }
 
-fn under_prefix(path: &str, prefix: &str) -> bool {
+pub(crate) fn under_prefix(path: &str, prefix: &str) -> bool {
     let p = prefix.trim_end_matches('/');
     !p.is_empty() && (path == p || path.starts_with(&format!("{p}/")))
 }
 
-fn is_opaque_subtree(store: &dyn StoreBackend, id: &EntryId) -> bool {
+pub(crate) fn is_opaque_subtree(store: &dyn StoreBackend, id: &EntryId) -> bool {
     match id {
         EntryId::Wot(tid) => !store.has_obj(tid).unwrap_or(false),
         EntryId::GitOid(_) | EntryId::GitSha256(_) => true,
@@ -6001,20 +6142,20 @@ fn is_opaque_subtree(store: &dyn StoreBackend, id: &EntryId) -> bool {
 }
 
 #[cfg(unix)]
-fn set_exec_mode(path: &Path, exec: bool) -> std::io::Result<()> {
+pub(crate) fn set_exec_mode(path: &Path, exec: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(if exec { 0o755 } else { 0o644 }))
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::permissions_set_readonly_false)]
-fn set_exec_mode(path: &Path, _exec: bool) -> std::io::Result<()> {
+pub(crate) fn set_exec_mode(path: &Path, _exec: bool) -> std::io::Result<()> {
     let mut p = fs::metadata(path)?.permissions();
     p.set_readonly(false);
     fs::set_permissions(path, p)
 }
 
-fn create_native_symlink(target: &str, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn create_native_symlink(target: &str, dst: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(target, dst)

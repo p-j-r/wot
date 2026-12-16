@@ -17,7 +17,7 @@ use wot_vcs::{At, WotVcsEngine, traits::VcsConfig};
 use crate::daemon::{
     WorkstationDaemon, read_change_tip, read_file_nofollow, short_k_to_z_prefix, sidecar_rel_path,
 };
-use crate::ipc::{IpcHandler, IpcServer, IpcServerHandle};
+use crate::ipc::{ActivityTracker, IpcHandler, IpcServer, IpcServerHandle};
 use crate::local_ops::{
     ChangeSnapshotState, WsStateSnapshot, read_ws_state, record_op,
 };
@@ -114,6 +114,17 @@ impl ScmServer {
         brain: Option<Arc<dyn RemoteBrain>>,
         token: Option<String>,
     ) -> Result<IpcServerHandle> {
+        Self::start_with_activity(daemon, caller, brain, token, None).await
+    }
+
+    /// Start serving `scm.sock` while updating `activity` on incoming SCM requests.
+    pub async fn start_with_activity(
+        daemon: Arc<WorkstationDaemon>,
+        caller: SessionContext,
+        brain: Option<Arc<dyn RemoteBrain>>,
+        token: Option<String>,
+        activity: Option<Arc<ActivityTracker>>,
+    ) -> Result<IpcServerHandle> {
         let endpoint = daemon.config().scm_endpoint();
         let cookie_path = daemon.config().cookie_path();
         let handler: IpcHandler = Arc::new(move |_peer, req| {
@@ -129,7 +140,7 @@ impl ScmServer {
                 }
             })
         });
-        IpcServer::start_reusing_cookie(endpoint, cookie_path, handler).await
+        IpcServer::start_reusing_cookie_with_activity(endpoint, cookie_path, activity, handler).await
     }
 }
 

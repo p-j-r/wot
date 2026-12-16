@@ -10,13 +10,14 @@
 //! * Manages `local_purge_epoch` and scrubs `local_store`, `ObjectCache`, and materialized
 //!   checkouts on reconnect (`epoch_tomb`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use wot_cache_mount::cache::{CacheConfig, EpochTomb, ObjectCache, ScrubReport};
 use wot_cache_mount::plain::{BaseEntry, ChangeKind};
 use wot_cache_mount::quota::{QuotaConfig, QuotaMonitor, QuotaReport};
@@ -27,18 +28,21 @@ use wot_merge::{
     tree_total_size, write_blob_bytes,
 };
 use wot_model::{
-    ChangeId, ChangeStatus, EntryId, EntryKind, Provenance, RevisionObject, SessionContext,
-    Timestamps, TreeEntry, TreeObject, WotObject, validate_repo_path,
+    ChangeId, ChangeStatus, EntryId, EntryKind, MAX_BLOB_BYTES, PrincipalKind,
+    ProtectedPathMatcher, Provenance, RevisionObject, SENTINEL_WOT_WS, SessionContext, Timestamps,
+    TreeEntry, TreeObject, WotObject, is_forbidden_git_component, is_forbidden_wot_ws_component,
+    validate_repo_path,
 };
-use wot_proto::{ObjectId, WireErrorCode, WireOp, WireReply, WsCmdAction};
+use wot_proto::{ObjectId, WireErrorCode, WireOp, WsCmdAction};
 use wot_store::fjall_kv::ws_rec_key;
 use wot_store::{FjallPackStore, KvPartition, StoreBackend};
 use wot_vcs::sync::SyncTomb;
+use wot_vcs::traits::{KvPrincipalDirectory, PrincipalDirectory, VcsConfig};
 use wot_vcs::{
-    RefTxn, change_ref_name, principal_of, read_change_meta, stage_change_meta,
+    RefTxn, WotVcsEngine, change_ref_name, principal_of, read_change_meta, stage_change_meta,
 };
 
-use crate::ipc::{IpcHandler, IpcServer, IpcServerHandle};
+use crate::ipc::{ActivityTracker, IpcPayloadHandler, IpcReplyFrame, IpcServer, IpcServerHandle};
 use crate::local_ops::{WsStateRecord, read_ws_state, write_ws_state};
 use crate::watcher::{
     DEFAULT_SCRATCH_PATHS, WorkspaceLockRegistry, WorkspaceWatcher,
@@ -289,6 +293,115 @@ pub struct WorkspaceRuntime {
     pub watcher: WorkspaceWatcher,
 }
 
+/// Workspace mode stored in `.wot-ws/workspace.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMarkerMode {
+    #[default]
+    LocalFull,
+    Sparse,
+    Plain,
+}
+
+/// Workspace metadata marker stored at `<ws_root>/.wot-ws/workspace.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceMarker {
+    pub ws_id: String,
+    pub repo_id: String,
+    #[serde(default)]
+    pub mode: WorkspaceMarkerMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_store_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompts_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sparse_paths: Vec<String>,
+}
+
+/// Read `<ws_root>/.wot-ws/workspace.toml` safely without following symlinked `.wot-ws` dirs.
+#[must_use]
+pub fn read_workspace_marker(ws_root: &Path) -> Option<WorkspaceMarker> {
+    let sentinel = ws_root.join(SENTINEL_WOT_WS);
+    let sm = fs::symlink_metadata(&sentinel).ok()?;
+    if sm.file_type().is_symlink() || !sm.is_dir() {
+        return None;
+    }
+    let text = fs::read_to_string(sentinel.join("workspace.toml")).ok()?;
+    toml::from_str::<WorkspaceMarker>(&text).ok()
+}
+
+/// Resolve an agent session token from `KvPartition::Sessions` + `KvPartition::Users` (fail-closed:
+/// expired, revoked, missing, or disabled user always returns an error and NEVER falls back to
+/// `PrincipalKind::User`).
+pub fn resolve_agent_session_from_store(
+    store: &dyn StoreBackend,
+    token: &str,
+) -> Result<SessionContext> {
+    if token.trim().is_empty() {
+        return Err(WorkstationError::domain(
+            WireErrorCode::Unauthenticated,
+            "WOT_AGENT_TOKEN is empty",
+        ));
+    }
+    let dir = KvPrincipalDirectory::new(store);
+    let ctx = dir.resolve_token(token, now_ns())?;
+    Ok(ctx)
+}
+
+/// Build [`ProtectedPathMatcher`] (`OWNERS`, `*/OWNERS`, `.wot/**`, plus `.wot/config.toml`
+/// `protected_paths` at `main@tip`, falling back to built-in rules if no `main@tip` exists).
+#[must_use]
+pub fn protected_matcher_for_repo(store: &dyn StoreBackend, repo_id: &str) -> ProtectedPathMatcher {
+    let eng = WotVcsEngine::new(store, VcsConfig::default());
+    eng.protected_matcher(repo_id).unwrap_or_default()
+}
+
+/// Verify that `caller` is permitted to write/mutate `path` inside `repo_id` (enforcing
+/// `OWNERS`, `*/OWNERS`, `.wot/**`, `.wot-ws/**`, `.git/**`, `protected_paths`, and `DelegationGrant`
+/// read/write prefixes for non-`User` sessions).
+pub fn check_agent_write_path(
+    caller: &SessionContext,
+    repo_id: &str,
+    path: &str,
+    protected: &ProtectedPathMatcher,
+) -> Result<()> {
+    if caller.revoked || now_ns() >= caller.expires_ns {
+        return Err(WorkstationError::domain(
+            WireErrorCode::Unauthenticated,
+            "session is revoked or expired",
+        ));
+    }
+    if caller.principal_kind == PrincipalKind::User {
+        return Ok(());
+    }
+    if path
+        .split('/')
+        .any(|c| is_forbidden_git_component(c) || is_forbidden_wot_ws_component(c))
+    {
+        return Err(WorkstationError::domain(
+            WireErrorCode::GrantDenied,
+            format!("agent sessions cannot write control path `{path}`"),
+        ));
+    }
+    if protected.is_protected(path) {
+        return Err(WorkstationError::domain(
+            WireErrorCode::GrantDenied,
+            format!(
+                "agent sessions cannot write protected file `{path}` (OWNERS, .wot/, protected_paths); ask a user to make this edit"
+            ),
+        ));
+    }
+    if !caller.grant.allows_write(repo_id, path, true, protected) {
+        return Err(WorkstationError::domain(
+            WireErrorCode::GrantDenied,
+            format!("session delegation grant does not allow writing `{path}`"),
+        ));
+    }
+    Ok(())
+}
+
 /// Result of [`WorkstationDaemon::snapshot_working_copy`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnapshotOutcome {
@@ -300,6 +413,16 @@ pub struct SnapshotOutcome {
     pub files_skipped: usize,
     pub open_conflicts: Vec<String>,
     pub symlink_fallbacks: Vec<String>,
+}
+
+const STAGED_UPLOAD_TTL_NS: i64 = 300 * 1_000_000_000;
+const MAX_ACTIVE_STAGED_UPLOADS: usize = 128;
+
+struct StagedUpload {
+    owner_principal: String,
+    bytes: Vec<u8>,
+    total_expected: Option<u64>,
+    last_touched_ns: i64,
 }
 
 /// Single-writer user workstation daemon (`wot _daemon`, §5.1–5.3, §8.1–8.3).
@@ -316,6 +439,7 @@ pub struct WorkstationDaemon {
     locks: WorkspaceLockRegistry,
     workspaces: Mutex<BTreeMap<String, WorkspaceRuntime>>,
     prompts_dir: PathBuf,
+    staged_uploads: Mutex<HashMap<String, StagedUpload>>,
 }
 
 impl std::fmt::Debug for WorkstationDaemon {
@@ -358,6 +482,7 @@ impl WorkstationDaemon {
             locks: WorkspaceLockRegistry::new(),
             workspaces: Mutex::new(BTreeMap::new()),
             prompts_dir,
+            staged_uploads: Mutex::new(HashMap::new()),
         })
     }
 
@@ -815,9 +940,25 @@ impl WorkstationDaemon {
             disk_changes.push(ch.clone());
         }
 
+        let disk_changes_empty_only_if_clean = disk_changes.is_empty();
+        if !disk_changes_empty_only_if_clean && caller.principal_kind != PrincipalKind::User {
+            if let wot_model::RepoScope::Allow(set) = &caller.grant.repos
+                && !set.contains(&repo_id)
+            {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::GrantDenied,
+                    format!("session delegation grant does not include repository `{repo_id}`"),
+                ));
+            }
+            let protected = protected_matcher_for_repo(self.local_store.as_ref(), &repo_id);
+            for ch in &disk_changes {
+                check_agent_write_path(caller, &repo_id, &ch.path, &protected)?;
+            }
+        }
+
         let files_skipped = scan.scratch_skipped + scan.ignored_skipped;
 
-        if disk_changes.is_empty() && existing_conflicts.is_empty() {
+        if disk_changes_empty_only_if_clean && existing_conflicts.is_empty() {
             return Ok(SnapshotOutcome {
                 change_id: cid,
                 rev_id: tip,
@@ -1068,6 +1209,74 @@ impl WorkstationDaemon {
         })
     }
 
+    /// Register a workspace directly from a [`WorkspaceMarker`] and its `ws_root` on disk,
+    /// hydrating runtime metadata and `base_entries` and defaulting `scratch_paths` to
+    /// [`DEFAULT_SCRATCH_PATHS`].
+    pub fn register_workspace_from_marker(
+        &self,
+        ws_root: &Path,
+        marker: &WorkspaceMarker,
+    ) -> Result<()> {
+        let store = self.local_store.as_ref();
+        let saved = read_persisted_workspace_runtime(store, &marker.ws_id)
+            .ok()
+            .flatten();
+        let base_entries = scan_existing_base_entries(
+            store,
+            &marker.ws_id,
+            &marker.repo_id,
+            ws_root,
+            None,
+            &saved
+                .as_ref()
+                .map(|r| r.unmounted_prefixes.clone())
+                .unwrap_or_default(),
+            &saved
+                .as_ref()
+                .map(|r| r.acl_deny_prefixes.clone())
+                .unwrap_or_default(),
+        )
+        .unwrap_or_default();
+        let main_seq = wot_vcs::main_tip(store, &marker.repo_id)
+            .ok()
+            .flatten()
+            .map_or(0, |(seq, _)| seq)
+            .max(saved.as_ref().map_or(0, |r| r.main_seq));
+        let sparse_paths = if marker.mode == WorkspaceMarkerMode::Sparse
+            && !marker.sparse_paths.is_empty()
+        {
+            Some(marker.sparse_paths.clone())
+        } else {
+            saved.as_ref().and_then(|r| r.sparse_paths.clone())
+        };
+        let scratch_paths = saved
+            .as_ref()
+            .map(|r| r.scratch_paths.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SCRATCH_PATHS.iter().map(|s| (*s).to_owned()).collect());
+        self.register_workspace(WorkspaceRegistration {
+            ws_id: marker.ws_id.clone(),
+            repo_id: marker.repo_id.clone(),
+            ws_root: ws_root.to_path_buf(),
+            sparse_paths,
+            unmounted_prefixes: saved
+                .as_ref()
+                .map(|r| r.unmounted_prefixes.clone())
+                .unwrap_or_default(),
+            acl_deny_prefixes: saved
+                .as_ref()
+                .map(|r| r.acl_deny_prefixes.clone())
+                .unwrap_or_default(),
+            scratch_paths,
+            base_entries,
+            symlink_fallbacks: saved
+                .as_ref()
+                .map(|r| r.symlink_fallbacks.clone())
+                .unwrap_or_default(),
+            main_seq,
+        })
+    }
+
     /// Start the local daemon IPC server (`ws_daemon.sock` / Windows named pipe) verified by
     /// peer UID/SID + `0600` cookie (§5.1, §21.2).
     pub async fn start_daemon_ipc(
@@ -1075,23 +1284,72 @@ impl WorkstationDaemon {
         caller: SessionContext,
         brain: Option<Arc<dyn RemoteBrain>>,
     ) -> Result<IpcServerHandle> {
+        self.start_daemon_ipc_with_activity(caller, brain, None).await
+    }
+
+    /// Start the local daemon IPC server with optional monotonic idle [`ActivityTracker`],
+    /// forwarding `agent_token` claims fail-closed, `WireOp::WsCmd`, `WireOp::ApiCall`,
+    /// `raw_payload`, and multi-frame binary streams (`BaoChunkPacket` / `stage_upload*`).
+    pub async fn start_daemon_ipc_with_activity(
+        self: &Arc<Self>,
+        caller: SessionContext,
+        brain: Option<Arc<dyn RemoteBrain>>,
+        activity: Option<Arc<ActivityTracker>>,
+    ) -> Result<IpcServerHandle> {
         let endpoint = self.config.daemon_endpoint();
         let cookie_path = self.config.cookie_path();
         let daemon = Arc::clone(self);
-        let handler: IpcHandler = Arc::new(move |_peer, req| {
+        let handler: IpcPayloadHandler = Arc::new(move |_peer, req, raw_payload| {
             let d = Arc::clone(&daemon);
-            let c = caller.clone();
+            let default_caller = caller.clone();
             let b = brain.clone();
             Box::pin(async move {
                 let req_id = req.req_id.clone();
+                let effective_caller = match req.agent_token.as_deref().filter(|s| !s.is_empty()) {
+                    Some(tok) => match resolve_agent_session_from_store(d.local_store.as_ref(), tok)
+                    {
+                        Ok(c) => c,
+                        Err(e) => return IpcReplyFrame::err(req_id, e.to_wire()),
+                    },
+                    None => default_caller,
+                };
                 match req.op {
                     WireOp::WsCmd { action, args } => {
-                        match dispatch_ws_cmd(&d, &c, b.as_deref(), action, args).await {
-                            Ok(data) => WireReply::ok(req_id, data),
-                            Err(e) => WireReply::err(req_id, e.to_wire()),
+                        if action != WsCmdAction::Open
+                            && action != WsCmdAction::CheckpointList
+                            && action != WsCmdAction::CheckpointDelete
+                        {
+                            maybe_register_ws_from_args(&d, &args);
+                        }
+                        match dispatch_ws_cmd(&d, &effective_caller, b.as_deref(), action, args)
+                            .await
+                        {
+                            Ok(data) => IpcReplyFrame::ok(req_id, data),
+                            Err(e) => IpcReplyFrame::err(req_id, e.to_wire()),
                         }
                     }
-                    other => WireReply::err_code(
+                    WireOp::ApiCall {
+                        method,
+                        caller_principal: _,
+                        args,
+                    } => {
+                        maybe_register_ws_from_args(&d, &args);
+                        match dispatch_local_api_call(
+                            &d,
+                            &effective_caller,
+                            &method,
+                            args,
+                            &raw_payload,
+                        ) {
+                            Ok((data, stream_chunks)) => IpcReplyFrame {
+                                reply: wot_proto::WireReply::ok(req_id, data),
+                                raw_payload: Vec::new(),
+                                stream_chunks,
+                            },
+                            Err(e) => IpcReplyFrame::err(req_id, e.to_wire()),
+                        }
+                    }
+                    other => IpcReplyFrame::err_code(
                         req_id,
                         WireErrorCode::PathInvalid,
                         format!("unsupported operation on ws_daemon.sock: {other:?}"),
@@ -1099,7 +1357,301 @@ impl WorkstationDaemon {
                 }
             })
         });
-        IpcServer::start(endpoint, cookie_path, handler).await
+        IpcServer::start_with_payload_handler_and_activity(
+            endpoint,
+            cookie_path,
+            crate::ipc::PeerPolicy::CurrentUser,
+            false,
+            activity,
+            handler,
+        )
+        .await
+    }
+}
+
+fn maybe_register_ws_from_args(daemon: &WorkstationDaemon, args: &serde_json::Value) {
+    let Some(ws_id) = args.get("ws_id").and_then(|v| v.as_str()) else {
+        return;
+    };
+    if daemon.workspace_info(ws_id).is_ok() {
+        return;
+    }
+    let Some(ws_root_str) = args.get("ws_root").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let ws_root = Path::new(ws_root_str);
+    if let Some(marker) = read_workspace_marker(ws_root)
+        && marker.ws_id == ws_id
+    {
+        let _ = daemon.register_workspace_from_marker(ws_root, &marker);
+    }
+}
+
+fn check_api_cli_allow(caller: &SessionContext, method: &str) -> Result<()> {
+    if caller.principal_kind == PrincipalKind::User {
+        return Ok(());
+    }
+    if let Some(allow) = &caller.grant.cli_allow {
+        let allowed = match method {
+            "stage_upload" | "stage_upload_start" | "stage_upload_chunk"
+            | "stage_upload_finish" => allow.contains(method) || allow.contains("commit"),
+            "checkpoint_create" | "checkpoint_list" | "checkpoint_show" | "checkpoint_restore"
+            | "checkpoint_delete" => allow.contains(method) || allow.contains("checkpoint"),
+            other => allow.contains(other),
+        };
+        if !allowed {
+            return Err(WorkstationError::domain(
+                WireErrorCode::GrantDenied,
+                format!("method `{method}` is not in this session's cli_allow grant"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn format_upload_ticket_json(
+    ticket: wot_vcs::UploadTicket,
+    agent: bool,
+) -> serde_json::Value {
+    if agent {
+        json!({
+            "upload_id": ticket.upload_id,
+            "size": ticket.size,
+            "expires_ns": ticket.expires_ns,
+        })
+    } else {
+        json!({
+            "upload_id": ticket.upload_id,
+            "blob_id": ticket.blob_id,
+            "size": ticket.size,
+            "expires_ns": ticket.expires_ns,
+        })
+    }
+}
+
+fn dispatch_local_api_call(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    method: &str,
+    args: serde_json::Value,
+    raw_payload: &[u8],
+) -> Result<(serde_json::Value, Vec<Vec<u8>>)> {
+    if caller.revoked || now_ns() >= caller.expires_ns {
+        return Err(WorkstationError::domain(
+            WireErrorCode::Unauthenticated,
+            "session is revoked or expired",
+        ));
+    }
+    check_api_cli_allow(caller, method)?;
+
+    let agent = caller.principal_kind != PrincipalKind::User;
+    let vcs = WotVcsEngine::new(daemon.local_store.as_ref(), VcsConfig::default());
+    let now = now_ns();
+    let owner = principal_of(caller);
+
+    match method {
+        "stage_upload" => {
+            let ticket = vcs.stage_upload(caller, raw_payload)?;
+            Ok((format_upload_ticket_json(ticket, agent), Vec::new()))
+        }
+        "stage_upload_start" => {
+            let total_expected = args.get("total_bytes").and_then(|v| v.as_u64());
+            if let Some(tot) = total_expected
+                && tot > MAX_BLOB_BYTES as u64
+            {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::SizeLimitExceeded,
+                    format!("total_bytes {tot} exceeds max_blob_bytes ({MAX_BLOB_BYTES})"),
+                ));
+            }
+            let nonce: [u8; 16] = rand::random();
+            let upload_id = format!("{owner}/{}", hex::encode(nonce));
+            let cap = usize::try_from(total_expected.unwrap_or(0).min(1024 * 1024)).unwrap_or(0);
+            let mut map = daemon
+                .staged_uploads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.retain(|_, v| now.saturating_sub(v.last_touched_ns) <= STAGED_UPLOAD_TTL_NS);
+            if map.len() >= MAX_ACTIVE_STAGED_UPLOADS {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::Enospc,
+                    "too many concurrent staged uploads in workstation daemon",
+                ));
+            }
+            map.insert(
+                upload_id.clone(),
+                StagedUpload {
+                    owner_principal: owner,
+                    bytes: Vec::with_capacity(cap),
+                    total_expected,
+                    last_touched_ns: now,
+                },
+            );
+            Ok((json!({ "upload_id": upload_id }), Vec::new()))
+        }
+        "stage_upload_chunk" => {
+            let upload_id = args
+                .get("upload_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    WorkstationError::domain(WireErrorCode::PathInvalid, "missing `upload_id`")
+                })?;
+            let mut map = daemon
+                .staged_uploads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map.get_mut(upload_id).ok_or_else(|| {
+                WorkstationError::domain(
+                    WireErrorCode::LeaseRejected,
+                    format!("unknown or expired staged upload `{upload_id}`"),
+                )
+            })?;
+            if entry.owner_principal != owner {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::GrantDenied,
+                    "staged upload belongs to another session",
+                ));
+            }
+            let new_len = entry
+                .bytes
+                .len()
+                .checked_add(raw_payload.len())
+                .ok_or_else(|| {
+                    WorkstationError::domain(WireErrorCode::SizeLimitExceeded, "upload overflow")
+                })?;
+            if new_len > MAX_BLOB_BYTES {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::SizeLimitExceeded,
+                    format!("staged upload exceeds max_blob_bytes ({MAX_BLOB_BYTES})"),
+                ));
+            }
+            if let Some(exp) = entry.total_expected
+                && (new_len as u64) > exp
+            {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::SizeLimitExceeded,
+                    format!("staged upload chunks ({new_len}) exceeded declared total_bytes ({exp})"),
+                ));
+            }
+            entry.bytes.extend_from_slice(raw_payload);
+            entry.last_touched_ns = now;
+            Ok((
+                json!({
+                    "upload_id": upload_id,
+                    "received_bytes": entry.bytes.len() as u64,
+                }),
+                Vec::new(),
+            ))
+        }
+        "stage_upload_finish" => {
+            let upload_id = args
+                .get("upload_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    WorkstationError::domain(WireErrorCode::PathInvalid, "missing `upload_id`")
+                })?;
+            let entry = {
+                let mut map = daemon
+                    .staged_uploads
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(peek) = map.get(upload_id) else {
+                    return Err(WorkstationError::domain(
+                        WireErrorCode::LeaseRejected,
+                        format!("unknown or expired staged upload `{upload_id}`"),
+                    ));
+                };
+                if peek.owner_principal != owner {
+                    return Err(WorkstationError::domain(
+                        WireErrorCode::GrantDenied,
+                        "staged upload belongs to another session",
+                    ));
+                }
+                map.remove(upload_id).expect("checked above")
+            };
+            if let Some(exp) = entry.total_expected
+                && (entry.bytes.len() as u64) != exp
+            {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::MissingObject,
+                    format!(
+                        "staged upload `{upload_id}` length {} does not match expected {exp}",
+                        entry.bytes.len()
+                    ),
+                ));
+            }
+            let ticket = vcs.stage_upload(caller, &entry.bytes)?;
+            Ok((format_upload_ticket_json(ticket, agent), Vec::new()))
+        }
+        "checkpoint_create" => {
+            let ws_id = args
+                .get("ws_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let meta = crate::checkpoints::checkpoint_create(daemon, caller, ws_id, name, desc, force)?;
+            Ok((serde_json::to_value(meta)?, Vec::new()))
+        }
+        "checkpoint_list" => {
+            let prefix = args.get("prefix").and_then(|v| v.as_str());
+            let items = crate::checkpoints::checkpoint_list(daemon, caller, prefix)?;
+            Ok((json!({ "checkpoints": items }), Vec::new()))
+        }
+        "checkpoint_show" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let ws_id_opt = args.get("ws_id").and_then(|v| v.as_str());
+            let include_diff = args
+                .get("diff")
+                .or_else(|| args.get("include_diff"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let detail = crate::checkpoints::checkpoint_show(
+                daemon,
+                caller,
+                ws_id_opt,
+                name,
+                include_diff,
+            )?;
+            Ok((serde_json::to_value(detail)?, Vec::new()))
+        }
+        "checkpoint_restore" => {
+            let ws_id = args
+                .get("ws_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            let rep = crate::checkpoints::checkpoint_restore(daemon, caller, ws_id, name, dry_run)?;
+            Ok((serde_json::to_value(rep)?, Vec::new()))
+        }
+        "checkpoint_delete" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
+            let deleted = crate::checkpoints::checkpoint_delete(daemon, caller, name)?;
+            Ok((json!({ "name": name, "deleted": deleted }), Vec::new()))
+        }
+        _ => {
+            let _ws_guard = args
+                .get("ws_id")
+                .and_then(|v| v.as_str())
+                .map(|id| daemon.locks().get(id));
+            let _locked = _ws_guard.as_ref().map(|l| l.lock());
+            let reply = vcs.api_call(method, caller, args, raw_payload)?;
+            Ok((reply.data, reply.payload_frames))
+        }
     }
 }
 

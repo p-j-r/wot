@@ -948,6 +948,11 @@ impl<'s> WotVcsEngine<'s> {
         })
     }
 
+    /// Build the active [`ProtectedPathMatcher`] (`OWNERS`, `.wot/**`, `protected_paths` at `main@tip`).
+    pub fn protected_matcher(&self, repo: &str) -> VcsResult<ProtectedPathMatcher> {
+        Ok(self.tip_config(repo)?.protected)
+    }
+
     fn hw_required(&self, tc: &TipConfig) -> bool {
         self.cfg.hardware_key_for_owner_actions || tc.owners.config.access.hardware_key_for_owner_actions
     }

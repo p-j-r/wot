@@ -1726,3 +1726,529 @@ async fn wscmd_open_resolveref_hunk_split_and_resolve_keep_both() {
         "mine line\nincoming line\n"
     );
 }
+
+#[tokio::test]
+async fn wscmd_sync_working_copy_preserves_wotignore_and_gitignore_artifacts() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg).unwrap());
+    let alice = user_session("alice", "Alice");
+
+    let ws_dir = td.path().join("ws_bug5");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let rep = wot_workstation::open_workspace_plain(
+        &daemon,
+        &alice,
+        OpenWorkspaceRequest {
+            ws_id: "ws-bug5".into(),
+            repo: "repo-bug5".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    let c0 = rep.current_change_id;
+    let c1 = start_change(&daemon, &alice, "ws-bug5", None, "c1 tracked+ignored").unwrap();
+
+    // Seed `.wotignore` and `.gitignore` plus tracked-and-ignored build/tool artifacts on c1.
+    fs::write(ws_dir.join(".wotignore"), "_build/\ncustom_cache/\n").unwrap();
+    fs::write(ws_dir.join(".gitignore"), ".elixir_ls/\n").unwrap();
+    fs::create_dir_all(ws_dir.join("_build/dev")).unwrap();
+    fs::create_dir_all(ws_dir.join(".elixir_ls")).unwrap();
+    fs::create_dir_all(ws_dir.join("custom_cache")).unwrap();
+    fs::write(ws_dir.join("_build/dev/app.beam"), b"beam-v1").unwrap();
+    fs::write(ws_dir.join(".elixir_ls/state.db"), b"els-v1").unwrap();
+    fs::write(ws_dir.join("custom_cache/cache.bin"), b"cache-v1").unwrap();
+    fs::write(ws_dir.join("tracked.txt"), b"tracked-v1\n").unwrap();
+    daemon.snapshot_working_copy("ws-bug5", &alice).unwrap();
+
+    // Start c2 stacked on empty c0 where none of the files exist in target tree!
+    // Even with previously-tracked ignored files in `base_entries`, switching to c2 must remove
+    // `tracked.txt` while preserving `_build/`, `.elixir_ls/`, and `custom_cache/` on disk.
+    let c2 = start_change(&daemon, &alice, "ws-bug5", Some(&c0.to_k_to_z()), "clean target").unwrap();
+    assert!(!ws_dir.join("tracked.txt").exists(), "unignored tracked file should be removed");
+    assert_eq!(
+        fs::read(ws_dir.join("_build/dev/app.beam")).unwrap(),
+        b"beam-v1"
+    );
+    assert_eq!(
+        fs::read(ws_dir.join(".elixir_ls/state.db")).unwrap(),
+        b"els-v1"
+    );
+    assert_eq!(
+        fs::read(ws_dir.join("custom_cache/cache.bin")).unwrap(),
+        b"cache-v1"
+    );
+    let _ = switch_change(&daemon, &alice, "ws-bug5", &c1.to_k_to_z()).unwrap();
+    assert!(ws_dir.join("tracked.txt").exists());
+    let _ = switch_change(&daemon, &alice, "ws-bug5", &c2.to_k_to_z()).unwrap();
+    assert_eq!(
+        fs::read(ws_dir.join("_build/dev/app.beam")).unwrap(),
+        b"beam-v1"
+    );
+}
+
+#[tokio::test]
+async fn daemon_ipc_api_call_binary_streaming_and_agent_grant_isolation() {
+    use wot_model::{ChangeStatus, RepoScope};
+    use wot_vcs::traits::{KvPrincipalDirectory, SessionRecord};
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg.clone()).unwrap());
+    let alice = user_session("alice", "Alice");
+
+    let ws_dir = td.path().join("ws_feat13");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let rep = wot_workstation::open_workspace_plain(
+        &daemon,
+        &alice,
+        OpenWorkspaceRequest {
+            ws_id: "ws-feat13".into(),
+            repo: "app".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Seed a parent revision with protected files + secrets + public README.
+    let store = daemon.local_store();
+    seed_user(store.as_ref(), "alice", "Alice");
+    let eng = WotVcsEngine::new(store.as_ref(), VcsConfig::default());
+    let base_rev_opt = main_tip(store.as_ref(), "app").unwrap().map(|(_, e)| e.revision);
+    let seed_cw = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "app".into(),
+                base_rev: base_rev_opt,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![
+                    Edit::WriteBytes {
+                        path: "OWNERS".into(),
+                        content: Content::Bytes(b"root_owners = [\"alice\"]\n".to_vec()),
+                        executable: Some(false),
+                    },
+                    Edit::WriteBytes {
+                        path: ".wot/config.toml".into(),
+                        content: Content::Bytes(b"[checks]\n".to_vec()),
+                        executable: Some(false),
+                    },
+                    Edit::WriteBytes {
+                        path: "secrets/key.txt".into(),
+                        content: Content::Bytes(b"TOP_SECRET\n".to_vec()),
+                        executable: Some(false),
+                    },
+                    Edit::WriteBytes {
+                        path: "README.md".into(),
+                        content: Content::Bytes(b"hello\n".to_vec()),
+                        executable: Some(false),
+                    },
+                    Edit::WriteBytes {
+                        path: "src/lib.rs".into(),
+                        content: Content::Bytes(b"pub fn v() -> u32 { 1 }\n".to_vec()),
+                        executable: Some(false),
+                    },
+                ],
+                description: "seed repo".into(),
+                provenance: wot_model::Provenance::default(),
+            },
+        )
+        .unwrap();
+
+    // Provision a narrowed agent session token in `KvPartition::Sessions`.
+    let agent_tok = "tok-agent-feat13";
+    let mut ro = BTreeSet::new();
+    ro.insert("src/".to_owned());
+    ro.insert("README.md".to_owned());
+    let mut rw = BTreeSet::new();
+    rw.insert("src/".to_owned());
+    let mut deny = BTreeSet::new();
+    deny.insert("secrets/".to_owned());
+    let agent_sess_rec = SessionRecord {
+        principal_kind: PrincipalKind::AgentSession,
+        user_id: "alice".to_owned(),
+        via: vec![ViaEntry {
+            kind: PrincipalKind::AgentSession,
+            id: "sess-ipc".to_owned(),
+        }],
+        grant: Some(DelegationGrant {
+            repos: RepoScope::Allow(BTreeSet::from(["app".to_owned()])),
+            ro_prefixes: ro,
+            rw_prefixes: rw,
+            deny_prefixes: deny,
+            cli_allow: None,
+            allow_owners_approval: false,
+        }),
+        expires_ns: i64::MAX,
+        revoked: false,
+        login_key_fp: [0u8; 32],
+        login_ns: 1,
+        hw_flags: 0,
+    };
+    KvPrincipalDirectory::new(store.as_ref())
+        .put_session(agent_tok, &agent_sess_rec)
+        .unwrap();
+
+    let srv = daemon.start_daemon_ipc(alice.clone(), None).await.unwrap();
+    let client = IpcClient::new(cfg.daemon_endpoint(), cfg.cookie_path());
+
+    // 1. User `WireOp::ApiCall` commit with inline binary `raw_payload` (including NUL bytes) +
+    //    `api_read_bytes` verified Bao chunk streaming.
+    let bin_inline: Vec<u8> = vec![0x00, 0x01, 0xff, 0x7f, 0x00, 0x42, b'w', b'o', b't'];
+    let cw_resp = client
+        .api_call(
+            "commit",
+            serde_json::json!({
+                "repo": "app",
+                "base_rev": seed_cw.rev_id,
+                "description": "inline binary commit",
+                "edits": [{
+                    "kind": "write_bytes",
+                    "path": "src/bin_inline.dat",
+                    "total_bytes": bin_inline.len() as u64,
+                    "executable": true
+                }],
+            }),
+            bin_inline.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(cw_resp.reply.ok, "{:?}", cw_resp.reply.err);
+    let inline_rev = cw_resp.reply.data.unwrap()["rev_id"].as_str().unwrap().to_owned();
+
+    let (read_meta, got_inline) = client
+        .api_read_bytes("app", "src/bin_inline.dat", &format!("rev:{inline_rev}"), None)
+        .await
+        .unwrap();
+    assert_eq!(got_inline, bin_inline);
+    assert_eq!(read_meta["executable"], true);
+
+    // 2. Multi-MiB (`1.5 MiB`) chunked upload streaming -> commit via `upload_id` -> `api_read_bytes`.
+    let big_bin: Vec<u8> = (0..(1536 * 1024))
+        .map(|i| ((i * 37 + (i >> 8)) & 0xff) as u8)
+        .collect();
+    let ticket = client.api_stage_upload(&big_bin, None).await.unwrap();
+    assert!(ticket["blob_id"].is_string(), "user upload returns blob_id");
+    let big_upload_id = ticket["upload_id"].as_str().unwrap().to_owned();
+    let big_cw = client
+        .api_call(
+            "commit",
+            serde_json::json!({
+                "repo": "app",
+                "base_rev": seed_cw.rev_id,
+                "description": "chunked big binary",
+                "edits": [{
+                    "kind": "write_bytes",
+                    "path": "src/big.bin",
+                    "upload_id": big_upload_id,
+                }],
+            }),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(big_cw.reply.ok, "{:?}", big_cw.reply.err);
+    let big_rev = big_cw.reply.data.unwrap()["rev_id"].as_str().unwrap().to_owned();
+
+    let (_, got_big) = client
+        .api_read_bytes("app", "src/big.bin", &format!("rev:{big_rev}"), None)
+        .await
+        .unwrap();
+    assert_eq!(got_big, big_bin);
+
+    // `stat`, `list`, `diff`, `log`, `blame` over `WireOp::ApiCall`.
+    let list_r = client
+        .api_call(
+            "list",
+            serde_json::json!({ "repo": "app", "dir": "src", "at": format!("rev:{big_rev}") }),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(list_r.reply.ok);
+
+    let log_r = client
+        .api_call(
+            "log",
+            serde_json::json!({ "repo": "app", "revset_or_path": format!("rev:{big_rev}") }),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(log_r.reply.ok);
+
+    // 3. Invalid `agent_token` must fail closed (`Unauthenticated`), NEVER escalate to daemon user.
+    let bad_tok_r = client
+        .api_call(
+            "stat",
+            serde_json::json!({ "repo": "app", "path": "src/lib.rs", "at": format!("rev:{}", seed_cw.rev_id) }),
+            Vec::new(),
+            Some("not-a-real-token".to_owned()),
+        )
+        .await
+        .unwrap();
+    assert!(!bad_tok_r.reply.ok);
+    assert_eq!(bad_tok_r.reply.err.unwrap().code, WireErrorCode::Unauthenticated);
+
+    // 4. Valid `agent_token` enforces object-ID isolation (`stat`/`list`/`stage_upload` omit IDs)
+    //    and blocks denied reads + protected/out-of-scope writes.
+    let agent_stat = client
+        .api_call(
+            "stat",
+            serde_json::json!({ "repo": "app", "path": "src/lib.rs", "at": format!("rev:{}", seed_cw.rev_id) }),
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap();
+    assert!(agent_stat.reply.ok);
+    assert!(agent_stat.reply.data.unwrap().get("id").is_none());
+
+    let denied_read = client
+        .api_read_bytes(
+            "app",
+            "secrets/key.txt",
+            &format!("rev:{}", seed_cw.rev_id),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(denied_read.wire_code(), WireErrorCode::GrantDenied);
+
+    let agent_ticket = client
+        .api_stage_upload(b"agent-bytes\0\x01", Some(agent_tok.to_owned()))
+        .await
+        .unwrap();
+    assert!(
+        agent_ticket.get("blob_id").is_none(),
+        "agent stage_upload must preserve object-ID isolation"
+    );
+    let agent_uid = agent_ticket["upload_id"].as_str().unwrap().to_owned();
+    let agent_ok_commit = client
+        .api_call(
+            "commit",
+            serde_json::json!({
+                "repo": "app",
+                "base_rev": seed_cw.rev_id,
+                "description": "agent ok commit",
+                "edits": [{
+                    "kind": "write_bytes",
+                    "path": "src/agent.bin",
+                    "upload_id": agent_uid,
+                }],
+            }),
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap();
+    assert!(agent_ok_commit.reply.ok, "{:?}", agent_ok_commit.reply.err);
+
+    for bad_path in ["OWNERS", "sub/OWNERS", ".wot/config.toml", "README.md"] {
+        let denied = client
+            .api_call(
+                "commit",
+                serde_json::json!({
+                    "repo": "app",
+                    "base_rev": seed_cw.rev_id,
+                    "description": "should fail",
+                    "edits": [{
+                        "kind": "write_bytes",
+                        "path": bad_path,
+                        "total_bytes": 4,
+                    }],
+                }),
+                b"evil".to_vec(),
+                Some(agent_tok.to_owned()),
+            )
+            .await
+            .unwrap();
+        assert!(!denied.reply.ok, "write to {bad_path} should fail");
+        assert_eq!(denied.reply.err.unwrap().code, WireErrorCode::GrantDenied);
+    }
+
+    // Also verify `WsCmdAction::St` under `agent_token` refuses modifying `OWNERS` on disk!
+    fs::write(ws_dir.join("OWNERS"), b"root_owners = [\"hijack\"]\n").unwrap();
+    let st_denied = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::St,
+                args: serde_json::json!({ "ws_id": rep.ws_id }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap();
+    assert!(!st_denied.reply.ok);
+    assert_eq!(st_denied.reply.err.unwrap().code, WireErrorCode::GrantDenied);
+
+    let _ = ChangeStatus::Open;
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn checkpoints_multi_session_non_destructive_gc_safe_and_purge_fail_closed() {
+    use wot_vcs::{change_ref_name, read_change_meta, stage_change_meta};
+    use wot_workstation::{
+        checkpoint_create, checkpoint_delete, checkpoint_list, checkpoint_restore,
+        checkpoint_show,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg.clone()).unwrap());
+    let alice = user_session("alice", "Alice");
+
+    let ws_dir = td.path().join("ws_cp");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let rep = wot_workstation::open_workspace_plain(
+        &daemon,
+        &alice,
+        OpenWorkspaceRequest {
+            ws_id: "ws-cp".into(),
+            repo: "repo-cp".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    let cid = rep.current_change_id;
+
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::write(ws_dir.join(".wotignore"), "_build/\n").unwrap();
+    fs::write(ws_dir.join(".gitignore"), ".elixir_ls/\n").unwrap();
+    fs::write(ws_dir.join("src/a.txt"), b"committed_v1\n").unwrap();
+    let snap0 = daemon.snapshot_working_copy("ws-cp", &alice).unwrap();
+
+    // Mark `@` as Landed so `local_ops::restore_snapshot` would normally reject mutations (`CasMismatch`)
+    // — verifying checkpoints stay completely orthogonal even when `@` is landed!
+    {
+        let store = daemon.local_store();
+        let mut meta = read_change_meta(store.as_ref(), "repo-cp", &cid).unwrap().unwrap();
+        meta.status = wot_model::ChangeStatus::Landed;
+        let mut txn = wot_vcs::RefTxn::new(store.as_ref());
+        stage_change_meta(&mut txn.batch, "repo-cp", &cid, &meta).unwrap();
+        store.kv_write_batch(txn.batch).unwrap();
+    }
+    let ops_before = list_history(daemon.local_store().as_ref(), "ws-cp").unwrap();
+    let head_before = wot_vcs::read_ref_head(daemon.local_store().as_ref(), "repo-cp", &change_ref_name(&cid))
+        .unwrap()
+        .unwrap();
+
+    // Create two session checkpoints over working-tree edits without mutating `@`.
+    fs::write(ws_dir.join("src/a.txt"), b"turn1_a\n").unwrap();
+    fs::write(ws_dir.join("src/extra1.txt"), b"extra1_bytes\n").unwrap();
+    let cp_a = checkpoint_create(&daemon, &alice, "ws-cp", "sess-a/turn-1", "turn 1 A", false).unwrap();
+    assert_eq!(cp_a.name, "sess-a/turn-1");
+    assert!(cp_a.tree_id.is_some());
+
+    fs::write(ws_dir.join("src/a.txt"), b"turn2_b\n").unwrap();
+    fs::write(ws_dir.join("src/after.txt"), b"post checkpoint\n").unwrap();
+    let _cp_b = checkpoint_create(&daemon, &alice, "ws-cp", "sess-b/turn-1", "turn 1 B", false).unwrap();
+
+    // Duplicate create without force must fail CasMismatch.
+    let dup_err = checkpoint_create(&daemon, &alice, "ws-cp", "sess-a/turn-1", "dup", false).unwrap_err();
+    assert_eq!(dup_err.wire_code(), WireErrorCode::CasMismatch);
+
+    // Ignored build/tool dirs on disk.
+    fs::create_dir_all(ws_dir.join("_build")).unwrap();
+    fs::create_dir_all(ws_dir.join(".elixir_ls")).unwrap();
+    fs::write(ws_dir.join("_build/app.beam"), b"beam-keep").unwrap();
+    fs::write(ws_dir.join(".elixir_ls/state.db"), b"els-keep").unwrap();
+
+    // Multi-session list + prefix filter + show diff.
+    let all_cps = checkpoint_list(&daemon, &alice, None).unwrap();
+    assert_eq!(all_cps.len(), 2);
+    let only_a = checkpoint_list(&daemon, &alice, Some("sess-a")).unwrap();
+    assert_eq!(only_a.len(), 1);
+    assert_eq!(only_a[0].name, "sess-a/turn-1");
+
+    let detail = checkpoint_show(&daemon, &alice, Some("ws-cp"), "sess-a/turn-1", true).unwrap();
+    let diffs = detail.diff.unwrap();
+    assert!(diffs.iter().any(|d| d.path == "src/a.txt" && d.status == "modified"));
+    assert!(diffs.iter().any(|d| d.path == "src/after.txt" && d.status == "in_workspace_only"));
+
+    // Dry-run restore does not alter disk.
+    let dry = checkpoint_restore(&daemon, &alice, "ws-cp", "sess-a/turn-1", true).unwrap();
+    assert!(dry.dry_run);
+    assert!(dry.written.contains(&"src/a.txt".to_owned()));
+    assert!(dry.deleted.contains(&"src/after.txt".to_owned()));
+    assert_eq!(fs::read(ws_dir.join("src/a.txt")).unwrap(), b"turn2_b\n");
+
+    // Live restore restores `sess-a/turn-1`, deletes `src/after.txt`, preserves ignored files!
+    let live = checkpoint_restore(&daemon, &alice, "ws-cp", "sess-a/turn-1", false).unwrap();
+    assert!(!live.dry_run);
+    assert_eq!(fs::read(ws_dir.join("src/a.txt")).unwrap(), b"turn1_a\n");
+    assert_eq!(fs::read(ws_dir.join("src/extra1.txt")).unwrap(), b"extra1_bytes\n");
+    assert!(!ws_dir.join("src/after.txt").exists());
+    assert_eq!(fs::read(ws_dir.join("_build/app.beam")).unwrap(), b"beam-keep");
+    assert_eq!(fs::read(ws_dir.join(".elixir_ls/state.db")).unwrap(), b"els-keep");
+
+    // Verify `@`, `RefHeads`, `ChangeMeta`, and `LocalOps` history were NEVER mutated!
+    let head_after = wot_vcs::read_ref_head(daemon.local_store().as_ref(), "repo-cp", &change_ref_name(&cid))
+        .unwrap()
+        .unwrap();
+    assert_eq!(head_before.head, head_after.head);
+    assert_eq!(head_after.head, snap0.rev_id);
+    assert_eq!(list_history(daemon.local_store().as_ref(), "ws-cp").unwrap(), ops_before);
+
+    // Verify GC roots (`wot verify --unreachable` / `KvPartition::Pins`) keep checkpoint trees live.
+    let extra_blob_id = wot_cache_mount::plain::content_blob_id(b"extra1_bytes\n").unwrap();
+    let vrep = wot_store::verify_pack_store(
+        daemon.local_store().as_ref(),
+        &wot_store::VerifyOptions {
+            unreachable: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!vrep.unreachable_objects.contains(&cp_a.tree_id.unwrap()));
+    assert!(!vrep.unreachable_objects.contains(&extra_blob_id));
+
+    // Purge fail-closed check: remove file on disk, purge `extra_blob_id`, restore must return
+    // `Purged` and NEVER write `[PURGED]` stub or partial files to disk.
+    fs::remove_file(ws_dir.join("src/extra1.txt")).unwrap();
+    fs::write(ws_dir.join("src/a.txt"), b"keep_untouched\n").unwrap();
+    daemon
+        .apply_purge_tombs(
+            99,
+            &[wot_vcs::sync::SyncTomb {
+                epoch: 99,
+                blob_id: extra_blob_id,
+                scrubbed_chunks: Vec::new(),
+            }],
+        )
+        .unwrap();
+    let purge_err = checkpoint_restore(&daemon, &alice, "ws-cp", "sess-a/turn-1", false).unwrap_err();
+    assert_eq!(purge_err.wire_code(), WireErrorCode::Purged);
+    assert!(!ws_dir.join("src/extra1.txt").exists(), "must not write [PURGED] stub");
+    assert_eq!(fs::read(ws_dir.join("src/a.txt")).unwrap(), b"keep_untouched\n");
+
+    // Delete cleans up `KvPartition::Pins`.
+    assert!(checkpoint_delete(&daemon, &alice, "sess-a/turn-1").unwrap());
+    assert!(!checkpoint_delete(&daemon, &alice, "sess-a/turn-1").unwrap());
+    assert_eq!(checkpoint_list(&daemon, &alice, Some("sess-a")).unwrap().len(), 0);
+}

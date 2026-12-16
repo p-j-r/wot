@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -149,10 +149,65 @@ struct IgnoreLayer {
     entries: Vec<(String, CompiledIgnoreRule)>,
 }
 
+#[derive(Debug, Clone)]
 struct IgnoreStack {
     layers: Vec<IgnoreLayer>,
     set: GlobSet,
     metas: Vec<CompiledIgnoreRule>,
+}
+
+/// Reusable, symlink-safe ignore matcher consulting OS defaults, `.git/info/exclude`,
+/// `.gitignore`, and `.wotignore` for arbitrary workspace-relative paths.
+pub struct WorkspaceIgnoreMatcher {
+    ws_root: PathBuf,
+    root_stack: IgnoreStack,
+}
+
+impl WorkspaceIgnoreMatcher {
+    /// Build a matcher rooted at `ws_root` (preloading root ignore layers).
+    #[must_use]
+    pub fn from_workspace(ws_root: &Path) -> Self {
+        let mut root_stack = IgnoreStack::new(ws_root);
+        root_stack.push_dir(ws_root, "");
+        Self {
+            ws_root: ws_root.to_path_buf(),
+            root_stack,
+        }
+    }
+
+    /// Returns `true` if `rel_path` matches root or ancestor `.gitignore` / `.wotignore` /
+    /// `.git/info/exclude` / built-in default ignore rules (never traversing symlinked dirs or
+    /// symlinked ignore files).
+    #[must_use]
+    pub fn is_ignored_path(&self, rel_path: &str, is_dir: bool) -> bool {
+        let normalized = rel_path.replace('\\', "/");
+        let norm = normalized.trim_matches('/');
+        if norm.is_empty() {
+            return false;
+        }
+        let comps: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+        if comps.is_empty() {
+            return false;
+        }
+        let mut stack = self.root_stack.clone();
+        let mut cur_dir = self.ws_root.clone();
+        let mut rel_dir = String::new();
+        for comp in &comps[..comps.len().saturating_sub(1)] {
+            cur_dir.push(comp);
+            if !rel_dir.is_empty() {
+                rel_dir.push('/');
+            }
+            rel_dir.push_str(comp);
+            let Ok(meta) = fs::symlink_metadata(&cur_dir) else {
+                break;
+            };
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                break;
+            }
+            stack.push_dir(&cur_dir, &rel_dir);
+        }
+        stack.is_ignored(norm, is_dir)
+    }
 }
 
 impl IgnoreStack {
@@ -962,5 +1017,42 @@ mod tests {
             .unwrap_err();
         let _ = fs::remove_dir_all(&deep_base);
         assert!(matches!(err, CacheMountError::PathRefused { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn workspace_ignore_matcher_respects_root_nested_negation_and_nofollow() {
+        let td = tempfile::tempdir().unwrap();
+        let r = td.path();
+        write(r, ".gitignore", b".elixir_ls/\n*.tmp\n");
+        write(r, ".wotignore", b"_build/\ncustom_cache/\n!important.tmp\n");
+        write(r, "apps/sub/.wotignore", b"local_out/\n");
+        write(r, "_build/dev/app.beam", b"beam");
+        write(r, ".elixir_ls/state.db", b"db");
+        write(r, "custom_cache/item.bin", b"bin");
+        write(r, "apps/sub/local_out/a.o", b"o");
+        write(r, "important.tmp", b"keep");
+        write(r, "scratch.tmp", b"drop");
+
+        let matcher = WorkspaceIgnoreMatcher::from_workspace(r);
+        assert!(matcher.is_ignored_path("_build/dev/app.beam", false));
+        assert!(matcher.is_ignored_path("_build", true));
+        assert!(matcher.is_ignored_path(".elixir_ls/state.db", false));
+        assert!(matcher.is_ignored_path("custom_cache/item.bin", false));
+        assert!(matcher.is_ignored_path("apps/sub/local_out/a.o", false));
+        assert!(matcher.is_ignored_path("scratch.tmp", false));
+        assert!(!matcher.is_ignored_path("important.tmp", false));
+        assert!(!matcher.is_ignored_path("src/main.rs", false));
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            fs::write(outside.path().join("evil"), b"*.rs\n").unwrap();
+            fs::create_dir_all(r.join("sym")).unwrap();
+            std::os::unix::fs::symlink(outside.path().join("evil"), r.join("sym/.wotignore")).unwrap();
+            assert!(
+                !matcher.is_ignored_path("sym/lib.rs", false),
+                "symlinked .wotignore must be ignored via O_NOFOLLOW"
+            );
+        }
     }
 }

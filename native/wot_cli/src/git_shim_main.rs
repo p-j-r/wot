@@ -19,6 +19,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::SystemTime;
 
 use wot_cache_mount::plain::list_unignored_workspace_files;
 use wot_model::SENTINEL_WOT_WS;
@@ -304,25 +305,128 @@ fn find_sibling_wot_bin() -> PathBuf {
     PathBuf::from("wot")
 }
 
-fn bootstrap_shim_state_if_needed(ws_root: &Path) -> Option<ShimState> {
-    if let Some(st) = read_shim_state_nofollow(ws_root) {
-        return Some(st);
+fn is_no_spawn_mode() -> bool {
+    env::var("WOT_SHIM_NO_SPAWN").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn entry_mtime(p: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(p).ok()?.modified().ok()
+}
+
+fn dir_has_newer_mtime(
+    dir: &Path,
+    ref_time: SystemTime,
+    depth: usize,
+    budget: &mut usize,
+) -> bool {
+    if depth > 4 || *budget == 0 {
+        return false;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let name = ent.file_name();
+        let name_s = name.to_string_lossy();
+        if matches!(
+            name_s.as_ref(),
+            SENTINEL_WOT_WS | ".git" | "target" | "node_modules" | ".venv" | "dist"
+        ) {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.modified().is_ok_and(|m| m > ref_time) {
+            return true;
+        }
+        if meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+            && dir_has_newer_mtime(&path, ref_time, depth + 1, budget)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_shim_state_stale(ws_root: &Path) -> bool {
+    if env::var("WOT_SHIM_FORCE_REFRESH")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    let sentinel = ws_root.join(SENTINEL_WOT_WS);
+    let Some(shim_mtime) = entry_mtime(&sentinel.join("shim-state.json")) else {
+        return true;
+    };
+    for cand in [
+        sentinel.join("workspace.toml"),
+        sentinel.join("local_store"),
+        ws_root.to_path_buf(),
+    ] {
+        if entry_mtime(&cand).is_some_and(|m| m > shim_mtime) {
+            return true;
+        }
+    }
+    if let Ok(rd) = fs::read_dir(sentinel.join("local_store")) {
+        for ent in rd.flatten().take(64) {
+            if entry_mtime(&ent.path()).is_some_and(|m| m > shim_mtime) {
+                return true;
+            }
+        }
+    }
+    let mut budget = 1024usize;
+    dir_has_newer_mtime(ws_root, shim_mtime, 0, &mut budget)
+}
+
+fn format_cmd_failure(cmd_label: &str, out: &std::process::Output) -> String {
+    let code = out
+        .status
+        .code()
+        .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    if detail.is_empty() {
+        format!("'{cmd_label}' failed with exit {code}")
+    } else {
+        format!("'{cmd_label}' failed with exit {code}: {detail}")
+    }
+}
+
+fn load_or_refresh_shim_state(ws_root: &Path, no_spawn: bool) -> Result<Option<ShimState>, String> {
+    let existing = read_shim_state_nofollow(ws_root);
+    let has_ws_marker = ws_root.join(SENTINEL_WOT_WS).join("workspace.toml").is_file();
+    if no_spawn || !has_ws_marker {
+        return Ok(existing);
+    }
+    if existing.is_some() && !is_shim_state_stale(ws_root) {
+        return Ok(existing);
     }
     if env::var_os("WOT_SHIM_BOOTSTRAP").is_some_and(|v| !v.is_empty()) {
-        return None;
+        return Ok(existing);
     }
-    if !ws_root.join(SENTINEL_WOT_WS).join("workspace.toml").is_file() {
-        return None;
-    }
-    let _ = Command::new(find_sibling_wot_bin())
+    let out = Command::new(find_sibling_wot_bin())
         .arg("--ws")
         .arg(ws_root)
         .arg("st")
         .env("WOT_SHIM_BOOTSTRAP", "1")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    read_shim_state_nofollow(ws_root)
+        .output()
+        .map_err(|e| format!("failed to run 'wot st' to refresh workspace state: {e}"))?;
+    if !out.status.success() {
+        return Err(format_cmd_failure("wot st", &out));
+    }
+    read_shim_state_nofollow(ws_root).ok_or_else(|| {
+        "workspace state refresh via 'wot st' completed without producing .wot-ws/shim-state.json"
+            .to_owned()
+    })
+    .map(Some)
 }
 
 fn format_porcelain_from_shim(state: &ShimState) -> String {
@@ -370,19 +474,37 @@ fn format_unix_secs_utc(commit_ns: i64) -> (i64, u32, u32, u32, u32, u32) {
 }
 
 fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
+    let no_spawn = is_no_spawn_mode();
     let sub = parsed.subcommand.as_deref().unwrap_or("");
     let env_rev = env::var("WOT_REV").ok().filter(|s| !s.is_empty());
     let live_state = if env_rev.is_some() {
         None
     } else {
-        bootstrap_shim_state_if_needed(ws_root)
+        load_or_refresh_shim_state(ws_root, no_spawn)?
     };
 
-    let rev = env_rev
-        .or_else(|| live_state.as_ref().map(|s| s.rev_id_40.clone()))
-        .unwrap_or_else(|| "0000000000000000000000000000000000000000".to_owned());
-    let short_rev: String = rev.chars().take(12).collect();
-    let branch = env::var("WOT_BRANCH")
+    let require_rev = || -> Result<String, String> {
+        env_rev
+            .clone()
+            .or_else(|| live_state.as_ref().map(|s| s.rev_id_40.clone()))
+            .ok_or_else(|| {
+                if no_spawn {
+                    "WOT_SHIM_NO_SPAWN=1 requires WOT_REV or a populated .wot-ws/shim-state.json for this query."
+                        .to_owned()
+                } else {
+                    "workspace revision state is unavailable (missing WOT_REV and .wot-ws/shim-state.json)."
+                        .to_owned()
+                }
+            })
+    };
+
+    let resolved_rev_opt = env_rev
+        .clone()
+        .or_else(|| live_state.as_ref().map(|s| s.rev_id_40.clone()));
+    let short_rev_opt = resolved_rev_opt
+        .as_ref()
+        .map(|r| r.chars().take(12).collect::<String>());
+    let branch_opt = env::var("WOT_BRANCH")
         .ok()
         .filter(|s| !s.is_empty())
         .or_else(|| env::var("WOT_CHANGE_PREFIX").ok().filter(|s| !s.is_empty()))
@@ -391,8 +513,7 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                 .as_ref()
                 .map(|s| s.change_prefix.clone())
                 .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "main".to_owned());
+        });
     let desc = env::var("WOT_DESC")
         .ok()
         .filter(|s| !s.is_empty())
@@ -429,8 +550,9 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
         })
         .unwrap_or_else(|| "wot@example.com".to_owned());
     let commit_ns = live_state.as_ref().map_or(0, |s| s.commit_ns);
-    let porcelain_str = env::var("WOT_GIT_STATUS_PORCELAIN")
-        .ok()
+    let env_porcelain = env::var("WOT_GIT_STATUS_PORCELAIN").ok();
+    let porcelain_str = env_porcelain
+        .clone()
         .or_else(|| live_state.as_ref().map(format_porcelain_from_shim))
         .unwrap_or_default();
 
@@ -464,22 +586,30 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                         short_len = Some(12);
                     }
                     s if s.starts_with("--short=") => {
+                        let rev_len = resolved_rev_opt.as_ref().map_or(40, String::len);
                         let n = s
                             .trim_start_matches("--short=")
                             .parse::<usize>()
                             .unwrap_or(12)
-                            .clamp(4, rev.len().max(4));
+                            .clamp(4, rev_len.max(4));
                         short_len = Some(n);
                     }
                     "--verify" | "-q" | "--quiet" => {}
                     "HEAD" | "@" => {
                         if abbrev_ref {
+                            let branch = branch_opt.clone().ok_or_else(|| {
+                                "workspace branch/change prefix is unavailable (missing WOT_BRANCH and .wot-ws/shim-state.json)."
+                                    .to_owned()
+                            })?;
                             println!("{branch}");
-                        } else if let Some(n) = short_len {
-                            let s: String = rev.chars().take(n).collect();
-                            println!("{s}");
                         } else {
-                            println!("{rev}");
+                            let rev = require_rev()?;
+                            if let Some(n) = short_len {
+                                let s: String = rev.chars().take(n).collect();
+                                println!("{s}");
+                            } else {
+                                println!("{rev}");
+                            }
                         }
                         handled_any = true;
                     }
@@ -496,16 +626,34 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                 }
             }
             if !handled_any {
-                if let Some(n) = short_len {
-                    let s: String = rev.chars().take(n).collect();
-                    println!("{s}");
+                if abbrev_ref {
+                    let branch = branch_opt.ok_or_else(|| {
+                        "workspace branch/change prefix is unavailable (missing WOT_BRANCH and .wot-ws/shim-state.json)."
+                            .to_owned()
+                    })?;
+                    println!("{branch}");
                 } else {
-                    println!("{rev}");
+                    let rev = require_rev()?;
+                    if let Some(n) = short_len {
+                        let s: String = rev.chars().take(n).collect();
+                        println!("{s}");
+                    } else {
+                        println!("{rev}");
+                    }
                 }
             }
             Ok(0)
         }
         "status" => {
+            if env_porcelain.is_none() && live_state.is_none() && env_rev.is_none() {
+                return Err(if no_spawn {
+                    "WOT_SHIM_NO_SPAWN=1 requires WOT_GIT_STATUS_PORCELAIN, WOT_REV, or .wot-ws/shim-state.json for 'git status'."
+                        .to_owned()
+                } else {
+                    "workspace status is unavailable (missing .wot-ws/shim-state.json and WOT_REV)."
+                        .to_owned()
+                });
+            }
             let porcelain = parsed
                 .sub_args
                 .iter()
@@ -518,12 +666,17 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                     }
                 }
             } else {
+                let short_rev = short_rev_opt.ok_or_else(|| {
+                    "workspace revision state is unavailable for 'git status'.".to_owned()
+                })?;
                 println!("On Wot workspace {} (rev {short_rev})", ws_root.display());
                 println!("Run 'wot st' for detailed Wot change status.");
             }
             Ok(0)
         }
         "log" => {
+            let rev = require_rev()?;
+            let short_rev: String = rev.chars().take(12).collect();
             let fmt = parsed
                 .sub_args
                 .iter()
@@ -554,7 +707,8 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             {
                 st.change_prefix.clone()
             } else {
-                short_rev.clone()
+                let rev = require_rev()?;
+                rev.chars().take(12).collect()
             };
             if want_dirty && !porcelain_str.trim().is_empty() {
                 println!("{base_desc}-dirty");
@@ -564,6 +718,8 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             Ok(0)
         }
         "show" => {
+            let rev = require_rev()?;
+            let short_rev: String = rev.chars().take(12).collect();
             let fmt = parsed
                 .sub_args
                 .iter()
@@ -589,7 +745,14 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             Ok(0)
         }
         "ls-files" => handle_ls_files(ws_root, &parsed.sub_args),
-        "diff" => handle_diff(ws_root, &parsed.sub_args, &porcelain_str, live_state.is_some()),
+        "diff" => handle_diff(
+            ws_root,
+            &parsed.sub_args,
+            &porcelain_str,
+            live_state.is_some(),
+            env_porcelain.is_some(),
+            no_spawn,
+        ),
         // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint (§8.2).
         "commit" | "push" | "pull" | "fetch" | "merge" | "rebase" | "checkout" | "switch"
         | "reset" | "revert" | "cherry-pick" | "add" | "rm" | "mv" | "stash" | "tag"
@@ -713,6 +876,8 @@ fn handle_diff(
     sub_args: &[String],
     porcelain: &str,
     has_live_state: bool,
+    has_env_porcelain: bool,
+    no_spawn: bool,
 ) -> Result<u8, String> {
     let mut name_only = false;
     let mut stat = false;
@@ -747,6 +912,15 @@ fn handle_diff(
     }
 
     let raw_diff = env::var("WOT_GIT_DIFF").unwrap_or_default();
+    if !has_live_state && !has_env_porcelain && raw_diff.is_empty() {
+        return Err(if no_spawn {
+            "WOT_SHIM_NO_SPAWN=1 requires WOT_GIT_DIFF, WOT_GIT_STATUS_PORCELAIN, or .wot-ws/shim-state.json for 'git diff'."
+                .to_owned()
+        } else {
+            "workspace diff state is unavailable (missing .wot-ws/shim-state.json and WOT_GIT_DIFF)."
+                .to_owned()
+        });
+    }
     let changed_paths: Vec<String> = porcelain
         .lines()
         .filter_map(|line| {
@@ -791,21 +965,28 @@ fn handle_diff(
         }
         return Ok(0);
     }
-    if has_live_state
-        && !changed_paths.is_empty()
-        && env::var_os("WOT_SHIM_BOOTSTRAP").is_none()
-    {
-        let mut cmd = Command::new(find_sibling_wot_bin());
-        cmd.arg("--ws")
-            .arg(ws_root)
-            .arg("diff")
-            .env("WOT_SHIM_BOOTSTRAP", "1");
-        for p in &path_filters {
-            cmd.arg("-p").arg(p);
+    if has_live_state && !changed_paths.is_empty() {
+        if no_spawn {
+            return Err(
+                "live 'git diff' patch is disabled under WOT_SHIM_NO_SPAWN=1 (set WOT_GIT_DIFF or use --name-only/--stat/--quiet)."
+                    .to_owned(),
+            );
         }
-        if let Ok(out) = cmd.output()
-            && out.status.success()
-        {
+        if env::var_os("WOT_SHIM_BOOTSTRAP").is_none() {
+            let mut cmd = Command::new(find_sibling_wot_bin());
+            cmd.arg("--ws")
+                .arg(ws_root)
+                .arg("diff")
+                .env("WOT_SHIM_BOOTSTRAP", "1");
+            for p in &path_filters {
+                cmd.arg("-p").arg(p);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("failed to run 'wot diff': {e}"))?;
+            if !out.status.success() {
+                return Err(format_cmd_failure("wot diff", &out));
+            }
             let text = String::from_utf8_lossy(&out.stdout);
             print!("{text}");
         }

@@ -39,7 +39,7 @@ pub use cow::{
 pub use mtime::{LedgerEvent, MtimeLedger};
 pub use plain::{
     BaseEntry, ChangeKind, ScanOptions, ScanRejection, ScanReport, ScannedChange,
-    content_blob_id, copy_file_plain, scan_workspace_changes,
+    WorkspaceIgnoreMatcher, content_blob_id, copy_file_plain, scan_workspace_changes,
 };
 pub use quota::{
     DEFAULT_HARD_BYTES, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SOFT_BYTES, PollerHandle, QuotaAction,

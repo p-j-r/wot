@@ -4,29 +4,111 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::oneshot;
 use wot_proto::{
-    Frame, FrameError, FrameLimits, WireError, WireErrorCode, WireOp, WireReply, WireRequest,
-    try_decode_frame,
+    BaoChunkPacket, BaoStreamVerifier, Frame, FrameError, FrameLimits, ObjectId, WireError,
+    WireErrorCode, WireOp, WireReply, WireRequest, try_decode_frame,
 };
 
 use crate::{BoxFuture, Result, WorkstationError};
 
+/// Maximum Unix `sun_path` length we target before hashing into a short runtime socket path
+/// (comfortably below macOS 104-byte and Linux 108-byte kernel `sockaddr_un.sun_path` limits).
+#[cfg(not(windows))]
+const MAX_SAFE_UNIX_SOCK_BYTES: usize = 96;
+
+/// Tracks active local IPC requests and monotonic idle time for `wot _daemon` idle reaping.
+#[derive(Debug)]
+pub struct ActivityTracker {
+    last_activity_ms: AtomicU64,
+    in_flight: AtomicUsize,
+}
+
+static ACTIVITY_MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    let elapsed = ACTIVITY_MONO_EPOCH.get_or_init(Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+impl Default for ActivityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ActivityTracker {
+    /// Create a new tracker initialized to the current monotonic timestamp.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            last_activity_ms: AtomicU64::new(monotonic_ms()),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    /// Record activity at the current instant.
+    pub fn touch(&self) {
+        self.last_activity_ms.store(monotonic_ms(), Ordering::Release);
+    }
+
+    /// Begin an in-flight request, keeping `in_flight() > 0` until the guard is dropped.
+    #[must_use]
+    pub fn begin_request(self: &Arc<Self>) -> ActivityGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.touch();
+        ActivityGuard {
+            tracker: Arc::clone(self),
+        }
+    }
+
+    /// Number of currently active in-flight IPC requests.
+    #[must_use]
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Elapsed monotonic duration since the most recent activity.
+    #[must_use]
+    pub fn idle_duration(&self) -> Duration {
+        let now = monotonic_ms();
+        let last = self.last_activity_ms.load(Ordering::Acquire);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+}
+
+/// RAII guard returned by [`ActivityTracker::begin_request`].
+#[derive(Debug)]
+pub struct ActivityGuard {
+    tracker: Arc<ActivityTracker>,
+}
+
+impl Drop for ActivityGuard {
+    fn drop(&mut self) {
+        self.tracker.touch();
+        self.tracker.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Endpoint for local workstation daemon or `scm-server` IPC.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcEndpoint {
-    /// Unix domain socket path (`ws_daemon.sock` or `scm.sock`).
+    /// Unix domain socket path (`ws_daemon.sock` or `scm.sock`, or short runtime fallback).
     UnixSocket(PathBuf),
     /// Windows per-user named pipe (`\\.\pipe\wot-<user>` or `\\.\pipe\wot-scm-<user>`).
     WindowsNamedPipe(String),
 }
 
 impl IpcEndpoint {
-    /// Default daemon endpoint (`ws_daemon.sock` on Unix, `\\.\pipe\wot-<user>` on Windows).
+    /// Default daemon endpoint (`ws_daemon.sock` or short runtime socket on Unix,
+    /// `\\.\pipe\wot-<user>` on Windows).
     #[must_use]
     pub fn for_daemon(state_dir: &Path, user: &str) -> Self {
         #[cfg(windows)]
@@ -38,11 +120,12 @@ impl IpcEndpoint {
         #[cfg(not(windows))]
         {
             let _ = user;
-            Self::UnixSocket(state_dir.join("ws_daemon.sock"))
+            Self::UnixSocket(unix_socket_path_for(state_dir, "ws_daemon.sock", "ws"))
         }
     }
 
-    /// Default `scm-server` endpoint (`scm.sock` on Unix, `\\.\pipe\wot-scm-<user>` on Windows).
+    /// Default `scm-server` endpoint (`scm.sock` or short runtime socket on Unix,
+    /// `\\.\pipe\wot-scm-<user>` on Windows).
     #[must_use]
     pub fn for_scm(state_dir: &Path, user: &str) -> Self {
         #[cfg(windows)]
@@ -54,9 +137,82 @@ impl IpcEndpoint {
         #[cfg(not(windows))]
         {
             let _ = user;
-            Self::UnixSocket(state_dir.join("scm.sock"))
+            Self::UnixSocket(unix_socket_path_for(state_dir, "scm.sock", "scm"))
         }
     }
+}
+
+#[cfg(not(windows))]
+fn canonical_state_dir_for_hash(state_dir: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(state_dir) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (state_dir.parent(), state_dir.file_name())
+        && let Ok(canon_parent) = fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    let abs = if state_dir.is_absolute() {
+        state_dir.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(state_dir)
+    } else {
+        state_dir.to_path_buf()
+    };
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn unix_runtime_uid() -> u32 {
+    #[cfg(unix)]
+    {
+        nix::unistd::Uid::effective().as_raw()
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
+#[cfg(not(windows))]
+fn unix_socket_path_for(state_dir: &Path, direct_name: &str, short_prefix: &str) -> PathBuf {
+    let direct = state_dir.join(direct_name);
+    let force_runtime = std::env::var_os("WOT_FORCE_RUNTIME_SOCK")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !force_runtime && direct.as_os_str().as_encoded_bytes().len() <= MAX_SAFE_UNIX_SOCK_BYTES {
+        return direct;
+    }
+
+    let canon = canonical_state_dir_for_hash(state_dir);
+    let digest = blake3::hash(canon.as_os_str().as_encoded_bytes());
+    let hex_str = digest.to_hex();
+    let sock_name = format!("{short_prefix}-{}.sock", &hex_str[..16]);
+
+    let uid = unix_runtime_uid();
+    let mut candidates = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        candidates.push(PathBuf::from(xdg).join("wot"));
+    }
+    candidates.push(std::env::temp_dir().join(format!("wot-{uid}")));
+    candidates.push(PathBuf::from(format!("/tmp/wot-{uid}")));
+
+    for base in candidates {
+        let cand = base.join(&sock_name);
+        if cand.as_os_str().as_encoded_bytes().len() <= MAX_SAFE_UNIX_SOCK_BYTES {
+            return cand;
+        }
+    }
+    PathBuf::from(format!("/tmp/wot-{uid}")).join(sock_name)
 }
 
 #[cfg(windows)]
@@ -269,12 +425,72 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Request handler signature for [`IpcServer`].
+/// Request handler signature for control-only [`IpcServer`] endpoints.
 pub type IpcHandler = Arc<
     dyn Fn(PeerIdentity, WireRequest) -> BoxFuture<'static, WireReply<serde_json::Value>>
         + Send
         + Sync,
 >;
+
+/// Structured reply plus optional binary `RawPayload` and follow-up streaming payload frames.
+#[derive(Debug, Clone)]
+pub struct IpcReplyFrame {
+    pub reply: WireReply<serde_json::Value>,
+    pub raw_payload: Vec<u8>,
+    /// Follow-up payload frames (e.g. verified `BaoChunkPacket` frames for streamed `read`).
+    pub stream_chunks: Vec<Vec<u8>>,
+}
+
+impl IpcReplyFrame {
+    /// Build a successful reply with no binary payload.
+    #[must_use]
+    pub fn ok(req_id: impl Into<String>, data: serde_json::Value) -> Self {
+        Self {
+            reply: WireReply::ok(req_id, data),
+            raw_payload: Vec::new(),
+            stream_chunks: Vec::new(),
+        }
+    }
+
+    /// Build an error reply with no binary payload.
+    #[must_use]
+    pub fn err(req_id: impl Into<String>, err: WireError) -> Self {
+        Self {
+            reply: WireReply::err(req_id, err),
+            raw_payload: Vec::new(),
+            stream_chunks: Vec::new(),
+        }
+    }
+
+    /// Build an error reply from code + message.
+    #[must_use]
+    pub fn err_code(
+        req_id: impl Into<String>,
+        code: WireErrorCode,
+        msg: impl Into<String>,
+    ) -> Self {
+        Self::err(req_id, WireError::new(code, msg))
+    }
+}
+
+/// Request handler signature preserving `Frame.raw_payload` end-to-end on requests & replies.
+pub type IpcPayloadHandler = Arc<
+    dyn Fn(PeerIdentity, WireRequest, Vec<u8>) -> BoxFuture<'static, IpcReplyFrame> + Send + Sync,
+>;
+
+fn wrap_control_handler(handler: IpcHandler) -> IpcPayloadHandler {
+    Arc::new(move |peer, req, _payload| {
+        let h = Arc::clone(&handler);
+        Box::pin(async move {
+            let reply = h(peer, req).await;
+            IpcReplyFrame {
+                reply,
+                raw_payload: Vec::new(),
+                stream_chunks: Vec::new(),
+            }
+        })
+    })
+}
 
 /// Running local IPC server handle; dropping or calling [`IpcServerHandle::shutdown`] stops it.
 pub struct IpcServerHandle {
@@ -333,6 +549,35 @@ impl IpcServer {
         Self::start_with_policy(endpoint, cookie_path, PeerPolicy::CurrentUser, handler).await
     }
 
+    /// Bind and serve `endpoint` with a binary-payload-aware handler and optional activity tracker.
+    pub async fn start_with_payload_handler_and_activity(
+        endpoint: IpcEndpoint,
+        cookie_path: PathBuf,
+        policy: PeerPolicy,
+        reuse_cookie: bool,
+        activity: Option<Arc<ActivityTracker>>,
+        handler: IpcPayloadHandler,
+    ) -> Result<IpcServerHandle> {
+        ensure_endpoint_inactive(&endpoint)?;
+        let cookie = if reuse_cookie {
+            match read_cookie_file(&cookie_path) {
+                Ok(existing) => existing,
+                Err(_) => generate_and_write_cookie(&cookie_path)?,
+            }
+        } else {
+            generate_and_write_cookie(&cookie_path)?
+        };
+        Self::start_with_cookie_value_payload(
+            endpoint,
+            cookie_path,
+            cookie,
+            policy,
+            activity,
+            handler,
+        )
+        .await
+    }
+
     /// Bind and serve `endpoint`, reusing an existing valid cookie at `cookie_path` if present
     /// (for secondary endpoints like `scm.sock` sharing `daemon.cookie`), or generating one if absent.
     pub async fn start_reusing_cookie(
@@ -340,13 +585,25 @@ impl IpcServer {
         cookie_path: PathBuf,
         handler: IpcHandler,
     ) -> Result<IpcServerHandle> {
-        ensure_endpoint_inactive(&endpoint)?;
-        let cookie = match read_cookie_file(&cookie_path) {
-            Ok(existing) => existing,
-            Err(_) => generate_and_write_cookie(&cookie_path)?,
-        };
-        Self::start_with_cookie_value(endpoint, cookie_path, cookie, PeerPolicy::CurrentUser, handler)
-            .await
+        Self::start_reusing_cookie_with_activity(endpoint, cookie_path, None, handler).await
+    }
+
+    /// Same as [`IpcServer::start_reusing_cookie`] with an optional [`ActivityTracker`].
+    pub async fn start_reusing_cookie_with_activity(
+        endpoint: IpcEndpoint,
+        cookie_path: PathBuf,
+        activity: Option<Arc<ActivityTracker>>,
+        handler: IpcHandler,
+    ) -> Result<IpcServerHandle> {
+        Self::start_with_payload_handler_and_activity(
+            endpoint,
+            cookie_path,
+            PeerPolicy::CurrentUser,
+            true,
+            activity,
+            wrap_control_handler(handler),
+        )
+        .await
     }
 
     /// Bind and serve `endpoint` with an explicit [`PeerPolicy`].
@@ -356,11 +613,18 @@ impl IpcServer {
         policy: PeerPolicy,
         handler: IpcHandler,
     ) -> Result<IpcServerHandle> {
-        ensure_endpoint_inactive(&endpoint)?;
-        let cookie = generate_and_write_cookie(&cookie_path)?;
-        Self::start_with_cookie_value(endpoint, cookie_path, cookie, policy, handler).await
+        Self::start_with_payload_handler_and_activity(
+            endpoint,
+            cookie_path,
+            policy,
+            false,
+            None,
+            wrap_control_handler(handler),
+        )
+        .await
     }
 
+    #[cfg(test)]
     async fn start_with_cookie_value(
         endpoint: IpcEndpoint,
         cookie_path: PathBuf,
@@ -368,12 +632,31 @@ impl IpcServer {
         policy: PeerPolicy,
         handler: IpcHandler,
     ) -> Result<IpcServerHandle> {
+        Self::start_with_cookie_value_payload(
+            endpoint,
+            cookie_path,
+            cookie,
+            policy,
+            None,
+            wrap_control_handler(handler),
+        )
+        .await
+    }
+
+    async fn start_with_cookie_value_payload(
+        endpoint: IpcEndpoint,
+        cookie_path: PathBuf,
+        cookie: String,
+        policy: PeerPolicy,
+        activity: Option<Arc<ActivityTracker>>,
+        handler: IpcPayloadHandler,
+    ) -> Result<IpcServerHandle> {
         let (tx, rx) = oneshot::channel();
         let join = match &endpoint {
             IpcEndpoint::UnixSocket(path) => {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
                     if is_endpoint_reachable(&endpoint) {
                         return Err(WorkstationError::Ipc {
                             code: WireErrorCode::CasMismatch,
@@ -382,17 +665,40 @@ impl IpcServer {
                     }
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent)?;
+                        let pmeta = fs::symlink_metadata(parent)?;
+                        if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                            return Err(WorkstationError::Ipc {
+                                code: WireErrorCode::PathInvalid,
+                                msg: format!(
+                                    "refusing symlink or non-directory socket parent `{}`",
+                                    parent.display()
+                                ),
+                            });
+                        }
+                        let my_uid = nix::unistd::Uid::effective().as_raw();
+                        if pmeta.uid() != my_uid {
+                            return Err(WorkstationError::Ipc {
+                                code: WireErrorCode::Unauthenticated,
+                                msg: format!(
+                                    "refusing socket directory `{}` owned by uid {} (expected {my_uid})",
+                                    parent.display(),
+                                    pmeta.uid()
+                                ),
+                            });
+                        }
                         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                     }
                     let _ = fs::remove_file(path);
                     let listener = tokio::net::UnixListener::bind(path)?;
                     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
                     let cookie_arc = Arc::new(cookie);
-                    tokio::spawn(run_unix_accept_loop(listener, cookie_arc, policy, handler, rx))
+                    tokio::spawn(run_unix_accept_loop(
+                        listener, cookie_arc, policy, handler, activity, rx,
+                    ))
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = (path, policy, handler, rx, cookie);
+                    let _ = (path, policy, handler, activity, rx, cookie);
                     return Err(WorkstationError::Ipc {
                         code: WireErrorCode::BrainUnreachable,
                         msg: "Unix sockets are not supported on this platform".into(),
@@ -410,16 +716,12 @@ impl IpcServer {
                     let pipe = pipe_name.clone();
                     let cookie_arc = Arc::new(cookie);
                     tokio::spawn(run_windows_pipe_loop(
-                        initial,
-                        pipe,
-                        cookie_arc,
-                        handler,
-                        rx,
+                        initial, pipe, cookie_arc, handler, activity, rx,
                     ))
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = (pipe_name, policy, handler, rx, cookie);
+                    let _ = (pipe_name, policy, handler, activity, rx, cookie);
                     return Err(WorkstationError::Ipc {
                         code: WireErrorCode::BrainUnreachable,
                         msg: "Windows named pipes are only supported on Windows".into(),
@@ -458,8 +760,165 @@ impl IpcClient {
 
     /// Send one [`WireOp`] with the local cookie and return the decoded [`WireReply`].
     pub async fn call(&self, op: WireOp) -> Result<WireReply<serde_json::Value>> {
+        let frame = self.call_with_payload(op, Vec::new(), None).await?;
+        Ok(frame.reply)
+    }
+
+    /// Send one [`WireOp`] with an optional binary `raw_payload` and optional `agent_token`,
+    /// returning the reply envelope plus any `raw_payload` and follow-up streaming frames.
+    pub async fn call_with_payload(
+        &self,
+        op: WireOp,
+        raw_payload: Vec<u8>,
+        agent_token: Option<String>,
+    ) -> Result<IpcReplyFrame> {
         let cookie = read_cookie_file(&self.cookie_path)?;
-        self.call_with_token(Some(cookie), op).await
+        self.call_raw(Some(cookie), agent_token, op, raw_payload).await
+    }
+
+    /// Send a `WireOp::ApiCall` request over local daemon IPC, preserving `raw_payload` and
+    /// streaming reply chunks end-to-end.
+    pub async fn api_call(
+        &self,
+        method: &str,
+        args: serde_json::Value,
+        raw_payload: Vec<u8>,
+        agent_token: Option<String>,
+    ) -> Result<IpcReplyFrame> {
+        let op = WireOp::ApiCall {
+            method: method.to_owned(),
+            caller_principal: String::new(),
+            args,
+        };
+        self.call_with_payload(op, raw_payload, agent_token).await
+    }
+
+    /// Read raw binary file bytes via `WireOp::ApiCall { method: "read" }` and verify all returned
+    /// `BaoChunkPacket` frames with `BaoStreamVerifier`.
+    pub async fn api_read_bytes(
+        &self,
+        repo: &str,
+        path: &str,
+        at: &str,
+        agent_token: Option<String>,
+    ) -> Result<(serde_json::Value, Vec<u8>)> {
+        let resp = self
+            .api_call(
+                "read",
+                json!({ "repo": repo, "path": path, "at": at }),
+                Vec::new(),
+                agent_token,
+            )
+            .await?;
+        if !resp.reply.ok {
+            let err = resp.reply.err.unwrap_or_else(|| {
+                WireError::new(WireErrorCode::BrainUnreachable, "local daemon read failed")
+            });
+            return Err(WorkstationError::domain(err.code, err.msg));
+        }
+        let data = resp.reply.data.unwrap_or(serde_json::Value::Null);
+        if resp.stream_chunks.is_empty() {
+            return Ok((data, resp.raw_payload));
+        }
+        let size = data.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let root_str = data.get("root").and_then(|v| v.as_str()).ok_or_else(|| {
+            WorkstationError::Ipc {
+                code: WireErrorCode::BrainUnreachable,
+                msg: "streamed read response missing `root` digest".into(),
+            }
+        })?;
+        let root_id: ObjectId = root_str.parse().map_err(|e| WorkstationError::Ipc {
+            code: WireErrorCode::BrainUnreachable,
+            msg: format!("invalid `root` digest `{root_str}`: {e}"),
+        })?;
+        let mut verifier = BaoStreamVerifier::try_new(root_id, size)?;
+        let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        for raw_chunk in &resp.stream_chunks {
+            let pkt = BaoChunkPacket::decode(raw_chunk)?;
+            verifier.push_chunk(&pkt, &mut out)?;
+        }
+        let _ = verifier.finish()?;
+        Ok((data, out))
+    }
+
+    /// Stage arbitrary binary bytes for a subsequent `commit` (`write_bytes { upload_id }`),
+    /// automatically switching from single-frame `stage_upload` to chunked streaming above
+    /// `MAX_STREAM_CHUNK` (1 MiB).
+    pub async fn api_stage_upload(
+        &self,
+        bytes: &[u8],
+        agent_token: Option<String>,
+    ) -> Result<serde_json::Value> {
+        if bytes.len() <= self.limits.max_stream_chunk {
+            let resp = self
+                .api_call("stage_upload", json!({}), bytes.to_vec(), agent_token)
+                .await?;
+            if !resp.reply.ok {
+                let err = resp.reply.err.unwrap_or_else(|| {
+                    WireError::new(WireErrorCode::BrainUnreachable, "stage_upload failed")
+                });
+                return Err(WorkstationError::domain(err.code, err.msg));
+            }
+            return Ok(resp.reply.data.unwrap_or(serde_json::Value::Null));
+        }
+
+        let start = self
+            .api_call(
+                "stage_upload_start",
+                json!({ "total_bytes": bytes.len() as u64 }),
+                Vec::new(),
+                agent_token.clone(),
+            )
+            .await?;
+        if !start.reply.ok {
+            let err = start.reply.err.unwrap_or_else(|| {
+                WireError::new(WireErrorCode::BrainUnreachable, "stage_upload_start failed")
+            });
+            return Err(WorkstationError::domain(err.code, err.msg));
+        }
+        let start_data = start.reply.data.unwrap_or(serde_json::Value::Null);
+        let upload_id = start_data
+            .get("upload_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| WorkstationError::Ipc {
+                code: WireErrorCode::BrainUnreachable,
+                msg: "stage_upload_start did not return upload_id".into(),
+            })?
+            .to_owned();
+
+        let chunk_sz = self.limits.max_stream_chunk.max(1);
+        for chunk in bytes.chunks(chunk_sz) {
+            let r = self
+                .api_call(
+                    "stage_upload_chunk",
+                    json!({ "upload_id": upload_id }),
+                    chunk.to_vec(),
+                    agent_token.clone(),
+                )
+                .await?;
+            if !r.reply.ok {
+                let err = r.reply.err.unwrap_or_else(|| {
+                    WireError::new(WireErrorCode::BrainUnreachable, "stage_upload_chunk failed")
+                });
+                return Err(WorkstationError::domain(err.code, err.msg));
+            }
+        }
+
+        let fin = self
+            .api_call(
+                "stage_upload_finish",
+                json!({ "upload_id": upload_id }),
+                Vec::new(),
+                agent_token,
+            )
+            .await?;
+        if !fin.reply.ok {
+            let err = fin.reply.err.unwrap_or_else(|| {
+                WireError::new(WireErrorCode::BrainUnreachable, "stage_upload_finish failed")
+            });
+            return Err(WorkstationError::domain(err.code, err.msg));
+        }
+        Ok(fin.reply.data.unwrap_or(serde_json::Value::Null))
     }
 
     /// Send one [`WireOp`] with an explicit optional token (used by tests to verify missing/bad
@@ -469,9 +928,24 @@ impl IpcClient {
         token: Option<String>,
         op: WireOp,
     ) -> Result<WireReply<serde_json::Value>> {
+        let frame = self.call_raw(token, None, op, Vec::new()).await?;
+        Ok(frame.reply)
+    }
+
+    async fn call_raw(
+        &self,
+        token: Option<String>,
+        agent_token: Option<String>,
+        op: WireOp,
+        raw_payload: Vec<u8>,
+    ) -> Result<IpcReplyFrame> {
         let req_id = wot_model::ChangeId::new_v7().as_uuid().to_string();
-        let req = WireRequest::new(req_id, token, op);
-        let frame = Frame::from_header(&req, Vec::new(), self.limits)?;
+        let expected_stream_method = match &op {
+            WireOp::ApiCall { method, .. } => Some(method.clone()),
+            _ => None,
+        };
+        let req = WireRequest::new(req_id, token, op).with_agent_token(agent_token);
+        let frame = Frame::from_header(&req, raw_payload, self.limits)?;
         let encoded = frame.encode(self.limits)?;
 
         match &self.endpoint {
@@ -484,11 +958,17 @@ impl IpcClient {
                             msg: format!("failed to connect to {}: {e}", path.display()),
                         }
                     })?;
-                    roundtrip_stream(&mut stream, &encoded, self.limits).await
+                    roundtrip_stream(
+                        &mut stream,
+                        &encoded,
+                        self.limits,
+                        expected_stream_method.as_deref(),
+                    )
+                    .await
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = (path, encoded);
+                    let _ = (path, encoded, expected_stream_method);
                     Err(WorkstationError::Ipc {
                         code: WireErrorCode::BrainUnreachable,
                         msg: "Unix sockets are unsupported on this platform".into(),
@@ -524,11 +1004,17 @@ impl IpcClient {
                             }
                         }
                     };
-                    roundtrip_stream(&mut client, &encoded, self.limits).await
+                    roundtrip_stream(
+                        &mut client,
+                        &encoded,
+                        self.limits,
+                        expected_stream_method.as_deref(),
+                    )
+                    .await
                 }
                 #[cfg(not(windows))]
                 {
-                    let _ = (pipe_name, encoded);
+                    let _ = (pipe_name, encoded, expected_stream_method);
                     Err(WorkstationError::Ipc {
                         code: WireErrorCode::BrainUnreachable,
                         msg: "Windows named pipes are only supported on Windows".into(),
@@ -543,7 +1029,8 @@ async fn roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     encoded_req: &[u8],
     limits: FrameLimits,
-) -> Result<WireReply<serde_json::Value>> {
+    expected_stream_method: Option<&str>,
+) -> Result<IpcReplyFrame> {
     let map_disconnect = |e: std::io::Error| match e.kind() {
         std::io::ErrorKind::BrokenPipe
         | std::io::ErrorKind::ConnectionReset
@@ -573,7 +1060,50 @@ async fn roundtrip_stream<S: AsyncRead + AsyncWrite + Unpin>(
     reply
         .validate()
         .map_err(|e| WorkstationError::Model(e.to_string()))?;
-    Ok(reply)
+
+    let mut stream_chunks = Vec::new();
+    if reply.ok
+        && let Some(data) = reply.data.as_ref()
+    {
+        let chunk_count = match expected_stream_method {
+            Some("read") => data.get("chunks").and_then(|v| v.as_u64()).unwrap_or(0),
+            Some("sync_pull") => data
+                .get("stream_chunks")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let n = usize::try_from(chunk_count).map_err(|_| WorkstationError::Ipc {
+            code: WireErrorCode::FrameTooLarge,
+            msg: "stream chunk count exceeds addressable range".into(),
+        })?;
+        stream_chunks.reserve(n);
+        for _ in 0..n {
+            let chunk_frame = read_async_frame(stream, &mut buf, limits)
+                .await?
+                .ok_or_else(|| WorkstationError::Ipc {
+                    code: WireErrorCode::BrainUnreachable,
+                    msg: "truncated streamed local IPC response".into(),
+                })?;
+            let chunk_reply: WireReply<serde_json::Value> = chunk_frame.header_as()?;
+            chunk_reply
+                .validate()
+                .map_err(|e| WorkstationError::Model(e.to_string()))?;
+            if !chunk_reply.ok {
+                let err = chunk_reply.err.unwrap_or_else(|| {
+                    WireError::new(WireErrorCode::BrainUnreachable, "stream chunk failed")
+                });
+                return Err(WorkstationError::domain(err.code, err.msg));
+            }
+            stream_chunks.push(chunk_frame.raw_payload);
+        }
+    }
+
+    Ok(IpcReplyFrame {
+        reply,
+        raw_payload: frame.raw_payload,
+        stream_chunks,
+    })
 }
 
 async fn drain_before_close<S: AsyncRead + Unpin>(stream: &mut S) {
@@ -589,17 +1119,19 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     peer: PeerIdentity,
     expected_cookie: &str,
-    handler: &IpcHandler,
+    handler: &IpcPayloadHandler,
+    activity: Option<&Arc<ActivityTracker>>,
     limits: FrameLimits,
 ) {
     let mut buf = Vec::new();
     while let Ok(Some(frame)) = read_async_frame(&mut stream, &mut buf, limits).await {
+        let _guard = activity.map(ActivityTracker::begin_request);
         let req: WireRequest = match frame.header_as() {
             Ok(r) => r,
             Err(e) => {
                 let reply: WireReply<serde_json::Value> =
                     WireReply::err_code("unknown", WireErrorCode::PathInvalid, e.to_string());
-                let _ = write_reply(&mut stream, &reply, limits).await;
+                let _ = write_reply(&mut stream, &reply, &[], limits).await;
                 drain_before_close(&mut stream).await;
                 break;
             }
@@ -607,7 +1139,7 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         if let Err(e) = req.validate() {
             let reply: WireReply<serde_json::Value> =
                 WireReply::err_code(&req.req_id, WireErrorCode::PathInvalid, e.to_string());
-            let _ = write_reply(&mut stream, &reply, limits).await;
+            let _ = write_reply(&mut stream, &reply, &[], limits).await;
             continue;
         }
         let cookie_ok = req
@@ -620,12 +1152,29 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 WireErrorCode::Unauthenticated,
                 "invalid or missing local IPC cookie",
             );
-            let _ = write_reply(&mut stream, &reply, limits).await;
+            let _ = write_reply(&mut stream, &reply, &[], limits).await;
             drain_before_close(&mut stream).await;
             break;
         }
-        let reply = handler(peer.clone(), req).await;
-        if write_reply(&mut stream, &reply, limits).await.is_err() {
+        let resp = handler(peer.clone(), req, frame.raw_payload).await;
+        if write_reply(&mut stream, &resp.reply, &resp.raw_payload, limits)
+            .await
+            .is_err()
+        {
+            break;
+        }
+        let mut chunk_write_ok = true;
+        for (idx, chunk) in resp.stream_chunks.into_iter().enumerate() {
+            let chunk_reply = WireReply::ok(&resp.reply.req_id, json!({ "chunk_idx": idx }));
+            if write_reply(&mut stream, &chunk_reply, &chunk, limits)
+                .await
+                .is_err()
+            {
+                chunk_write_ok = false;
+                break;
+            }
+        }
+        if !chunk_write_ok {
             break;
         }
     }
@@ -634,9 +1183,10 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
 async fn write_reply<W: AsyncWrite + Unpin>(
     writer: &mut W,
     reply: &WireReply<serde_json::Value>,
+    raw_payload: &[u8],
     limits: FrameLimits,
 ) -> std::result::Result<(), FrameError> {
-    let frame = Frame::from_header(reply, Vec::new(), limits)?;
+    let frame = Frame::from_header(reply, raw_payload.to_vec(), limits)?;
     let encoded = frame.encode(limits)?;
     writer
         .write_all(&encoded)
@@ -675,7 +1225,8 @@ fn spawn_ipc_connection<S>(
     stream: S,
     peer: PeerIdentity,
     cookie: &Arc<String>,
-    handler: &IpcHandler,
+    handler: &IpcPayloadHandler,
+    activity: Option<&Arc<ActivityTracker>>,
     limits: FrameLimits,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -683,8 +1234,17 @@ fn spawn_ipc_connection<S>(
     while tasks.try_join_next().is_some() {}
     let cookie_c = Arc::clone(cookie);
     let handler_c = Arc::clone(handler);
+    let activity_c = activity.cloned();
     tasks.spawn(async move {
-        handle_connection(stream, peer, &cookie_c, &handler_c, limits).await;
+        handle_connection(
+            stream,
+            peer,
+            &cookie_c,
+            &handler_c,
+            activity_c.as_ref(),
+            limits,
+        )
+        .await;
     });
 }
 
@@ -693,7 +1253,8 @@ async fn run_unix_accept_loop(
     listener: tokio::net::UnixListener,
     cookie: Arc<String>,
     policy: PeerPolicy,
-    handler: IpcHandler,
+    handler: IpcPayloadHandler,
+    activity: Option<Arc<ActivityTracker>>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     let limits = FrameLimits::default();
@@ -708,7 +1269,15 @@ async fn run_unix_accept_loop(
                     drop(stream);
                     continue;
                 };
-                spawn_ipc_connection(&mut tasks, stream, peer, &cookie, &handler, limits);
+                spawn_ipc_connection(
+                    &mut tasks,
+                    stream,
+                    peer,
+                    &cookie,
+                    &handler,
+                    activity.as_ref(),
+                    limits,
+                );
             }
         }
     }
@@ -774,7 +1343,8 @@ async fn run_windows_pipe_loop(
     mut server: tokio::net::windows::named_pipe::NamedPipeServer,
     pipe_name: String,
     cookie: Arc<String>,
-    handler: IpcHandler,
+    handler: IpcPayloadHandler,
+    activity: Option<Arc<ActivityTracker>>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -804,7 +1374,15 @@ async fn run_windows_pipe_loop(
                         continue;
                     }
                 };
-                spawn_ipc_connection(&mut tasks, connected, peer, &cookie, &handler, limits);
+                spawn_ipc_connection(
+                    &mut tasks,
+                    connected,
+                    peer,
+                    &cookie,
+                    &handler,
+                    activity.as_ref(),
+                    limits,
+                );
             }
         }
     }
@@ -1387,6 +1965,96 @@ mod tests {
         };
         assert_eq!(direct_err.wire_code(), WireErrorCode::CasMismatch);
         assert!(is_endpoint_reachable(&endpoint));
+
+        srv.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deep_state_dir_falls_back_to_short_runtime_socket_path() {
+        let td = tempfile::tempdir().unwrap();
+        let mut deep = td.path().to_path_buf();
+        for i in 0..8 {
+            deep.push(format!("very_long_segment_number_{i}_padding"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let ep = IpcEndpoint::for_daemon(&deep, "alice");
+        let IpcEndpoint::UnixSocket(sock_path) = ep.clone() else {
+            panic!("expected unix socket");
+        };
+        assert!(
+            sock_path.as_os_str().as_encoded_bytes().len() <= MAX_SAFE_UNIX_SOCK_BYTES,
+            "socket path too long: {} bytes ({})",
+            sock_path.as_os_str().as_encoded_bytes().len(),
+            sock_path.display()
+        );
+        let cookie = deep.join("daemon.cookie");
+        let handler: IpcHandler = Arc::new(|_peer, req| {
+            Box::pin(async move { WireReply::ok(req.req_id, json!({"short_sock": true})) })
+        });
+        let srv = IpcServer::start(ep.clone(), cookie.clone(), handler)
+            .await
+            .unwrap();
+        let client = IpcClient::new(ep, &cookie);
+        let rep = client
+            .call(WireOp::ScmStatus {
+                ws_root: "/tmp/ws".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(rep.data.unwrap()["short_sock"], true);
+        srv.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn payload_handler_preserves_raw_payload_and_agent_token_and_tracks_activity() {
+        let td = tempfile::tempdir().unwrap();
+        let endpoint = IpcEndpoint::for_daemon(td.path(), "payloadtest");
+        let cookie = td.path().join("daemon.cookie");
+        let activity = Arc::new(ActivityTracker::new());
+
+        let handler: IpcPayloadHandler = Arc::new(|_peer, req, payload| {
+            Box::pin(async move {
+                let mut reply = IpcReplyFrame::ok(
+                    req.req_id,
+                    json!({
+                        "echo_agent_token": req.agent_token,
+                        "len": payload.len(),
+                    }),
+                );
+                reply.raw_payload = payload.into_iter().rev().collect();
+                reply
+            })
+        });
+        let srv = IpcServer::start_with_payload_handler_and_activity(
+            endpoint.clone(),
+            cookie.clone(),
+            PeerPolicy::CurrentUser,
+            false,
+            Some(Arc::clone(&activity)),
+            handler,
+        )
+        .await
+        .unwrap();
+
+        let client = IpcClient::new(endpoint, &cookie);
+        let raw = vec![0u8, 1, 2, 255, 42];
+        let resp = client
+            .api_call(
+                "echo",
+                json!({ "k": "v" }),
+                raw.clone(),
+                Some("agent-tok-xyz".to_owned()),
+            )
+            .await
+            .unwrap();
+        assert!(resp.reply.ok);
+        let data = resp.reply.data.unwrap();
+        assert_eq!(data["echo_agent_token"], "agent-tok-xyz");
+        assert_eq!(data["len"], 5);
+        assert_eq!(resp.raw_payload, vec![42u8, 255, 2, 1, 0]);
+        assert_eq!(activity.in_flight(), 0);
+        assert!(activity.idle_duration() < Duration::from_secs(5));
 
         srv.shutdown().await;
     }

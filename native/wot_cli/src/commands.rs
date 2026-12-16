@@ -41,7 +41,7 @@ use crate::auth::{
     call_brain_op, ensure_not_agent_token, load_stored_session, login, logout,
 };
 use crate::completions::{CompletionShell, write_completions};
-use crate::daemon_client::{DaemonClient, run_daemon_server};
+use crate::daemon_client::{DaemonArgs, DaemonClient, run_daemon_server};
 use crate::editor::{edit_description_in_editor, read_resolution_file, resolve_merge_tool, run_external_merge_tool};
 use crate::local_mode::{
     init_plain_workspace, plain_brain_unreachable_err, plain_config_for_workspace,
@@ -146,6 +146,9 @@ pub enum Commands {
     /// Show workspace operation history or restore a past state.
     History(HistoryArgs),
 
+    /// Manage non-destructive named working-tree checkpoints.
+    Checkpoint(CheckpointCmd),
+
     /// Sync local changes with the central brain.
     Sync(SyncArgs),
 
@@ -235,7 +238,7 @@ pub enum Commands {
 
     /// Internal workstation daemon (`ws_daemon.sock` + `scm.sock`).
     #[command(name = "_daemon", hide = true)]
-    Daemon,
+    Daemon(DaemonArgs),
 }
 
 /// Build the top-level `clap::Command` with grouped category help layout.
@@ -459,6 +462,54 @@ pub struct HistoryArgs {
     /// Restore workspace state at the given operation ID (or prefix).
     #[arg(long, value_name = "OP_ID")]
     pub restore: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckpointCmd {
+    #[command(subcommand)]
+    pub sub: CheckpointSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CheckpointSub {
+    /// Save the current live working copy as a named checkpoint (without mutating `@`).
+    Create {
+        /// Checkpoint name (e.g. `session-1/turn-1`).
+        name: String,
+        /// Optional description of the checkpoint.
+        #[arg(short = 'm', long = "desc", alias = "message", value_name = "TEXT")]
+        desc: Option<String>,
+        /// Overwrite an existing checkpoint with the same name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// List stored checkpoints.
+    List {
+        /// Optional name/namespace prefix filter.
+        #[arg(long, value_name = "PREFIX")]
+        prefix: Option<String>,
+    },
+    /// Inspect files (and optional diff vs live workspace) in a checkpoint.
+    Show {
+        /// Checkpoint name.
+        name: String,
+        /// Show path differences against the current live working copy.
+        #[arg(long)]
+        diff: bool,
+    },
+    /// Restore working-tree files from a named checkpoint without altering `@` or history.
+    Restore {
+        /// Checkpoint name.
+        name: String,
+        /// Preview restored/deleted files without touching disk.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Delete a stored checkpoint.
+    Delete {
+        /// Checkpoint name.
+        name: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -946,12 +997,12 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
 
     let cfg = load_workstation_config(cli.config.as_deref())?;
 
-    if matches!(cli.command, Some(Commands::Daemon)) {
+    if let Some(Commands::Daemon(daemon_args)) = cli.command {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| CliError::domain(format!("Tokio runtime error: {e}"), Vec::new(), "wot _daemon"))?;
-        return rt.block_on(run_daemon_server(cfg));
+        return rt.block_on(run_daemon_server(cfg, daemon_args));
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -1518,6 +1569,10 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             }
             Ok(())
         }
+        Some(Commands::Checkpoint(cmd)) => {
+            let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            handle_checkpoint(&cfg, config_path.as_deref(), &ctx, cmd, json_out).await
+        }
         Some(Commands::Sync(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             if ctx.is_plain() {
@@ -1912,7 +1967,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             | Commands::Manpages(_)
             | Commands::Schema(_)
             | Commands::Guide(_)
-            | Commands::Daemon,
+            | Commands::Daemon(_),
         ) => {
             unreachable!("handled before async dispatch")
         }
@@ -2237,6 +2292,8 @@ async fn exec_ws_cmd(
     if let Some(obj) = args.as_object_mut() {
         obj.entry("ws_id")
             .or_insert_with(|| serde_json::Value::String(ctx.ws_id.clone()));
+        obj.entry("ws_root")
+            .or_insert_with(|| serde_json::Value::String(ctx.ws_root.to_string_lossy().into_owned()));
     }
     if ctx.is_plain() {
         let marker = ctx.marker.clone().unwrap_or(WorkspaceMarker {
@@ -2248,6 +2305,15 @@ async fn exec_ws_cmd(
             prompts_dir: None,
             sparse_paths: Vec::new(),
         });
+        let plain_cfg = plain_config_for_workspace(cfg, &ctx.ws_root, Some(&marker));
+        let no_auto = env::var("WOT_NO_AUTO_DAEMON").is_ok_and(|v| v == "1" || v == "true");
+        let direct = DaemonClient::for_config(&plain_cfg);
+        if !no_auto || direct.is_reachable(&plain_cfg) {
+            let client =
+                DaemonClient::connect_or_start_plain(&plain_cfg, config_path, &ctx.ws_root, true)
+                    .await?;
+            return client.ws_cmd(action, args).await;
+        }
         return run_plain_ws_cmd(
             cfg,
             &ctx.ws_root,
@@ -2261,6 +2327,140 @@ async fn exec_ws_cmd(
 
     let client = DaemonClient::connect_or_start(cfg, config_path, true).await?;
     client.ws_cmd(action, args).await
+}
+
+async fn handle_checkpoint(
+    cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
+    ctx: &WorkspaceContext,
+    cmd: CheckpointCmd,
+    json_out: bool,
+) -> Result<(), CliError> {
+    match cmd.sub {
+        CheckpointSub::Create { name, desc, force } => {
+            let val = exec_ws_cmd(
+                cfg,
+                config_path,
+                ctx,
+                WsCmdAction::CheckpointCreate,
+                serde_json::json!({
+                    "name": name,
+                    "description": desc.unwrap_or_default(),
+                    "force": force,
+                }),
+            )
+            .await?;
+            print_value_or_msg(&val, json_out, |v| {
+                format!(
+                    "Saved checkpoint '{}' ({} entries)",
+                    v["name"].as_str().unwrap_or(""),
+                    v["entry_count"].as_u64().unwrap_or(0)
+                )
+            });
+        }
+        CheckpointSub::List { prefix } => {
+            let val = exec_ws_cmd(
+                cfg,
+                config_path,
+                ctx,
+                WsCmdAction::CheckpointList,
+                serde_json::json!({ "prefix": prefix }),
+            )
+            .await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else if let Some(items) = val.get("checkpoints").and_then(|v| v.as_array()) {
+                if items.is_empty() {
+                    println!("No checkpoints recorded.");
+                } else {
+                    for cp in items {
+                        let cname = cp.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        let count = cp.get("entry_count").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let desc = cp.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        if desc.is_empty() {
+                            println!("  {cname}  ({count} entries)");
+                        } else {
+                            println!("  {cname}  ({count} entries)  {desc}");
+                        }
+                    }
+                }
+            }
+        }
+        CheckpointSub::Show { name, diff } => {
+            let val = exec_ws_cmd(
+                cfg,
+                config_path,
+                ctx,
+                WsCmdAction::CheckpointShow,
+                serde_json::json!({ "name": name, "diff": diff }),
+            )
+            .await?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else {
+                let meta = &val["meta"];
+                println!(
+                    "Checkpoint '{}' (repo={}, ws={}, entries={})",
+                    meta["name"].as_str().unwrap_or(""),
+                    meta["repo_id"].as_str().unwrap_or(""),
+                    meta["ws_id"].as_str().unwrap_or(""),
+                    meta["entry_count"].as_u64().unwrap_or(0)
+                );
+                if let Some(d) = meta["description"].as_str().filter(|s| !s.is_empty()) {
+                    println!("  description: {d}");
+                }
+                if let Some(diffs) = val.get("diff").and_then(|v| v.as_array()) {
+                    println!("  diff vs workspace ({} item(s)):", diffs.len());
+                    for item in diffs {
+                        println!(
+                            "    {:<19} {}",
+                            item["status"].as_str().unwrap_or(""),
+                            item["path"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+            }
+        }
+        CheckpointSub::Restore { name, dry_run } => {
+            let val = exec_ws_cmd(
+                cfg,
+                config_path,
+                ctx,
+                WsCmdAction::CheckpointRestore,
+                serde_json::json!({ "name": name, "dry_run": dry_run }),
+            )
+            .await?;
+            print_value_or_msg(&val, json_out, |v| {
+                let written = v["written"].as_array().map_or(0, Vec::len);
+                let deleted = v["deleted"].as_array().map_or(0, Vec::len);
+                let preserved = v["ignored_preserved_count"].as_u64().unwrap_or(0);
+                let verb = if dry_run { "Would restore" } else { "Restored" };
+                format!(
+                    "{verb} checkpoint '{}': {written} written, {deleted} deleted, {preserved} ignored preserved",
+                    v["name"].as_str().unwrap_or("")
+                )
+            });
+        }
+        CheckpointSub::Delete { name } => {
+            let val = exec_ws_cmd(
+                cfg,
+                config_path,
+                ctx,
+                WsCmdAction::CheckpointDelete,
+                serde_json::json!({ "name": name }),
+            )
+            .await?;
+            print_value_or_msg(&val, json_out, |v| {
+                let deleted = v["deleted"].as_bool().unwrap_or(false);
+                if deleted {
+                    format!("Deleted checkpoint '{}'", v["name"].as_str().unwrap_or(""))
+                } else {
+                    format!("Checkpoint '{}' not found", v["name"].as_str().unwrap_or(""))
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 fn require_brain_and_token(
@@ -2605,7 +2805,11 @@ async fn handle_open(
                     )
                 })?
             }
-            Err(_) => {
+            Err(err) => {
+                let no_auto = env::var("WOT_NO_AUTO_DAEMON").is_ok_and(|v| v == "1" || v == "true");
+                if !no_auto {
+                    return Err(err);
+                }
                 let brain = TlsBrainClient::new(addr, pk)?;
                 let daemon = Arc::new(WorkstationDaemon::open(cfg.clone())?);
                 let mode = if args.sparse {

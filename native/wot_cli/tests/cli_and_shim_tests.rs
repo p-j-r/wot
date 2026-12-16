@@ -1558,3 +1558,452 @@ fn stale_unix_socket_recovery_unlinks_and_rebinds() {
         handle.shutdown().await;
     });
 }
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for ent in fs::read_dir(src).unwrap().flatten() {
+        let name = ent.file_name();
+        let src_p = ent.path();
+        let dst_p = dst.join(&name);
+        let meta = fs::symlink_metadata(&src_p).unwrap();
+        if meta.file_type().is_dir() {
+            copy_dir_recursive(&src_p, &dst_p);
+        } else {
+            fs::copy(&src_p, &dst_p).unwrap();
+        }
+    }
+}
+
+#[test]
+fn bug_1_plain_mode_enforces_agent_token_and_protected_paths_in_process_and_daemon() {
+    use std::collections::BTreeSet;
+    use wot_model::{DelegationGrant, PrincipalKind, RepoScope, ViaEntry};
+    use wot_store::{KvPartition, StoreBackend};
+    use wot_vcs::traits::{KvPrincipalDirectory, SessionRecord, UserRecord};
+
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws_bug1");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // Opening a brand new plain workspace while WOT_AGENT_TOKEN is set must fail closed (exit 3).
+    let open_blocked = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_AGENT_TOKEN", "any-token")
+        .args(["open", "repo-bug1", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open_blocked.status.code(), Some(3));
+
+    // User opens plain workspace legitimately.
+    let open_ok = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "repo-bug1", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open_ok.status.code(), Some(0));
+
+    // Unverified WOT_AGENT_TOKEN must fail closed in BOTH in-process (--plain / WOT_NO_AUTO_DAEMON=1)
+    // AND daemon-routed execution (exit 3).
+    fs::create_dir_all(ws_dir.join("src")).unwrap();
+    fs::write(ws_dir.join("src/ok.rs"), b"pub fn ok() {}\n").unwrap();
+    for no_auto in ["1", "0"] {
+        let bad = Command::new(wot_bin())
+            .current_dir(&ws_dir)
+            .args(["--plain", "st"])
+            .env("WOT_STATE_DIR", &state_dir)
+            .env("WOT_NO_AUTO_DAEMON", no_auto)
+            .env("WOT_PLAIN_DAEMON_IDLE_SECS", "1")
+            .env("WOT_AGENT_TOKEN", "bogus-agent-token")
+            .env_remove("WOT_CONFIG")
+            .output()
+            .unwrap();
+        assert_eq!(
+            bad.status.code(),
+            Some(3),
+            "unverified WOT_AGENT_TOKEN (no_auto={no_auto}) should fail exit 3: {}",
+            String::from_utf8_lossy(&bad.stderr)
+        );
+    }
+
+    // Wait briefly so any daemon spawned by no_auto=0 idle-reaps and releases fjall lock before we
+    // provision a valid AgentSession token into local_store.
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+
+    let tok = "valid-plain-agent-token";
+    {
+        let mut cfg = WorkstationConfig::default();
+        cfg.workstation.local_store_dir = ws_dir
+            .join(".wot-ws/local_store")
+            .to_string_lossy()
+            .into_owned();
+        let store = wot_store::FjallPackStore::open(cfg.resolved_local_store_dir()).unwrap();
+        let urec = UserRecord {
+            display_name: "Alice".to_owned(),
+            email: "alice@example.com".to_owned(),
+            login_keys: Vec::new(),
+            brain_owner: true,
+            disabled: false,
+        };
+        store
+            .kv_put(KvPartition::Users, b"user", &urec.encode().unwrap())
+            .unwrap();
+        let srec = SessionRecord {
+            principal_kind: PrincipalKind::AgentSession,
+            user_id: "user".to_owned(),
+            via: vec![ViaEntry {
+                kind: PrincipalKind::AgentSession,
+                id: "cli-agent".to_owned(),
+            }],
+            grant: Some(DelegationGrant {
+                repos: RepoScope::Allow(BTreeSet::from(["repo-bug1".to_owned()])),
+                ro_prefixes: BTreeSet::from(["src/".to_owned()]),
+                rw_prefixes: BTreeSet::from(["src/".to_owned()]),
+                deny_prefixes: BTreeSet::new(),
+                cli_allow: None,
+                allow_owners_approval: false,
+            }),
+            expires_ns: i64::MAX,
+            revoked: false,
+            login_key_fp: [0u8; 32],
+            login_ns: 1,
+            hw_flags: 0,
+        };
+        KvPrincipalDirectory::new(&store)
+            .put_session(tok, &srec)
+            .unwrap();
+    }
+
+    // Valid token allows editing `src/ok.rs`.
+    let ok_agent = isolated_wot_cmd(&state_dir, &ws_dir)
+        .env("WOT_AGENT_TOKEN", tok)
+        .args(["--plain", "st"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok_agent.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ok_agent.stderr)
+    );
+
+    // Modifying protected OWNERS or .wot/config.toml or outside rw must fail closed (exit 3).
+    fs::write(ws_dir.join("OWNERS"), b"hijack\n").unwrap();
+    let owners_denied = isolated_wot_cmd(&state_dir, &ws_dir)
+        .env("WOT_AGENT_TOKEN", tok)
+        .args(["st"])
+        .output()
+        .unwrap();
+    assert_eq!(owners_denied.status.code(), Some(3));
+    fs::remove_file(ws_dir.join("OWNERS")).unwrap();
+
+    fs::create_dir_all(ws_dir.join("docs")).unwrap();
+    fs::write(ws_dir.join("docs/out.md"), b"nope\n").unwrap();
+    let scope_denied = isolated_wot_cmd(&state_dir, &ws_dir)
+        .env("WOT_AGENT_TOKEN", tok)
+        .args(["--plain", "st"])
+        .output()
+        .unwrap();
+    assert_eq!(scope_denied.status.code(), Some(3));
+}
+
+#[test]
+fn bug_2_plain_workspace_marker_is_relocatable_across_copies() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let orig_ws = td.path().join("orig_ws");
+    fs::create_dir_all(&orig_ws).unwrap();
+
+    let open = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "repo-bug2", orig_ws.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open.status.code(), Some(0));
+
+    let marker_raw = fs::read_to_string(orig_ws.join(".wot-ws/workspace.toml")).unwrap();
+    assert!(
+        !marker_raw.contains("local_store_dir"),
+        "default plain marker must omit local_store_dir for clone portability:\n{marker_raw}"
+    );
+    assert!(
+        !marker_raw.contains("prompts_dir"),
+        "default plain marker must omit prompts_dir for clone portability:\n{marker_raw}"
+    );
+
+    // Copy the entire plain workspace directory and verify both copies operate independently.
+    let copy_ws = td.path().join("copy_ws");
+    copy_dir_recursive(&orig_ws, &copy_ws);
+
+    fs::write(copy_ws.join("only_in_copy.txt"), b"copied\n").unwrap();
+    let desc_copy = isolated_wot_cmd(&state_dir, &copy_ws)
+        .args(["desc", "-m", "desc from copy"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        desc_copy.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&desc_copy.stderr)
+    );
+
+    let st_orig = isolated_wot_cmd(&state_dir, &orig_ws)
+        .args(["--json", "st"])
+        .output()
+        .unwrap();
+    assert_eq!(st_orig.status.code(), Some(0));
+    let orig_json: serde_json::Value = serde_json::from_slice(&st_orig.stdout).unwrap();
+    assert_ne!(orig_json["description"], "desc from copy");
+    assert!(
+        !String::from_utf8_lossy(&st_orig.stdout).contains("only_in_copy.txt"),
+        "mutating workspace copy must never affect original workspace store"
+    );
+}
+
+#[test]
+fn bug_3_concurrent_plain_cli_routes_through_auto_daemon_and_idle_reaps() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws_bug3");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let open = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "repo-bug3", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open.status.code(), Some(0));
+    fs::write(ws_dir.join("concurrent.txt"), b"concurrent ok\n").unwrap();
+
+    // Launch 6 parallel `wot --plain st` processes WITHOUT WOT_NO_AUTO_DAEMON so they contend
+    // and coalesce onto one auto-started `wot _daemon` with short idle timeout.
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let ws = ws_dir.clone();
+        let st = state_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut cmd = Command::new(wot_bin());
+            cmd.current_dir(&ws)
+                .env("WOT_STATE_DIR", &st)
+                .env("WOT_PLAIN_DAEMON_IDLE_SECS", "2")
+                .env_remove("WOT_NO_AUTO_DAEMON")
+                .env_remove("WOT_AGENT_TOKEN")
+                .env_remove("WOT_CONFIG");
+            if i == 0 {
+                cmd.args(["desc", "-m", "concurrent description"]);
+            } else {
+                cmd.args(["--json", "st"]);
+            }
+            cmd.output().unwrap()
+        }));
+    }
+
+    for (idx, h) in handles.into_iter().enumerate() {
+        let out = h.join().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "concurrent plain command #{idx} failed (stdout={}, stderr={})",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Verify idle-reap exits cleanly and frees the `fjall` single-writer lock within ~4 seconds.
+    let mut store_cfg = WorkstationConfig::default();
+    store_cfg.workstation.local_store_dir = ws_dir
+        .join(".wot-ws/local_store")
+        .to_string_lossy()
+        .into_owned();
+    let deadline = Instant::now() + std::time::Duration::from_secs(6);
+    let mut unlocked = false;
+    while Instant::now() < deadline {
+        if wot_store::FjallPackStore::open(store_cfg.resolved_local_store_dir()).is_ok() {
+            unlocked = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        unlocked,
+        "auto-started plain daemon must idle-reap and release fjall lock"
+    );
+}
+
+#[test]
+fn bug_4_and_feat_4_git_shim_freshness_errors_and_no_spawn_sandbox() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws_bug4");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let open = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "repo-bug4", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open.status.code(), Some(0));
+
+    // Initial shim-state has clean status. Ensure `shim-state.json` is written.
+    let init_st = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["status", "--porcelain"])
+        .env("WOT_PLAIN_DAEMON_IDLE_SECS", "1")
+        .env_remove("WOT_REV")
+        .env_remove("WOT_SHIM_NO_SPAWN")
+        .output()
+        .unwrap();
+    assert_eq!(init_st.status.code(), Some(0));
+    assert!(init_st.stdout.is_empty());
+
+    // Edit workspace file -> `shim-state.json` is now stale; next `wot-git-shim` automatically
+    // refreshes state and reports the newly modified file!
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(ws_dir.join("fresh.txt"), b"fresh change\n").unwrap();
+    let refreshed_st = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["status", "--porcelain"])
+        .env("WOT_PLAIN_DAEMON_IDLE_SECS", "1")
+        .env_remove("WOT_REV")
+        .env_remove("WOT_SHIM_NO_SPAWN")
+        .output()
+        .unwrap();
+    assert_eq!(
+        refreshed_st.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&refreshed_st.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&refreshed_st.stdout).contains("fresh.txt"),
+        "stale shim-state.json must refresh on edit: {}",
+        String::from_utf8_lossy(&refreshed_st.stdout)
+    );
+
+    // Wait for plain idle daemon to exit before testing failure surfacing & NO_SPAWN.
+    std::thread::sleep(std::time::Duration::from_millis(1600));
+
+    // Backend failure (e.g. invalid WOT_AGENT_TOKEN when refresh is needed) must exit non-zero and
+    // NEVER fabricate 0000000000000000000000000000000000000000!
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fs::write(ws_dir.join("trigger_refresh.txt"), b"x\n").unwrap();
+    let failed_rev = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["rev-parse", "HEAD"])
+        .env("WOT_AGENT_TOKEN", "invalid-token")
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .env_remove("WOT_REV")
+        .env_remove("WOT_SHIM_NO_SPAWN")
+        .output()
+        .unwrap();
+    assert_ne!(failed_rev.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&failed_rev.stdout)
+            .contains("0000000000000000000000000000000000000000")
+    );
+
+    // WOT_SHIM_NO_SPAWN=1: even with stale shim-state.json AND `WOT_AGENT_TOKEN=invalid-token`
+    // (which would fail if `wot` were spawned!), shim answers purely from shim-state.json / WOT_*.
+    let no_spawn_head = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["rev-parse", "HEAD"])
+        .env("WOT_SHIM_NO_SPAWN", "1")
+        .env("WOT_AGENT_TOKEN", "would-fail-if-spawned")
+        .env_remove("WOT_REV")
+        .output()
+        .unwrap();
+    assert_eq!(
+        no_spawn_head.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&no_spawn_head.stderr)
+    );
+    assert!(
+        !String::from_utf8_lossy(&no_spawn_head.stdout).trim().is_empty()
+            && !String::from_utf8_lossy(&no_spawn_head.stdout)
+                .contains("0000000000000000000000000000000000000000")
+    );
+
+    // `diff --name-only` works from shim-state.json in WOT_SHIM_NO_SPAWN=1 mode without spawning `wot`.
+    let no_spawn_names = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["diff", "--name-only"])
+        .env("WOT_SHIM_NO_SPAWN", "1")
+        .env_remove("WOT_REV")
+        .output()
+        .unwrap();
+    assert_eq!(no_spawn_names.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&no_spawn_names.stdout).contains("fresh.txt"));
+
+    // Live patch `git diff` under WOT_SHIM_NO_SPAWN=1 without WOT_GIT_DIFF exits non-zero.
+    let no_spawn_patch = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["diff"])
+        .env("WOT_SHIM_NO_SPAWN", "1")
+        .env_remove("WOT_GIT_DIFF")
+        .env_remove("WOT_REV")
+        .output()
+        .unwrap();
+    assert_ne!(no_spawn_patch.status.code(), Some(0));
+
+    // Removing shim-state.json without WOT_REV fails non-zero (never fabricates 0000...0000).
+    fs::remove_file(ws_dir.join(".wot-ws/shim-state.json")).unwrap();
+    let missing_rev = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["rev-parse", "HEAD"])
+        .env("WOT_SHIM_NO_SPAWN", "1")
+        .env_remove("WOT_REV")
+        .output()
+        .unwrap();
+    assert_ne!(missing_rev.status.code(), Some(0));
+}
+
+#[test]
+fn feat_2_cli_checkpoint_roundtrip_and_json_output() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("ws_cp_cli");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let open = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "repo-cp-cli", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open.status.code(), Some(0));
+
+    fs::write(ws_dir.join("work.txt"), b"v1\n").unwrap();
+    let create = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["--json", "checkpoint", "create", "agent-1/turn-1", "-m", "first turn"])
+        .output()
+        .unwrap();
+    assert_eq!(create.status.code(), Some(0), "{}", String::from_utf8_lossy(&create.stderr));
+    let created_json: serde_json::Value = serde_json::from_slice(&create.stdout).unwrap();
+    assert_eq!(created_json["name"], "agent-1/turn-1");
+
+    fs::write(ws_dir.join("work.txt"), b"v2\n").unwrap();
+    let list = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["--json", "checkpoint", "list", "--prefix", "agent-1"])
+        .output()
+        .unwrap();
+    assert_eq!(list.status.code(), Some(0));
+    let list_json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(list_json["checkpoints"].as_array().unwrap().len(), 1);
+
+    let show = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["--json", "checkpoint", "show", "agent-1/turn-1", "--diff"])
+        .output()
+        .unwrap();
+    assert_eq!(show.status.code(), Some(0));
+    let show_json: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(show_json["diff"][0]["path"], "work.txt");
+
+    let restore = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["--json", "checkpoint", "restore", "agent-1/turn-1"])
+        .output()
+        .unwrap();
+    assert_eq!(restore.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(ws_dir.join("work.txt")).unwrap(), "v1\n");
+
+    let del = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["--json", "checkpoint", "delete", "agent-1/turn-1"])
+        .output()
+        .unwrap();
+    assert_eq!(del.status.code(), Some(0));
+    let del_json: serde_json::Value = serde_json::from_slice(&del.stdout).unwrap();
+    assert_eq!(del_json["deleted"], true);
+}

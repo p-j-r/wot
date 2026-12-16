@@ -124,9 +124,13 @@ pub struct WireRequest {
     pub v: u8,
     /// Client-assigned request correlation ID (typically UUID).
     pub req_id: String,
-    /// Optional bearer session token.
+    /// Optional bearer session token or local IPC cookie.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Optional delegated agent session token (`WOT_AGENT_TOKEN`) forwarded over local daemon IPC
+    /// so `wot _daemon` enforces the caller's `DelegationGrant` instead of the daemon user session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
     /// Operation tag (`"op"`) and flattened operation arguments.
     #[serde(flatten)]
     pub op: WireOp,
@@ -140,8 +144,16 @@ impl WireRequest {
             v: WIRE_PROTOCOL_VERSION,
             req_id: req_id.into(),
             token,
+            agent_token: None,
             op,
         }
+    }
+
+    /// Attach an optional per-request agent session token (`WOT_AGENT_TOKEN`) for local daemon IPC.
+    #[must_use]
+    pub fn with_agent_token(mut self, agent_token: Option<String>) -> Self {
+        self.agent_token = agent_token.filter(|s| !s.is_empty());
+        self
     }
 
     /// Validate envelope invariants (`v == 1`).
@@ -296,6 +308,11 @@ pub enum WsCmdAction {
     Recover,
     Sync,
     Inspect,
+    CheckpointCreate,
+    CheckpointList,
+    CheckpointShow,
+    CheckpointRestore,
+    CheckpointDelete,
 }
 
 const fn default_true() -> bool {
@@ -973,5 +990,33 @@ mod tests {
         let err_json: serde_json::Value = serde_json::to_value(&err_reply).unwrap();
         assert_eq!(err_json["ok"], false);
         assert_eq!(err_json["err"]["code"], "hardware_key_required");
+
+        // Backward-compatible `agent_token` round-trip
+        let agent_req = WireRequest::new(
+            "req-agent",
+            Some("ipc-cookie".to_owned()),
+            WireOp::WsCmd {
+                action: WsCmdAction::CheckpointCreate,
+                args: serde_json::json!({"name": "turn-1"}),
+            },
+        )
+        .with_agent_token(Some("tok-agent-123".to_owned()));
+        let agent_json: serde_json::Value = serde_json::to_value(&agent_req).unwrap();
+        assert_eq!(agent_json["agent_token"], "tok-agent-123");
+        assert_eq!(agent_json["action"], "checkpoint_create");
+        let agent_back: WireRequest = serde_json::from_value(agent_json).unwrap();
+        assert_eq!(agent_back, agent_req);
+
+        for action in [
+            WsCmdAction::CheckpointCreate,
+            WsCmdAction::CheckpointList,
+            WsCmdAction::CheckpointShow,
+            WsCmdAction::CheckpointRestore,
+            WsCmdAction::CheckpointDelete,
+        ] {
+            let s = serde_json::to_string(&action).unwrap();
+            let back: WsCmdAction = serde_json::from_str(&s).unwrap();
+            assert_eq!(back, action);
+        }
     }
 }
