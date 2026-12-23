@@ -276,7 +276,8 @@ attenuate(GrantTerm, ChildMap) when is_map(ChildMap) ->
     ok | {error, grant_denied | path_invalid}.
 check_call(GrantTerm, Method0, Target) ->
     {RepoOpt, Paths, ExtraProtected} = unpack_target(Method0, Target),
-    check_call_impl(GrantTerm, RepoOpt, Method0, Paths, ExtraProtected).
+    ArgsMap = case is_map(Target) of true -> Target; false -> #{} end,
+    check_call_impl(GrantTerm, RepoOpt, Method0, Paths, ExtraProtected, ArgsMap).
 
 -spec check_call(term(), binary() | string() | undefined, atom() | binary() | string(), [binary() | string()]) ->
     ok | {error, grant_denied | path_invalid}.
@@ -291,13 +292,7 @@ is_protected_path(Path) ->
 
 -spec is_protected_path(binary() | string(), [binary() | string()]) -> boolean().
 is_protected_path(Path0, ExtraProtected) ->
-    Path = trim_leading_slashes(to_bin(Path0)),
-    case is_builtin_protected(Path) of
-        true ->
-            true;
-        false ->
-            lists:any(fun(Pat) -> glob_matches(to_bin(Pat), Path) end, ExtraProtected)
-    end.
+    wot_change:is_protected_path(Path0, ExtraProtected).
 
 %% @doc True if `Method` mutates repository, change, ref, user, machine, or cache state.
 -spec is_mutating_method(atom() | binary() | string()) -> boolean().
@@ -319,6 +314,7 @@ is_mutating_method(Method0) ->
         <<"findings">> -> false;
         <<"symbols">> -> false;
         <<"comments">> -> false;
+        <<"stream_blob">> -> false;
         <<"export_name_list">> -> false;
         <<"status">> -> false;
         <<"radar">> -> false;
@@ -340,6 +336,12 @@ is_mutating_method(Method0) ->
         <<"git_export">> -> false;
         <<"verify">> -> false;
         <<"store_verify">> -> false;
+        <<"thread_list">> -> false;
+        <<"thread_get">> -> false;
+        <<"attachment_info">> -> false;
+        <<"attachment_s3_read_meta">> -> false;
+        <<"attachment_s3_purge_outbox_list">> -> false;
+        <<"attachment_s3_list_deks">> -> false;
         _ -> true
     end.
 
@@ -606,7 +608,7 @@ is_repo_protected_carry(P0) ->
     P = trim_leading_slashes(P0),
     case binary:match(P, [<<"~">>, <<"%">>, <<"\\">>]) of
         nomatch ->
-            P =/= <<"ws_daemon.sock">> andalso P =/= <<"scm.sock">> andalso is_builtin_protected(P);
+            P =/= <<"ws_daemon.sock">> andalso P =/= <<"scm.sock">> andalso wot_change:is_protected_path(P);
         _ ->
             false
     end.
@@ -964,13 +966,27 @@ extract_method_specific_paths(Method, Args) when Method =:= <<"list">>; Method =
         undefined -> [<<>>];
         D -> [to_bin(D)]
     end;
-extract_method_specific_paths(_Method, Args) ->
-    case get_first(Args, [<<"path">>, path], undefined) of
-        undefined -> [];
-        P -> [to_bin(P)]
+extract_method_specific_paths(Method, Args) ->
+    case is_forge_method(Method) of
+        true ->
+            case get_first(Args, [<<"path_scope">>, path_scope], undefined) of
+                undefined -> [];
+                null -> [];
+                <<>> -> [];
+                "" -> [];
+                PS -> [to_bin(PS)]
+            end;
+        false ->
+            case get_first(Args, [<<"path">>, path], undefined) of
+                undefined -> [];
+                P -> [to_bin(P)]
+            end
     end.
 
 check_call_impl(GrantTerm, RepoOpt, Method0, RawPaths, ExtraProtected) ->
+    check_call_impl(GrantTerm, RepoOpt, Method0, RawPaths, ExtraProtected, #{}).
+
+check_call_impl(GrantTerm, RepoOpt, Method0, RawPaths, ExtraProtected, ArgsMap) ->
     case parse(GrantTerm) of
         {error, _} ->
             {error, grant_denied};
@@ -981,7 +997,7 @@ check_call_impl(GrantTerm, RepoOpt, Method0, RawPaths, ExtraProtected) ->
                     {error, grant_denied};
                 false ->
                     Mutating = is_mutating_method(Method),
-                    case check_cli_allowed(maps:get(cli_allow, G), Method) of
+                    case check_cli_allowed(maps:get(cli_allow, G), Method, ArgsMap) of
                         false ->
                             {error, grant_denied};
                         true ->
@@ -1014,6 +1030,18 @@ is_forbidden_agent_op(<<"disk_stat">>) -> true;
 is_forbidden_agent_op(<<"notify_direct_push">>) -> true;
 is_forbidden_agent_op(<<"purge">>) -> true;
 is_forbidden_agent_op(<<"purge_blob">>) -> true;
+is_forbidden_agent_op(<<"attachment:purge">>) -> true;
+is_forbidden_agent_op(<<"attachment_purge">>) -> true;
+is_forbidden_agent_op(<<"attachment_s3_purge">>) -> true;
+is_forbidden_agent_op(<<"attachment_s3_purge_outbox_list">>) -> true;
+is_forbidden_agent_op(<<"attachment_s3_purge_outbox_ack">>) -> true;
+is_forbidden_agent_op(<<"attachment_s3_list_deks">>) -> true;
+is_forbidden_agent_op(<<"attachment_s3_rewrap">>) -> true;
+is_forbidden_agent_op(<<"attachment_s3_reap_orphans">>) -> true;
+is_forbidden_agent_op(<<"content:delete">>) -> true;
+is_forbidden_agent_op(<<"acl:reload">>) -> true;
+is_forbidden_agent_op(<<"change:approve">>) -> true;
+is_forbidden_agent_op(<<"forge_on_change_landed">>) -> true;
 is_forbidden_agent_op(<<"user_add">>) -> true;
 is_forbidden_agent_op(<<"user_set_login_key">>) -> true;
 is_forbidden_agent_op(<<"user_disable">>) -> true;
@@ -1021,12 +1049,82 @@ is_forbidden_agent_op(<<"machine_pair">>) -> true;
 is_forbidden_agent_op(<<"machine_revoke">>) -> true;
 is_forbidden_agent_op(<<"machine_hello">>) -> true;
 is_forbidden_agent_op(<<"reload_acls">>) -> true;
+is_forbidden_agent_op(<<"sccache_get">>) -> true;
+is_forbidden_agent_op(<<"web_login_mint">>) -> true;
+is_forbidden_agent_op(<<"web_logout_all">>) -> true;
+is_forbidden_agent_op(<<"webauthn_", _/binary>>) -> true;
 is_forbidden_agent_op(_) -> false.
 
-check_cli_allowed(all, _Method) ->
-    true;
-check_cli_allowed(Allowed, Method) when is_list(Allowed) ->
-    lists:member(Method, Allowed).
+is_forge_method(<<"thread_create">>) -> true;
+is_forge_method(<<"thread_list">>) -> true;
+is_forge_method(<<"thread_get">>) -> true;
+is_forge_method(<<"thread_edit">>) -> true;
+is_forge_method(<<"thread_post_create">>) -> true;
+is_forge_method(<<"thread_link_change">>) -> true;
+is_forge_method(<<"thread_close">>) -> true;
+is_forge_method(<<"thread_reopen">>) -> true;
+is_forge_method(<<"thread_promote">>) -> true;
+is_forge_method(<<"thread_accept_answer">>) -> true;
+is_forge_method(<<"thread_lock">>) -> true;
+is_forge_method(<<"attachment_stage">>) -> true;
+is_forge_method(<<"attachment_upload_init">>) -> true;
+is_forge_method(<<"attachment_upload_chunk">>) -> true;
+is_forge_method(<<"attachment_upload_finish">>) -> true;
+is_forge_method(<<"attachment_info">>) -> true;
+is_forge_method(<<"attachment_s3_stage">>) -> true;
+is_forge_method(<<"attachment_s3_complete">>) -> true;
+is_forge_method(<<"attachment_s3_read_meta">>) -> true;
+is_forge_method(_) -> false.
+
+has_triage_fields(ArgsMap) when is_map(ArgsMap) ->
+    (maps:get(<<"labels">>, ArgsMap, maps:get(labels, ArgsMap, undefined)) =/= undefined)
+        orelse (maps:get(<<"assignees">>, ArgsMap, maps:get(assignees, ArgsMap, undefined)) =/= undefined);
+has_triage_fields(_) ->
+    false.
+
+is_gated_forge_op(<<"thread_close">>, _ArgsMap) -> true;
+is_gated_forge_op(<<"thread_reopen">>, _ArgsMap) -> true;
+is_gated_forge_op(<<"thread_promote">>, _ArgsMap) -> true;
+is_gated_forge_op(<<"thread_accept_answer">>, _ArgsMap) -> true;
+is_gated_forge_op(<<"thread_lock">>, _ArgsMap) -> true;
+is_gated_forge_op(<<"thread_edit">>, ArgsMap) -> has_triage_fields(ArgsMap);
+is_gated_forge_op(_, _) -> false.
+
+forge_scope_aliases(<<"thread_list">>, _Args) -> [<<"issue:read">>, <<"discussion:read">>];
+forge_scope_aliases(<<"thread_get">>, _Args) -> [<<"issue:read">>, <<"discussion:read">>];
+forge_scope_aliases(<<"attachment_info">>, _Args) -> [<<"attachment:read">>];
+forge_scope_aliases(<<"attachment_s3_read_meta">>, _Args) -> [<<"attachment:read">>];
+forge_scope_aliases(<<"stream_blob">>, _Args) -> [<<"attachment:read">>];
+forge_scope_aliases(<<"thread_create">>, _Args) -> [<<"issue:create">>, <<"discussion:comment">>];
+forge_scope_aliases(<<"thread_post_create">>, _Args) -> [<<"issue:comment">>, <<"discussion:comment">>];
+forge_scope_aliases(<<"thread_edit">>, Args) ->
+    case has_triage_fields(Args) of
+        true -> [<<"issue:triage">>];
+        false -> [<<"issue:create">>, <<"discussion:comment">>]
+    end;
+forge_scope_aliases(<<"thread_link_change">>, _Args) -> [<<"issue:link">>];
+forge_scope_aliases(<<"thread_close">>, _Args) -> [<<"issue:close">>];
+forge_scope_aliases(<<"thread_reopen">>, _Args) -> [<<"issue:reopen">>];
+forge_scope_aliases(<<"thread_promote">>, _Args) -> [<<"issue:triage">>];
+forge_scope_aliases(<<"thread_accept_answer">>, _Args) -> [<<"discussion:accept_answer">>];
+forge_scope_aliases(<<"thread_lock">>, _Args) -> [<<"discussion:lock">>];
+forge_scope_aliases(<<"attachment_stage">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_aliases(<<"attachment_upload_init">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_aliases(<<"attachment_upload_chunk">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_aliases(<<"attachment_upload_finish">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_aliases(<<"attachment_s3_stage">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_aliases(<<"attachment_s3_complete">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_aliases(_, _Args) -> [].
+
+check_cli_allowed(all, Method, ArgsMap) ->
+    not is_gated_forge_op(Method, ArgsMap);
+check_cli_allowed(Allowed, Method, ArgsMap) when is_list(Allowed) ->
+    lists:member(Method, Allowed)
+        orelse lists:member(<<"*">>, Allowed)
+        orelse lists:any(
+            fun(Alias) -> lists:member(Alias, Allowed) end,
+            forge_scope_aliases(Method, ArgsMap)
+        ).
 
 check_repo_allowed(all, _RepoOpt) ->
     true;
@@ -1037,11 +1135,16 @@ check_repo_allowed(_Allowed, undefined) ->
 check_repo_allowed(Allowed, Repo) when is_list(Allowed) ->
     lists:member(to_bin(Repo), Allowed).
 
-check_paths_for_method(G, _Method, true, [], _ExtraProtected) ->
-    %% A mutating call with no explicit file paths still requires non-empty rw capability.
-    case maps:get(rw, G) of
-        [] -> {error, grant_denied};
-        _ -> ok
+check_paths_for_method(G, Method, true, [], _ExtraProtected) ->
+    case is_forge_method(Method) of
+        true ->
+            ok;
+        false ->
+            %% Non-forge mutating calls with no explicit file paths require non-empty rw capability.
+            case maps:get(rw, G) of
+                [] -> {error, grant_denied};
+                _ -> ok
+            end
     end;
 check_paths_for_method(_G, _Method, false, [], _ExtraProtected) ->
     ok;
@@ -1057,7 +1160,7 @@ check_paths_for_method(G, Method, Mutating, [RawP | Rest], ExtraProtected) ->
                 true ->
                     {error, grant_denied};
                 false ->
-                    Allowed = case Mutating of
+                    Allowed = case Mutating andalso not is_forge_method(Method) of
                         true ->
                             (not is_protected_path(NormPath, ExtraProtected))
                                 andalso prefixes_cover(maps:get(rw, G), NormPath);
@@ -1179,51 +1282,6 @@ intersect_prefixes(ListA, ListB) ->
         || A <- ListA, B <- ListB
     ],
     dedup_preserve([P || {true, P} <- Pairs]).
-
-is_builtin_protected(<<"OWNERS">>) -> true;
-is_builtin_protected(<<".wot">>) -> true;
-is_builtin_protected(<<".wot/", _/binary>>) -> true;
-is_builtin_protected(Path) ->
-    Size = byte_size(Path),
-    Size > 7 andalso binary:part(Path, Size - 7, 7) =:= <<"/OWNERS">>.
-
-glob_matches(Pattern0, Path0) ->
-    Pattern = trim_leading_slashes(Pattern0),
-    Path = trim_leading_slashes(Path0),
-    RegexIo = glob_to_regex(Pattern),
-    case re:run(Path, RegexIo, [{capture, none}]) of
-        match -> true;
-        nomatch ->
-            %% In `globset`, a pattern without `/` (e.g. `*.pem`) also matches basenames.
-            case binary:match(Pattern, <<"/">>) of
-                nomatch ->
-                    Base = lists:last(binary:split(Path, <<"/">>, [global])),
-                    re:run(Base, RegexIo, [{capture, none}]) =:= match;
-                _ ->
-                    false
-            end
-    end.
-
-glob_to_regex(Pat) ->
-    [<<"^">>, glob_chars_to_regex(binary_to_list(Pat)), <<"$">>].
-
-glob_chars_to_regex([]) ->
-    [];
-glob_chars_to_regex([$*, $*, $/ | Rest]) ->
-    [<<"(?:.+/)?">> | glob_chars_to_regex(Rest)];
-glob_chars_to_regex([$*, $* | Rest]) ->
-    [<<".*">> | glob_chars_to_regex(Rest)];
-glob_chars_to_regex([$* | Rest]) ->
-    [<<"[^/]*">> | glob_chars_to_regex(Rest)];
-glob_chars_to_regex([$? | Rest]) ->
-    [<<"[^/]">> | glob_chars_to_regex(Rest)];
-glob_chars_to_regex([C | Rest]) when
-    C =:= $.; C =:= $+; C =:= $^; C =:= $$; C =:= $(; C =:= $);
-    C =:= $[; C =:= $]; C =:= ${; C =:= $}; C =:= $|; C =:= $\\
-->
-    [<<$\\, C>> | glob_chars_to_regex(Rest)];
-glob_chars_to_regex([C | Rest]) ->
-    [C | glob_chars_to_regex(Rest)].
 
 %%--------------------------------------------------------------------
 %% Minimal RFC 8949 Core Deterministic CBOR Codec for `grant_cbor`

@@ -32,7 +32,9 @@
     resolve_data_dir/0,
     resolve_config_path/0,
     resolve_acls_path/0,
-    read_wotd_config/0
+    read_wotd_config/0,
+    read_sock_path/0,
+    read_sock_path/1
 ]).
 
 -export([
@@ -83,7 +85,8 @@
     active :: #active_req{} | undefined,
     queue = queue:new() :: queue:queue(#queued_req{}),
     last_spawn_mono = 0 :: integer(),
-    fast_crashes = 0 :: non_neg_integer()
+    fast_crashes = 0 :: non_neg_integer(),
+    read_sock_path :: string() | undefined
 }).
 
 %%--------------------------------------------------------------------
@@ -120,7 +123,16 @@ start_engine(Arg) when is_map(Arg) ->
                 true -> CliArgs1 ++ ["--acls", AclsPath];
                 false -> CliArgs1
             end,
-            start_link(Name, Bin, CliArgs2);
+            ReadSockOpt = resolve_read_sock_opt(DataDir, Arg),
+            CliArgs3 = case ReadSockOpt of
+                undefined -> CliArgs2;
+                RS -> CliArgs2 ++ ["--read-sock", RS]
+            end,
+            LinkOpts = case ReadSockOpt of
+                undefined -> #{};
+                RS2 -> #{read_sock_path => RS2}
+            end,
+            start_link(Name, Bin, CliArgs3, LinkOpts);
         {error, Reason} ->
             {error, {data_dir_unwritable, DataDir, Reason}}
     end;
@@ -297,12 +309,54 @@ read_wotd_config() ->
         _ -> #{}
     end.
 
+-spec read_sock_path() -> string() | undefined.
+read_sock_path() ->
+    read_sock_path(wot_engine_port).
+
+-spec read_sock_path(atom()) -> string() | undefined.
+read_sock_path(Name) when is_atom(Name) ->
+    persistent_term:get({wot_port, read_sock_path, Name}, undefined).
+
+resolve_read_sock_opt(DataDir, Opts) ->
+    case maps:get(read_sock_path, Opts, application:get_env(wot_core, read_sock_path, undefined)) of
+        disabled -> undefined;
+        <<"disabled">> -> undefined;
+        "disabled" -> undefined;
+        V when is_binary(V), V =/= <<>> -> to_string(V);
+        V when is_list(V), V =/= "" -> V;
+        _ -> default_read_sock_path(DataDir)
+    end.
+
+default_read_sock_path(DataDir) ->
+    case os:type() of
+        {win32, nt} ->
+            Hex = binary_to_list(binary:part(bin_to_hex(crypto:hash(sha256, to_binary(DataDir))), 0, 16)),
+            "\\\\.\\pipe\\wot-engine-read-" ++ Hex;
+        _ ->
+            Candidate = filename:join(DataDir, "wot-engine-read.sock"),
+            case length(Candidate) =< 92 of
+                true ->
+                    Candidate;
+                false ->
+                    Hex = binary_to_list(binary:part(bin_to_hex(crypto:hash(sha256, to_binary(DataDir))), 0, 16)),
+                    filename:join("/tmp", "wot-rs-" ++ Hex ++ ".sock")
+            end
+    end.
+
+bin_to_hex(Bin) ->
+    iolist_to_binary([io_lib:format("~2.16.0b", [B]) || <<B:8>> <= Bin]).
+
 %%--------------------------------------------------------------------
 %% gen_server callbacks
 %%--------------------------------------------------------------------
 
-init({Name, Cmd, Args, _Opts}) ->
+init({Name, Cmd, Args, Opts}) ->
     process_flag(trap_exit, true),
+    ReadSock = maps:get(read_sock_path, Opts, undefined),
+    case ReadSock of
+        undefined -> persistent_term:erase({wot_port, read_sock_path, Name});
+        RS -> persistent_term:put({wot_port, read_sock_path, Name}, RS)
+    end,
     case open_child_port(Cmd, Args) of
         {ok, Port} ->
             {ok, #state{
@@ -310,7 +364,8 @@ init({Name, Cmd, Args, _Opts}) ->
                 cmd = Cmd,
                 args = Args,
                 port = Port,
-                last_spawn_mono = erlang:monotonic_time(millisecond)
+                last_spawn_mono = erlang:monotonic_time(millisecond),
+                read_sock_path = ReadSock
             }};
         {error, Reason} ->
             {stop, Reason}
@@ -407,6 +462,13 @@ terminate(_Reason, State) ->
     State1 = fail_active(port_closed, State),
     drain_queue_error(port_closed, State1),
     close_port_safe(State#state.port),
+    _ = persistent_term:erase({wot_port, read_sock_path, State#state.name}),
+    case {os:type(), State#state.read_sock_path} of
+        {{unix, _}, P} when is_list(P), P =/= "" ->
+            _ = file:delete(P);
+        _ ->
+            ok
+    end,
     ok.
 
 %%--------------------------------------------------------------------

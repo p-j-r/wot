@@ -158,11 +158,16 @@ impl CliError {
         let error_name = self
             .wire_code
             .map_or(exit_name, WireErrorCode::as_str);
+        let requires_human_stepup = matches!(
+            self.wire_code,
+            Some(WireErrorCode::HardwareKeyRequired | WireErrorCode::UserSessionRequired)
+        );
         serde_json::json!({
             "ok": false,
             "exit_code": self.exit_code.as_u8(),
             "error_name": error_name,
             "wire_code": self.wire_code.map(WireErrorCode::as_str),
+            "requires_human_stepup": requires_human_stepup,
             "reason": self.reason,
             "context": self.context,
             "next_cmd": self.next_cmd.trim(),

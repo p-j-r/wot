@@ -30,7 +30,10 @@ pub use ancestry::{
     AncestryRecord, ancestry_key, index_revision_ancestry, is_ancestor, merge_base, merge_bases,
     read_ancestry_record, stage_ancestry_for_revision,
 };
-pub use blame::{BlameLine, blame_at_main_seq, blame_at_revision, blame_cache_key, purge_blame_cache};
+pub use blame::{
+    BlameLine, MAX_BLAME_FILE_BYTES, MAX_BLAME_RANGE_LINES, blame_at_main_seq, blame_at_revision,
+    blame_cache_key, purge_blame_cache, slice_blame_lines,
+};
 pub use history::{
     blake3_trunc8, compute_touched_paths_for_landing, decode_history_seqs, encode_history_seqs,
     get_path_history, history_key, stage_history_for_landing,
@@ -50,7 +53,8 @@ pub use scip::{
     SCIP_ROLE_DEFINITION_BIT, ScipRevIndex, SymbolKind, SymbolRecord, SymbolRole,
     build_scip_index_from_sources, build_scip_index_from_tree, encode_scip_protobuf_bytes,
     ingest_scip_binary_for_rev, load_or_build_scip_index, parse_scip_protobuf_bytes,
-    scip_index_key, symbols, symbols_with_acl,
+    scip_file_shard_key, scip_index_key, scip_manifest_key, scip_symbol_shard_key, symbols,
+    symbols_with_acl,
 };
 
 // ── §20.1 `KvPartition::Derived` Kind Discriminants & Constants ─────────────
@@ -110,6 +114,10 @@ pub enum DerivedError {
     /// Corrupt serialized derived-data payload.
     #[error("corrupt derived data: {0}")]
     CorruptData(String),
+
+    /// Input blob or requested slice exceeds configured safety cap.
+    #[error("limit exceeded: {0}")]
+    LimitExceeded(String),
 }
 
 /// Build a §20.1 `KvPartition::Derived` key: `repo_len_u16_be | repo_tstr | kind_u8 | subkey`.
@@ -786,6 +794,11 @@ pub fn resolve_at_to_revision(
         AtSelector::Main(seq) => lookup_main_seq(store, repo, *seq)?
             .map(|e| e.revision_id)
             .ok_or_else(|| DerivedError::NotFound(format!("main@{seq}"))),
+        AtSelector::MainTip => scan_repo_main_seqs(store, repo)?
+            .values()
+            .next_back()
+            .map(|e| e.revision_id)
+            .ok_or_else(|| DerivedError::NotFound("main@tip".to_owned())),
         AtSelector::Rev(rev_id) => Ok(*rev_id),
         AtSelector::Change(uuid) => resolve_change_bytes(store, repo, uuid.as_bytes(), &at.to_string()),
         AtSelector::KToZ(prefix) => {

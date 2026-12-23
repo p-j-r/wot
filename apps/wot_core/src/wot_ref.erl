@@ -43,6 +43,9 @@
     engine_kv_cas/5,
     engine_kv_delete/2,
     engine_kv_delete/3,
+    engine_kv_scan/2,
+    engine_kv_scan/3,
+    engine_kv_scan/4,
     to_bin/1
 ]).
 
@@ -522,6 +525,52 @@ engine_kv_delete(Port, Part, Key) when is_binary(Key) ->
         {ok, #{<<"ok">> := true}, _, _} -> ok;
         {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} -> {error, Err};
         {error, _} = Err -> Err
+    end.
+
+-spec engine_kv_scan(binary() | string(), binary()) ->
+    {ok, [{binary(), binary()}], binary() | undefined} | {error, term()}.
+engine_kv_scan(Part, Prefix) ->
+    engine_kv_scan(wot_engine_port, Part, Prefix, #{}).
+
+-spec engine_kv_scan(binary() | string(), binary(), map()) ->
+    {ok, [{binary(), binary()}], binary() | undefined} | {error, term()}.
+engine_kv_scan(Part, Prefix, Opts) when is_map(Opts) ->
+    engine_kv_scan(wot_engine_port, Part, Prefix, Opts);
+engine_kv_scan(Port, Part, Prefix) when is_binary(Prefix) ->
+    engine_kv_scan(Port, Part, Prefix, #{}).
+
+-spec engine_kv_scan(atom() | pid(), binary() | string(), binary(), map()) ->
+    {ok, [{binary(), binary()}], binary() | undefined} | {error, term()}.
+engine_kv_scan(Port, Part, Prefix, Opts) when is_binary(Prefix), is_map(Opts) ->
+    Req0 = #{
+        <<"op">> => <<"kv_scan">>,
+        <<"part">> => to_bin(Part),
+        <<"prefix_b64">> => base64:encode(Prefix)
+    },
+    Req1 = case maps:get(limit, Opts, undefined) of
+        Limit when is_integer(Limit), Limit > 0 -> Req0#{<<"limit">> => Limit};
+        _ -> Req0
+    end,
+    Req = case maps:get(cursor, Opts, undefined) of
+        Cur when is_binary(Cur) -> Req1#{<<"cursor_b64">> => base64:encode(Cur)};
+        _ -> Req1
+    end,
+    case wot_port:call(Port, Req, <<>>, 10000) of
+        {ok, #{<<"ok">> := true, <<"data">> := Data}, _, _} ->
+            Entries0 = maps:get(<<"entries">>, Data, []),
+            Entries = [
+                {base64:decode(maps:get(<<"key_b64">>, E)), base64:decode(maps:get(<<"val_b64">>, E))}
+                || E <- Entries0, is_map(E)
+            ],
+            NextCursor = case maps:get(<<"next_cursor_b64">>, Data, null) of
+                B when is_binary(B), B =/= <<>> -> base64:decode(B);
+                _ -> undefined
+            end,
+            {ok, Entries, NextCursor};
+        {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->
+            {error, Err};
+        {error, _} = Err ->
+            Err
     end.
 
 -spec engine_kv_put(binary() | string(), binary(), binary()) -> ok | {error, term()}.

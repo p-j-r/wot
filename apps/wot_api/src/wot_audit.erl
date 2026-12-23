@@ -41,9 +41,15 @@
     terminate/2
 ]).
 
+-define(AUDIT_GROUP_COMMIT_MS, 5).
+
 -record(state, {
     audit_dir :: string() | undefined,
-    allow_ephemeral_audit :: boolean()
+    allow_ephemeral_audit :: boolean(),
+    fd :: file:io_device() | undefined,
+    fd_path :: string() | undefined,
+    pending = [] :: [{gen_server:from(), binary()}],
+    flush_ref :: reference() | undefined
 }).
 
 %%--------------------------------------------------------------------
@@ -193,37 +199,179 @@ init(Opts) ->
     AllowEph = allow_ephemeral_audit(Opts),
     {ok, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph}}.
 
-handle_call({set_audit_dir, Dir}, _From, State) ->
-    {reply, ok, State#state{audit_dir = Dir}};
+handle_call({set_audit_dir, Dir}, _From, State0) ->
+    State1 = flush_pending_state(State0),
+    State2 = close_fd_state(State1),
+    {reply, ok, State2#state{audit_dir = Dir}};
 handle_call(get_audit_dir, _From, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph} = State) ->
     Effective = case Dir of
         undefined -> resolve_audit_dir(#{allow_ephemeral_audit => AllowEph});
         D -> D
     end,
     {reply, Effective, State};
-handle_call(check_writable, _From, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph} = State) ->
-    Effective = case Dir of
-        undefined -> resolve_audit_dir(#{allow_ephemeral_audit => AllowEph});
-        D -> D
-    end,
-    {reply, do_check_writable(Effective), State};
-handle_call({write_event, Record}, _From, #state{audit_dir = Dir, allow_ephemeral_audit = AllowEph} = State) ->
-    Effective = case Dir of
-        undefined -> resolve_audit_dir(#{allow_ephemeral_audit => AllowEph});
-        D -> D
-    end,
-    {reply, do_write_event(Effective, Record), State};
+handle_call(check_writable, _From, State0) ->
+    State1 = flush_pending_state(State0),
+    Effective = effective_dir(State1),
+    {Res, State2} = do_check_writable_state(Effective, State1),
+    {reply, Res, State2};
+handle_call({write_event, Record}, From, State0) ->
+    Effective = effective_dir(State0),
+    case enqueue_write_event(Effective, Record, From, State0) of
+        {noreply, State1} ->
+            {noreply, State1};
+        {error, Err, State1} ->
+            emit_telemetry(maps:get(<<"kind">>, Record, <<"unknown">>), error),
+            {reply, Err, State1}
+    end;
 handle_call(_Req, _From, State) ->
     {reply, {error, unsupported}, State}.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info(flush_audit, State) ->
+    {noreply, flush_pending_state(State#state{flush_ref = undefined})};
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, _State) ->
+terminate(_Reason, State0) ->
+    State1 = flush_pending_state(State0),
+    _ = close_fd_state(State1),
     ok.
+
+effective_dir(#state{audit_dir = Dir, allow_ephemeral_audit = AllowEph}) ->
+    case Dir of
+        undefined -> resolve_audit_dir(#{allow_ephemeral_audit => AllowEph});
+        D -> D
+    end.
+
+close_fd_state(#state{fd = undefined} = State) ->
+    State#state{fd_path = undefined};
+close_fd_state(#state{fd = Fd} = State) ->
+    _ = file:close(Fd),
+    State#state{fd = undefined, fd_path = undefined}.
+
+ensure_open_fd(Dir, #state{fd = Fd, fd_path = CurPath} = State) when is_list(Dir), Dir =/= "" ->
+    LogPath = filename:join(Dir, "audit.log"),
+    case dir_writable_stat(Dir) of
+        ok when Fd =/= undefined, CurPath =:= LogPath ->
+            case filelib:is_regular(LogPath) of
+                true -> {ok, Fd, LogPath, State};
+                false -> reopen_fd(LogPath, State)
+            end;
+        ok ->
+            reopen_fd(LogPath, State);
+        error ->
+            {error, close_fd_state(State)}
+    end;
+ensure_open_fd(_Dir, State) ->
+    {error, close_fd_state(State)}.
+
+reopen_fd(LogPath, State0) ->
+    State1 = close_fd_state(State0),
+    case file:open(LogPath, [append, raw, binary]) of
+        {ok, NewFd} ->
+            {ok, NewFd, LogPath, State1#state{fd = NewFd, fd_path = LogPath}};
+        {error, _} ->
+            {error, State1}
+    end.
+
+dir_writable_stat(Dir) ->
+    case make_dir_recursive(Dir) of
+        ok ->
+            case file:read_file_info(Dir) of
+                {ok, #file_info{type = directory, access = Access}}
+                  when Access =:= read_write; Access =:= write ->
+                    ok;
+                _ ->
+                    error
+            end;
+        error ->
+            error
+    end.
+
+enqueue_write_event(Dir, Record, From, State0) ->
+    case encode_audit_line(Record) of
+        {ok, Line, Kind} ->
+            case ensure_open_fd(Dir, State0) of
+                {ok, Fd, _LogPath, State1} ->
+                    case file:write(Fd, Line) of
+                        ok ->
+                            Ref = case State1#state.flush_ref of
+                                undefined -> erlang:send_after(?AUDIT_GROUP_COMMIT_MS, self(), flush_audit);
+                                ExistingRef -> ExistingRef
+                            end,
+                            Pending1 = [{From, Kind} | State1#state.pending],
+                            {noreply, State1#state{pending = Pending1, flush_ref = Ref}};
+                        {error, _} ->
+                            {error, {error, audit_failed}, close_fd_state(State1)}
+                    end;
+                {error, State1} ->
+                    {error, {error, audit_failed}, State1}
+            end;
+        error ->
+            {error, {error, audit_failed}, State0}
+    end.
+
+encode_audit_line(Record) ->
+    try iolist_to_binary([json:encode(Record), <<"\n">>]) of
+        Line -> {ok, Line, maps:get(<<"kind">>, Record, <<"unknown">>)}
+    catch
+        _:_ -> error
+    end.
+
+flush_pending_state(#state{pending = []} = State) ->
+    cancel_flush_timer(State);
+flush_pending_state(#state{fd = undefined, pending = Pending} = State) ->
+    lists:foreach(
+        fun({From, Kind}) ->
+            emit_telemetry(Kind, error),
+            gen_server:reply(From, {error, audit_failed})
+        end,
+        lists:reverse(Pending)
+    ),
+    cancel_flush_timer(State#state{pending = []});
+flush_pending_state(#state{fd = Fd, pending = Pending} = State) ->
+    SyncRes = file:sync(Fd),
+    State1 = cancel_flush_timer(State),
+    Ordered = lists:reverse(Pending),
+    case SyncRes of
+        ok ->
+            lists:foreach(
+                fun({From, Kind}) ->
+                    emit_telemetry(Kind, ok),
+                    gen_server:reply(From, ok)
+                end,
+                Ordered
+            ),
+            State1#state{pending = []};
+        {error, _} ->
+            lists:foreach(
+                fun({From, Kind}) ->
+                    emit_telemetry(Kind, error),
+                    gen_server:reply(From, {error, audit_failed})
+                end,
+                Ordered
+            ),
+            close_fd_state(State1#state{pending = []})
+    end.
+
+cancel_flush_timer(#state{flush_ref = undefined} = State) ->
+    State;
+cancel_flush_timer(#state{flush_ref = Ref} = State) ->
+    _ = erlang:cancel_timer(Ref),
+    State#state{flush_ref = undefined}.
+
+do_check_writable_state(Dir, State0) ->
+    case ensure_open_fd(Dir, State0) of
+        {ok, Fd, _LogPath, State1} ->
+            case file:sync(Fd) of
+                ok -> {ok, State1};
+                {error, _} -> {{error, audit_failed}, close_fd_state(State1)}
+            end;
+        {error, State1} ->
+            {{error, audit_failed}, State1}
+    end.
 
 %%--------------------------------------------------------------------
 %% Internal Fail-Closed Filesystem Operations

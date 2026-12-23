@@ -117,13 +117,17 @@ is_protected_path(Path) ->
 
 -spec is_protected_path(binary() | string(), [binary() | string()]) -> boolean().
 is_protected_path(Path, CustomGlobs) when is_list(CustomGlobs) ->
-    Norm = trim_leading_slashes(wot_ref:to_bin(Path)),
+    Norm = normalize_logical_path(wot_ref:to_bin(Path)),
     case is_builtin_protected(Norm) of
         true ->
             true;
         false ->
+            RawTrim = trim_leading_slashes(wot_ref:to_bin(Path)),
             lists:any(
-                fun(Glob) -> glob_matches(wot_ref:to_bin(Glob), Norm) end,
+                fun(Glob) ->
+                    G = wot_ref:to_bin(Glob),
+                    glob_matches(G, Norm) orelse glob_matches(G, RawTrim)
+                end,
                 CustomGlobs
             )
     end.
@@ -551,18 +555,38 @@ explicit_brain_owner_flag(_, Default) ->
 %% Protected path & glob matching (§4.3, §9.2)
 %%--------------------------------------------------------------------
 
-is_builtin_protected(<<"OWNERS">>) -> true;
-is_builtin_protected(<<".wot">>) -> true;
-is_builtin_protected(<<".wot/", _/binary>>) -> true;
 is_builtin_protected(Path) ->
-    S = byte_size(Path),
-    if
-        S >= 7 ->
-            Suffix = binary:part(Path, S - 7, 7),
-            Suffix =:= <<"/OWNERS">>;
-        true ->
-            false
+    case normalize_logical_segments(Path) of
+        [] ->
+            false;
+        Segs ->
+            Folded = [to_casefold_bin(S) || S <- Segs],
+            hd(Folded) =:= <<".wot">> orelse lists:last(Folded) =:= <<"owners">>
     end.
+
+normalize_logical_path(Path) ->
+    Segs = normalize_logical_segments(Path),
+    iolist_to_binary(lists:join(<<"/">>, Segs)).
+
+normalize_logical_segments(Path0) ->
+    NormalizedSep = binary:replace(wot_ref:to_bin(Path0), <<"\\">>, <<"/">>, [global]),
+    Parts = binary:split(NormalizedSep, <<"/">>, [global]),
+    lists:reverse(lists:foldl(
+        fun
+            (<<>>, Acc) -> Acc;
+            (<<".">>, Acc) -> Acc;
+            (<<"..">>, []) -> [];
+            (<<"..">>, [_ | Rest]) -> Rest;
+            (Seg, Acc) -> [Seg | Acc]
+        end,
+        [],
+        Parts
+    )).
+
+to_casefold_bin(Bin) ->
+    List = unicode:characters_to_list(Bin),
+    Folded = string:casefold(List),
+    unicode:characters_to_binary(Folded).
 
 trim_leading_slashes(<<"/", Rest/binary>>) -> trim_leading_slashes(Rest);
 trim_leading_slashes(Bin) -> Bin.

@@ -14,12 +14,15 @@ Avoid trial-and-error flag guessing. Wot provides self-describing, machine-reada
 wot schema --json
 wot schema --category workspace-editing --json
 wot schema --audience agent-safe --json
+wot schema --api forge --fields topic,ops
 
 wot guide --topic agent --json
 ```
 
 - Supported `wot schema --category` values: `workspace-editing`, `stacks-graph`, `review-checks-landing`, `sync-auth-offline`, `admin-owner`, `setup-diagnostics`.
 - Supported `wot schema --audience` values: `everyone`, `agent-safe`, `owner-only`, `setup`.
+- Supported `wot schema --api` topics: `all`, `rpc`, `batch`, `events`, `errors`, `forge`, `media`, `auth`.
+- Pass global `--fields k1,k2` with `--json` to project minimal fields cleanly.
 - Supported `wot guide --topic` values: `all`, `quickstart`, `agent`, `conflicts`, `stacks`, `admin`.
 
 ---
@@ -99,6 +102,10 @@ wot --json recover <rev_prefix>
 wot --json inspect
 wot --json review --summary
 wot --json comment @ -m "Verified edge cases" --path src/parser.rs --line 18
+wot --json issue list --status open --fields num,title,status
+wot --json issue create -t "Follow-up task" -m "Details" --attach notes.txt
+wot --json discuss create -t "RFC question" --category qa -m "Context"
+wot --json attach upload ./artifact.png
 wot --json handoff @ --to alice -m "Ready for owner review"
 wot --json submit --stack
 wot --json bundle create "stack(@)" -o feature.wotbundle
@@ -153,8 +160,10 @@ When `wot-git-shim` is installed as `git` in an agent sandbox:
 ### `WOT_AGENT_TOKEN` & Owner-Action Boundaries
 
 When `WOT_AGENT_TOKEN` is set in the environment (or a request authenticates via brain `tokens_file`):
-- `wot` **refuses** `wot auth login`, `wot approve`, `wot token create`, `wot verify --brain`, and all `wot admin <machine|user|purge|flaky|release|git>` commands (and their top-level aliases) with exit `3` (`user_session_required`).
-- Server-side `wot_api_srv` independently enforces `is_owner_action_op/1` and `wot_auth:check_owner_action/4`, rejecting agent sessions even if a client bypasses CLI guards.
+- `wot` **refuses** `wot auth login`, `wot auth web`, `wot approve`, `wot token create`, `wot verify --brain`, and all `wot admin <machine|user|purge|kek|flaky|release|git>` commands (and their top-level aliases) with exit `3` (`user_session_required`).
+- CLI JSON errors requiring WebAuthn/human presence include `"requires_human_stepup": true`.
+- Server-side `wot_api_srv` independently enforces `is_owner_action_op/1`, `is_forbidden_agent_op/1` (blocking `purge`, `attachment_s3_purge`, `attachment_s3_*` admin ops, and `webauthn_*`), and `wot_auth:check_owner_action/4`.
+- Forge issue/discussion scopes (`issue:read`, `issue:create`, `issue:comment`, `issue:link`, `discussion:read`, `discussion:comment`, `attachment:read`, `attachment:upload`) allow delegated work when granted; privileged triage/close scopes (`issue:triage`, `issue:close`, `issue:reopen`, `discussion:lock`, `discussion:accept_answer`) require explicit opt-in in `cli_allow`.
 - Agent sessions cannot fetch raw objects by hash (`fetch_obj`, `get_obj_*`), self-approve (`allow_owners_approval` is always forced `false` on delegated/clamped grants), or write protected files (`OWNERS`, `.wot/**`, or repo `protected_paths`).
 
 ### Minting Narrowed Agent Tokens (`wot token create`)
@@ -183,9 +192,9 @@ wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
 
 ### Event Bus & Execution Pool Adapters ([`../apps/wot_cli_bridge/src/wot_events.erl`](../apps/wot_cli_bridge/src/wot_events.erl))
 
-- **7 Canonical Events (`supported_events/0`):**
-  `change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, and `handoff_requested`.
-  Subscribers receive `{wot_event, Event, Payload}` (or invoke `fun(Event, Payload)`), and events emit `[wot, event]` telemetry.
+- **Canonical Events (`supported_events/0`):**
+  `change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, `handoff_requested`, `issue_created`, `issue_updated`, `issue_commented`, `discussion_created`, `discussion_commented`, `attachment_purged`, and `purge_epoch_advanced`.
+  Subscribers receive `{wot_event, Event, Payload}` (or invoke `fun(Event, Payload)`), ACL-filtered by `affected_paths` and redacted on `purge_epoch_advanced` / `attachment_purged`, with `[wot, event]` telemetry.
 - **Sandboxed Execution & Host Space Adapters:**
   - `exec_action(ActionCbor, InputRoot, TimeoutS)` / `wot_exec_action/3`: Routes to `wot_place`, requiring a paired machine holding `sign_results`.
   - `space_disk_stat(MachineId)` and `space_evict_cache(MachineId, TargetBytes)`: Route to `wot_place` for build-node disk telemetry and cache eviction.

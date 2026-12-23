@@ -29,7 +29,11 @@
     t_bundle_imported_from_verified_and_unverified/1,
     t_editing_user_email_preserves_git_export_sha1/1,
     t_fail_closed_audit_dir_refuses_mutations/1,
-    t_fail_closed_authz_and_security_guards/1
+    t_fail_closed_authz_and_security_guards/1,
+    t_phase0_hardening_and_channel_guards/1,
+    t_day1_web_auth_and_events_bridge/1,
+    t_forge_agent_grants_and_escalation_guards/1,
+    t_webauthn_gateway_passkey_stepup_and_revocation/1
 ]).
 
 suite() ->
@@ -47,7 +51,11 @@ all() ->
         t_bundle_imported_from_verified_and_unverified,
         t_editing_user_email_preserves_git_export_sha1,
         t_fail_closed_audit_dir_refuses_mutations,
-        t_fail_closed_authz_and_security_guards
+        t_fail_closed_authz_and_security_guards,
+        t_phase0_hardening_and_channel_guards,
+        t_day1_web_auth_and_events_bridge,
+        t_forge_agent_grants_and_escalation_guards,
+        t_webauthn_gateway_passkey_stepup_and_revocation
     ].
 
 init_per_suite(Config) ->
@@ -602,8 +610,7 @@ t_editing_user_email_preserves_git_export_sha1(Config) ->
         2 => <<"alice-new-email@changed.example">>
     }),
     ok = wot_ref:engine_kv_put(<<"users">>, <<"alice">>, UpdatedUserCbor),
-    [UserRec] = ets:lookup(wot_auth_users, <<"alice">>),
-    true = ets:insert(wot_auth_users, setelement(4, UserRec, <<"alice-new-email@changed.example">>)),
+    ok = wot_auth:set_user_email_for_test(<<"alice">>, <<"alice-new-email@changed.example">>),
 
     GitShaAfter = run_wot_git_export_dry_run(LooseStoreDir, Repo, GitTargetDir, RevId),
     ?assertEqual(40, byte_size(GitShaBefore)),
@@ -748,6 +755,381 @@ t_fail_closed_authz_and_security_guards(Config) ->
             }, <<>>)
     after
         ssl:close(element(2, TlsSock))
+    end,
+    ok.
+
+%%--------------------------------------------------------------------
+%% 12. Phase 0: Protected ETS, kv_scan hydration, pg invalidation,
+%%     channel isolation, strict API paths, SSRF & audit group-commit
+%%--------------------------------------------------------------------
+
+t_phase0_hardening_and_channel_guards(Config) ->
+    TcDir = proplists:get_value(tc_dir, Config),
+    AclsPath = filename:join(TcDir, "acls.toml"),
+    AclsToml = <<"[repos.restricted]\nrules = [\n  { path_prefix = \"public\", read = [\"*\"], write = [\"*\"] },\n  { path_prefix = \"secrets\", read = [\"alice\"], write = [\"alice\"] }\n]\n">>,
+    ok = file:write_file(AclsPath, AclsToml),
+
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    AliceSsh = wot_ct_helpers:openssh_ed25519_pubkey(AlicePub),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, AliceSsh),
+    {ok, AliceTok, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    {BobPub, BobPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"bob">>, <<"Bob">>, <<"bob@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(BobPub)),
+    {ok, _BobTok, _, BobCtx} = wot_ct_helpers:login_user_ed25519(<<"bob">>, BobPub, BobPriv),
+
+    %% 1. All auth/workspace ETS tables are `protected` (external writes crash with badarg).
+    lists:foreach(
+        fun(Tab) ->
+            ?assertError(badarg, ets:insert(Tab, {<<"evil">>, <<"entry">>}))
+        end,
+        [wot_auth_users, wot_auth_sessions, wot_auth_machines, wot_auth_challenges, wot_auth_meta, wot_auth_tokens_file, wot_api_workspaces]
+    ),
+
+    %% 2. Reload ACLs & persist; verify hydration via `kv_scan` after `wot_auth` restart (without `wot_auth_index`).
+    {ok, #{<<"acl_epoch">> := Epoch1}} = wot_auth:reload_acls(AliceCtx, AclsPath),
+    ok = supervisor:terminate_child(wot_api_sup, wot_auth),
+    {ok, _} = supervisor:restart_child(wot_api_sup, wot_auth),
+    ?assertEqual(Epoch1, wot_auth:get_acl_epoch()),
+    {ok, AliceCtxAfterRestart} = wot_auth:authenticate_token(AliceTok),
+    ?assertEqual(<<"alice">>, maps:get(user_id, AliceCtxAfterRestart)),
+
+    %% 3. OTP `pg` group receives `auth_invalidation` on `revoke_session`.
+    ok = pg:join(wot_auth_events, self()),
+    {ok, #{<<"session_token">> := DelTok}} = wot_auth:session_delegate(AliceTok, #{}, 300),
+    ok = wot_auth:revoke_session(DelTok),
+    receive
+        {auth_invalidation, session_revoked, _} -> ok
+    after 2000 ->
+        ct:fail(missing_pg_auth_invalidation)
+    end,
+    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(DelTok)),
+
+    %% 4. `@brain` refused on `auth_challenge`, and challenge rate-limit triggers `lease_rejected`.
+    ?assertEqual({error, unauthenticated}, wot_auth:auth_challenge(<<"@brain">>, AliceSsh)),
+    Results21 = [wot_auth:auth_challenge(<<"alice">>, AliceSsh, <<"198.51.100.7">>) || _ <- lists:seq(1, 21)],
+    ?assertMatch({error, {lease_rejected, _}}, lists:last(Results21)),
+
+    %% 5. Channel isolation: `wot_web_*` (channel_u8 = 1) vs `cli` / `unix` / `web`.
+    WebTok = <<"wot_web_", (string:lowercase(binary:encode_hex(crypto:strong_rand_bytes(16))))/binary>>,
+    WebSha = crypto:hash(sha256, WebTok),
+    NowNs = erlang:system_time(nanosecond),
+    WebSessCbor = wot_ref:cbor_encode(#{
+        0 => 0,
+        1 => <<"alice">>,
+        4 => NowNs + 60000000000,
+        5 => false,
+        6 => {bytes, maps:get(login_key_fp, AliceCtx)},
+        7 => NowNs,
+        8 => 0,
+        10 => 1
+    }),
+    ok = wot_ref:engine_kv_put(<<"sessions">>, WebSha, WebSessCbor),
+    ?assertMatch({ok, #{user_id := <<"alice">>, channel_u8 := 1}}, wot_auth:authenticate_token(WebTok, web)),
+    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WebTok, cli)),
+    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_unix_token(WebTok)),
+    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(AliceTok, web)),
+
+    %% 6. API ingress strict paths, case-folded protected paths, `sccache_get`, `reload_acls`, `git_import` SSRF, fail-closed `handoff`.
+    {ok, #{<<"session_token">> := AgentTok}} = wot_auth:session_delegate(AliceTok, #{}, 600),
+    {ok, AgentCtx} = wot_auth:authenticate_token(AgentTok),
+    ?assertEqual({error, path_invalid}, wot_api_srv:dispatch(AliceCtx, <<"read">>, #{<<"repo">> => <<"restricted">>, <<"path">> => <<"public/../secrets/k.txt">>, <<"at">> => <<"main@tip">>}, <<>>)),
+    ?assertEqual({error, path_invalid}, wot_api_srv:dispatch(AliceCtx, <<"read">>, #{<<"repo">> => <<"restricted">>, <<"path">> => <<"public\\secrets">>, <<"at">> => <<"main@tip">>}, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AgentCtx, <<"commit">>, #{
+        <<"repo">> => <<"restricted">>,
+        <<"edits">> => [#{<<"kind">> => <<"write_bytes">>, <<"path">> => <<".WoT/config.toml">>}]
+    }, <<"x">>)),
+    ?assertEqual({error, capability_missing}, wot_api_srv:dispatch(AliceCtx, <<"sccache_get">>, #{}, <<>>)),
+    ?assertEqual({error, capability_missing}, wot_api_srv:dispatch(AgentCtx, <<"sccache_get">>, #{}, <<>>)),
+    ?assertMatch({error, {grant_denied, _}}, wot_api_srv:dispatch(AliceCtx, <<"reload_acls">>, #{<<"acls_path">> => <<"/etc/passwd">>}, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AliceCtx, <<"git_import">>, #{<<"repo">> => <<"restricted">>, <<"url">> => <<"http://127.0.0.1/repo.git">>}, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AliceCtx, <<"git_import">>, #{<<"repo">> => <<"restricted">>, <<"url">> => <<"file:///etc/passwd">>}, <<>>)),
+    ?assertEqual({error, acl_denied}, wot_api_srv:dispatch(AliceCtx, <<"handoff">>, #{<<"repo">> => <<"restricted">>, <<"change_id">> => <<"00000000-0000-4000-8000-000000000001">>, <<"target">> => <<"token:bad">>}, <<>>)),
+
+    %% 7. `wot_events`: monotonic `event_seq`, ACL filtering on `affected_paths = undefined`, `purge_epoch_advanced` redaction, and `ResyncRequired`.
+    ok = wot_events:clear_events(),
+    ok = wot_events:emit(purge_epoch_advanced, #{<<"repo">> => <<"restricted">>, <<"blob_id">> => <<"blake3:deadbeef">>, <<"epoch">> => 42}),
+    ok = wot_events:emit(change_landed, #{<<"repo">> => <<"restricted">>, <<"change_id">> => <<"c-no-paths">>}),
+    ok = wot_events:emit(change_landed, #{<<"repo">> => <<"restricted">>, <<"change_id">> => <<"c-secret">>, <<"affected_paths">> => [<<"secrets/k.txt">>]}),
+    ok = wot_events:emit(change_landed, #{<<"repo">> => <<"restricted">>, <<"change_id">> => <<"c-pub">>, <<"affected_paths">> => [<<"public/a.txt">>]}),
+    {ok, BobEvents, HeadSeq, false} = wot_events:events_since(0, #{caller_ctx => BobCtx, repo => <<"restricted">>}),
+    ?assertEqual(4, HeadSeq),
+    ?assertEqual(2, length(BobEvents)),
+    [PurgeEvBob, PubEvBob] = BobEvents,
+    ?assertNot(maps:is_key(<<"blob_id">>, PurgeEvBob)),
+    ?assertNot(maps:is_key(<<"repo">>, PurgeEvBob)),
+    ?assertEqual(<<"c-pub">>, maps:get(<<"change_id">>, PubEvBob)),
+    {ok, AliceEvents, 4, false} = wot_events:events_since(0, #{caller_ctx => AliceCtx, repo => <<"restricted">>}),
+    ?assertEqual(3, length(AliceEvents)),
+    ?assertEqual(<<"blake3:deadbeef">>, maps:get(<<"blob_id">>, hd(AliceEvents))),
+    AliceCids = [maps:get(<<"change_id">>, E, undefined) || E <- AliceEvents],
+    ?assert(lists:member(<<"c-secret">>, AliceCids)),
+    ?assert(lists:member(<<"c-pub">>, AliceCids)),
+    ?assertNot(lists:member(<<"c-no-paths">>, AliceCids)),
+
+    %% Flood > 256 events so `AfterSeq = 1` sets `ResyncRequired = true`.
+    lists:foreach(
+        fun(I) ->
+            ok = wot_events:emit(change_landed, #{
+                <<"repo">> => <<"restricted">>,
+                <<"change_id">> => integer_to_binary(I),
+                <<"affected_paths">> => [<<"public/a.txt">>]
+            })
+        end,
+        lists:seq(1, 260)
+    ),
+    {ok, _Paged, _Head2, true} = wot_events:events_since(1, #{caller_ctx => BobCtx, repo => <<"restricted">>}),
+    ok.
+
+%%--------------------------------------------------------------------
+%% 13. Phase 1.1: Day-1 `web_login_mint` / `redeem` / `auth_me` / `logout_all`
+%%--------------------------------------------------------------------
+
+t_day1_web_auth_and_events_bridge(Config) ->
+    Env = proplists:get_value(env, Config),
+    TlsPort = maps:get(tls_port, Env),
+    UnixPath = maps:get(socket_path, Env),
+
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    AliceSsh = wot_ct_helpers:openssh_ed25519_pubkey(AlicePub),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, AliceSsh),
+    {ok, AliceTok, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    %% Agent session CANNOT mint a web login code.
+    {ok, #{<<"session_token">> := AgentTok}} = wot_auth:session_delegate(AliceTok, #{}, 300),
+    ?assertEqual({error, user_session_required}, wot_auth:mint_web_login_code(AgentTok)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AgentTok, <<"web_login_mint">>, #{}, <<>>)),
+
+    %% User mints a single-use code and redeems it for a `wot_web_*` session.
+    {ok, #{<<"code">> := Code1}} = wot_auth:mint_web_login_code(AliceCtx),
+    {ok, #{
+        <<"session_token">> := WebTok,
+        <<"csrf_token">> := Csrf1,
+        <<"user">> := #{<<"user_id">> := <<"alice">>}
+    }} = wot_auth:redeem_web_login_code(Code1),
+    ?assertMatch(<<"wot_web_", _/binary>>, WebTok),
+    ?assertEqual(64, byte_size(Csrf1)),
+
+    %% Replay of the same single-use code MUST fail.
+    ?assertEqual({error, unauthenticated}, wot_auth:redeem_web_login_code(Code1)),
+
+    %% Direct TLS :9443 MUST reject `WebTok` even if `"channel": "web"` is sent in header!
+    {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
+    {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
+    try
+        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+            wot_ct_helpers:wire_call(TlsSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"tls-web-reject">>,
+                <<"op">> => <<"auth_me">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
+            }, <<>>),
+
+        %% Local Unix socket with `"channel": "web"` (used by `wot-web`) validates cleanly!
+        [{#{<<"ok">> := true, <<"data">> := MeData}, <<>>}] =
+            wot_ct_helpers:wire_call(UnixSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"unix-web-me">>,
+                <<"op">> => <<"auth_me">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
+            }, <<>>),
+        ?assertEqual(Csrf1, maps:get(<<"csrf_token">>, MeData)),
+        ?assertEqual(1, maps:get(<<"channel_u8">>, MeData)),
+
+        %% `events_since` returns filtered events cleanly.
+        ok = wot_events:clear_events(),
+        ok = wot_events:emit(change_landed, #{<<"repo">> => <<"r1">>, <<"change_id">> => <<"c1">>, <<"affected_paths">> => [<<"a.txt">>]}),
+        [{#{<<"ok">> := true, <<"data">> := #{<<"events">> := Evs, <<"head_seq">> := 1}}, <<>>}] =
+            wot_ct_helpers:wire_call(UnixSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"ev1">>,
+                <<"op">> => <<"events_since">>, <<"token">> => WebTok, <<"channel">> => <<"web">>,
+                <<"args">> => #{<<"after_seq">> => 0, <<"repo">> => <<"r1">>}
+            }, <<>>),
+        ?assertEqual(1, length(Evs)),
+
+        %% `web_logout_all` revokes ALL sessions (both CLI & web) for Alice.
+        [{#{<<"ok">> := true}, <<>>}] =
+            wot_ct_helpers:wire_call(UnixSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"lo-all">>,
+                <<"op">> => <<"web_logout_all">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
+            }, <<>>),
+        ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WebTok, web)),
+        ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(AliceTok, cli))
+    after
+        wot_ct_helpers:transport_close(TlsSock),
+        wot_ct_helpers:transport_close(UnixSock)
+    end,
+    ok.
+
+t_forge_agent_grants_and_escalation_guards(_Config) ->
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    AliceSsh = wot_ct_helpers:openssh_ed25519_pubkey(AlicePub),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, AliceSsh),
+    {ok, AliceTok, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    Repo = <<"forge_auth_repo">>,
+    {ok, #{<<"num">> := 1}} = wot_api_srv:dispatch(AliceCtx, <<"thread_create">>, #{
+        <<"repo">> => Repo,
+        <<"kind">> => <<"issue">>,
+        <<"title">> => <<"Investigate leak">>,
+        <<"body">> => <<"Details">>
+    }, <<>>),
+
+    %% Delegate an agent with NO code rw prefixes (`rw = []`), allowed only to read/comment issues.
+    {ok, #{<<"session_token">> := CommentAgentTok}} = wot_auth:session_delegate(AliceTok, #{
+        <<"repos">> => [Repo],
+        <<"ro">> => [<<"">>],
+        <<"rw">> => [],
+        <<"cli_allow">> => [<<"issue:read">>, <<"issue:comment">>, <<"thread_get">>, <<"thread_post_create">>]
+    }, 300),
+
+    %% Commenting succeeds even with rw = [].
+    {ok, #{<<"post_seq">> := 1}} = wot_api_srv:dispatch(CommentAgentTok, <<"thread_post_create">>, #{
+        <<"repo">> => Repo, <<"num">> => 1, <<"body">> => <<"Reproduced locally.">>
+    }, <<>>),
+
+    %% Gated & forbidden agent operations MUST fail with grant_denied or user_session_required.
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(CommentAgentTok, <<"thread_close">>, #{
+        <<"repo">> => Repo, <<"num">> => 1, <<"reason">> => <<"not_planned">>
+    }, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(CommentAgentTok, <<"thread_edit">>, #{
+        <<"repo">> => Repo, <<"num">> => 1, <<"labels">> => [<<"p0">>]
+    }, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(CommentAgentTok, <<"thread_promote">>, #{
+        <<"repo">> => Repo, <<"num">> => 1
+    }, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(CommentAgentTok, <<"forge_on_change_landed">>, #{
+        <<"repo">> => Repo, <<"change_id">> => <<"0193a8b2-1111-7222-8333-444455556666">>, <<"main_seq">> => 1
+    }, <<>>)),
+    ?assertEqual({error, user_session_required}, wot_api_srv:dispatch(CommentAgentTok, <<"purge">>, #{
+        <<"repo">> => Repo, <<"blob_id">> => <<"blake3:0000000000000000000000000000000000000000000000000000000000000000">>
+    }, <<>>)),
+    ?assertEqual({error, user_session_required}, wot_api_srv:dispatch(CommentAgentTok, <<"reload_acls">>, #{}, <<>>)),
+    ?assertEqual({error, user_session_required}, wot_api_srv:dispatch(CommentAgentTok, <<"approve">>, #{
+        <<"repo">> => Repo, <<"change_id">> => <<"0193a8b2-1111-7222-8333-444455556666">>,
+        <<"revision_id">> => <<"blake3:0000000000000000000000000000000000000000000000000000000000000000">>,
+        <<"verdict">> => <<"approve">>
+    }, <<>>)),
+
+    %% Default-cli_allow agent still cannot close or triage issues.
+    {ok, #{<<"session_token">> := DefaultAgentTok}} = wot_auth:session_delegate(AliceTok, #{}, 300),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(DefaultAgentTok, <<"thread_close">>, #{
+        <<"repo">> => Repo, <<"num">> => 1
+    }, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(DefaultAgentTok, <<"thread_edit">>, #{
+        <<"repo">> => Repo, <<"num">> => 1, <<"labels">> => [<<"triage">>]
+    }, <<>>)),
+    ok.
+
+t_webauthn_gateway_passkey_stepup_and_revocation(Config) ->
+    Env = proplists:get_value(env, Config),
+    TlsPort = maps:get(tls_port, Env),
+    UnixPath = maps:get(socket_path, Env),
+
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    AliceSsh = wot_ct_helpers:openssh_ed25519_pubkey(AlicePub),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, AliceSsh),
+    {ok, AliceTok, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    %% Mint a normal browser web session (no hardware flags yet) and require HW key on `hw_repo`.
+    {ok, #{<<"code">> := WebCode}} = wot_auth:mint_web_login_code(AliceCtx),
+    {ok, #{<<"session_token">> := CliWebTok}} = wot_auth:redeem_web_login_code(WebCode),
+    ok = wot_auth:set_repo_policy_for_test(<<"hw_repo">>, #{
+        hardware_key_for_owner_actions => true
+    }),
+    ?assertEqual(
+        {error, hardware_key_required},
+        begin
+            {ok, WebCtx1} = wot_auth:authenticate_token(CliWebTok, web),
+            wot_auth:check_owner_action(WebCtx1, <<"hw_repo">>, root, purge)
+        end
+    ),
+
+    %% Agent token cannot touch WebAuthn operations (blocked by BOTH `wot_grant` and `require_user_ctx`).
+    {ok, #{<<"session_token">> := AgentTok}} = wot_auth:session_delegate(AliceTok, #{}, 300),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AgentTok, <<"webauthn_cred_list">>, #{}, <<>>)),
+    {ok, AgentCtx} = wot_auth:authenticate_token(AgentTok),
+    ?assertEqual({error, user_session_required}, wot_auth:webauthn_cred_list(AgentCtx)),
+
+    %% Register a passkey over local Unix gateway socket using `CliWebTok`.
+    CredId = <<"demo-passkey-id-01">>,
+    CredSha = crypto:hash(sha256, CredId),
+    CredShaHex = string:lowercase(binary:encode_hex(CredSha)),
+    FakeCose = <<16#A4, 1, 1, 3, 39>>,
+    {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
+    {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
+    try
+        [{#{<<"ok">> := true, <<"data">> := PutData}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"wa-put">>,
+            <<"op">> => <<"webauthn_cred_put">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+            <<"args">> => #{
+                <<"cred_id_sha256">> => CredShaHex,
+                <<"cred_id_b64">> => base64:encode(CredId),
+                <<"cose_pubkey_b64">> => base64:encode(FakeCose),
+                <<"backup_eligible">> => false,
+                <<"label">> => <<"YubiKey 5">>
+            }
+        }, <<>>),
+        ?assertEqual(CredShaHex, maps:get(<<"cred_id_sha256">>, PutData)),
+
+        %% TLS :9443 MUST reject pre-auth WebAuthn cred_get & session_mint!
+        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+            wot_ct_helpers:wire_call(TlsSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"tls-wa-get">>,
+                <<"op">> => <<"webauthn_cred_get">>,
+                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
+            }, <<>>),
+        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+            wot_ct_helpers:wire_call(TlsSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"tls-wa-mint">>,
+                <<"op">> => <<"webauthn_session_mint">>,
+                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5}
+            }, <<>>),
+
+        %% Unix gateway can lookup credential and mint an auth_method_u8=1 web session.
+        [{#{<<"ok">> := true, <<"data">> := #{<<"user_id">> := <<"alice">>, <<"sign_count">> := 0}}, <<>>}] =
+            wot_ct_helpers:wire_call(UnixSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"ux-wa-get">>,
+                <<"op">> => <<"webauthn_cred_get">>,
+                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
+            }, <<>>),
+        [{#{<<"ok">> := true}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"ux-wa-cnt">>,
+            <<"op">> => <<"webauthn_cred_update_sign_count">>,
+            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
+        }, <<>>),
+        %% Monotonic rollback fails.
+        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+            wot_ct_helpers:wire_call(UnixSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"ux-wa-rb">>,
+                <<"op">> => <<"webauthn_cred_update_sign_count">>,
+                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
+            }, <<>>),
+
+        [{#{<<"ok">> := true, <<"data">> := MintData}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"ux-wa-mint">>,
+            <<"op">> => <<"webauthn_session_mint">>,
+            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5, <<"action_note">> => <<"passkey">>}
+        }, <<>>),
+        WaTok = maps:get(<<"session_token">>, MintData),
+        ?assertMatch(<<"wot_web_", _/binary>>, WaTok),
+
+        %% JIT step-up upgrades `CliWebTok` so `check_owner_action` now passes!
+        [{#{<<"ok">> := true}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"ux-wa-step">>,
+            <<"op">> => <<"webauthn_stepup_record">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+            <<"args">> => #{<<"hw_flags">> => 5, <<"action_digest">> => <<"sha256:test">>}
+        }, <<>>),
+        {ok, WebCtx2} = wot_auth:authenticate_token(CliWebTok, web),
+        ?assertEqual(ok, wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)),
+
+        %% Revoking the passkey immediately invalidates `WaTok` via `webauthn_cred_active`!
+        [{#{<<"ok">> := true, <<"data">> := #{<<"revoked">> := true}}, <<>>}] =
+            wot_ct_helpers:wire_call(UnixSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"ux-wa-rev">>,
+                <<"op">> => <<"webauthn_cred_revoke">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
+            }, <<>>),
+        ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WaTok, web))
+    after
+        wot_ct_helpers:transport_close(TlsSock),
+        wot_ct_helpers:transport_close(UnixSock)
     end,
     ok.
 

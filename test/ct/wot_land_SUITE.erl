@@ -28,7 +28,8 @@
     t_mode_b_post_submit_flaky_revert_and_fallback/1,
     t_allow_direct_push_forward_merge_and_quarantine/1,
     t_land_batch_id_consistency_and_partial_recovery/1,
-    t_wot_ref_notify_committed_deadlock_freedom/1
+    t_wot_ref_notify_committed_deadlock_freedom/1,
+    t_land_auto_closes_resolves_issues_and_emits_event/1
 ]).
 
 -define(ACTIVE_INTENTS_KEY, <<0:8, 0:16, "__active_intents__">>).
@@ -45,7 +46,8 @@ all() ->
         t_mode_b_post_submit_flaky_revert_and_fallback,
         t_allow_direct_push_forward_merge_and_quarantine,
         t_land_batch_id_consistency_and_partial_recovery,
-        t_wot_ref_notify_committed_deadlock_freedom
+        t_wot_ref_notify_committed_deadlock_freedom,
+        t_land_auto_closes_resolves_issues_and_emits_event
     ].
 
 init_per_suite(Config) ->
@@ -643,6 +645,81 @@ t_wot_ref_notify_committed_deadlock_freedom(_Config) ->
     timer:sleep(30),
     ?assertMatch({ok, #{seq := 2, head := Rev2}}, wot_ref:head(Repo, MainRef)),
     ok.
+
+t_land_auto_closes_resolves_issues_and_emits_event(_Config) ->
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+    Repo = <<"forge_land_close_repo">>,
+
+    {ok, #{<<"change_id">> := S0Cid, <<"rev_id">> := S0Rev}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"init.txt">>, <<"0\n">>, <<"seed">>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => S0Cid, <<"expected_change_rev">> => S0Rev
+    }, <<>>),
+
+    {ok, #{<<"num">> := 1}} = wot_api_srv:dispatch(AliceCtx, <<"thread_create">>, #{
+        <<"repo">> => Repo, <<"kind">> => <<"issue">>, <<"title">> => <<"Resolved bug">>, <<"body">> => <<"fix me">>
+    }, <<>>),
+    {ok, #{<<"num">> := 2}} = wot_api_srv:dispatch(AliceCtx, <<"thread_create">>, #{
+        <<"repo">> => Repo, <<"kind">> => <<"issue">>, <<"title">> => <<"Referenced issue">>, <<"body">> => <<"keep open">>
+    }, <<>>),
+
+    {ok, #{<<"change_id">> := Cid, <<"rev_id">> := Rev}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"fix.txt">>, <<"1\n">>, <<"fix bug">>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"thread_link_change">>, #{
+        <<"repo">> => Repo, <<"num">> => 1, <<"change_id">> => Cid, <<"kind">> => <<"resolves">>
+    }, <<>>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"thread_link_change">>, #{
+        <<"repo">> => Repo, <<"num">> => 2, <<"change_id">> => Cid, <<"kind">> => <<"references">>
+    }, <<>>),
+
+    {ok, SubRef} = wot_events:subscribe(self(), [change_landed, issue_updated]),
+    ok = restart_wot_land_with(#{
+        train_collect_ms => 10,
+        max_batch_size => 1,
+        max_parallel_batches => 1,
+        check_runner => fun(_R, _Pairs, _Checks) -> ok end
+    }),
+    try
+        {ok, _} = wot_land:submit(Repo, Cid, Rev, false, AliceCtx),
+        AllEvs = collect_all_wot_events(250, []),
+        ?assert(lists:any(
+            fun({Ev, E}) -> Ev =:= change_landed andalso maps:get(change_id, E, <<>>) =:= Cid end,
+            AllEvs
+        )),
+        ?assert(lists:any(
+            fun({Ev, E}) ->
+                Ev =:= issue_updated
+                    andalso maps:get(num, E, 0) =:= 1
+                    andalso maps:get(status, E, <<>>) =:= <<"closed">>
+            end,
+            AllEvs
+        )),
+        {ok, #{<<"status">> := <<"closed">>, <<"close_reason">> := <<"landed">>, <<"posts">> := Posts1}} =
+            wot_api_srv:dispatch(AliceCtx, <<"thread_get">>, #{<<"repo">> => Repo, <<"num">> => 1}, <<>>),
+        ?assert(lists:any(
+            fun(P) ->
+                B = maps:get(<<"body">>, P, <<>>),
+                binary:match(B, <<"landing at main@2">>) =/= nomatch
+            end,
+            Posts1
+        )),
+        {ok, #{<<"status">> := <<"open">>}} =
+            wot_api_srv:dispatch(AliceCtx, <<"thread_get">>, #{<<"repo">> => Repo, <<"num">> => 2}, <<>>),
+        ok
+    after
+        _ = wot_events:unsubscribe(SubRef)
+    end,
+    ok.
+
+collect_all_wot_events(TimeoutMs, Acc) ->
+    receive
+        {wot_event, EvName, Pay} ->
+            collect_all_wot_events(TimeoutMs, [{EvName, Pay} | Acc])
+    after TimeoutMs ->
+        lists:reverse(Acc)
+    end.
 
 %%--------------------------------------------------------------------
 %% Helpers

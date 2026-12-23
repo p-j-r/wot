@@ -22,12 +22,14 @@ use std::sync::Arc;
 use tempfile::tempdir;
 use wot_derived::{
     AclConfig, AutoApprovePolicy, DERIVE_FENCE_TIMEOUT_MS, DERIVED_KIND_TRIGRAM, DeriveFenceStatus,
-    OwnersMap, PackageAdapter, PackageGraph, RepoConfig, ScipRevIndex, SymbolKind, SymbolRecord, SymbolRole,
-    blame_at_main_seq, blame_cache_key, compute_affected_checks, compute_minimal_input_root,
-    derive_step, derived_key, encode_scip_protobuf_bytes, get_derived_seq, get_path_history,
-    index_revision_ancestry, ingest_scip_binary_for_rev, is_ancestor, merge_base, merge_bases,
+    MAX_BLAME_RANGE_LINES, OwnersMap, PackageAdapter, PackageGraph, RepoConfig, ScipRevIndex,
+    SymbolKind, SymbolRecord, SymbolRole, blame_at_main_seq, blame_cache_key,
+    compute_affected_checks, compute_minimal_input_root, derive_step, derived_key,
+    encode_scip_protobuf_bytes, get_derived_seq, get_path_history, index_revision_ancestry,
+    ingest_scip_binary_for_rev, is_ancestor, load_or_build_scip_index, merge_base, merge_bases,
     parse_check_toml, purge_blame_cache, put_main_seq_entry, read_ancestry_record, read_owners_map,
-    read_pkg_graph, read_ratified_checks_at_main_tip, symbols, symbols_with_acl,
+    read_pkg_graph, read_ratified_checks_at_main_tip, scip_file_shard_key, scip_index_key,
+    scip_manifest_key, scip_symbol_shard_key, slice_blame_lines, symbols, symbols_with_acl,
     wait_for_derived_seq,
 };
 use wot_model::{
@@ -1543,5 +1545,70 @@ fn blame_cache_stores_no_plaintext_and_respects_purge_invariants() {
     assert!(matches!(
         blame_at_main_seq(&store, repo, "secret.txt", 2),
         Err(wot_derived::DerivedError::Store(wot_store::StoreError::Purged(_)))
+    ));
+}
+
+#[test]
+fn phase3_sharded_scip_with_v030_fallback_and_blame_range_cap_enforced() {
+    let dir = tempdir().unwrap();
+    let store = wot_store::FjallPackStore::open(dir.path()).unwrap();
+    let repo = "scale-repo";
+    let by = ByChain::user("alice", "Alice", "alice@example.com");
+
+    // 1. Build a revision with Rust sources in both `pub/` and `secret/`, plus 20-line file for blame slicing.
+    let pub_rs = b"pub fn open_symbol() -> u32 { 1 }\npub struct PublicType;\n".to_vec();
+    let sec_rs = b"pub fn open_symbol() -> u32 { 2 }\n".to_vec();
+    let multi_lines: Vec<u8> = (1..=20).map(|i| format!("line {i}\n")).collect::<String>().into_bytes();
+    let root_tree = store_tree(
+        &store,
+        &BTreeMap::from([
+            ("lines.txt".to_owned(), multi_lines),
+            ("pub/mod.rs".to_owned(), pub_rs),
+            ("secret/mod.rs".to_owned(), sec_rs),
+        ]),
+    );
+    let rev_id = store_rev(&store, root_tree, vec![], vec![], by, "scip & blame");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &root_tree, 100).unwrap();
+
+    // 2. Verify sharded SCIP writes [0x00] manifest + [0x01] per-file + [0x02] symbol buckets, NOT monolithic key.
+    let idx = load_or_build_scip_index(&store, repo, &rev_id).unwrap();
+    assert!(idx.records.len() >= 3);
+    assert!(store.kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id)).unwrap().is_some());
+    assert!(store.kv_get(KvPartition::Derived, &scip_file_shard_key(repo, &rev_id, "pub/mod.rs")).unwrap().is_some());
+    assert!(store.kv_get(KvPartition::Derived, &scip_symbol_shard_key(repo, &rev_id, "open_symbol")).unwrap().is_some());
+    assert!(store.kv_get(KvPartition::Derived, &scip_index_key(repo, &rev_id)).unwrap().is_none());
+
+    // Verify ACL filtering on sharded O(1) symbol lookup!
+    let acls = AclConfig::parse_toml(
+        r#"
+[[repos.scale-repo.rules]]
+path_prefix = "pub/"
+read = ["bob"]
+write = ["bob"]
+
+[[repos.scale-repo.rules]]
+path_prefix = "secret/"
+read = ["alice"]
+write = ["alice"]
+"#,
+    )
+    .unwrap();
+    let bob_hits = symbols_with_acl(&store, Some(&acls), "bob", repo, "open_symbol", &AtSelector::Main(1)).unwrap();
+    assert_eq!(bob_hits.len(), 1);
+    assert_eq!(bob_hits[0].path, "pub/mod.rs");
+
+    // 3. Verify blame range slicing & span limits.
+    let all_blame = blame_at_main_seq(&store, repo, "lines.txt", 1).unwrap();
+    let sliced = slice_blame_lines(all_blame.clone(), Some(5), Some(8)).unwrap();
+    assert_eq!(sliced.len(), 4);
+    assert_eq!(sliced[0].line_no, 5);
+    assert_eq!(sliced[3].line_no, 8);
+    assert!(matches!(
+        slice_blame_lines(all_blame.clone(), Some(1), Some(MAX_BLAME_RANGE_LINES + 1)),
+        Err(wot_derived::DerivedError::LimitExceeded(_))
+    ));
+    assert!(matches!(
+        slice_blame_lines(all_blame, Some(0), Some(2)),
+        Err(wot_derived::DerivedError::ConfigParse(_))
     ));
 }

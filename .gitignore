@@ -9,3 +9,5 @@ apps/wot_core/priv/bin/*
 .DS_Store
 *.swp
 tmp/
+web/node_modules/
+web/dist/

@@ -732,6 +732,7 @@ impl RemoteBrain for TlsBrainClient {
                         line,
                         body: body.to_owned(),
                         thread_id: thread_id.map(|b| ChangeId::from_bytes(b).as_uuid()),
+                        upload_ids: Vec::new(),
                     },
                     Vec::new(),
                 )
@@ -1254,7 +1255,7 @@ impl TlsBrainServer {
                                         Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
-                                WireOp::Comment { repo, change_id, revision_id, path, line, body, thread_id } => {
+                                WireOp::Comment { repo, change_id, revision_id, path, line, body, thread_id, .. } => {
                                     let tid = thread_id.map(|u| *u.as_bytes());
                                     match b.comment(&tok, &repo, ChangeId::from(change_id), revision_id, path.as_deref(), line, &body, tid).await {
                                         Ok(v) => WireReply::ok(req_id.clone(), v),

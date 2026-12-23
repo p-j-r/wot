@@ -26,7 +26,8 @@
     t_derived_seq_250ms_fence/1,
     t_acl_pre_truncation_filtering/1,
     t_grant_mandatory_fs_deny/1,
-    t_radar_collision_handoff_acl_and_comment_move/1
+    t_radar_collision_handoff_acl_and_comment_move/1,
+    t_radar_acl_filter_and_repo_access_gate/1
 ]).
 
 suite() ->
@@ -38,7 +39,8 @@ all() ->
         t_derived_seq_250ms_fence,
         t_acl_pre_truncation_filtering,
         t_grant_mandatory_fs_deny,
-        t_radar_collision_handoff_acl_and_comment_move
+        t_radar_collision_handoff_acl_and_comment_move,
+        t_radar_acl_filter_and_repo_access_gate
     ].
 
 init_per_suite(Config) ->
@@ -618,4 +620,34 @@ t_radar_collision_handoff_acl_and_comment_move(Config) ->
         wot_ct_helpers:transport_close(TlsSock),
         wot_ct_helpers:transport_close(UnixSock)
     end,
+    ok.
+
+%%--------------------------------------------------------------------
+%% 6. Phase 0: `wot_radar` ACL path filtering & repo-level ACL gate
+%%--------------------------------------------------------------------
+
+t_radar_acl_filter_and_repo_access_gate(Config) ->
+    TcDir = proplists:get_value(tc_dir, Config),
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    {BobPub, BobPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"bob">>, <<"Bob">>, <<"bob@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(BobPub)),
+    {ok, _, _, BobCtx} = wot_ct_helpers:login_user_ed25519(<<"bob">>, BobPub, BobPriv),
+
+    AclsPath = filename:join(TcDir, "acls_radar.toml"),
+    AclsToml = <<"[repos.radar_repo]\nrules = [\n  { path_prefix = \"public\", read = [\"*\"], write = [\"*\"] },\n  { path_prefix = \"secrets\", read = [\"alice\"], write = [\"alice\"] }\n]\n\n[repos.alice_only]\nrules = [\n  { path_prefix = \"\", read = [\"alice\"], write = [\"alice\"] }\n]\n">>,
+    ok = file:write_file(AclsPath, AclsToml),
+    {ok, _} = wot_auth:reload_acls(AliceCtx, AclsPath),
+
+    ok = wot_radar:update_workspace(<<"ws-alice">>, <<"radar_repo">>, [<<"public/ok.rs">>, <<"secrets/hidden.rs">>]),
+    {ok, #{<<"active">> := BobHits}} = wot_api_srv:dispatch(BobCtx, <<"radar">>, #{<<"repo">> => <<"radar_repo">>}, <<>>),
+    BobRadarPaths = lists:flatmap(fun(H) -> maps:get(<<"paths">>, H, []) end, BobHits),
+    ?assert(lists:member(<<"public/ok.rs">>, BobRadarPaths)),
+    ?assertNot(lists:member(<<"secrets/hidden.rs">>, BobRadarPaths)),
+
+    %% Unauthorized user is blocked at repo level even on pathless ops like `log` / `export_name_list`.
+    ?assertEqual({error, acl_denied}, wot_api_srv:dispatch(BobCtx, <<"log">>, #{<<"repo">> => <<"alice_only">>}, <<>>)),
+    ?assertEqual({error, acl_denied}, wot_api_srv:dispatch(BobCtx, <<"export_name_list">>, #{<<"repo">> => <<"alice_only">>}, <<>>)),
     ok.

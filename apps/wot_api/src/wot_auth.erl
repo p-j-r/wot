@@ -15,16 +15,28 @@
     start_link/1,
     ensure_started/0,
     stop/0,
-    reset_for_test/0,
     init_brain/3,
     init_brain/4,
     auth_challenge/2,
+    auth_challenge/3,
     challenge_signing_bytes/1,
     build_signin_tuple_cbor/6,
     auth_verify/3,
     session_delegate/3,
     revoke_session/1,
+    mint_web_login_code/1,
+    redeem_web_login_code/1,
+    webauthn_cred_put/2,
+    webauthn_cred_get/1,
+    webauthn_cred_list/1,
+    webauthn_cred_revoke/2,
+    webauthn_cred_update_sign_count/3,
+    webauthn_session_mint/3,
+    webauthn_stepup_record/3,
+    revoke_all_user_sessions/1,
+    auth_me/1,
     authenticate_token/1,
+    authenticate_token/2,
     authenticate_unix_token/1,
     authenticate_machine_cert/1,
     authenticate_machine_pubkey/1,
@@ -46,13 +58,22 @@
     get_acl_epoch/0,
     check_acl_read/3,
     check_acl_write/3,
+    has_repo_access/2,
+    is_repo_restricted/1,
     acl_domain_hash/2,
     check_no_agent_token/1,
     set_hardware_key_policy/2,
-    set_repo_policy_for_test/2,
     principal_string/1,
     caller_principal_json/1
 ]).
+
+-ifdef(TEST).
+-export([
+    reset_for_test/0,
+    set_repo_policy_for_test/2,
+    set_user_email_for_test/2
+]).
+-endif.
 
 -export([
     init/1,
@@ -68,6 +89,7 @@
 -define(TAB_CHALLENGES, wot_auth_challenges).
 -define(TAB_META, wot_auth_meta).
 -define(TAB_TOKENS_FILE, wot_auth_tokens_file).
+-define(TAB_WEB_CODES, wot_auth_web_codes).
 
 -define(AUTH_DOMAIN, <<"wot-auth-v1">>).
 -define(LOGIN_NAMESPACE, <<"wot-login-v1">>).
@@ -76,6 +98,12 @@
 -define(MAX_CHALLENGES, 4096).
 -define(DEFAULT_SESSION_TTL_NS, 43200000000000).  %% 12 hours
 -define(DEFAULT_HW_FRESH_SECS, 900).
+-define(SESSION_GC_INTERVAL_MS, 60000).
+-define(CHALLENGE_WINDOW_NS, 60000000000).        %% 60 seconds
+-define(CHALLENGE_MAX_PER_WINDOW, 20).
+-define(WEB_CODE_TTL_NS, 60000000000).            %% 60 seconds
+-define(MAX_WEB_CODES, 2048).
+-define(MAX_USER_WEB_SESSIONS, 16).
 
 -record(user_rec, {
     user_id :: binary(),
@@ -98,7 +126,9 @@
     login_key_fp :: binary(),
     login_ns :: integer(),
     hw_flags :: non_neg_integer(),
-    parent_sha256 :: binary() | undefined
+    parent_sha256 :: binary() | undefined,
+    auth_method_u8 = 0 :: non_neg_integer(),
+    channel_u8 = 0 :: non_neg_integer()
 }).
 
 -record(machine_rec, {
@@ -123,7 +153,19 @@
 }).
 
 -record(state, {
-    opts :: map()
+    opts :: map(),
+    challenge_buckets = #{} :: map(),
+    gc_timer :: reference() | undefined
+}).
+
+-record(web_code_rec, {
+    code_sha256 :: binary(),
+    user_id :: binary(),
+    login_key_fp :: binary(),
+    hw_flags :: non_neg_integer(),
+    login_ns :: integer(),
+    auth_method_u8 :: non_neg_integer(),
+    exp_ns :: integer()
 }).
 
 %%--------------------------------------------------------------------
@@ -164,11 +206,13 @@ stop() ->
             end
     end.
 
+-ifdef(TEST).
 %% @doc Clear in-memory auth state for isolated unit test runs.
 -spec reset_for_test() -> ok.
 reset_for_test() ->
     {ok, Pid} = ensure_started(),
     gen_server:call(Pid, reset_for_test).
+-endif.
 
 %%--------------------------------------------------------------------
 %% Brain Bootstrap & Login (`wotd init`, `auth_challenge`, `auth_verify`)
@@ -191,14 +235,22 @@ init_brain(UserId0, DisplayName0, Email0, LoginKey0) ->
 -spec auth_challenge(binary() | string(), binary() | string()) ->
     {ok, map()} | {error, term()}.
 auth_challenge(UserId0, PubKey0) ->
+    auth_challenge(UserId0, PubKey0, <<"local">>).
+
+-spec auth_challenge(binary() | string(), binary() | string(), binary() | string()) ->
+    {ok, map()} | {error, term()}.
+auth_challenge(UserId0, PubKey0, PeerIp0) ->
     UserId = to_bin(UserId0),
     PubKey = to_bin_raw(PubKey0),
+    PeerIp = to_bin(PeerIp0),
     case is_agent_token_like(UserId) orelse is_agent_token_like(PubKey) of
         true ->
             {error, user_session_required};
+        false when UserId =:= <<"@brain">>; UserId =:= <<>> ->
+            {error, unauthenticated};
         false ->
             {ok, Pid} = ensure_started(),
-            gen_server:call(Pid, {auth_challenge, UserId, PubKey})
+            gen_server:call(Pid, {auth_challenge, UserId, PubKey, PeerIp})
     end.
 
 %% @doc Return the canonical deterministic-CBOR sign-in tuple bytes for a pending `ChallengeId`.
@@ -330,29 +382,205 @@ session_delegate(_Parent, _Grant, _BadTtl) ->
     {error, path_invalid}.
 
 %% @doc Revoke a session token (transitively invalidating all child agent sessions).
--spec revoke_session(binary() | string()) -> ok.
+-spec revoke_session(binary() | string() | map()) -> ok | {error, term()}.
+revoke_session(#{token_sha256 := Sha}) when is_binary(Sha), byte_size(Sha) =:= 32 ->
+    {ok, Pid} = ensure_started(),
+    gen_server:call(Pid, {revoke_session_sha, Sha});
 revoke_session(Token0) ->
     {ok, Pid} = ensure_started(),
-    gen_server:call(Pid, {revoke_session, to_bin(Token0)}).
+    gen_server:call(Pid, {revoke_session_sha, crypto:hash(sha256, to_bin(Token0))}).
+
+%% @doc Mint a single-use 60-second CLI-brokered web login code (`wot auth web`, §2.2).
+%% Strictly requires a human user's own session; refuses agents and `tokens_file`.
+-spec mint_web_login_code(map() | binary() | string()) -> {ok, map()} | {error, term()}.
+mint_web_login_code(CallerOrTok) ->
+    case resolve_parent_ctx(CallerOrTok) of
+        {error, _} = Err ->
+            Err;
+        {ok, CallerCtx} ->
+            Kind = maps:get(principal_kind, CallerCtx, undefined),
+            Via = maps:get(via, CallerCtx, []),
+            Source = maps:get(source, CallerCtx, session),
+            case Kind =:= user andalso Via =:= [] andalso Source =/= tokens_file of
+                false ->
+                    {error, user_session_required};
+                true ->
+                    case ensure_active_user_ctx(CallerCtx) of
+                        {error, _} = Err ->
+                            Err;
+                        {ok, _UserRec, NowNs} ->
+                            {ok, Pid} = ensure_started(),
+                            gen_server:call(Pid, {mint_web_login_code, CallerCtx, NowNs})
+                    end
+            end
+    end.
+
+%% @doc Redeem a single-use 60-second web login code into a `wot_web_*` session
+%% (`channel_u8 = 1`, inheriting `hw_flags`/`login_ns`) and return CSRF token + user info.
+-spec redeem_web_login_code(binary() | string()) -> {ok, map()} | {error, term()}.
+redeem_web_login_code(Code0) ->
+    case is_agent_token_like(Code0) of
+        true ->
+            {error, user_session_required};
+        false ->
+            case wot_audit:check_writable() of
+                {error, audit_failed} = AuditErr ->
+                    AuditErr;
+                ok ->
+                    {ok, Pid} = ensure_started(),
+                    gen_server:call(Pid, {redeem_web_login_code, to_bin(Code0)})
+            end
+    end.
+
+-spec webauthn_cred_put(map() | binary(), map()) -> {ok, map()} | {error, term()}.
+webauthn_cred_put(CallerOrTok, Args) ->
+    with_active_user_ctx(CallerOrTok, fun(Ctx) ->
+        {ok, _} = ensure_started(),
+        gen_server:call(?MODULE, {webauthn_cred_put, Ctx, Args})
+    end).
+
+-spec webauthn_cred_get(binary() | string()) -> {ok, map()} | {error, term()}.
+webauthn_cred_get(CredShaHex0) ->
+    {ok, _} = ensure_started(),
+    gen_server:call(?MODULE, {webauthn_cred_get, to_bin(CredShaHex0)}).
+
+-spec webauthn_cred_list(map() | binary()) -> {ok, map()} | {error, term()}.
+webauthn_cred_list(CallerOrTok) ->
+    with_active_user_ctx(CallerOrTok, fun(Ctx) ->
+        {ok, _} = ensure_started(),
+        gen_server:call(?MODULE, {webauthn_cred_list, Ctx})
+    end).
+
+-spec webauthn_cred_revoke(map() | binary(), binary() | string()) -> {ok, map()} | {error, term()}.
+webauthn_cred_revoke(CallerOrTok, CredShaHex0) ->
+    with_active_user_ctx(CallerOrTok, fun(Ctx) ->
+        {ok, _} = ensure_started(),
+        gen_server:call(?MODULE, {webauthn_cred_revoke, Ctx, to_bin(CredShaHex0)})
+    end).
+
+-spec webauthn_cred_update_sign_count(binary() | string(), non_neg_integer(), boolean()) ->
+    {ok, map()} | {error, term()}.
+webauthn_cred_update_sign_count(CredShaHex0, NewCount, BackupState) ->
+    {ok, _} = ensure_started(),
+    gen_server:call(?MODULE, {webauthn_cred_update_sign_count, to_bin(CredShaHex0), NewCount, BackupState =:= true}).
+
+-spec webauthn_session_mint(binary() | string(), non_neg_integer(), binary() | string() | undefined) ->
+    {ok, map()} | {error, term()}.
+webauthn_session_mint(CredShaHex0, HwFlags, ActionNoteOpt) ->
+    {ok, _} = ensure_started(),
+    NoteBin = case maybe_bin(ActionNoteOpt) of
+        undefined -> <<>>;
+        B -> B
+    end,
+    gen_server:call(?MODULE, {webauthn_session_mint, to_bin(CredShaHex0), HwFlags, NoteBin}).
+
+-spec webauthn_stepup_record(map() | binary(), non_neg_integer(), binary() | string()) ->
+    {ok, map()} | {error, term()}.
+webauthn_stepup_record(CallerOrTok, HwFlags, ActionDigest0) ->
+    with_active_user_ctx(CallerOrTok, fun(Ctx) ->
+        {ok, _} = ensure_started(),
+        gen_server:call(?MODULE, {webauthn_stepup_record, Ctx, HwFlags, to_bin(ActionDigest0)})
+    end).
+
+%% @doc Revoke all sessions belonging to the authenticated user (`POST /api/v1/auth/logout_all`).
+-spec revoke_all_user_sessions(map() | binary() | string()) -> ok | {error, term()}.
+revoke_all_user_sessions(CallerOrTok) ->
+    case resolve_parent_ctx(CallerOrTok) of
+        {error, _} = Err ->
+            Err;
+        {ok, CallerCtx} ->
+            Kind = maps:get(principal_kind, CallerCtx, undefined),
+            Via = maps:get(via, CallerCtx, []),
+            Source = maps:get(source, CallerCtx, session),
+            case Kind =:= user andalso Via =:= [] andalso Source =/= tokens_file of
+                false ->
+                    {error, user_session_required};
+                true ->
+                    UserId = maps:get(user_id, CallerCtx),
+                    {ok, Pid} = ensure_started(),
+                    gen_server:call(Pid, {revoke_all_user_sessions, UserId})
+            end
+    end.
+
+%% @doc Return authenticated caller profile, live security epochs, and session-bound CSRF token.
+-spec auth_me(map()) -> {ok, map()} | {error, unauthenticated}.
+auth_me(CallerCtx) when is_map(CallerCtx) ->
+    {ok, _} = ensure_started(),
+    Uid = to_bin(maps:get(user_id, CallerCtx, <<>>)),
+    case Uid of
+        <<>> ->
+            {error, unauthenticated};
+        _ ->
+            UserMap = case get_user(Uid) of
+                {ok, UM} -> UM;
+                {error, not_found} ->
+                    #{
+                        <<"user_id">> => Uid,
+                        <<"display_name">> => to_bin(maps:get(user_name, CallerCtx, Uid)),
+                        <<"email">> => to_bin(maps:get(user_email, CallerCtx, <<>>)),
+                        <<"brain_owner">> => maps:get(brain_owner, CallerCtx, false) =:= true,
+                        <<"disabled">> => false
+                    }
+            end,
+            Csrf = case maps:get(token_sha256, CallerCtx, undefined) of
+                Sha when is_binary(Sha), byte_size(Sha) =:= 32 -> compute_csrf_token(Sha);
+                _ -> <<>>
+            end,
+            PurgeEpoch = case whereis(wot_gc) of
+                P when is_pid(P) ->
+                    try wot_gc:purge_epoch() catch _:_ -> 0 end;
+                undefined ->
+                    0
+            end,
+            {ok, #{
+                <<"user">> => UserMap,
+                <<"principal">> => principal_string(CallerCtx),
+                <<"principal_kind">> => atom_to_binary(maps:get(principal_kind, CallerCtx, user), utf8),
+                <<"hw_flags">> => maps:get(hw_flags, CallerCtx, 0),
+                <<"login_ns">> => maps:get(login_ns, CallerCtx, 0),
+                <<"expires_ns">> => maps:get(expires_ns, CallerCtx, 0),
+                <<"auth_method_u8">> => maps:get(auth_method_u8, CallerCtx, 0),
+                <<"channel_u8">> => maps:get(channel_u8, CallerCtx, 0),
+                <<"acl_epoch">> => get_acl_epoch(),
+                <<"purge_epoch">> => PurgeEpoch,
+                <<"csrf_token">> => Csrf
+            }}
+    end;
+auth_me(_) ->
+    {error, unauthenticated}.
 
 %% @doc Authenticate a bearer token (walks transitive parent revocation, `expires_ns`,
-%% disabled user, and verifies `login_key_fp` still matches an active user `login_key`).
+%% disabled user, credential active state, and channel binding).
 -spec authenticate_token(binary() | string()) -> {ok, map()} | {error, unauthenticated}.
 authenticate_token(Token0) ->
+    authenticate_token(Token0, cli).
+
+-spec authenticate_token(binary() | string(), cli | web) -> {ok, map()} | {error, unauthenticated}.
+authenticate_token(Token0, Channel) when Channel =:= cli; Channel =:= web ->
     {ok, _} = ensure_started(),
     Token = to_bin(Token0),
     case byte_size(Token) of
         0 ->
             {error, unauthenticated};
         _ ->
-            TokenSha = crypto:hash(sha256, Token),
-            NowNs = erlang:system_time(nanosecond),
-            case lookup_session_by_hash(TokenSha) of
-                {ok, SessRec} ->
-                    validate_session_chain(SessRec, NowNs, []);
-                not_found ->
-                    %% Static `tokens_file` entries are strictly disallowed on TLS bearer auth.
-                    {error, unauthenticated}
+            case token_prefix_matches_channel(Token, Channel) of
+                false ->
+                    {error, unauthenticated};
+                true ->
+                    TokenSha = crypto:hash(sha256, Token),
+                    NowNs = erlang:system_time(nanosecond),
+                    case lookup_session_by_hash(TokenSha) of
+                        {ok, #session_rec{channel_u8 = ChanU8} = SessRec} ->
+                            case session_channel_matches(ChanU8, Channel) of
+                                false ->
+                                    {error, unauthenticated};
+                                true ->
+                                    validate_session_chain(SessRec, NowNs, [])
+                            end;
+                        not_found ->
+                            %% Static `tokens_file` entries are strictly disallowed on TLS & Web bearer auth.
+                            {error, unauthenticated}
+                    end
             end
     end.
 
@@ -682,6 +910,48 @@ check_acl_read(Repo0, UserId0, Path0) ->
 check_acl_write(Repo0, UserId0, Path0) ->
     check_acl_access(write, to_bin(Repo0), to_bin(UserId0), to_bin(Path0)).
 
+%% @doc Return `true` when `Repo` has explicit ACL rules in `config/acls.toml`.
+-spec is_repo_restricted(binary() | string()) -> boolean().
+is_repo_restricted(Repo0) ->
+    Repo = to_bin(Repo0),
+    Acls = get_acls_map(),
+    ReposMap = maps:get(<<"repos">>, Acls, #{}),
+    case maps:find(Repo, ReposMap) of
+        {ok, RepoEntry} ->
+            maps:get(<<"rules">>, RepoEntry, []) =/= [];
+        error ->
+            false
+    end.
+
+%% @doc Repo-level ACL check: exempts internal `<<"@brain">>` reader; on restricted repos requires
+%% at least one ACL rule mentioning `UserId` (or a group containing `UserId`, or `*`) on `read` or `write`.
+-spec has_repo_access(binary() | string(), binary() | string()) -> boolean().
+has_repo_access(_Repo0, <<"@brain">>) ->
+    true;
+has_repo_access(Repo0, UserId0) ->
+    Repo = to_bin(Repo0),
+    UserId = to_bin(UserId0),
+    Acls = get_acls_map(),
+    ReposMap = maps:get(<<"repos">>, Acls, #{}),
+    case maps:find(Repo, ReposMap) of
+        error ->
+            true;
+        {ok, RepoEntry} ->
+            case maps:get(<<"rules">>, RepoEntry, []) of
+                [] ->
+                    true;
+                Rules ->
+                    lists:any(
+                        fun(Rule) ->
+                            ReadP = maps:get(<<"read">>, Rule, []),
+                            WriteP = maps:get(<<"write">>, Rule, []),
+                            user_matches_owners(UserId, ReadP ++ WriteP)
+                        end,
+                        Rules
+                    )
+            end
+    end.
+
 %% @doc Compute deterministic 32-byte `acl_domain_hash` for `(Repo, PathPrefixOrRoot)` (§22.1).
 -spec acl_domain_hash(binary() | string(), binary() | string()) -> binary().
 acl_domain_hash(Repo0, Path0) ->
@@ -747,17 +1017,23 @@ expand_acl_principals(Items, Groups) ->
 %% @doc Set brain-wide `hardware_key_for_owner_actions` and `hardware_login_fresh_secs` at runtime.
 -spec set_hardware_key_policy(boolean(), pos_integer()) -> ok.
 set_hardware_key_policy(Required, FreshSecs) when is_boolean(Required), is_integer(FreshSecs), FreshSecs > 0 ->
-    {ok, _} = ensure_started(),
-    ets:insert(?TAB_META, {hw_policy, Required, FreshSecs}),
-    ok.
+    {ok, Pid} = ensure_started(),
+    gen_server:call(Pid, {set_hardware_key_policy, Required, FreshSecs}).
 
+-ifdef(TEST).
 %% @doc Seed per-repository `OWNERS` / `hardware_key_for_owner_actions` policy for standalone tests.
 %% `PolicyMap` supports `#{root_owners => [<<"alice">>], dir_owners => #{<<"sub">> => #{owners => [...], inherit => true}}, hardware_key_for_owner_actions => Bool, protected_paths => [...]}`.
 -spec set_repo_policy_for_test(binary() | string(), map()) -> ok.
 set_repo_policy_for_test(Repo0, PolicyMap) when is_map(PolicyMap) ->
-    {ok, _} = ensure_started(),
-    ets:insert(?TAB_META, {{repo_policy, to_bin(Repo0)}, PolicyMap}),
-    ok.
+    {ok, Pid} = ensure_started(),
+    gen_server:call(Pid, {set_repo_policy_for_test, to_bin(Repo0), PolicyMap}).
+
+%% @doc Update user email in protected ETS and engine during tests.
+-spec set_user_email_for_test(binary() | string(), binary() | string()) -> ok | {error, not_found}.
+set_user_email_for_test(UserId0, Email0) ->
+    {ok, Pid} = ensure_started(),
+    gen_server:call(Pid, {set_user_email_for_test, to_bin(UserId0), to_bin(Email0)}).
+-endif.
 
 %% @doc Format a caller context as canonical §19.1 principal string (`user:alice`, `session:s1<user:alice`, `machine:m1`).
 -spec principal_string(map()) -> binary().
@@ -842,27 +1118,35 @@ caller_principal_json(Ctx) when is_map(Ctx) ->
 %%--------------------------------------------------------------------
 
 init(Opts) ->
+    ok = ensure_pg_started(),
+    _ = try pg:join(wot_auth_events, self()) catch _:_ -> ok end,
     init_ets_tables(),
-    load_initial_config(Opts, true),
-    {ok, #state{opts = Opts}}.
+    InitialOwners = load_initial_config(Opts),
+    hydrate_from_engine(),
+    seed_initial_owners(InitialOwners),
+    GcTimer = erlang:send_after(?SESSION_GC_INTERVAL_MS, self(), gc_expired_sessions),
+    {ok, #state{opts = Opts, gc_timer = GcTimer}}.
 
-handle_call(reset_for_test, _From, State) ->
-    ets:delete_all_objects(?TAB_USERS),
-    ets:delete_all_objects(?TAB_SESSIONS),
-    ets:delete_all_objects(?TAB_MACHINES),
-    ets:delete_all_objects(?TAB_CHALLENGES),
-    ets:delete_all_objects(?TAB_META),
-    ets:delete_all_objects(?TAB_TOKENS_FILE),
-    load_initial_config(State#state.opts, false),
+handle_call({set_hardware_key_policy, Required, FreshSecs}, _From, State) ->
+    ets:insert(?TAB_META, {hw_policy, Required, FreshSecs}),
     {reply, ok, State};
+
+handle_call({load_and_cache_user, UserId}, _From, State) ->
+    {reply, load_and_cache_user(UserId), State};
+
+handle_call({load_and_cache_session, TokenSha}, _From, State) ->
+    {reply, load_and_cache_session(TokenSha), State};
+
+handle_call({load_and_cache_machine, MachineId}, _From, State) ->
+    {reply, load_and_cache_machine(MachineId), State};
 
 handle_call({init_brain, UserId, DisplayName, Email, LoginKeyBin}, _From, State) ->
     Res = do_init_brain(UserId, DisplayName, Email, LoginKeyBin),
     {reply, Res, State};
 
-handle_call({auth_challenge, UserId, PubKeyBin}, _From, State) ->
-    Res = do_auth_challenge(UserId, PubKeyBin),
-    {reply, Res, State};
+handle_call({auth_challenge, UserId, PubKeyBin, PeerIp}, _From, State) ->
+    {Res, State1} = do_auth_challenge(UserId, PubKeyBin, PeerIp, State),
+    {reply, Res, State1};
 
 handle_call({auth_verify, ChallengeId, PubKeyBin, SigBin}, _From, State) ->
     Res = do_auth_verify(ChallengeId, PubKeyBin, SigBin),
@@ -872,17 +1156,49 @@ handle_call({mint_delegated_session, ParentCtx, NarrowedGrant, TtlSecs}, _From, 
     Res = do_mint_delegated(ParentCtx, NarrowedGrant, TtlSecs),
     {reply, Res, State};
 
-handle_call({revoke_session, Token}, _From, State) ->
-    TokenSha = crypto:hash(sha256, Token),
-    case lookup_session_by_hash(TokenSha) of
-        {ok, Rec} ->
-            Rec1 = Rec#session_rec{revoked = true},
-            ets:insert(?TAB_SESSIONS, Rec1),
-            persist_session_to_engine(Rec1);
-        not_found ->
-            ok
-    end,
-    {reply, ok, State};
+handle_call({revoke_session_sha, TokenSha}, _From, State) ->
+    Reply = revoke_session_by_sha(TokenSha),
+    {reply, Reply, State};
+
+handle_call({mint_web_login_code, CallerCtx, NowNs}, _From, State) ->
+    Res = do_mint_web_login_code(CallerCtx, NowNs),
+    {reply, Res, State};
+
+handle_call({redeem_web_login_code, CodeBin}, _From, State) ->
+    Res = do_redeem_web_login_code(CodeBin),
+    {reply, Res, State};
+
+handle_call({webauthn_cred_put, CallerCtx, Args}, _From, State) ->
+    Res = do_webauthn_cred_put(CallerCtx, Args),
+    {reply, Res, State};
+
+handle_call({webauthn_cred_get, CredShaHex}, _From, State) ->
+    Res = do_webauthn_cred_get(CredShaHex),
+    {reply, Res, State};
+
+handle_call({webauthn_cred_list, CallerCtx}, _From, State) ->
+    Res = do_webauthn_cred_list(CallerCtx),
+    {reply, Res, State};
+
+handle_call({webauthn_cred_revoke, CallerCtx, CredShaHex}, _From, State) ->
+    Res = do_webauthn_cred_revoke(CallerCtx, CredShaHex),
+    {reply, Res, State};
+
+handle_call({webauthn_cred_update_sign_count, CredShaHex, NewCount, BackupState}, _From, State) ->
+    Res = do_webauthn_cred_update_sign_count(CredShaHex, NewCount, BackupState),
+    {reply, Res, State};
+
+handle_call({webauthn_session_mint, CredShaHex, HwFlags, NoteBin}, _From, State) ->
+    Res = do_webauthn_session_mint(CredShaHex, HwFlags, NoteBin),
+    {reply, Res, State};
+
+handle_call({webauthn_stepup_record, CallerCtx, HwFlags, ActionDigest}, _From, State) ->
+    Res = do_webauthn_stepup_record(CallerCtx, HwFlags, ActionDigest),
+    {reply, Res, State};
+
+handle_call({revoke_all_user_sessions, UserId}, _From, State) ->
+    Res = do_revoke_all_user_sessions(UserId),
+    {reply, Res, State};
 
 handle_call({user_add, CallerStr, UserId, DisplayName, Email, LoginKeyBin, BrainOwner}, _From, State) ->
     Res = handle_user_add(CallerStr, UserId, DisplayName, Email, LoginKeyBin, BrainOwner),
@@ -912,15 +1228,68 @@ handle_call({reload_tokens_file, Path}, _From, State) ->
     load_tokens_file(Path),
     {reply, ok, State};
 
-handle_call(_Req, _From, State) ->
+handle_call(Req, _From, State) ->
+    handle_maybe_test_call(Req, State).
+
+-ifdef(TEST).
+handle_maybe_test_call(reset_for_test, State) ->
+    ets:delete_all_objects(?TAB_USERS),
+    ets:delete_all_objects(?TAB_SESSIONS),
+    ets:delete_all_objects(?TAB_MACHINES),
+    ets:delete_all_objects(?TAB_CHALLENGES),
+    ets:delete_all_objects(?TAB_META),
+    ets:delete_all_objects(?TAB_TOKENS_FILE),
+    ets:delete_all_objects(?TAB_WEB_CODES),
+    InitialOwners = load_initial_config(State#state.opts),
+    seed_initial_owners(InitialOwners),
+    {reply, ok, State#state{challenge_buckets = #{}}};
+handle_maybe_test_call({set_repo_policy_for_test, Repo, PolicyMap}, State) ->
+    ets:insert(?TAB_META, {{repo_policy, Repo}, PolicyMap}),
+    {reply, ok, State};
+handle_maybe_test_call({set_user_email_for_test, UserId, Email}, State) ->
+    Reply = case lookup_user_rec_local(UserId) of
+        {ok, U} ->
+            U1 = U#user_rec{email = Email},
+            ets:insert(?TAB_USERS, U1),
+            _ = persist_user_to_engine(U1),
+            ok;
+        not_found ->
+            {error, not_found}
+    end,
+    {reply, Reply, State};
+handle_maybe_test_call(_Req, State) ->
     {reply, {error, unsupported}, State}.
+-else.
+handle_maybe_test_call(_Req, State) ->
+    {reply, {error, unsupported}, State}.
+-endif.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
+handle_info(gc_expired_sessions, #state{challenge_buckets = Buckets0} = State) ->
+    NowNs = erlang:system_time(nanosecond),
+    gc_expired_sessions_now(NowNs),
+    Cutoff = NowNs - ?CHALLENGE_WINDOW_NS,
+    Buckets1 = maps:filter(
+        fun(_K, TsList) ->
+            lists:any(fun(T) -> T > Cutoff end, TsList)
+        end,
+        Buckets0
+    ),
+    NewTimer = erlang:send_after(?SESSION_GC_INTERVAL_MS, self(), gc_expired_sessions),
+    {noreply, State#state{challenge_buckets = Buckets1, gc_timer = NewTimer}};
+handle_info({auth_invalidation, Kind, Info}, State) ->
+    apply_auth_invalidation(Kind, Info),
+    {noreply, State};
 handle_info(_Info, State) ->
     {noreply, State}.
 
+terminate(_Reason, #state{gc_timer = Timer}) ->
+    case Timer of
+        undefined -> ok;
+        Ref -> _ = erlang:cancel_timer(Ref), ok
+    end;
 terminate(_Reason, _State) ->
     ok.
 
@@ -929,12 +1298,13 @@ terminate(_Reason, _State) ->
 %%--------------------------------------------------------------------
 
 init_ets_tables() ->
-    ensure_table(?TAB_USERS, [named_table, public, set, {keypos, #user_rec.user_id}, {read_concurrency, true}]),
-    ensure_table(?TAB_SESSIONS, [named_table, public, set, {keypos, #session_rec.token_sha256}, {read_concurrency, true}]),
-    ensure_table(?TAB_MACHINES, [named_table, public, set, {keypos, #machine_rec.machine_id}, {read_concurrency, true}]),
-    ensure_table(?TAB_CHALLENGES, [named_table, public, set, {keypos, #challenge_rec.challenge_id}]),
-    ensure_table(?TAB_META, [named_table, public, set, {read_concurrency, true}]),
-    ensure_table(?TAB_TOKENS_FILE, [named_table, public, set, {read_concurrency, true}]),
+    ensure_table(?TAB_USERS, [named_table, protected, set, {keypos, #user_rec.user_id}, {read_concurrency, true}]),
+    ensure_table(?TAB_SESSIONS, [named_table, protected, set, {keypos, #session_rec.token_sha256}, {read_concurrency, true}]),
+    ensure_table(?TAB_MACHINES, [named_table, protected, set, {keypos, #machine_rec.machine_id}, {read_concurrency, true}]),
+    ensure_table(?TAB_CHALLENGES, [named_table, protected, set, {keypos, #challenge_rec.challenge_id}]),
+    ensure_table(?TAB_META, [named_table, protected, set, {read_concurrency, true}]),
+    ensure_table(?TAB_TOKENS_FILE, [named_table, protected, set, {read_concurrency, true}]),
+    ensure_table(?TAB_WEB_CODES, [named_table, protected, set, {keypos, #web_code_rec.code_sha256}]),
     ok.
 
 ensure_table(Name, Opts) ->
@@ -946,7 +1316,7 @@ ensure_table(Name, Opts) ->
             ok
     end.
 
-load_initial_config(Opts, Hydrate) ->
+load_initial_config(Opts) ->
     WotdCfg = read_wotd_toml(),
     LoginCfg = maps:get(<<"login">>, WotdCfg, #{}),
     HwReq = maps:get(
@@ -987,14 +1357,8 @@ load_initial_config(Opts, Hydrate) ->
         TP -> to_string(TP)
     end,
     load_tokens_file(TokensPath),
-    case Hydrate of
-        true -> hydrate_from_engine();
-        false -> ok
-    end,
     ServerCfg = maps:get(<<"server">>, WotdCfg, #{}),
-    InitialOwners = maps:get(<<"initial_brain_owners">>, ServerCfg, []),
-    seed_initial_owners(InitialOwners),
-    ok.
+    maps:get(<<"initial_brain_owners">>, ServerCfg, []).
 
 seed_initial_owners([]) ->
     ok;
@@ -1014,9 +1378,14 @@ seed_initial_owners([Entry0 | Rest]) ->
                                 brain_owner = true,
                                 disabled = false
                             },
-                            case ets:insert_new(?TAB_USERS, Rec) of
-                                true -> persist_user_to_engine(Rec);
-                                false -> ok
+                            case ets:lookup(?TAB_USERS, UserId) of
+                                [] ->
+                                    case persist_user_to_engine(Rec) of
+                                        ok -> ets:insert(?TAB_USERS, Rec);
+                                        _ -> ok
+                                    end;
+                                _ ->
+                                    ok
                             end;
                         _ ->
                             ok
@@ -1087,49 +1456,69 @@ do_init_brain(UserId, DisplayName, Email, LoginKeyBin) ->
                                 brain_owner = true,
                                 disabled = false
                             },
-                            ets:insert(?TAB_USERS, Rec),
-                            persist_user_to_engine(Rec),
-                            {ok, user_to_map(Rec)}
+                            case persist_user_to_engine(Rec) of
+                                ok ->
+                                    ets:insert(?TAB_USERS, Rec),
+                                    {ok, user_to_map(Rec)};
+                                {error, _} = PersistErr ->
+                                    PersistErr
+                            end
                     end
             end
     end.
 
-do_auth_challenge(UserId, PubKeyBin) ->
-    case lookup_user_rec(UserId) of
-        not_found ->
-            {error, unauthenticated};
-        {ok, #user_rec{disabled = true}} ->
-            {error, unauthenticated};
-        {ok, #user_rec{login_keys = StoredKeys}} ->
-            case match_user_login_key(PubKeyBin, StoredKeys) of
-                error ->
-                    {error, unauthenticated};
-                {ok, MatchedStoredKey} ->
-                    {SpkiRaw, SpkiHex} = current_brain_spki(),
-                    Nonce = crypto:strong_rand_bytes(32),
-                    NonceB64 = base64:encode(Nonce),
-                    ChallengeId = hex_encode(crypto:strong_rand_bytes(16)),
-                    NowNs = erlang:system_time(nanosecond),
-                    ExpNs = NowNs + ?CHALLENGE_TTL_NS,
-                    prune_challenges(NowNs),
-                    Rec = #challenge_rec{
-                        challenge_id = ChallengeId,
-                        user_id = UserId,
-                        pubkey_input = PubKeyBin,
-                        matched_stored_key = MatchedStoredKey,
-                        brain_spki_raw = SpkiRaw,
-                        brain_spki_hex = SpkiHex,
-                        nonce = Nonce,
-                        nonce_b64 = NonceB64,
-                        exp_ns = ExpNs
-                    },
-                    ets:insert(?TAB_CHALLENGES, Rec),
-                    {ok, #{
-                        <<"challenge_id">> => ChallengeId,
-                        <<"nonce_b64">> => NonceB64,
-                        <<"brain_spki_sha256">> => SpkiHex,
-                        <<"exp_ns">> => ExpNs
-                    }}
+do_auth_challenge(UserId, PubKeyBin, PeerIp, #state{challenge_buckets = Buckets0} = State) ->
+    NowNs = erlang:system_time(nanosecond),
+    case check_challenge_rate_limit(UserId, PeerIp, NowNs, Buckets0) of
+        {rate_limited, Buckets1} ->
+            {{error, {lease_rejected, <<"too many auth challenges; retry shortly">>}}, State#state{challenge_buckets = Buckets1}};
+        {ok, Buckets1} ->
+            State1 = State#state{challenge_buckets = Buckets1},
+            case UserId =:= <<"@brain">> of
+                true ->
+                    {{error, unauthenticated}, State1};
+                false ->
+                    Res = case lookup_user_rec_local(UserId) of
+                        not_found ->
+                            {error, unauthenticated};
+                        {ok, #user_rec{disabled = true}} ->
+                            {error, unauthenticated};
+                        {ok, #user_rec{login_keys = StoredKeys}} ->
+                            case match_user_login_key(PubKeyBin, StoredKeys) of
+                                error ->
+                                    {error, unauthenticated};
+                                {ok, MatchedStoredKey} ->
+                                    case current_brain_spki() of
+                                        {error, _} ->
+                                            {error, brain_unreachable};
+                                        {ok, {SpkiRaw, SpkiHex}} ->
+                                            Nonce = crypto:strong_rand_bytes(32),
+                                            NonceB64 = base64:encode(Nonce),
+                                            ChallengeId = hex_encode(crypto:strong_rand_bytes(16)),
+                                            ExpNs = NowNs + ?CHALLENGE_TTL_NS,
+                                            prune_challenges(NowNs),
+                                            Rec = #challenge_rec{
+                                                challenge_id = ChallengeId,
+                                                user_id = UserId,
+                                                pubkey_input = PubKeyBin,
+                                                matched_stored_key = MatchedStoredKey,
+                                                brain_spki_raw = SpkiRaw,
+                                                brain_spki_hex = SpkiHex,
+                                                nonce = Nonce,
+                                                nonce_b64 = NonceB64,
+                                                exp_ns = ExpNs
+                                            },
+                                            ets:insert(?TAB_CHALLENGES, Rec),
+                                            {ok, #{
+                                                <<"challenge_id">> => ChallengeId,
+                                                <<"nonce_b64">> => NonceB64,
+                                                <<"brain_spki_sha256">> => SpkiHex,
+                                                <<"exp_ns">> => ExpNs
+                                            }}
+                                    end
+                            end
+                    end,
+                    {Res, State1}
             end
     end.
 
@@ -1156,6 +1545,8 @@ do_auth_verify(ChallengeId, PubKeyBin, SigBin) ->
     case ets:take(?TAB_CHALLENGES, ChallengeId) of
         [] ->
             {error, unauthenticated};
+        [#challenge_rec{user_id = <<"@brain">>}] ->
+            {error, unauthenticated};
         [#challenge_rec{exp_ns = ExpNs}] when NowNs >= ExpNs ->
             {error, unauthenticated};
         [#challenge_rec{} = Chal] ->
@@ -1163,7 +1554,7 @@ do_auth_verify(ChallengeId, PubKeyBin, SigBin) ->
                 false ->
                     {error, unauthenticated};
                 true ->
-                    case lookup_user_rec(Chal#challenge_rec.user_id) of
+                    case lookup_user_rec_local(Chal#challenge_rec.user_id) of
                         not_found ->
                             {error, unauthenticated};
                         {ok, #user_rec{disabled = true}} ->
@@ -1203,19 +1594,25 @@ mint_user_session(#user_rec{user_id = UserId}, StoredKey, HwFlags, LoginNs) ->
         login_key_fp = KeyFp,
         login_ns = LoginNs,
         hw_flags = HwFlags,
-        parent_sha256 = undefined
+        parent_sha256 = undefined,
+        auth_method_u8 = 0,
+        channel_u8 = 0
     },
     case wot_audit:log_event(<<"auth_login">>, <<"user:", UserId/binary>>, undefined, #{<<"hw_flags">> => HwFlags, <<"session_id">> => SessionId}) of
         {error, audit_failed} = Err ->
             Err;
         ok ->
-            ets:insert(?TAB_SESSIONS, Rec),
-            persist_session_to_engine(Rec),
-            {ok, #{
-                <<"session_token">> => Token,
-                <<"expires_ns">> => ExpiresNs,
-                <<"hw_flags">> => HwFlags
-            }}
+            case persist_session_to_engine(Rec) of
+                ok ->
+                    ets:insert(?TAB_SESSIONS, Rec),
+                    {ok, #{
+                        <<"session_token">> => Token,
+                        <<"expires_ns">> => ExpiresNs,
+                        <<"hw_flags">> => HwFlags
+                    }};
+                {error, _} = PersistErr ->
+                    PersistErr
+            end
     end.
 
 do_mint_delegated(ParentCtx, NarrowedGrant, TtlSecs) ->
@@ -1236,6 +1633,7 @@ do_mint_delegated(ParentCtx, NarrowedGrant, TtlSecs) ->
             LoginNs = maps:get(login_ns, ParentCtx, NowNs),
             HwFlags = maps:get(hw_flags, ParentCtx, 0),
             ParentSha = maps:get(token_sha256, ParentCtx, undefined),
+            AuthMethodU8 = maps:get(auth_method_u8, ParentCtx, 0),
             Rec = #session_rec{
                 token_sha256 = TokenSha,
                 session_id = SessionId,
@@ -1248,7 +1646,9 @@ do_mint_delegated(ParentCtx, NarrowedGrant, TtlSecs) ->
                 login_key_fp = KeyFp,
                 login_ns = LoginNs,
                 hw_flags = HwFlags,
-                parent_sha256 = ParentSha
+                parent_sha256 = ParentSha,
+                auth_method_u8 = AuthMethodU8,
+                channel_u8 = 2
             },
             IsMutating = maps:get(profile, NarrowedGrant) =/= read_only
                 andalso maps:get(rw, NarrowedGrant) =/= [],
@@ -1273,12 +1673,16 @@ do_mint_delegated(ParentCtx, NarrowedGrant, TtlSecs) ->
                 {error, audit_failed} = Err ->
                     Err;
                 ok ->
-                    ets:insert(?TAB_SESSIONS, Rec),
-                    persist_session_to_engine(Rec),
-                    {ok, #{
-                        <<"session_token">> => Token,
-                        <<"session_id">> => SessionId
-                    }}
+                    case persist_session_to_engine(Rec) of
+                        ok ->
+                            ets:insert(?TAB_SESSIONS, Rec),
+                            {ok, #{
+                                <<"session_token">> => Token,
+                                <<"session_id">> => SessionId
+                            }};
+                        {error, _} = PersistErr ->
+                            PersistErr
+                    end
             end
     end.
 
@@ -1598,6 +2002,8 @@ keys_equivalent(KeyA, KeyB) ->
             false
     end.
 
+validate_session_chain(#session_rec{user_id = <<"@brain">>}, _NowNs, _Visited) ->
+    {error, unauthenticated};
 validate_session_chain(#session_rec{revoked = true}, _NowNs, _Visited) ->
     {error, unauthenticated};
 validate_session_chain(#session_rec{expires_ns = Exp}, NowNs, _Visited) when NowNs >= Exp ->
@@ -1609,7 +2015,12 @@ validate_session_chain(#session_rec{token_sha256 = Sha} = Rec, NowNs, Visited) -
         {ok, #user_rec{disabled = true}} ->
             {error, unauthenticated};
         {ok, #user_rec{login_keys = Keys} = User} ->
-            case key_fp_still_valid(Rec#session_rec.login_key_fp, Keys) of
+            CredOk = case Rec#session_rec.auth_method_u8 of
+                1 -> webauthn_cred_active(User#user_rec.user_id, Rec#session_rec.login_key_fp);
+                0 -> key_fp_still_valid(Rec#session_rec.login_key_fp, Keys);
+                _ -> false
+            end,
+            case CredOk of
                 false ->
                     {error, unauthenticated};
                 true ->
@@ -1638,6 +2049,8 @@ validate_session_chain(#session_rec{token_sha256 = Sha} = Rec, NowNs, Visited) -
                                 login_key_fp => Rec#session_rec.login_key_fp,
                                 login_ns => Rec#session_rec.login_ns,
                                 hw_flags => Rec#session_rec.hw_flags,
+                                auth_method_u8 => Rec#session_rec.auth_method_u8,
+                                channel_u8 => Rec#session_rec.channel_u8,
                                 source => session
                             }}
                     end
@@ -1683,9 +2096,11 @@ key_fp_still_valid(Fp, Keys) when is_binary(Fp), byte_size(Fp) =:= 32, is_list(K
 key_fp_still_valid(_Fp, _Keys) ->
     false.
 
-ctx_key_fp_still_valid(<<0:256>>, _Keys, #{source := tokens_file}) ->
+ctx_key_fp_still_valid(<<0:256>>, _Keys, #{source := tokens_file}, _UserId) ->
     true;
-ctx_key_fp_still_valid(Fp, Keys, _Ctx) ->
+ctx_key_fp_still_valid(Fp, _Keys, #{auth_method_u8 := 1}, UserId) ->
+    webauthn_cred_active(UserId, Fp);
+ctx_key_fp_still_valid(Fp, Keys, _Ctx, _UserId) ->
     key_fp_still_valid(Fp, Keys).
 
 authenticate_tokens_file_entry(TokenSha) ->
@@ -1726,8 +2141,10 @@ authenticate_tokens_file_entry(TokenSha) ->
 
 handle_user_add(_CallerStr, <<>>, _DisplayName, _Email, _LoginKeyBin, _BrainOwner) ->
     {error, path_invalid};
+handle_user_add(_CallerStr, <<"@brain">>, _DisplayName, _Email, _LoginKeyBin, _BrainOwner) ->
+    {error, path_invalid};
 handle_user_add(CallerStr, UserId, DisplayName, Email, LoginKeyBin, BrainOwner) ->
-    case lookup_user_rec(UserId) of
+    case lookup_user_rec_local(UserId) of
         {ok, _Existing} ->
             {error, cas_mismatch};
         not_found ->
@@ -1747,15 +2164,19 @@ handle_user_add(CallerStr, UserId, DisplayName, Email, LoginKeyBin, BrainOwner) 
                         {error, audit_failed} = Err ->
                             Err;
                         ok ->
-                            ets:insert(?TAB_USERS, Rec),
-                            persist_user_to_engine(Rec),
-                            {ok, user_to_map(Rec)}
+                            case persist_user_to_engine(Rec) of
+                                ok ->
+                                    ets:insert(?TAB_USERS, Rec),
+                                    {ok, user_to_map(Rec)};
+                                {error, _} = PersistErr ->
+                                    PersistErr
+                            end
                     end
             end
     end.
 
 handle_user_set_login_key(CallerStr, TargetUserId, NewLoginKeyBin) ->
-    case lookup_user_rec(TargetUserId) of
+    case lookup_user_rec_local(TargetUserId) of
         not_found ->
             {error, not_found};
         {ok, User} ->
@@ -1769,35 +2190,44 @@ handle_user_set_login_key(CallerStr, TargetUserId, NewLoginKeyBin) ->
                             Err;
                         ok ->
                             Updated = User#user_rec{login_keys = [CanonicalKey]},
-                            ets:insert(?TAB_USERS, Updated),
-                            persist_user_to_engine(Updated),
-                            revoke_sessions_with_replaced_keys(TargetUserId, NewFp),
-                            {ok, #{<<"user_id">> => TargetUserId, <<"revoked_old_sessions">> => true}}
+                            case persist_user_to_engine(Updated) of
+                                ok ->
+                                    ets:insert(?TAB_USERS, Updated),
+                                    revoke_sessions_with_replaced_keys(TargetUserId, NewFp),
+                                    broadcast_auth_invalidation(user_updated, #{<<"user_id">> => TargetUserId}),
+                                    {ok, #{<<"user_id">> => TargetUserId, <<"revoked_old_sessions">> => true}};
+                                {error, _} = PersistErr ->
+                                    PersistErr
+                            end
                     end
             end
     end.
 
 revoke_sessions_with_replaced_keys(UserId, ActiveFp) ->
     ToRevoke = ets:foldl(
-        fun(#session_rec{user_id = U, login_key_fp = Fp} = S, Acc) ->
+        fun(#session_rec{user_id = U, login_key_fp = Fp, auth_method_u8 = 0} = S, Acc) ->
             case U =:= UserId andalso Fp =/= ActiveFp of
                 true -> [S#session_rec{revoked = true} | Acc];
                 false -> Acc
-            end
+            end;
+           (_, Acc) ->
+            Acc
         end,
         [],
         ?TAB_SESSIONS
     ),
     lists:foreach(
         fun(S) ->
-            ets:insert(?TAB_SESSIONS, S),
-            persist_session_to_engine(S)
+            case persist_session_to_engine(S) of
+                ok -> ets:insert(?TAB_SESSIONS, S);
+                _ -> ok
+            end
         end,
         ToRevoke
     ).
 
 handle_user_disable(CallerStr, TargetUserId) ->
-    case lookup_user_rec(TargetUserId) of
+    case lookup_user_rec_local(TargetUserId) of
         not_found ->
             {error, not_found};
         {ok, User} ->
@@ -1806,9 +2236,14 @@ handle_user_disable(CallerStr, TargetUserId) ->
                     Err;
                 ok ->
                     Updated = User#user_rec{disabled = true},
-                    ets:insert(?TAB_USERS, Updated),
-                    persist_user_to_engine(Updated),
-                    {ok, #{<<"user_id">> => TargetUserId, <<"disabled">> => true}}
+                    case persist_user_to_engine(Updated) of
+                        ok ->
+                            ets:insert(?TAB_USERS, Updated),
+                            broadcast_auth_invalidation(user_updated, #{<<"user_id">> => TargetUserId}),
+                            {ok, #{<<"user_id">> => TargetUserId, <<"disabled">> => true}};
+                        {error, _} = PersistErr ->
+                            PersistErr
+                    end
             end
     end.
 
@@ -1834,10 +2269,14 @@ handle_machine_pair(CallerStr, PairedBy, MachineId, DevicePubKeyBin, Capabilitie
                         {error, audit_failed} = Err ->
                             Err;
                         ok ->
-                            ets:insert(?TAB_MACHINES, Rec),
-                            persist_machine_to_engine(Rec),
-                            maybe_register_wot_place(Rec),
-                            {ok, machine_to_map(Rec)}
+                            case persist_machine_to_engine(Rec) of
+                                ok ->
+                                    ets:insert(?TAB_MACHINES, Rec),
+                                    maybe_register_wot_place(Rec),
+                                    {ok, machine_to_map(Rec)};
+                                {error, _} = PersistErr ->
+                                    PersistErr
+                            end
                     end
             end;
         _ ->
@@ -1845,7 +2284,7 @@ handle_machine_pair(CallerStr, PairedBy, MachineId, DevicePubKeyBin, Capabilitie
     end.
 
 handle_machine_revoke(CallerStr, MachineId) ->
-    case lookup_machine_rec(MachineId) of
+    case lookup_machine_rec_local(MachineId) of
         not_found ->
             {error, not_found};
         {ok, Rec} ->
@@ -1854,9 +2293,14 @@ handle_machine_revoke(CallerStr, MachineId) ->
                     Err;
                 ok ->
                     Updated = Rec#machine_rec{revoked = true},
-                    ets:insert(?TAB_MACHINES, Updated),
-                    persist_machine_to_engine(Updated),
-                    {ok, #{<<"machine_id">> => MachineId, <<"revoked">> => true}}
+                    case persist_machine_to_engine(Updated) of
+                        ok ->
+                            ets:insert(?TAB_MACHINES, Updated),
+                            broadcast_auth_invalidation(machine_updated, #{<<"machine_id">> => MachineId}),
+                            {ok, #{<<"machine_id">> => MachineId, <<"revoked">> => true}};
+                        {error, _} = PersistErr ->
+                            PersistErr
+                    end
             end
     end.
 
@@ -1881,10 +2325,22 @@ handle_reload_acls(CallerStr, AclsPath) ->
                                 {error, audit_failed} = Err ->
                                     Err;
                                 ok ->
-                                    ets:insert(?TAB_META, {acls_map, AclsMap}),
-                                    ets:insert(?TAB_META, {acl_epoch, NewEpoch}),
-                                    persist_auth_index(),
-                                    {ok, #{<<"acl_epoch">> => NewEpoch}}
+                                    case kv_persist_put(
+                                        <<"purge_epochs">>,
+                                        <<0:8, "wot_auth_acl_epoch">>,
+                                        iolist_to_binary(cbor_encode_val({uint, NewEpoch}))
+                                    ) of
+                                        ok ->
+                                            ets:insert(?TAB_META, {acls_map, AclsMap}),
+                                            ets:insert(?TAB_META, {acl_epoch, NewEpoch}),
+                                            broadcast_auth_invalidation(acl_reloaded, #{
+                                                <<"acl_epoch">> => NewEpoch,
+                                                <<"acls_map">> => AclsMap
+                                            }),
+                                            {ok, #{<<"acl_epoch">> => NewEpoch}};
+                                        {error, _} = PersistErr ->
+                                            PersistErr
+                                    end
                             end
                     end;
                 {error, Reason} ->
@@ -1977,7 +2433,7 @@ validate_direct_ctx_map(CallerCtx, NowNs) ->
                             {error, unauthenticated};
                         {ok, #user_rec{login_keys = Keys} = U} ->
                             Fp = maps:get(login_key_fp, CallerCtx, <<0:256>>),
-                            case ctx_key_fp_still_valid(Fp, Keys, CallerCtx) of
+                            case ctx_key_fp_still_valid(Fp, Keys, CallerCtx, U#user_rec.user_id) of
                                 true -> {ok, U, NowNs};
                                 false -> {error, unauthenticated}
                             end;
@@ -2385,13 +2841,31 @@ lookup_user_rec(UserId) ->
         [#user_rec{} = U] ->
             {ok, U};
         [] ->
-            case load_user_from_engine(UserId) of
-                {ok, U} ->
-                    ets:insert(?TAB_USERS, U),
-                    {ok, U};
-                not_found ->
-                    not_found
+            Self = whereis(?MODULE),
+            case self() =:= Self of
+                true ->
+                    load_and_cache_user(UserId);
+                false ->
+                    case Self of
+                        Pid when is_pid(Pid) -> gen_server:call(Pid, {load_and_cache_user, UserId});
+                        undefined -> load_user_from_engine(UserId)
+                    end
             end
+    end.
+
+lookup_user_rec_local(UserId) ->
+    case ets:lookup(?TAB_USERS, UserId) of
+        [#user_rec{} = U] -> {ok, U};
+        [] -> load_and_cache_user(UserId)
+    end.
+
+load_and_cache_user(UserId) ->
+    case load_user_from_engine(UserId) of
+        {ok, U} ->
+            ets:insert(?TAB_USERS, U),
+            {ok, U};
+        not_found ->
+            not_found
     end.
 
 lookup_session_by_hash(TokenSha) ->
@@ -2399,13 +2873,31 @@ lookup_session_by_hash(TokenSha) ->
         [#session_rec{} = S] ->
             {ok, S};
         [] ->
-            case load_session_from_engine(TokenSha) of
-                {ok, S} ->
-                    ets:insert(?TAB_SESSIONS, S),
-                    {ok, S};
-                not_found ->
-                    not_found
+            Self = whereis(?MODULE),
+            case self() =:= Self of
+                true ->
+                    load_and_cache_session(TokenSha);
+                false ->
+                    case Self of
+                        Pid when is_pid(Pid) -> gen_server:call(Pid, {load_and_cache_session, TokenSha});
+                        undefined -> load_session_from_engine(TokenSha)
+                    end
             end
+    end.
+
+lookup_session_by_hash_local(TokenSha) ->
+    case ets:lookup(?TAB_SESSIONS, TokenSha) of
+        [#session_rec{} = S] -> {ok, S};
+        [] -> load_and_cache_session(TokenSha)
+    end.
+
+load_and_cache_session(TokenSha) ->
+    case load_session_from_engine(TokenSha) of
+        {ok, S} ->
+            ets:insert(?TAB_SESSIONS, S),
+            {ok, S};
+        not_found ->
+            not_found
     end.
 
 lookup_machine_rec(MachineId) ->
@@ -2413,122 +2905,184 @@ lookup_machine_rec(MachineId) ->
         [#machine_rec{} = M] ->
             {ok, M};
         [] ->
-            case load_machine_from_engine(MachineId) of
-                {ok, M} ->
-                    ets:insert(?TAB_MACHINES, M),
-                    {ok, M};
-                not_found ->
-                    not_found
+            Self = whereis(?MODULE),
+            case self() =:= Self of
+                true ->
+                    load_and_cache_machine(MachineId);
+                false ->
+                    case Self of
+                        Pid when is_pid(Pid) -> gen_server:call(Pid, {load_and_cache_machine, MachineId});
+                        undefined -> load_machine_from_engine(MachineId)
+                    end
             end
+    end.
+
+lookup_machine_rec_local(MachineId) ->
+    case ets:lookup(?TAB_MACHINES, MachineId) of
+        [#machine_rec{} = M] -> {ok, M};
+        [] -> load_and_cache_machine(MachineId)
+    end.
+
+load_and_cache_machine(MachineId) ->
+    case load_machine_from_engine(MachineId) of
+        {ok, M} ->
+            ets:insert(?TAB_MACHINES, M),
+            {ok, M};
+        not_found ->
+            not_found
     end.
 
 persist_user_to_engine(#user_rec{} = U) ->
     Cbor = encode_user_cbor(U),
-    ok = engine_kv_put(<<"users">>, U#user_rec.user_id, Cbor),
-    persist_auth_index().
+    kv_persist_put(<<"users">>, U#user_rec.user_id, Cbor).
 
 persist_session_to_engine(#session_rec{} = S) ->
     Cbor = encode_session_cbor(S),
-    ok = engine_kv_put(<<"sessions">>, S#session_rec.token_sha256, Cbor),
-    MetaPairs0 = [{0, {text, S#session_rec.session_id}}],
-    MetaPairs = case S#session_rec.parent_sha256 of
-        ParentSha when is_binary(ParentSha), byte_size(ParentSha) =:= 32 ->
-            [{1, {bytes, ParentSha}} | MetaPairs0];
-        _ ->
-            MetaPairs0
-    end,
-    ok = engine_kv_put(
-        <<"purge_epochs">>,
-        <<0:8, "wot_auth_sess/", (S#session_rec.token_sha256)/binary>>,
-        cbor_encode_int_map(MetaPairs)
-    ),
-    persist_auth_index().
+    case kv_persist_put(<<"sessions">>, S#session_rec.token_sha256, Cbor) of
+        ok ->
+            MetaPairs0 = [{0, {text, S#session_rec.session_id}}],
+            MetaPairs = case S#session_rec.parent_sha256 of
+                ParentSha when is_binary(ParentSha), byte_size(ParentSha) =:= 32 ->
+                    [{1, {bytes, ParentSha}} | MetaPairs0];
+                _ ->
+                    MetaPairs0
+            end,
+            kv_persist_put(
+                <<"purge_epochs">>,
+                <<0:8, "wot_auth_sess/", (S#session_rec.token_sha256)/binary>>,
+                cbor_encode_int_map(MetaPairs)
+            );
+        {error, _} = Err ->
+            Err
+    end.
 
 persist_machine_to_engine(#machine_rec{} = M) ->
     Cbor = encode_machine_cbor(M),
-    ok = engine_kv_put(<<"machines">>, M#machine_rec.machine_id, Cbor),
-    persist_auth_index().
+    kv_persist_put(<<"machines">>, M#machine_rec.machine_id, Cbor).
 
-persist_auth_index() ->
-    case whereis(wot_engine_port) of
-        undefined ->
-            ok;
-        _Port ->
-            Uids = [U#user_rec.user_id || U <- ets:tab2list(?TAB_USERS)],
-            Mids = [M#machine_rec.machine_id || M <- ets:tab2list(?TAB_MACHINES)],
-            Shas = [S#session_rec.token_sha256 || S <- ets:tab2list(?TAB_SESSIONS)],
-            Epoch = get_acl_epoch(),
-            IdxCbor = cbor_encode_int_map([
-                {0, {array, [{text, U} || U <- Uids]}},
-                {1, {array, [{text, M} || M <- Mids]}},
-                {2, {array, [{bytes, S} || S <- Shas]}},
-                {3, {uint, Epoch}}
-            ]),
-            engine_kv_put(<<"purge_epochs">>, <<0:8, "wot_auth_index">>, IdxCbor)
+ra_active() ->
+    case code:ensure_loaded(wot_ra_machine) of
+        {module, wot_ra_machine} ->
+            erlang:function_exported(wot_ra_machine, is_active, 0) andalso wot_ra_machine:is_active();
+        _ ->
+            false
     end.
 
-hydrate_from_engine() ->
-    case engine_kv_get(<<"purge_epochs">>, <<0:8, "wot_auth_index">>) of
-        not_found ->
-            ok;
-        {ok, Bin} ->
-            try
-                {map, Pairs} = cbor_decode_exact(Bin),
-                M = maps:from_list(Pairs),
-                Uids = [U || {text, U} <- element(2, maps:get(0, M, {array, []}))],
-                Mids = [Mid || {text, Mid} <- element(2, maps:get(1, M, {array, []}))],
-                Shas = [S || {bytes, S} <- element(2, maps:get(2, M, {array, []}))],
-                Epoch = maps:get(3, M, 0),
-                CurEpoch = get_acl_epoch(),
-                ets:insert(?TAB_META, {acl_epoch, max(CurEpoch, Epoch)}),
-                lists:foreach(
-                    fun(Uid) ->
-                        case load_user_from_engine(Uid) of
-                            {ok, U} -> ets:insert(?TAB_USERS, U);
-                            not_found -> ok
-                        end
-                    end,
-                    Uids
-                ),
-                lists:foreach(
-                    fun(Mid) ->
-                        case load_machine_from_engine(Mid) of
-                            {ok, Mach} ->
-                                ets:insert(?TAB_MACHINES, Mach),
-                                maybe_register_wot_place(Mach);
-                            not_found ->
-                                ok
-                        end
-                    end,
-                    Mids
-                ),
-                lists:foreach(
-                    fun(Sha) ->
-                        case load_session_from_engine(Sha) of
-                            {ok, Sess} -> ets:insert(?TAB_SESSIONS, Sess);
-                            not_found -> ok
-                        end
-                    end,
-                    Shas
-                ),
-                ok
-            catch
-                _:_ -> ok
+kv_persist_put(Part, KeyBin, ValBin) ->
+    RaRes = case ra_active() of
+        true ->
+            case wot_ra_machine:ra_global_put(Part, KeyBin, ValBin) of
+                ok -> ok;
+                {error, _} -> {error, storage_failed}
+            end;
+        false ->
+            ok
+    end,
+    case RaRes of
+        {error, _} = Err ->
+            Err;
+        ok ->
+            case whereis(wot_engine_port) of
+                undefined ->
+                    ok;
+                Port ->
+                    case wot_ref:engine_kv_put(Port, Part, KeyBin, ValBin) of
+                        ok -> ok;
+                        {error, _} -> {error, storage_failed}
+                    end
             end
     end.
 
-engine_kv_put(Part, KeyBin, ValBin) ->
+kv_persist_delete(Part, KeyBin) ->
+    RaRes = case ra_active() of
+        true ->
+            case wot_ra_machine:ra_global_delete(Part, KeyBin) of
+                {ok, _} -> ok;
+                {error, _} -> {error, storage_failed}
+            end;
+        false ->
+            ok
+    end,
+    case RaRes of
+        {error, _} = Err ->
+            Err;
+        ok ->
+            case whereis(wot_engine_port) of
+                undefined ->
+                    ok;
+                Port ->
+                    case wot_ref:engine_kv_delete(Port, Part, KeyBin) of
+                        ok -> ok;
+                        {error, _} -> {error, storage_failed}
+                    end
+            end
+    end.
+
+hydrate_from_engine() ->
     case whereis(wot_engine_port) of
         undefined ->
             ok;
         Port ->
-            Req = #{
-                <<"op">> => <<"kv_put">>,
-                <<"part">> => Part,
-                <<"key_b64">> => base64:encode(KeyBin),
-                <<"val_b64">> => base64:encode(ValBin)
-            },
-            _ = wot_port:call(Port, Req, <<>>, 5000),
+            NowNs = erlang:system_time(nanosecond),
+            scan_partition_all(Port, <<"users">>, fun(Uid, ValBin) ->
+                case decode_user_cbor(Uid, ValBin) of
+                    {ok, U} -> ets:insert(?TAB_USERS, U);
+                    not_found -> ok
+                end
+            end),
+            scan_partition_all(Port, <<"machines">>, fun(Mid, ValBin) ->
+                case decode_machine_cbor(Mid, ValBin) of
+                    {ok, Mach} ->
+                        ets:insert(?TAB_MACHINES, Mach),
+                        maybe_register_wot_place(Mach);
+                    not_found ->
+                        ok
+                end
+            end),
+            scan_partition_all(Port, <<"sessions">>, fun(Sha, ValBin) ->
+                case decode_session_cbor(Sha, ValBin) of
+                    {ok, #session_rec{expires_ns = Exp} = Sess} when NowNs < Exp ->
+                        ets:insert(?TAB_SESSIONS, Sess);
+                    _ ->
+                        ok
+                end
+            end),
+            case engine_kv_get(<<"purge_epochs">>, <<0:8, "wot_auth_acl_epoch">>) of
+                {ok, EpochBin} ->
+                    try cbor_decode_exact(EpochBin) of
+                        Epoch when is_integer(Epoch) ->
+                            ets:insert(?TAB_META, {acl_epoch, max(get_acl_epoch(), Epoch)});
+                        _ ->
+                            ok
+                    catch
+                        _:_ -> ok
+                    end;
+                not_found ->
+                    ok
+            end,
+            ok
+    end.
+
+scan_partition_all(Port, Part, Fun) ->
+    scan_partition_loop(Port, Part, undefined, Fun).
+
+scan_partition_loop(Port, Part, Cursor, Fun) ->
+    Opts = case Cursor of
+        undefined -> #{limit => 512};
+        _ -> #{limit => 512, cursor => Cursor}
+    end,
+    case wot_ref:engine_kv_scan(Port, Part, <<>>, Opts) of
+        {ok, Entries, NextCursor} ->
+            lists:foreach(
+                fun({K, V}) -> _ = Fun(K, V) end,
+                Entries
+            ),
+            case NextCursor of
+                undefined -> ok;
+                <<>> -> ok;
+                _ -> scan_partition_loop(Port, Part, NextCursor, Fun)
+            end;
+        {error, _} ->
             ok
     end.
 
@@ -2564,42 +3118,44 @@ encode_user_cbor(#user_rec{} = U) ->
 
 load_user_from_engine(UserId) ->
     case engine_kv_get(<<"users">>, UserId) of
-        {ok, Bin} ->
-            try
-                {map, Pairs} = cbor_decode_exact(Bin),
-                M = maps:from_list(Pairs),
-                {text, Name} = maps:get(0, M),
-                {text, Email} = maps:get(1, M),
-                {array, KeyItems} = maps:get(2, M),
-                Keys = [K || {bytes, K} <- KeyItems],
-                {bool, BrainOwner} = maps:get(3, M),
-                {bool, Disabled} = maps:get(4, M),
-                {ok, #user_rec{
-                    user_id = UserId,
-                    display_name = Name,
-                    email = Email,
-                    login_keys = Keys,
-                    brain_owner = BrainOwner,
-                    disabled = Disabled
-                }}
-            catch
-                _:_ -> not_found
-            end;
-        not_found ->
-            not_found
+        {ok, Bin} -> decode_user_cbor(UserId, Bin);
+        not_found -> not_found
+    end.
+
+decode_user_cbor(UserId, Bin) ->
+    try
+        {map, Pairs} = cbor_decode_exact(Bin),
+        M = maps:from_list(Pairs),
+        {text, Name} = maps:get(0, M),
+        {text, Email} = maps:get(1, M),
+        {array, KeyItems} = maps:get(2, M),
+        Keys = [K || {bytes, K} <- KeyItems],
+        {bool, BrainOwner} = maps:get(3, M),
+        {bool, Disabled} = maps:get(4, M),
+        {ok, #user_rec{
+            user_id = UserId,
+            display_name = Name,
+            email = Email,
+            login_keys = Keys,
+            brain_owner = BrainOwner,
+            disabled = Disabled
+        }}
+    catch
+        _:_ -> not_found
     end.
 
 %% Matches `SessionRecord::encode` in `native/wot_vcs/src/traits.rs`:
 %% `{0: principal_kind_u8, 1: user_id_tstr, 2?: via [{0: kind_u8, 1: id_tstr}],
 %%   3?: grant_cbor_bstr, 4: expires_ns_i64, 5: revoked_bool,
-%%   6: login_key_fp(32), 7: login_ns_i64, 8: hw_flags_u8}`
+%%   6: login_key_fp(32), 7: login_ns_i64, 8: hw_flags_u8,
+%%   9?: auth_method_u8, 10?: channel_u8}`
 encode_session_cbor(#session_rec{} = S) ->
     KindU8 = case S#session_rec.principal_kind of
         user -> 0;
         agent_session -> 1
     end,
     GrantBytes = wot_grant:encode_cbor(S#session_rec.grant),
-    Base = [
+    Base0 = [
         {0, {uint, KindU8}},
         {1, {text, S#session_rec.user_id}},
         {3, {bytes, GrantBytes}},
@@ -2609,9 +3165,17 @@ encode_session_cbor(#session_rec{} = S) ->
         {7, {sint, S#session_rec.login_ns}},
         {8, {uint, S#session_rec.hw_flags}}
     ],
+    Base1 = case S#session_rec.auth_method_u8 of
+        0 -> Base0;
+        AM -> [{9, {uint, AM}} | Base0]
+    end,
+    Base2 = case S#session_rec.channel_u8 of
+        0 -> Base1;
+        CH -> [{10, {uint, CH}} | Base1]
+    end,
     Pairs = case S#session_rec.via of
         [] ->
-            Base;
+            Base2;
         Via ->
             ViaCbor = {array, [
                 {int_map, [
@@ -2620,69 +3184,74 @@ encode_session_cbor(#session_rec{} = S) ->
                 ]}
                 || {K, Id} <- Via
             ]},
-            [{2, ViaCbor} | Base]
+            [{2, ViaCbor} | Base2]
     end,
     cbor_encode_int_map(Pairs).
 
 load_session_from_engine(TokenSha) ->
     case engine_kv_get(<<"sessions">>, TokenSha) of
-        {ok, Bin} ->
-            try
-                {map, Pairs} = cbor_decode_exact(Bin),
-                M = maps:from_list(Pairs),
-                Kind = case maps:get(0, M) of
-                    0 -> user;
-                    1 -> agent_session
-                end,
-                {text, UserId} = maps:get(1, M),
-                Via = case maps:find(2, M) of
-                    error -> [];
-                    {ok, {array, VItems}} ->
-                        lists:map(
-                            fun({map, VP}) ->
-                                VM = maps:from_list(VP),
-                                VK = case maps:get(0, VM) of
-                                    0 -> user;
-                                    1 -> agent_session;
-                                    2 -> machine
-                                end,
-                                {text, VId} = maps:get(1, VM),
-                                {VK, VId}
-                            end,
-                            VItems
-                        )
-                end,
-                Grant = case maps:find(3, M) of
-                    error -> wot_grant:full_user_grant();
-                    {ok, {bytes, GB}} ->
-                        {ok, G} = wot_grant:decode_cbor(GB),
-                        G
-                end,
-                ExpNs = maps:get(4, M),
-                {bool, Revoked} = maps:get(5, M),
-                {bytes, Fp} = maps:get(6, M),
-                LoginNs = maps:get(7, M),
-                HwFlags = maps:get(8, M),
-                {SessId, ParentSha} = load_session_chain_meta(TokenSha),
-                {ok, #session_rec{
-                    token_sha256 = TokenSha,
-                    session_id = SessId,
-                    principal_kind = Kind,
-                    user_id = UserId,
-                    via = Via,
-                    grant = Grant,
-                    expires_ns = ExpNs,
-                    revoked = Revoked,
-                    login_key_fp = Fp,
-                    login_ns = LoginNs,
-                    hw_flags = HwFlags,
-                    parent_sha256 = ParentSha
-                }}
-            catch
-                _:_ -> not_found
-            end;
-        not_found ->
-            not_found
+        {ok, Bin} -> decode_session_cbor(TokenSha, Bin);
+        not_found -> not_found
+    end.
+
+decode_session_cbor(TokenSha, Bin) ->
+    try
+        {map, Pairs} = cbor_decode_exact(Bin),
+        M = maps:from_list(Pairs),
+        Kind = case maps:get(0, M) of
+            0 -> user;
+            1 -> agent_session
+        end,
+        {text, UserId} = maps:get(1, M),
+        Via = case maps:find(2, M) of
+            error -> [];
+            {ok, {array, VItems}} ->
+                lists:map(
+                    fun({map, VP}) ->
+                        VM = maps:from_list(VP),
+                        VK = case maps:get(0, VM) of
+                            0 -> user;
+                            1 -> agent_session;
+                            2 -> machine
+                        end,
+                        {text, VId} = maps:get(1, VM),
+                        {VK, VId}
+                    end,
+                    VItems
+                )
+        end,
+        Grant = case maps:find(3, M) of
+            error -> wot_grant:full_user_grant();
+            {ok, {bytes, GB}} ->
+                {ok, G} = wot_grant:decode_cbor(GB),
+                G
+        end,
+        ExpNs = maps:get(4, M),
+        {bool, Revoked} = maps:get(5, M),
+        {bytes, Fp} = maps:get(6, M),
+        LoginNs = maps:get(7, M),
+        HwFlags = maps:get(8, M),
+        AuthMethod = maps:get(9, M, 0),
+        Channel = maps:get(10, M, 0),
+        {SessId, ParentSha} = load_session_chain_meta(TokenSha),
+        {ok, #session_rec{
+            token_sha256 = TokenSha,
+            session_id = SessId,
+            principal_kind = Kind,
+            user_id = UserId,
+            via = Via,
+            grant = Grant,
+            expires_ns = ExpNs,
+            revoked = Revoked,
+            login_key_fp = Fp,
+            login_ns = LoginNs,
+            hw_flags = HwFlags,
+            parent_sha256 = ParentSha,
+            auth_method_u8 = AuthMethod,
+            channel_u8 = Channel
+        }}
+    catch
+        _:_ -> not_found
     end.
 
 load_session_chain_meta(TokenSha) ->
@@ -2721,29 +3290,30 @@ encode_machine_cbor(#machine_rec{} = M) ->
 
 load_machine_from_engine(MachineId) ->
     case engine_kv_get(<<"machines">>, MachineId) of
-        {ok, Bin} ->
-            try
-                {map, Pairs} = cbor_decode_exact(Bin),
-                M = maps:from_list(Pairs),
-                {bytes, Pub} = maps:get(0, M),
-                {array, CapItems} = maps:get(1, M),
-                Caps = [C || {text, C} <- CapItems],
-                {text, PairedBy} = maps:get(2, M),
-                PairedNs = maps:get(3, M),
-                {bool, Revoked} = maps:get(4, M),
-                {ok, #machine_rec{
-                    machine_id = MachineId,
-                    device_pubkey = Pub,
-                    capabilities = Caps,
-                    paired_by_user_id = PairedBy,
-                    paired_ns = PairedNs,
-                    revoked = Revoked
-                }}
-            catch
-                _:_ -> not_found
-            end;
-        not_found ->
-            not_found
+        {ok, Bin} -> decode_machine_cbor(MachineId, Bin);
+        not_found -> not_found
+    end.
+
+decode_machine_cbor(MachineId, Bin) ->
+    try
+        {map, Pairs} = cbor_decode_exact(Bin),
+        M = maps:from_list(Pairs),
+        {bytes, Pub} = maps:get(0, M),
+        {array, CapItems} = maps:get(1, M),
+        Caps = [C || {text, C} <- CapItems],
+        {text, PairedBy} = maps:get(2, M),
+        PairedNs = maps:get(3, M),
+        {bool, Revoked} = maps:get(4, M),
+        {ok, #machine_rec{
+            machine_id = MachineId,
+            device_pubkey = Pub,
+            capabilities = Caps,
+            paired_by_user_id = PairedBy,
+            paired_ns = PairedNs,
+            revoked = Revoked
+        }}
+    catch
+        _:_ -> not_found
     end.
 
 via_kind_u8(user) -> 0;
@@ -2845,36 +3415,362 @@ cbor_decode_pairs(N, Rest, Acc) ->
 %% Miscellaneous Internal Helpers
 %%--------------------------------------------------------------------
 
+-ifdef(TEST).
 current_brain_spki() ->
     _ = code:ensure_loaded(wot_api_sup),
     case erlang:function_exported(wot_api_sup, brain_spki_sha256, 0) of
         true ->
             try wot_api_sup:brain_spki_sha256() of
                 Raw when is_binary(Raw), byte_size(Raw) =:= 32 ->
-                    {Raw, hex_encode(Raw)};
+                    {ok, {Raw, hex_encode(Raw)}};
                 Hex when is_binary(Hex), byte_size(Hex) =:= 64 ->
                     case decode_hex32(Hex) of
-                        {ok, Raw} -> {Raw, string:lowercase(Hex)};
-                        error -> fallback_spki()
+                        {ok, Raw} -> {ok, {Raw, string:lowercase(Hex)}};
+                        error -> {ok, fallback_spki()}
                     end;
                 _ ->
-                    fallback_spki()
+                    {ok, fallback_spki()}
             catch
-                _:_ -> fallback_spki()
+                _:_ -> {ok, fallback_spki()}
             end;
         false ->
-            fallback_spki()
+            {ok, fallback_spki()}
     end.
 
 fallback_spki() ->
-    case ets:lookup(?TAB_META, fallback_spki) of
-        [{fallback_spki, Raw, Hex}] ->
-            {Raw, Hex};
+    Raw = crypto:hash(sha256, <<"wotd-standalone-brain-spki">>),
+    {Raw, hex_encode(Raw)}.
+-else.
+current_brain_spki() ->
+    _ = code:ensure_loaded(wot_api_sup),
+    case erlang:function_exported(wot_api_sup, brain_spki_sha256, 0) of
+        true ->
+            try wot_api_sup:brain_spki_sha256() of
+                Raw when is_binary(Raw), byte_size(Raw) =:= 32 ->
+                    {ok, {Raw, hex_encode(Raw)}};
+                Hex when is_binary(Hex), byte_size(Hex) =:= 64 ->
+                    case decode_hex32(Hex) of
+                        {ok, Raw} -> {ok, {Raw, string:lowercase(Hex)}};
+                        error -> {error, brain_spki_unavailable}
+                    end;
+                _ ->
+                    {error, brain_spki_unavailable}
+            catch
+                _:_ -> {error, brain_spki_unavailable}
+            end;
+        false ->
+            {error, brain_spki_unavailable}
+    end.
+-endif.
+
+ensure_pg_started() ->
+    case whereis(pg) of
+        undefined ->
+            case pg:start(pg) of
+                {ok, _} -> ok;
+                {error, {already_started, _}} -> ok;
+                _ -> ok
+            end;
+        _ ->
+            ok
+    end.
+
+broadcast_auth_invalidation(Kind, Info) ->
+    Self = self(),
+    try pg:get_members(wot_auth_events) of
+        Members ->
+            lists:foreach(
+                fun(Pid) when Pid =/= Self ->
+                    Pid ! {auth_invalidation, Kind, Info};
+                   (_) ->
+                    ok
+                end,
+                Members
+            )
+    catch
+        _:_ -> ok
+    end.
+
+apply_auth_invalidation(session_revoked, #{<<"token_sha256">> := Sha}) ->
+    ets:delete(?TAB_SESSIONS, Sha),
+    ok;
+apply_auth_invalidation(user_updated, #{<<"user_id">> := Uid}) ->
+    ets:delete(?TAB_USERS, Uid),
+    ToEvict = ets:foldl(
+        fun(#session_rec{token_sha256 = Sha, user_id = U}, Acc) when U =:= Uid -> [Sha | Acc];
+           (_, Acc) -> Acc
+        end,
+        [],
+        ?TAB_SESSIONS
+    ),
+    lists:foreach(fun(Sha) -> ets:delete(?TAB_SESSIONS, Sha) end, ToEvict),
+    ok;
+apply_auth_invalidation(machine_updated, #{<<"machine_id">> := Mid}) ->
+    ets:delete(?TAB_MACHINES, Mid),
+    ok;
+apply_auth_invalidation(acl_reloaded, #{<<"acl_epoch">> := Ep, <<"acls_map">> := AclsMap}) ->
+    ets:insert(?TAB_META, {acls_map, AclsMap}),
+    ets:insert(?TAB_META, {acl_epoch, max(get_acl_epoch(), Ep)}),
+    ok;
+apply_auth_invalidation(_, _) ->
+    ok.
+
+gc_expired_sessions_now(NowNs) ->
+    prune_web_codes(NowNs),
+    ExpiredShas = ets:foldl(
+        fun(#session_rec{token_sha256 = Sha, expires_ns = Exp}, Acc) when NowNs >= Exp ->
+            [Sha | Acc];
+           (_, Acc) ->
+            Acc
+        end,
+        [],
+        ?TAB_SESSIONS
+    ),
+    lists:foreach(
+        fun(Sha) ->
+            ets:delete(?TAB_SESSIONS, Sha),
+            _ = kv_persist_delete(<<"sessions">>, Sha),
+            _ = kv_persist_delete(<<"purge_epochs">>, <<0:8, "wot_auth_sess/", Sha/binary>>)
+        end,
+        ExpiredShas
+    ),
+    ok.
+
+check_challenge_rate_limit(UserId, PeerIp, NowNs, Buckets0) ->
+    Cutoff = NowNs - ?CHALLENGE_WINDOW_NS,
+    Buckets1 = maps:filter(
+        fun(_K, TsList) ->
+            lists:any(fun(T) -> T > Cutoff end, TsList)
+        end,
+        Buckets0
+    ),
+    Key = {UserId, PeerIp},
+    Recent = [T || T <- maps:get(Key, Buckets1, []), T > Cutoff],
+    case length(Recent) >= ?CHALLENGE_MAX_PER_WINDOW of
+        true ->
+            {rate_limited, Buckets1#{Key => Recent}};
+        false ->
+            {ok, Buckets1#{Key => [NowNs | Recent]}}
+    end.
+
+token_prefix_matches_channel(<<"wot_web_", _/binary>>, web) -> true;
+token_prefix_matches_channel(_, web) -> false;
+token_prefix_matches_channel(<<"wot_web_", _/binary>>, cli) -> false;
+token_prefix_matches_channel(_, cli) -> true.
+
+session_channel_matches(1, web) -> true;
+session_channel_matches(_, web) -> false;
+session_channel_matches(1, cli) -> false;
+session_channel_matches(0, cli) -> true;
+session_channel_matches(2, cli) -> true;
+session_channel_matches(_, cli) -> false.
+
+webauthn_cred_active(_UserId, Fp) when not is_binary(Fp); byte_size(Fp) =/= 32 ->
+    false;
+webauthn_cred_active(UserId, Fp) ->
+    Key = <<(byte_size(UserId)):16/big, UserId/binary, Fp/binary>>,
+    case engine_kv_get(<<"webauthn_creds">>, Key) of
+        {ok, Bin} ->
+            try
+                {map, Pairs} = cbor_decode_exact(Bin),
+                M = maps:from_list(Pairs),
+                maps:get(4, M, {bool, false}) =/= {bool, true}
+            catch
+                _:_ -> false
+            end;
+        not_found ->
+            false
+    end.
+
+compute_csrf_token(TokenSha) when is_binary(TokenSha), byte_size(TokenSha) =:= 32 ->
+    hex_encode(crypto:mac(hmac, sha256, TokenSha, <<"csrf">>)).
+
+revoke_session_by_sha(TokenSha) ->
+    case lookup_session_by_hash_local(TokenSha) of
+        {ok, Rec} ->
+            Rec1 = Rec#session_rec{revoked = true},
+            case persist_session_to_engine(Rec1) of
+                ok ->
+                    ets:insert(?TAB_SESSIONS, Rec1),
+                    broadcast_auth_invalidation(session_revoked, #{
+                        <<"token_sha256">> => TokenSha,
+                        <<"user_id">> => Rec1#session_rec.user_id
+                    }),
+                    ok;
+                {error, _} = Err ->
+                    Err
+            end;
+        not_found ->
+            ok
+    end.
+
+prune_web_codes(NowNs) ->
+    Expired = ets:foldl(
+        fun(#web_code_rec{code_sha256 = S, exp_ns = E}, Acc) when NowNs >= E -> [S | Acc];
+           (_, Acc) -> Acc
+        end,
+        [],
+        ?TAB_WEB_CODES
+    ),
+    lists:foreach(fun(S) -> ets:delete(?TAB_WEB_CODES, S) end, Expired),
+    Size = ets:info(?TAB_WEB_CODES, size),
+    case is_integer(Size) andalso Size >= ?MAX_WEB_CODES of
+        true ->
+            All = ets:tab2list(?TAB_WEB_CODES),
+            Sorted = lists:sort(fun(A, B) -> A#web_code_rec.exp_ns =< B#web_code_rec.exp_ns end, All),
+            ToDrop = Size - ?MAX_WEB_CODES + 1,
+            lists:foreach(
+                fun(C) -> ets:delete(?TAB_WEB_CODES, C#web_code_rec.code_sha256) end,
+                lists:sublist(Sorted, ToDrop)
+            );
+        false ->
+            ok
+    end.
+
+do_mint_web_login_code(CallerCtx, NowNs) ->
+    UserId = maps:get(user_id, CallerCtx),
+    prune_web_codes(NowNs),
+    Code = <<"wcode_", (hex_encode(crypto:strong_rand_bytes(16)))/binary>>,
+    CodeSha = crypto:hash(sha256, Code),
+    ExpNs = NowNs + ?WEB_CODE_TTL_NS,
+    Rec = #web_code_rec{
+        code_sha256 = CodeSha,
+        user_id = UserId,
+        login_key_fp = maps:get(login_key_fp, CallerCtx, <<0:256>>),
+        hw_flags = maps:get(hw_flags, CallerCtx, 0),
+        login_ns = maps:get(login_ns, CallerCtx, NowNs),
+        auth_method_u8 = maps:get(auth_method_u8, CallerCtx, 0),
+        exp_ns = ExpNs
+    },
+    ets:insert(?TAB_WEB_CODES, Rec),
+    {ok, #{<<"code">> => Code, <<"exp_ns">> => ExpNs}}.
+
+do_redeem_web_login_code(<<>>) ->
+    {error, unauthenticated};
+do_redeem_web_login_code(CodeBin) ->
+    NowNs = erlang:system_time(nanosecond),
+    CodeSha = crypto:hash(sha256, CodeBin),
+    case ets:take(?TAB_WEB_CODES, CodeSha) of
         [] ->
-            Raw = crypto:hash(sha256, <<"wotd-standalone-brain-spki">>),
-            Hex = hex_encode(Raw),
-            ets:insert(?TAB_META, {fallback_spki, Raw, Hex}),
-            {Raw, Hex}
+            {error, unauthenticated};
+        [#web_code_rec{exp_ns = ExpNs}] when NowNs >= ExpNs ->
+            {error, unauthenticated};
+        [#web_code_rec{user_id = <<"@brain">>}] ->
+            {error, unauthenticated};
+        [#web_code_rec{user_id = UserId} = WCR] ->
+            case lookup_user_rec_local(UserId) of
+                not_found ->
+                    {error, unauthenticated};
+                {ok, #user_rec{disabled = true}} ->
+                    {error, unauthenticated};
+                {ok, #user_rec{login_keys = Keys} = User} ->
+                    case ctx_key_fp_still_valid(
+                        WCR#web_code_rec.login_key_fp,
+                        Keys,
+                        #{auth_method_u8 => WCR#web_code_rec.auth_method_u8},
+                        UserId
+                    ) of
+                        false ->
+                            {error, unauthenticated};
+                        true ->
+                            SessionId = <<"w_", (hex_encode(crypto:strong_rand_bytes(8)))/binary>>,
+                            Token = <<"wot_web_", (hex_encode(crypto:strong_rand_bytes(32)))/binary>>,
+                            TokenSha = crypto:hash(sha256, Token),
+                            ExpNs = NowNs + ?DEFAULT_SESSION_TTL_NS,
+                            Rec = #session_rec{
+                                token_sha256 = TokenSha,
+                                session_id = SessionId,
+                                principal_kind = user,
+                                user_id = UserId,
+                                via = [],
+                                grant = wot_grant:full_user_grant(),
+                                expires_ns = ExpNs,
+                                revoked = false,
+                                login_key_fp = WCR#web_code_rec.login_key_fp,
+                                login_ns = WCR#web_code_rec.login_ns,
+                                hw_flags = WCR#web_code_rec.hw_flags,
+                                parent_sha256 = undefined,
+                                auth_method_u8 = WCR#web_code_rec.auth_method_u8,
+                                channel_u8 = 1
+                            },
+                            case wot_audit:log_event(
+                                <<"web_login_redeem">>,
+                                <<"user:", UserId/binary>>,
+                                undefined,
+                                #{<<"hw_flags">> => WCR#web_code_rec.hw_flags, <<"session_id">> => SessionId}
+                            ) of
+                                {error, audit_failed} = Err ->
+                                    Err;
+                                ok ->
+                                    evict_excess_web_sessions(UserId, NowNs),
+                                    case persist_session_to_engine(Rec) of
+                                        ok ->
+                                            ets:insert(?TAB_SESSIONS, Rec),
+                                            {ok, #{
+                                                <<"session_token">> => Token,
+                                                <<"expires_ns">> => ExpNs,
+                                                <<"csrf_token">> => compute_csrf_token(TokenSha),
+                                                <<"hw_flags">> => WCR#web_code_rec.hw_flags,
+                                                <<"user">> => user_to_map(User)
+                                            }};
+                                        {error, _} = PersistErr ->
+                                            PersistErr
+                                    end
+                            end
+                    end
+            end
+    end.
+
+evict_excess_web_sessions(UserId, NowNs) ->
+    ActiveWeb = ets:foldl(
+        fun(#session_rec{user_id = U, channel_u8 = 1, revoked = false, expires_ns = E} = S, Acc)
+           when U =:= UserId, NowNs < E ->
+                [S | Acc];
+           (_, Acc) ->
+                Acc
+        end,
+        [],
+        ?TAB_SESSIONS
+    ),
+    case length(ActiveWeb) >= ?MAX_USER_WEB_SESSIONS of
+        true ->
+            Sorted = lists:sort(fun(A, B) -> A#session_rec.login_ns =< B#session_rec.login_ns end, ActiveWeb),
+            DropCount = length(ActiveWeb) - ?MAX_USER_WEB_SESSIONS + 1,
+            lists:foreach(
+                fun(S) -> _ = revoke_session_by_sha(S#session_rec.token_sha256) end,
+                lists:sublist(Sorted, DropCount)
+            );
+        false ->
+            ok
+    end.
+
+do_revoke_all_user_sessions(UserId) ->
+    ToRevoke = ets:foldl(
+        fun(#session_rec{user_id = U, revoked = false} = S, Acc) when U =:= UserId ->
+                [S#session_rec{revoked = true} | Acc];
+           (_, Acc) ->
+                Acc
+        end,
+        [],
+        ?TAB_SESSIONS
+    ),
+    case revoke_session_batch(ToRevoke) of
+        ok ->
+            broadcast_auth_invalidation(user_updated, #{<<"user_id">> => UserId}),
+            ok;
+        {error, _} = Err ->
+            Err
+    end.
+
+revoke_session_batch([]) ->
+    ok;
+revoke_session_batch([S | Rest]) ->
+    case persist_session_to_engine(S) of
+        ok ->
+            ets:insert(?TAB_SESSIONS, S),
+            revoke_session_batch(Rest);
+        {error, _} = Err ->
+            Err
     end.
 
 extract_spki_pubkey(
@@ -3076,3 +3972,441 @@ to_bin(I) when is_integer(I) -> integer_to_binary(I).
 to_string(S) when is_list(S) -> S;
 to_string(B) when is_binary(B) -> unicode:characters_to_list(B);
 to_string(A) when is_atom(A) -> atom_to_list(A).
+
+%%--------------------------------------------------------------------
+%% WebAuthn FIDO2 Passkey Storage, Login Mint & Step-Up (§4.4, §6.4)
+%%--------------------------------------------------------------------
+
+with_active_user_ctx(TokenBin, Fun) when is_binary(TokenBin) ->
+    case authenticate_token(TokenBin) of
+        {ok, Ctx} -> with_active_user_ctx(Ctx, Fun);
+        {error, _} = Err -> Err
+    end;
+with_active_user_ctx(CallerCtx, Fun) when is_map(CallerCtx) ->
+    Kind = maps:get(principal_kind, CallerCtx, undefined),
+    Via = maps:get(via, CallerCtx, []),
+    Source = maps:get(source, CallerCtx, session),
+    case Kind =:= user andalso Via =:= [] andalso Source =/= tokens_file of
+        false ->
+            {error, user_session_required};
+        true ->
+            case ensure_active_user_ctx(CallerCtx) of
+                {error, _} = Err -> Err;
+                {ok, _UserRec, _NowNs} -> Fun(CallerCtx)
+            end
+    end;
+with_active_user_ctx(_, _) ->
+    {error, unauthenticated}.
+
+webauthn_primary_key(UserId, CredSha256) ->
+    <<(byte_size(UserId)):16/big, UserId/binary, CredSha256:32/binary>>.
+
+webauthn_reverse_key(CredSha256) ->
+    <<16#F2, CredSha256:32/binary>>.
+
+encode_webauthn_cred_cbor(M) ->
+    Base0 = [
+        {0, {bytes, maps:get(cred_id, M)}},
+        {1, {bytes, maps:get(cose_pubkey, M)}},
+        {2, {uint, maps:get(sign_count, M, 0)}},
+        {3, {bool, maps:get(backup_eligible, M, false)}},
+        {4, {bool, maps:get(revoked, M, false)}},
+        {5, {text, maps:get(label, M, <<"Passkey">>)}},
+        {6, {sint, maps:get(created_ns, M)}}
+    ],
+    Base1 = case maps:get(last_used_ns, M, undefined) of
+        LU when is_integer(LU) -> Base0 ++ [{7, {sint, LU}}];
+        _ -> Base0
+    end,
+    Base2 = case maps:get(aaguid, M, undefined) of
+        A when is_binary(A), byte_size(A) > 0 -> Base1 ++ [{8, {bytes, A}}];
+        _ -> Base1
+    end,
+    Base3 = case maps:get(transports, M, []) of
+        Ts when is_list(Ts), Ts =/= [] ->
+            Base2 ++ [{9, {array, [{text, to_bin(T)} || T <- Ts]}}];
+        _ ->
+            Base2
+    end,
+    Base4 = Base3 ++ [{10, {bool, maps:get(backup_state, M, false)}}],
+    cbor_encode_int_map(Base4).
+
+decode_webauthn_cred_cbor(Bin) ->
+    try
+        {map, Pairs} = cbor_decode_exact(Bin),
+        M = maps:from_list(Pairs),
+        {bytes, CredId} = maps:get(0, M),
+        {bytes, CosePk} = maps:get(1, M),
+        SignCount = maps:get(2, M),
+        true = is_integer(SignCount) andalso SignCount >= 0,
+        {bool, BackupEligible} = maps:get(3, M),
+        {bool, Revoked} = maps:get(4, M),
+        {text, Label} = maps:get(5, M),
+        CreatedNs = maps:get(6, M),
+        true = is_integer(CreatedNs),
+        LastUsedNs = case maps:get(7, M, undefined) of
+            LU when is_integer(LU) -> LU;
+            _ -> undefined
+        end,
+        Aaguid = case maps:get(8, M, undefined) of
+            {bytes, A} -> A;
+            _ -> undefined
+        end,
+        Transports = case maps:get(9, M, undefined) of
+            {array, Items} -> [T || {text, T} <- Items];
+            _ -> []
+        end,
+        BackupState = case maps:get(10, M, {bool, false}) of
+            {bool, BS} -> BS;
+            _ -> false
+        end,
+        {ok, #{
+            cred_id => CredId,
+            cose_pubkey => CosePk,
+            sign_count => SignCount,
+            backup_eligible => BackupEligible,
+            revoked => Revoked,
+            label => Label,
+            created_ns => CreatedNs,
+            last_used_ns => LastUsedNs,
+            aaguid => Aaguid,
+            transports => Transports,
+            backup_state => BackupState
+        }}
+    catch
+        _:_ -> not_found
+    end.
+
+webauthn_cred_to_json(UserId, CredSha256, M) ->
+    Base = #{
+        <<"user_id">> => UserId,
+        <<"cred_id_sha256">> => hex_encode(CredSha256),
+        <<"cred_id_b64">> => base64:encode(maps:get(cred_id, M)),
+        <<"cose_pubkey_b64">> => base64:encode(maps:get(cose_pubkey, M)),
+        <<"sign_count">> => maps:get(sign_count, M),
+        <<"backup_eligible">> => maps:get(backup_eligible, M),
+        <<"backup_state">> => maps:get(backup_state, M, false),
+        <<"revoked">> => maps:get(revoked, M),
+        <<"label">> => maps:get(label, M),
+        <<"created_ns">> => maps:get(created_ns, M),
+        <<"transports">> => maps:get(transports, M, [])
+    },
+    case maps:get(last_used_ns, M, undefined) of
+        undefined -> Base;
+        LU -> Base#{<<"last_used_ns">> => LU}
+    end.
+
+do_webauthn_cred_put(CallerCtx, Args) ->
+    UserId = maps:get(user_id, CallerCtx),
+    CredHex = to_bin(maps:get(<<"cred_id_sha256">>, Args, <<>>)),
+    CredB64 = to_bin(maps:get(<<"cred_id_b64">>, Args, <<>>)),
+    CoseB64 = to_bin(maps:get(<<"cose_pubkey_b64">>, Args, <<>>)),
+    Label = to_bin(maps:get(<<"label">>, Args, <<"Passkey">>)),
+    BackupEligible = maps:get(<<"backup_eligible">>, Args, false) =:= true,
+    BackupState = maps:get(<<"backup_state">>, Args, false) =:= true,
+    SignCount = max(0, maps:get(<<"sign_count">>, Args, 0)),
+    Transports = [to_bin(T) || T <- maps:get(<<"transports">>, Args, []), is_binary(T) orelse is_list(T)],
+    case {decode_hex32(CredHex), decode_b64_safe(CredB64), decode_b64_safe(CoseB64)} of
+        {{ok, CredSha}, {ok, CredId}, {ok, CosePk}} when byte_size(CredId) > 0, byte_size(CosePk) > 0 ->
+            case crypto:hash_equals(crypto:hash(sha256, CredId), CredSha) of
+                false ->
+                    {error, path_invalid};
+                true ->
+                    Aaguid = case maps:get(<<"aaguid_b64">>, Args, undefined) of
+                        AB when is_binary(AB), byte_size(AB) > 0 ->
+                            case decode_b64_safe(AB) of
+                                {ok, ABin} -> ABin;
+                                error -> <<>>
+                            end;
+                        _ -> <<>>
+                    end,
+                    NowNs = erlang:system_time(nanosecond),
+                    RecMap = #{
+                        cred_id => CredId,
+                        cose_pubkey => CosePk,
+                        sign_count => SignCount,
+                        backup_eligible => BackupEligible,
+                        backup_state => BackupState,
+                        revoked => false,
+                        label => Label,
+                        created_ns => NowNs,
+                        aaguid => Aaguid,
+                        transports => Transports
+                    },
+                    Cbor = encode_webauthn_cred_cbor(RecMap),
+                    PK = webauthn_primary_key(UserId, CredSha),
+                    RK = webauthn_reverse_key(CredSha),
+                    case wot_audit:log_event(
+                        <<"webauthn_cred_registered">>,
+                        <<"user:", UserId/binary>>,
+                        undefined,
+                        #{<<"cred_id_sha256">> => hex_encode(CredSha), <<"backup_eligible">> => BackupEligible}
+                    ) of
+                        {error, audit_failed} = Err ->
+                            Err;
+                        ok ->
+                            case kv_persist_put(<<"webauthn_creds">>, PK, Cbor) of
+                                {error, _} = E1 -> E1;
+                                ok ->
+                                    case kv_persist_put(<<"webauthn_creds">>, RK, UserId) of
+                                        {error, _} = E2 -> E2;
+                                        ok -> {ok, webauthn_cred_to_json(UserId, CredSha, RecMap)}
+                                    end
+                            end
+                    end
+            end;
+        _ ->
+            {error, path_invalid}
+    end.
+
+lookup_webauthn_cred_by_sha_raw(CredSha) when byte_size(CredSha) =:= 32 ->
+    case engine_kv_get(<<"webauthn_creds">>, webauthn_reverse_key(CredSha)) of
+        {ok, UserId} when byte_size(UserId) > 0 ->
+            PK = webauthn_primary_key(UserId, CredSha),
+            case engine_kv_get(<<"webauthn_creds">>, PK) of
+                {ok, Bin} ->
+                    case decode_webauthn_cred_cbor(Bin) of
+                        {ok, RecMap} -> {ok, UserId, PK, RecMap};
+                        not_found -> not_found
+                    end;
+                not_found ->
+                    not_found
+            end;
+        _ ->
+            not_found
+    end.
+
+do_webauthn_cred_get(CredShaHex) ->
+    case decode_hex32(CredShaHex) of
+        error ->
+            {error, path_invalid};
+        {ok, CredSha} ->
+            case lookup_webauthn_cred_by_sha_raw(CredSha) of
+                {ok, UserId, _PK, RecMap} ->
+                    {ok, webauthn_cred_to_json(UserId, CredSha, RecMap)};
+                not_found ->
+                    {error, not_found}
+            end
+    end.
+
+do_webauthn_cred_list(CallerCtx) ->
+    UserId = maps:get(user_id, CallerCtx),
+    Prefix = <<(byte_size(UserId)):16/big, UserId/binary>>,
+    Entries = case whereis(wot_engine_port) of
+        undefined -> [];
+        Port ->
+            case wot_ref:engine_kv_scan(Port, <<"webauthn_creds">>, Prefix, #{limit => 256}) of
+                {ok, Rows, _} -> Rows;
+                _ -> []
+            end
+    end,
+    Creds = lists:filtermap(
+        fun({K, V}) ->
+            PLen = byte_size(Prefix),
+            case byte_size(K) =:= PLen + 32 of
+                false -> false;
+                true ->
+                    <<_:PLen/binary, CredSha:32/binary>> = K,
+                    case decode_webauthn_cred_cbor(V) of
+                        {ok, RecMap} ->
+                            Summary = maps:without(
+                                [<<"cose_pubkey_b64">>, <<"cred_id_b64">>],
+                                webauthn_cred_to_json(UserId, CredSha, RecMap)
+                            ),
+                            {true, Summary};
+                        not_found ->
+                            false
+                    end
+            end
+        end,
+        Entries
+    ),
+    {ok, #{<<"credentials">> => Creds}}.
+
+do_webauthn_cred_revoke(CallerCtx, CredShaHex) ->
+    UserId = maps:get(user_id, CallerCtx),
+    case decode_hex32(CredShaHex) of
+        error ->
+            {error, path_invalid};
+        {ok, CredSha} ->
+            PK = webauthn_primary_key(UserId, CredSha),
+            case engine_kv_get(<<"webauthn_creds">>, PK) of
+                not_found ->
+                    {error, not_found};
+                {ok, Bin} ->
+                    case decode_webauthn_cred_cbor(Bin) of
+                        not_found ->
+                            {error, not_found};
+                        {ok, RecMap} ->
+                            RecMap1 = RecMap#{revoked => true},
+                            case wot_audit:log_event(
+                                <<"webauthn_cred_revoked">>,
+                                <<"user:", UserId/binary>>,
+                                undefined,
+                                #{<<"cred_id_sha256">> => hex_encode(CredSha)}
+                            ) of
+                                {error, audit_failed} = Err -> Err;
+                                ok ->
+                                    case kv_persist_put(<<"webauthn_creds">>, PK, encode_webauthn_cred_cbor(RecMap1)) of
+                                        ok -> {ok, #{<<"revoked">> => true, <<"cred_id_sha256">> => hex_encode(CredSha)}};
+                                        {error, _} = Err2 -> Err2
+                                    end
+                            end
+                    end
+            end
+    end.
+
+do_webauthn_cred_update_sign_count(CredShaHex, NewCount, BackupState)
+  when is_integer(NewCount), NewCount >= 0 ->
+    case decode_hex32(CredShaHex) of
+        error ->
+            {error, path_invalid};
+        {ok, CredSha} ->
+            case lookup_webauthn_cred_by_sha_raw(CredSha) of
+                not_found ->
+                    {error, not_found};
+                {ok, _UserId, _PK, #{revoked := true}} ->
+                    {error, unauthenticated};
+                {ok, _UserId, PK, #{sign_count := OldCount} = RecMap} ->
+                    case (OldCount > 0) andalso (NewCount =< OldCount) of
+                        true ->
+                            {error, unauthenticated};
+                        false ->
+                            NowNs = erlang:system_time(nanosecond),
+                            RecMap1 = RecMap#{
+                                sign_count => NewCount,
+                                last_used_ns => NowNs,
+                                backup_state => BackupState
+                            },
+                            case kv_persist_put(<<"webauthn_creds">>, PK, encode_webauthn_cred_cbor(RecMap1)) of
+                                ok -> {ok, #{<<"ok">> => true, <<"sign_count">> => NewCount}};
+                                {error, _} = Err -> Err
+                            end
+                    end
+            end
+    end;
+do_webauthn_cred_update_sign_count(_, _, _) ->
+    {error, path_invalid}.
+
+do_webauthn_session_mint(CredShaHex, HwFlags, NoteBin)
+  when is_integer(HwFlags), HwFlags >= 0, HwFlags =< 255 ->
+    case decode_hex32(CredShaHex) of
+        error ->
+            {error, unauthenticated};
+        {ok, CredSha} ->
+            case lookup_webauthn_cred_by_sha_raw(CredSha) of
+                not_found ->
+                    {error, unauthenticated};
+                {ok, <<"@brain">>, _, _} ->
+                    {error, unauthenticated};
+                {ok, _UserId, _PK, #{revoked := true}} ->
+                    {error, unauthenticated};
+                {ok, UserId, _PK, _RecMap} ->
+                    case lookup_user_rec_local(UserId) of
+                        not_found ->
+                            {error, unauthenticated};
+                        {ok, #user_rec{disabled = true}} ->
+                            {error, unauthenticated};
+                        {ok, User} ->
+                            NowNs = erlang:system_time(nanosecond),
+                            SessionId = <<"w_", (hex_encode(crypto:strong_rand_bytes(8)))/binary>>,
+                            Token = <<"wot_web_", (hex_encode(crypto:strong_rand_bytes(32)))/binary>>,
+                            TokenSha = crypto:hash(sha256, Token),
+                            ExpNs = NowNs + ?DEFAULT_SESSION_TTL_NS,
+                            Rec = #session_rec{
+                                token_sha256 = TokenSha,
+                                session_id = SessionId,
+                                principal_kind = user,
+                                user_id = UserId,
+                                via = [],
+                                grant = wot_grant:full_user_grant(),
+                                expires_ns = ExpNs,
+                                revoked = false,
+                                login_key_fp = CredSha,
+                                login_ns = NowNs,
+                                hw_flags = HwFlags,
+                                parent_sha256 = undefined,
+                                auth_method_u8 = 1,
+                                channel_u8 = 1
+                            },
+                            case wot_audit:log_event(
+                                <<"webauthn_login">>,
+                                <<"user:", UserId/binary>>,
+                                undefined,
+                                #{
+                                    <<"hw_flags">> => HwFlags,
+                                    <<"session_id">> => SessionId,
+                                    <<"note">> => NoteBin
+                                }
+                            ) of
+                                {error, audit_failed} = Err ->
+                                    Err;
+                                ok ->
+                                    evict_excess_web_sessions(UserId, NowNs),
+                                    case persist_session_to_engine(Rec) of
+                                        ok ->
+                                            ets:insert(?TAB_SESSIONS, Rec),
+                                            {ok, #{
+                                                <<"session_token">> => Token,
+                                                <<"expires_ns">> => ExpNs,
+                                                <<"csrf_token">> => compute_csrf_token(TokenSha),
+                                                <<"hw_flags">> => HwFlags,
+                                                <<"user">> => user_to_map(User)
+                                            }};
+                                        {error, _} = PersistErr ->
+                                            PersistErr
+                                    end
+                            end
+                    end
+            end
+    end;
+do_webauthn_session_mint(_, _, _) ->
+    {error, path_invalid}.
+
+do_webauthn_stepup_record(CallerCtx, HwFlags, ActionDigest)
+  when is_integer(HwFlags), HwFlags >= 0, HwFlags =< 255 ->
+    TokenSha = maps:get(token_sha256, CallerCtx, undefined),
+    case lookup_session_by_hash_local(TokenSha) of
+        not_found ->
+            {error, unauthenticated};
+        {ok, #session_rec{revoked = true}} ->
+            {error, unauthenticated};
+        {ok, #session_rec{user_id = UserId} = Rec} ->
+            NowNs = erlang:system_time(nanosecond),
+            Rec1 = Rec#session_rec{
+                hw_flags = HwFlags,
+                login_ns = NowNs
+            },
+            case wot_audit:log_event(
+                <<"webauthn_stepup">>,
+                <<"user:", UserId/binary>>,
+                undefined,
+                #{<<"hw_flags">> => HwFlags, <<"action_digest">> => ActionDigest}
+            ) of
+                {error, audit_failed} = Err ->
+                    Err;
+                ok ->
+                    case persist_session_to_engine(Rec1) of
+                        ok ->
+                            ets:insert(?TAB_SESSIONS, Rec1),
+                            {ok, #{
+                                <<"ok">> => true,
+                                <<"hw_flags">> => HwFlags,
+                                <<"login_ns">> => NowNs
+                            }};
+                        {error, _} = PersistErr ->
+                            PersistErr
+                    end
+            end
+    end;
+do_webauthn_stepup_record(_, _, _) ->
+    {error, path_invalid}.
+
+decode_b64_safe(Bin) when is_binary(Bin), byte_size(Bin) > 0 ->
+    try base64:decode(Bin) of
+        Raw -> {ok, Raw}
+    catch
+        _:_ -> error
+    end;
+decode_b64_safe(_) ->
+    error.

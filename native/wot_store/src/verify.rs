@@ -1839,7 +1839,98 @@ fn verify_refs_and_collect_roots(
         }
     }
 
+    // 9. ForgeItems (`0x01` primary records: `body_blob_id` key 3 + CAS `attachments` key 16)
+    for (_, v) in store.kv_prefix_scan(KvPartition::ForgeItems, &[0x01])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+        {
+            if let Some(CborValue::Bytes(b)) = r.take_opt(3)
+                && let Ok(id) = ObjectId::from_slice(b)
+                && id != ObjectId::ZERO
+            {
+                roots.push((id, "forge_items:body".into()));
+            }
+            if let Some(atts) = r.take_opt(16) {
+                push_cas_attachment_roots(atts, "forge_items:attachment", roots);
+            }
+        }
+    }
+
+    // 10. ForgePosts (`body_blob_id` key 1 + CAS `attachments` key 6)
+    for (_, v) in store.kv_prefix_scan(KvPartition::ForgePosts, &[])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+        {
+            if let Some(CborValue::Bytes(b)) = r.take_opt(1)
+                && let Ok(id) = ObjectId::from_slice(b)
+                && id != ObjectId::ZERO
+            {
+                roots.push((id, "forge_posts:body".into()));
+            }
+            if let Some(atts) = r.take_opt(6) {
+                push_cas_attachment_roots(atts, "forge_posts:attachment", roots);
+            }
+        }
+    }
+
+    // 11. ReviewComments (backwards-compatible optional key 7: CAS `attachments`)
+    for (_, v) in store.kv_prefix_scan(KvPartition::ReviewComments, &[])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+            && let Some(atts) = r.take_opt(7)
+        {
+            push_cas_attachment_roots(atts, "review_comments:attachment", roots);
+        }
+    }
+
+    // 12. ExternalMedia (`0x01` primary records: active CAS attachments in states 0=pending / 1=attached)
+    for (_, v) in store.kv_prefix_scan(KvPartition::ExternalMedia, &[0x01])? {
+        if let Ok(cv) = CborValue::decode(&v)
+            && let Ok(mut r) = IntMapReader::from_value(&cv)
+            && let Some(state_val) = r.take_opt(1)
+            && let Ok(state_u8) = state_val.as_u8()
+            && (state_u8 == 0 || state_u8 == 1)
+            && let Some(att_ref) = r.take_opt(0)
+        {
+            push_single_cas_attachment_root(att_ref, "external_media", roots);
+        }
+    }
+
     Ok(())
+}
+
+fn push_cas_attachment_roots(
+    val: &CborValue,
+    origin: &str,
+    roots: &mut Vec<(ObjectId, String)>,
+) {
+    if let CborValue::Array(items) = val {
+        for item in items {
+            push_single_cas_attachment_root(item, origin, roots);
+        }
+    }
+}
+
+fn push_single_cas_attachment_root(
+    val: &CborValue,
+    origin: &str,
+    roots: &mut Vec<(ObjectId, String)>,
+) {
+    let Ok(mut ar) = IntMapReader::from_value(val) else {
+        return;
+    };
+    let Some(storage_val) = ar.take_opt(0) else {
+        return;
+    };
+    if storage_val.as_u8().ok() != Some(0) {
+        return;
+    }
+    if let Some(CborValue::Bytes(b)) = ar.take_opt(3)
+        && let Ok(id) = ObjectId::from_slice(b)
+        && id != ObjectId::ZERO
+    {
+        roots.push((id, origin.to_owned()));
+    }
 }
 
 /// Fail-closed enumeration of every live object root in `store` across all repos and partitions

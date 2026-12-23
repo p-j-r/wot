@@ -1680,6 +1680,8 @@ fn bug_1_plain_mode_enforces_agent_token_and_protected_paths_in_process_and_daem
             login_key_fp: [0u8; 32],
             login_ns: 1,
             hw_flags: 0,
+            auth_method_u8: 0,
+            channel_u8: 2,
         };
         KvPrincipalDirectory::new(&store)
             .put_session(tok, &srec)
@@ -2077,4 +2079,146 @@ fn verify_local_routes_through_active_plain_daemon_without_lock_error() {
 
     // Wait cleanly for the short-lived plain daemon to idle-reap before tempdir drops on Windows.
     wait_for_store_unlock(&ws_dir.join(".wot-ws/local_store"));
+}
+
+#[test]
+fn auth_web_refuses_agent_token_and_help_matches_short_flag() {
+    let long_help = Command::new(wot_bin()).arg("--help").output().unwrap();
+    let short_help = Command::new(wot_bin()).arg("-h").output().unwrap();
+    assert_eq!(long_help.status.code(), Some(0));
+    assert_eq!(short_help.status.code(), Some(0));
+    assert_eq!(long_help.stdout, short_help.stdout);
+
+    let auth_help = Command::new(wot_bin()).args(["auth", "--help"]).output().unwrap();
+    assert_eq!(auth_help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&auth_help.stdout).contains("web"));
+
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    let out = Command::new(wot_bin())
+        .env("WOT_STATE_DIR", &state_dir)
+        .env("WOT_AGENT_TOKEN", "wot_agent_test_token")
+        .env_remove("WOT_CONFIG")
+        .args(["--json", "auth", "web", "--origin", "https://wot.example.com"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    let stderr_or_stdout = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stderr_or_stdout.contains("WOT_AGENT_TOKEN") || stderr_or_stdout.contains("user_session_required"),
+        "expected agent denial, got: {stderr_or_stdout}"
+    );
+    let parsed_err: serde_json::Value = serde_json::from_str(
+        String::from_utf8_lossy(&out.stderr).trim(),
+    )
+    .expect("json error envelope on stderr");
+    assert_eq!(parsed_err["requires_human_stepup"], true);
+}
+
+#[test]
+fn forge_cli_subcommands_schema_api_slicing_and_field_mask_work() {
+    let long_help = Command::new(wot_bin()).arg("--help").output().unwrap();
+    let short_help = Command::new(wot_bin()).arg("-h").output().unwrap();
+    assert_eq!(long_help.stdout, short_help.stdout);
+    let help_str = String::from_utf8_lossy(&long_help.stdout);
+    for cmd in ["issue", "discuss", "attach"] {
+        assert!(help_str.contains(cmd), "missing `{cmd}` in wot --help");
+        let sub_help = Command::new(wot_bin()).args([cmd, "--help"]).output().unwrap();
+        assert_eq!(sub_help.status.code(), Some(0));
+    }
+
+    let api_forge = Command::new(wot_bin())
+        .args(["schema", "--api", "forge", "--fields", "topic,ops"])
+        .output()
+        .unwrap();
+    assert_eq!(api_forge.status.code(), Some(0));
+    let v: serde_json::Value = serde_json::from_slice(&api_forge.stdout).unwrap();
+    assert_eq!(v["topic"], "forge");
+    assert!(v.get("sseEvents").is_none()); // projected by --fields
+    let op_names: Vec<&str> = v["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|o| o["name"].as_str())
+        .collect();
+    assert!(op_names.contains(&"thread_create"));
+    assert!(op_names.contains(&"thread_post_create"));
+
+    let api_media = Command::new(wot_bin())
+        .args(["schema", "--api", "media"])
+        .output()
+        .unwrap();
+    assert_eq!(api_media.status.code(), Some(0));
+    let mv: serde_json::Value = serde_json::from_slice(&api_media.stdout).unwrap();
+    assert_eq!(mv["topic"], "media");
+    assert!(mv["sseEvents"].as_array().unwrap().iter().any(|e| e["event"] == "attachment_purged"));
+}
+
+#[test]
+fn kek_cli_init_rotate_and_help_schema_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let kek_path = dir.path().join("media.kek");
+
+    let init_out = Command::new(wot_bin())
+        .args(["kek", "init", "--path", kek_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        init_out.status.code(),
+        Some(0),
+        "kek init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    let init_v: serde_json::Value = serde_json::from_slice(&init_out.stdout).unwrap();
+    assert_eq!(init_v["initialized"], true);
+    assert_eq!(init_v["active_kek_id"], 1);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&kek_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Re-running init without --force refuses to clobber existing keys.
+    let dup_out = Command::new(wot_bin())
+        .args(["kek", "init", "--path", kek_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_ne!(dup_out.status.code(), Some(0));
+
+    let rot_out = Command::new(wot_bin())
+        .args(["kek", "rotate", "--path", kek_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rot_out.status.code(),
+        Some(0),
+        "kek rotate failed: {}",
+        String::from_utf8_lossy(&rot_out.stderr)
+    );
+    let rot_v: serde_json::Value = serde_json::from_slice(&rot_out.stdout).unwrap();
+    assert_eq!(rot_v["rotated"], true);
+    assert_eq!(rot_v["active_kek_id"], 2);
+    assert_eq!(rot_v["key_count"], 2);
+
+    let kek_help = Command::new(wot_bin()).args(["kek", "--help"]).output().unwrap();
+    assert_eq!(kek_help.status.code(), Some(0));
+    let schema_out = Command::new(wot_bin())
+        .args(["schema", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(schema_out.status.code(), Some(0));
+    let schema_v: serde_json::Value = serde_json::from_slice(&schema_out.stdout).unwrap();
+    assert!(
+        schema_v["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "kek" && c["safe_for_agents"] == false)
+    );
 }

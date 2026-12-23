@@ -17,6 +17,7 @@ members = [
     "wot_tui",
     "wot_reapi",
     "wot_cli",
+    "wot_web",
 ]
 
 [workspace.package]

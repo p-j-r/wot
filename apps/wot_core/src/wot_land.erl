@@ -729,6 +729,7 @@ commit_head_batch(RepoBin, #batch_job{batch_id = BatchId, source_batch_ids = Ext
                             emit_land_event(change_landed, #{
                                 repo => RepoBin, change_id => Cid, revision_id => Rev, main_seq => Seq
                             }),
+                            auto_close_resolved_issues(State#state.engine_port, RepoBin, Cid, Seq),
                             Acc#{Cid => #{
                                 <<"status">> => <<"landed">>,
                                 <<"main_seq">> => Seq,
@@ -1304,6 +1305,7 @@ dispatch_mode_b_now(RepoBin, State) ->
                             Outcomes2 = lists:foldl(
                                 fun({{_, M}, Seq}, Acc) ->
                                     Cid = maps:get(change_id, M),
+                                    auto_close_resolved_issues(State0#state.engine_port, RepoBin, Cid, Seq),
                                     Acc#{Cid => #{<<"status">> => <<"landed">>, <<"main_seq">> => Seq}}
                                 end,
                                 Outcomes1,
@@ -1814,6 +1816,40 @@ recover_one_intent(RepoBin, BatchId, #state{engine_port = EnginePort} = State) -
             end;
         _ ->
             State
+    end.
+
+auto_close_resolved_issues(EnginePort, RepoBin, Cid, Seq) ->
+    NowNs = erlang:system_time(nanosecond),
+    Req = #{
+        <<"op">> => <<"api_call">>,
+        <<"method">> => <<"forge_on_change_landed">>,
+        <<"caller_principal">> => wot_change:caller_to_principal(#{principal_kind => user, user_id => <<"@brain">>}),
+        <<"args">> => #{
+            <<"repo">> => RepoBin,
+            <<"change_id">> => Cid,
+            <<"main_seq">> => Seq,
+            <<"landed_ns">> => NowNs
+        }
+    },
+    case wot_port:call(EnginePort, Req, <<>>, 15000) of
+        {ok, #{<<"ok">> := true, <<"data">> := #{<<"closed_issues">> := Nums}}, _, _} when is_list(Nums) ->
+            lists:foreach(
+                fun(Num) ->
+                    emit_land_event(issue_updated, #{
+                        repo => RepoBin,
+                        num => Num,
+                        status => <<"closed">>,
+                        reason => <<"landed">>,
+                        main_seq => Seq,
+                        change_id => Cid,
+                        affected_paths => []
+                    })
+                end,
+                Nums
+            ),
+            ok;
+        _ ->
+            ok
     end.
 
 is_change_landed(EnginePort, RepoBin, Cid16) ->

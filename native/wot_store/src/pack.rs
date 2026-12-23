@@ -1234,6 +1234,29 @@ impl FjallPackStore {
         Err(last_err.map_or(StoreError::NotFound(*id), StoreError::Io))
     }
 
+    /// Execute `f` while holding `self.purge_lock.read()`, verifying neither `id` was purged
+    /// nor `current_purge_epoch()` diverged from `expected_purge_epoch`. Releases the read lock
+    /// cleanly before returning.
+    pub fn read_guarded_if_not_purged<T>(
+        &self,
+        id: &ObjectId,
+        expected_purge_epoch: Option<u64>,
+        f: impl FnOnce() -> Result<T, StoreError>,
+    ) -> Result<(u64, T), StoreError> {
+        let _purge_guard = self.purge_lock.read().expect("purge rwlock poisoned");
+        if self.is_purged(id)? {
+            return Err(StoreError::Purged(*id));
+        }
+        let epoch = self.current_purge_epoch()?;
+        if let Some(expected) = expected_purge_epoch
+            && epoch != expected
+        {
+            return Err(StoreError::Purged(*id));
+        }
+        let out = f()?;
+        Ok((epoch, out))
+    }
+
     /// Fetch an object together with its stored `.bao` outboard (`raw_len >= 64 KiB`).
     pub fn get_obj_with_bao(&self, id: &ObjectId) -> Result<BaoObject, StoreError> {
         let mut last_err = None;

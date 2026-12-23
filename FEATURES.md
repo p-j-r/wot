@@ -9,10 +9,11 @@ This document tracks the boundary between **end users** (humans), **AI agents**,
 | Audience | What They Need at Runtime | Build / Repo Dependencies |
 | :--- | :--- | :--- |
 | **End user (human)** | `wot` binary (CLI, `ratatui` TUI, `--plain` local mode, auto-started `wot _daemon`), optional `wot-git-shim`, optional IDE plugin (`ide/vscodium-wot` or `ide/neovim-wot`) | Zero dependency on Erlang/OTP, `wotd`, `wot-engine`, `wot-git`, or `wot-node` |
-| **AI agent** | `wot` binary (`--json`, `wot schema`, `wot guide`, structured exit codes `0..=5`, 3-part next-step errors), `wot-git-shim` (blocks mutating `git` commands in sandboxes) | Zero dependency on Erlang/OTP or server binaries; uses `wot_grant` / `wot_events` on brain-managed agent sessions |
-| **Brain / server operator** | `wotd` Erlang/OTP release + `wot-engine` + `wot-git` + `config/wotd.toml`, `config/acls.toml`, `config/sys.config` | Runs central brain services (`:9443` TLS / Unix socket API) |
+| **AI agent** | `wot` binary (`--json`, `wot schema [--api TOPIC]`, `wot guide`, `--fields`, exit codes `0..=5`, 3-part errors), `wot-git-shim` (blocks mutating `git` commands in sandboxes) | Zero dependency on Erlang/OTP, Node, or S3 crates; uses `wot_grant` / `wot_events` on brain-managed agent sessions |
+| **Brain / server operator** | `wotd` Erlang/OTP release + `wot-engine` (`--read-sock`) + `wot-git` + `config/wotd.toml`, `config/acls.toml`, `config/sys.config` | Runs central brain services (`:9443` TLS / Unix socket API) at 3 Hex deps (`telemetry`, `tomerl`, `ra`) — zero HTTP/Node/S3 deps |
+| **Web Forge operator *(optional)*** | Standalone `wot-web` Rust HTTP/2 + TLS 1.3 + SSE gateway + `wot-web-ui` signed static bundle + `config/wot-web.toml` | Isolates untrusted browser traffic, WebAuthn FIDO2 passkeys, and optional S3/R2 AEAD streams from `wotd`/`wot-engine`; no Node needed in production |
 | **Build-cluster operator** | `wot-node` + `wot-sandbox-exec` + `config/node.toml` | Runs remote sandboxed builds, CoW/cache mounts, and `sccache` proxy |
-| **Contributor / developer** | Full Rust workspace (`native/Cargo.toml`), Erlang/OTP 27+ + `rebar3` (`rebar.config`), `Makefile`, `test/t/`, `test/git-compat/`, `test/perf/`, `test/ct/` | Full toolchain to compile, lint, and test all 6 binaries and `wotd` |
+| **Contributor / developer** | Full Rust workspace (`native/Cargo.toml`), Erlang/OTP 27+ + `rebar3` (`rebar.config`), Node 22+ (only for `web/` UI targets), `Makefile`, `test/` | Full toolchain to compile, lint, and test all binaries, `wotd`, and optional `web/` UI |
 
 ---
 
@@ -35,10 +36,12 @@ Split distribution so users, server operators, and build-node operators only dow
   - `wot-client-<version>-<target>`: `wot`, `wot-git-shim`, pre-generated shell completions (`wot completions`), roff manpages (`wot manpages`), `config/workstation.toml.example`, `README.md`, `AGENTS.md`, `SKILL.md` (Rust CLI only — no Erlang or `protoc`).
   - `wot-server-<version>-<target>`: portable `wotd` Erlang/OTP release (`rebar3 as prod release`) + `wot-engine` + `wot-git` + server configs (`config/wotd.toml`, `config/acls.toml`, `config/sys.config`) + `docs/operator-guide.md`.
   - `wot-node-<version>-<target>`: `wot-node` + `wot-sandbox-exec` + `config/node.toml` + `docs/operator-guide.md`.
+  - `wot-web-<version>-<target>` *(optional)*: standalone `wot-web` gateway binary + `config/wot-web.toml` + `docs/operator-guide.md` (no Node or Erlang dependencies).
+  - `wot-web-ui-<version>.tar.gz` *(optional, platform-independent)*: built static `web/dist/` bundle, Ed25519/BLAKE3 signed `static_manifest.json`, `media-sw.js` direct-decrypt Service Worker, and `wot-api.schema.json` built in one Linux Node 22 CI job.
   - `vscodium-wot-<version>.vsix`: packaged VSCodium extension from `ide/vscodium-wot/` (`package.json`, `.vscodeignore`).
 - [x] **Self-contained server release option:** Added `{prod, [{relx, [{mode, prod}, {dev_mode, false}, {include_erts, true}, {include_src, false}]}]}` in `rebar.config` (tested with `rebar3 as prod release`) while keeping fast dev/CI `{include_erts, false}` default.
 - [x] **User installer & Homebrew (`install.sh`, `packaging/homebrew/wot.rb`):** Downloads only `wot-client` archives, verifies SHA-256 checksums, installs `wot` and `wot-git-shim`, shell completions, and manpages (with `--from-archive` offline support) without cloning the repo or installing Rust/Erlang.
-- [x] **Source-build CLI & server targets (`Makefile`):** Added `build-cli` (`cargo build --release -p wot_cli`), `install-cli`, and `release-server` (`cargo build --release -p wot_engine -p wot_git` + `rebar3 as prod release`), and separated User vs. Operator/Developer targets in `make help`.
+- [x] **Source-build CLI, server & optional Web targets (`Makefile`):** Added `build-cli`, `install-cli`, `release-server`, plus optional `build-web`, `test-web`, and `gen-schema` targets separated cleanly in `make help`.
 
 ### Feature 2: Categorized CLI Help & Admin Demarcation
 Make `wot --help` immediately legible for first-time humans and non-admin agents while preserving Wot's strict HCI constraints (zero Git mutating verbs like `clone`/`add`/`checkout`/`stash`, zero legacy Git conflict labels, zero `.git` colocation).
@@ -46,11 +49,11 @@ Make `wot --help` immediately legible for first-time humans and non-admin agents
 - [x] **Grouped CLI help layout (`native/wot_cli/src/schema.rs`, `commands.rs`, `main.rs`):** Organizes all 46 visible subcommands under six clear categories via `build_grouped_help_template()` while preserving byte-for-byte identity between `wot --help` and `wot -h` and full `clap_complete` / `clap_mangen` support:
   - *Workspace & Editing:* `open`, `start`, `switch`, `st`, `diff`, `desc`, `resolve`, `undo`, `redo`, `recover`, `history`
   - *Stacks & Graph:* `graph` (`log`), `split`, `fold`, `move`, `drop`, `inspect`, `radar`
-  - *Review, Checks & Landing:* `build`, `check`, `submit`, `review`, `comment`, `approve`, `handoff`
-  - *Sync, Auth & Offline:* `auth`, `sync`, `bundle`, `token`, `export-name`, `pin`, `unpin`
-  - *Admin / Owner Only:* `admin`, `machine`, `user`, `purge`, `flaky`, `release`, `git`
+  - *Review, Checks & Landing:* `build`, `check`, `submit`, `review`, `comment`, `issue`, `discuss`, `attach`, `approve`, `handoff`
+  - *Sync, Auth & Offline:* `auth` (`login`, `web`, `logout`), `sync`, `bundle`, `token`, `export-name`, `pin`, `unpin`
+  - *Admin / Owner Only:* `admin`, `machine`, `user`, `purge`, `kek`, `flaky`, `release`, `git`
   - *Setup & Diagnostics:* `verify`, `watch`, `prompt`, `completions`, `manpages`, `schema`, `guide`
-- [x] **Canonical `wot admin` namespace (`commands.rs`):** Added `wot admin <machine|user|purge|flaky|release|git>` backed by shared dispatch handlers while preserving top-level aliases (`wot machine`, `wot user`, `wot purge`, `wot flaky`, `wot release`, `wot git`) for backwards compatibility and enforcing `WOT_AGENT_TOKEN` `exit 3` refusal uniformly.
+- [x] **Canonical `wot admin` namespace (`commands.rs`):** Added `wot admin <machine|user|purge|kek|flaky|release|git>` backed by shared dispatch handlers while preserving top-level aliases (`wot machine`, `wot user`, `wot purge`, `wot kek`, `wot flaky`, `wot release`, `wot git`) for backwards compatibility and enforcing `WOT_AGENT_TOKEN` `exit 3` refusal uniformly (with `init`/`rotate` also runnable locally offline).
 
 ### Feature 3: Audience-Split Documentation & Config Cleanup
 Separate user onboarding, operator deployment, IDE setup, and contributor docs, and remove internal naming leftovers from sample configs.
@@ -70,4 +73,10 @@ Separate user onboarding, operator deployment, IDE setup, and contributor docs, 
 Give coding agents (CLI agents and delegated agent sessions) an unambiguous machine- and prompt-readable contract so they never guess commands, hit admin walls, or fall back to raw `git`.
 
 - [x] **`AGENTS.md`, `SKILL.md`, and `llms.txt`:** Added root AI agent contract, `wot-vcs` skill playbook, and LLM doc index specifying the non-interactive `--json` agent loop, `--plain` vs. brain workspaces, `wot-git-shim` rules, exit codes (`0..=5`), 3-part errors (`reason`, context, `Run:`), and safe vs. admin/owner command boundaries.
-- [x] **Built-in `wot schema` & `wot guide` discovery (`native/wot_cli/src/schema.rs`):** Added first-class synchronous commands (`wot schema [--category ...] [--audience ...]` JSON and `wot guide [--topic all|quickstart|agent|conflicts|stacks|admin] [--json]`) summarizing safe vs. restricted commands, exit codes, HCI invariants, and live detected workspace mode (`plain`, `local_full`, `sparse`, or `none`) + `WOT_AGENT_TOKEN` state without requiring daemon/brain startup.
+- [x] **Built-in `wot schema` & `wot guide` discovery (`native/wot_cli/src/schema.rs`):** Added first-class synchronous commands (`wot schema [--category ...] [--audience ...] [--api [TOPIC]]`, global `--fields <MASK>`, and `wot guide [--topic all|quickstart|agent|conflicts|stacks|admin] [--json]`) summarizing safe vs. restricted commands, HTTP/RPC/batch/SSE schemas, exit codes, HCI invariants, and live detected workspace mode + `WOT_AGENT_TOKEN` state without requiring daemon/brain startup.
+
+### Feature 5: Optional Web Forge & Hardened Gateway (`wot-web` + `wot-web-ui`)
+- [x] **Dual-plane `wot-engine --read-sock` & isolated `wot-web`:** Serves concurrent snapshot reads and backpressured chunk streaming without blocking `wot_port` commits, while running HTTP/2 + TLS 1.3 (0-RTT disabled) + SSE inside a separate OS process outside `wotd`'s `ra` consensus & ETS auth tables.
+- [x] **Unified Forge Threads & CAS Attachments:** Monotonic repo `#num` `issue` and `discuss` threads with CAS Markdown bodies, `Resolves`/`References` change links that auto-close on `land`, and FastCDC/inline CAS attachments (`<= 2 MiB` inline / `> 2 MiB` chunked) with ACL + `Purged` (`410 Gone`) enforcement across web and CLI (`wot issue`, `wot discuss`, `wot attach`, `--attach`).
+- [x] **Day-1 Browser Login & WebAuthn Passkeys:** `wot auth web` mints 60s single-use login codes exchangeable for `__Host-` HTTPOnly cookies; pure-Rust FIDO2 WebAuthn (`ES256`/`EdDSA`/`RS256`) supports `BE=0` hardware passkeys, monotonic `signCount`, and JIT `action_digest` step-up (`requires_human_stepup`).
+- [x] **Scale Planner & Optional S3/R2 Encrypted Media:** Lazy `wot_derived::ancestry` revset range planning, sharded SCIP (`v0.3.0` fallback), bounded `blame_range` slicing, and opt-in S3/R2 64 KiB STREAM `AES-256-GCM` encryption with `0600` external KEKs (`wot kek`), `media-sw.js` 206 range decryption, active purge stream cancellation, orphan reaping, and strict SSRF controls (`[web.media.s3].enabled = false` by default).

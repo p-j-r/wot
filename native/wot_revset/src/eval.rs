@@ -2,9 +2,11 @@
 //! reading `Revision.by` chains (including `via`) and `EntryKind::Conflict` trees (§4.4, §20.1, §22.2 item 4).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
+use wot_derived::read_ancestry_record;
 use wot_model::{
     ByChain, CborError, CborValue, ChangeId, ChangeIdError, ChangeStatus, EntryId, EntryKind,
     IntKeyMap, IntMapReader, ObjectError, ObjectTag, OpenChangeIndex, PrefixResolveError,
@@ -19,6 +21,41 @@ use crate::parser::{ParseError, RevsetExpr, parse_revset};
 
 /// Number of §20.1 storage shards (`0..64`).
 pub const SHARD_COUNT: u8 = 64;
+
+/// Default maximum visited commits per revset query (`10,000`, §3.1).
+pub const DEFAULT_MAX_VISITED_COMMITS: usize = 10_000;
+
+/// Default maximum scanned tree entries per revset query (`50,000`, §3.1).
+pub const DEFAULT_MAX_SCANNED_TREE_ENTRIES: usize = 50_000;
+
+/// Default wall deadline per revset query (`2s`, §3.1).
+pub const DEFAULT_QUERY_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Execution resource ceilings for revset evaluation (§3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QueryLimits {
+    /// Maximum commits visited across traversal / predicates.
+    pub max_visited_commits: usize,
+    /// Maximum tree entries scanned across `conflicts()` / path predicates.
+    pub max_scanned_tree_entries: usize,
+    /// Optional wall-clock deadline (`None` disables timer).
+    pub deadline: Option<Duration>,
+}
+
+impl QueryLimits {
+    /// Canonical §3.1 default limits (`10,000` commits, `50,000` tree entries, `2s` deadline).
+    pub const DEFAULT: Self = Self {
+        max_visited_commits: DEFAULT_MAX_VISITED_COMMITS,
+        max_scanned_tree_entries: DEFAULT_MAX_SCANNED_TREE_ENTRIES,
+        deadline: Some(DEFAULT_QUERY_DEADLINE),
+    };
+}
+
+impl Default for QueryLimits {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Errors returned while parsing or evaluating a revset expression.
 #[derive(Debug, Error)]
@@ -88,6 +125,10 @@ pub enum RevsetError {
         partition: &'static str,
         detail: String,
     },
+
+    /// Query exceeded configured commit, tree-entry, or wall-clock budget (§3.1).
+    #[error("revset query exceeded budget: {0}")]
+    BudgetExceeded(String),
 }
 
 impl RevsetError {
@@ -105,6 +146,7 @@ impl RevsetError {
             Self::NoCurrentUser => WireErrorCode::Unauthenticated,
             Self::Store(e) => e.wire_error_code(),
             Self::UnexpectedObjectTag { .. } => WireErrorCode::MissingObject,
+            Self::BudgetExceeded(_) => WireErrorCode::SizeLimitExceeded,
             Self::Model(_) | Self::Cbor(_) | Self::ChangeId(_) | Self::CorruptKvRecord { .. } => {
                 WireErrorCode::PathInvalid
             }
@@ -113,7 +155,7 @@ impl RevsetError {
 }
 
 /// Evaluation context for a revset query against a repository.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EvalContext<'a> {
     /// Repository ID (`repo_id`).
     pub repo: &'a str,
@@ -123,6 +165,23 @@ pub struct EvalContext<'a> {
     pub current_change: Option<ChangeId>,
     /// Current authenticated user ID (used by `mine()`).
     pub current_user_id: Option<&'a str>,
+    /// Optional pre-evaluation ACL read predicate (returns `false` for unreadable repo paths).
+    pub path_can_read: Option<&'a dyn Fn(&str) -> bool>,
+    /// Resource ceilings (`max_visited_commits`, `max_scanned_tree_entries`, `deadline`).
+    pub limits: QueryLimits,
+}
+
+impl std::fmt::Debug for EvalContext<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EvalContext")
+            .field("repo", &self.repo)
+            .field("current_rev", &self.current_rev)
+            .field("current_change", &self.current_change)
+            .field("current_user_id", &self.current_user_id)
+            .field("has_path_can_read", &self.path_can_read.is_some())
+            .field("limits", &self.limits)
+            .finish()
+    }
 }
 
 impl<'a> EvalContext<'a> {
@@ -134,7 +193,23 @@ impl<'a> EvalContext<'a> {
             current_rev: None,
             current_change: None,
             current_user_id: None,
+            path_can_read: None,
+            limits: QueryLimits::DEFAULT,
         }
+    }
+
+    /// Attach a strict path ACL filter evaluated before inspecting tree entries.
+    #[must_use]
+    pub fn with_acl_filter(mut self, filter: &'a dyn Fn(&str) -> bool) -> Self {
+        self.path_can_read = Some(filter);
+        self
+    }
+
+    /// Override query execution ceilings.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: QueryLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// Set the current workspace `@` revision.
@@ -488,20 +563,30 @@ struct Evaluator<'a> {
     export_names: BTreeMap<String, (ChangeId, ObjectId)>,
     open_index: OpenChangeIndex,
     all_index: OpenChangeIndex,
+    all_cids_set: BTreeSet<ChangeId>,
     latest_rev_by_change: BTreeMap<ChangeId, ObjectId>,
-    /// Active revision universe `U`: all `main_seq` revisions, active (non-`Dropped`) change heads,
-    /// `@` (if set), and all their transitive `Revision.parents` ancestors.
-    universe: BTreeSet<ObjectId>,
-    /// Reverse adjacency list (`parent -> children`) within `universe`.
-    children_in_universe: HashMap<ObjectId, Vec<ObjectId>>,
+    main_changes_indexed: bool,
+    /// Lazy active revision universe `U` (populated only when global predicates require it).
+    universe: Option<BTreeSet<ObjectId>>,
+    /// Lazy reverse adjacency list (`parent -> children`) within `universe`.
+    children_in_universe: Option<HashMap<ObjectId, Vec<ObjectId>>>,
+    /// Memoized `wot_derived::ancestry` records.
+    ancestry_cache: HashMap<ObjectId, wot_derived::AncestryRecord>,
     /// Memoized `RevisionObject` cache.
     rev_cache: HashMap<ObjectId, RevisionObject>,
-    /// Memoized `tree_id -> has_conflict` cache.
+    /// Memoized `tree_id -> has_conflict` cache (used when unfiltered).
     tree_conflict_cache: HashMap<ObjectId, bool>,
+    /// Query start timestamp for deadline enforcement.
+    started_at: Instant,
+    /// Number of commits traversed during this evaluation.
+    visited_commits: usize,
+    /// Number of tree entries scanned during this evaluation.
+    scanned_tree_entries: usize,
 }
 
 impl<'a> Evaluator<'a> {
     fn load(store: &'a dyn StoreBackend, ctx: &'a EvalContext<'a>) -> Result<Self, RevsetError> {
+        let started_at = Instant::now();
         let repo_b = ctx.repo.as_bytes();
         let len_u16 = u16::try_from(repo_b.len()).map_err(|_| RevsetError::CorruptKvRecord {
             partition: "repo_id",
@@ -615,18 +700,8 @@ impl<'a> Evaluator<'a> {
             export_names.insert(name, (cid, rev_id));
         }
 
-        // 5. Load revisions & assemble active universe `U`
-        let mut rev_cache: HashMap<ObjectId, RevisionObject> = HashMap::new();
+        // 5. Lightweight index from `change_meta` without scanning every `RevisionObject` up front.
         let mut latest_rev_by_change: BTreeMap<ChangeId, ObjectId> = BTreeMap::new();
-        let mut universe: BTreeSet<ObjectId> = BTreeSet::new();
-
-        for &rev_id in main_seq.values() {
-            let rev = fetch_revision(store, &mut rev_cache, rev_id)?;
-            all_cids_set.insert(rev.change_id);
-            latest_rev_by_change.insert(rev.change_id, rev_id);
-            universe.insert(rev_id);
-        }
-
         let mut open_cids = Vec::new();
         for (&cid, meta) in &change_meta {
             if matches!(
@@ -636,55 +711,15 @@ impl<'a> Evaluator<'a> {
                 open_cids.push(cid);
             }
             if let Some(&tip_rev) = meta.revisions.last() {
-                if meta.status == ChangeStatus::Landed {
-                    latest_rev_by_change.entry(cid).or_insert(tip_rev);
-                } else {
-                    latest_rev_by_change.insert(cid, tip_rev);
-                }
-                if meta.status != ChangeStatus::Dropped {
-                    universe.insert(tip_rev);
-                }
+                latest_rev_by_change.insert(cid, tip_rev);
             }
         }
-
-        if let Some(at_rev) = ctx.current_rev {
-            let rev = fetch_revision(store, &mut rev_cache, at_rev)?;
-            all_cids_set.insert(rev.change_id);
-            latest_rev_by_change.entry(rev.change_id).or_insert(at_rev);
-            universe.insert(at_rev);
-        } else if let Some(at_cid) = ctx.current_change
-            && let Some(&at_rev) = latest_rev_by_change.get(&at_cid)
-        {
-            universe.insert(at_rev);
-        }
-
-        // Close `universe` under `Revision.parents`
-        let mut queue: VecDeque<ObjectId> = universe.iter().copied().collect();
-        while let Some(cur) = queue.pop_front() {
-            let parents = fetch_revision(store, &mut rev_cache, cur)?.parents.clone();
-            for p in parents {
-                let p_rev = fetch_revision(store, &mut rev_cache, p)?;
-                all_cids_set.insert(p_rev.change_id);
-                latest_rev_by_change.entry(p_rev.change_id).or_insert(p);
-                if universe.insert(p) {
-                    queue.push_back(p);
-                }
-            }
-        }
-
-        // Build reverse adjacency (`parent -> children`) within `universe`
-        let mut children_in_universe: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
-        for &rev_id in &universe {
-            let rev = &rev_cache[&rev_id];
-            for &p in &rev.parents {
-                if universe.contains(&p) {
-                    children_in_universe.entry(p).or_default().push(rev_id);
-                }
-            }
+        for &(cid, rev_id) in export_names.values() {
+            latest_rev_by_change.entry(cid).or_insert(rev_id);
         }
 
         let open_index = OpenChangeIndex::from_ids(open_cids);
-        let all_index = OpenChangeIndex::from_ids(all_cids_set);
+        let all_index = OpenChangeIndex::from_ids(all_cids_set.iter().copied());
 
         Ok(Self {
             store,
@@ -694,15 +729,119 @@ impl<'a> Evaluator<'a> {
             export_names,
             open_index,
             all_index,
+            all_cids_set,
             latest_rev_by_change,
-            universe,
-            children_in_universe,
-            rev_cache,
+            main_changes_indexed: false,
+            universe: None,
+            children_in_universe: None,
+            ancestry_cache: HashMap::new(),
+            rev_cache: HashMap::new(),
             tree_conflict_cache: HashMap::new(),
+            started_at,
+            visited_commits: 0,
+            scanned_tree_entries: 0,
         })
     }
 
+    fn ensure_main_seq_cids(&mut self) -> Result<(), RevsetError> {
+        if self.main_changes_indexed {
+            return Ok(());
+        }
+        let main_vals: Vec<ObjectId> = self.main_seq.values().copied().collect();
+        for rev_id in main_vals {
+            let rev = fetch_revision(self.store, &mut self.rev_cache, rev_id)?;
+            self.all_cids_set.insert(rev.change_id);
+            if self
+                .change_meta
+                .get(&rev.change_id)
+                .is_none_or(|m| m.status == ChangeStatus::Landed)
+            {
+                self.latest_rev_by_change.insert(rev.change_id, rev_id);
+            }
+        }
+        self.all_index = OpenChangeIndex::from_ids(self.all_cids_set.iter().copied());
+        self.main_changes_indexed = true;
+        Ok(())
+    }
+
+    fn ensure_universe(&mut self) -> Result<(), RevsetError> {
+        if self.universe.is_some() {
+            return Ok(());
+        }
+        self.ensure_main_seq_cids()?;
+        let mut universe: BTreeSet<ObjectId> = self.main_seq.values().copied().collect();
+
+        for (&cid, meta) in &self.change_meta {
+            if let Some(&tip_rev) = meta.revisions.last()
+                && meta.status != ChangeStatus::Dropped
+            {
+                universe.insert(tip_rev);
+            } else if let Some(&r) = self.latest_rev_by_change.get(&cid)
+                && meta.status != ChangeStatus::Dropped
+            {
+                universe.insert(r);
+            }
+        }
+
+        if let Some(at_rev) = self.ctx.current_rev {
+            let rev = fetch_revision(self.store, &mut self.rev_cache, at_rev)?;
+            self.all_cids_set.insert(rev.change_id);
+            self.latest_rev_by_change.entry(rev.change_id).or_insert(at_rev);
+            universe.insert(at_rev);
+        } else if let Some(at_cid) = self.ctx.current_change
+            && let Some(&at_rev) = self.latest_rev_by_change.get(&at_cid)
+        {
+            universe.insert(at_rev);
+        }
+
+        let mut queue: VecDeque<ObjectId> = universe.iter().copied().collect();
+        while let Some(cur) = queue.pop_front() {
+            self.bump_commit_visit()?;
+            let parents = fetch_revision(self.store, &mut self.rev_cache, cur)?.parents.clone();
+            for p in parents {
+                let p_rev = fetch_revision(self.store, &mut self.rev_cache, p)?;
+                self.all_cids_set.insert(p_rev.change_id);
+                self.latest_rev_by_change.entry(p_rev.change_id).or_insert(p);
+                if universe.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+
+        let mut children_in_universe: HashMap<ObjectId, Vec<ObjectId>> = HashMap::new();
+        for &rev_id in &universe {
+            let rev = &self.rev_cache[&rev_id];
+            for &p in &rev.parents {
+                if universe.contains(&p) {
+                    children_in_universe.entry(p).or_default().push(rev_id);
+                }
+            }
+        }
+
+        self.universe = Some(universe);
+        self.children_in_universe = Some(children_in_universe);
+        Ok(())
+    }
+
+    fn check_deadline(&self) -> Result<(), RevsetError> {
+        if let Some(d) = self.ctx.limits.deadline
+            && self.started_at.elapsed() > d
+        {
+            return Err(RevsetError::BudgetExceeded(format!(
+                "wall deadline {:?} exceeded",
+                d
+            )));
+        }
+        Ok(())
+    }
+
+    fn bump_commit_visit(&mut self) -> Result<(), RevsetError> {
+        self.visited_commits += 1;
+        check_commit_budget(self.visited_commits, self.started_at, &self.ctx.limits)
+    }
+
     fn get_rev(&mut self, id: ObjectId) -> Result<&RevisionObject, RevsetError> {
+        self.check_deadline()?;
         fetch_revision(self.store, &mut self.rev_cache, id)
     }
 
@@ -751,6 +890,16 @@ impl<'a> Evaluator<'a> {
                         let _ = self.get_rev(rev_id)?;
                         return Ok(rev_id);
                     }
+                    if !self.main_changes_indexed {
+                        self.ensure_main_seq_cids()?;
+                        match resolve_k_to_z_prefix(sym, &self.open_index, &self.all_index) {
+                            Ok(cid) => return self.resolve_change_id(cid),
+                            Err(PrefixResolveError::Ambiguous { prefix, candidates }) => {
+                                return Err(RevsetError::AmbiguousPrefix { prefix, candidates });
+                            }
+                            Err(_) => {}
+                        }
+                    }
                     return Err(RevsetError::SymbolNotFound(sym.to_owned()));
                 }
             }
@@ -769,11 +918,93 @@ impl<'a> Evaluator<'a> {
         Err(RevsetError::SymbolNotFound(sym.to_owned()))
     }
 
+    fn read_gen_and_parents(
+        &mut self,
+        id: ObjectId,
+    ) -> Result<(Option<u64>, Vec<ObjectId>), RevsetError> {
+        self.check_deadline()?;
+        if let Some(rec) = self.ancestry_cache.get(&id) {
+            return Ok((Some(rec.generation), rec.parents.clone()));
+        }
+        if let Some(rec) = read_ancestry_record(self.store, self.ctx.repo, &id)
+            .map_err(|e| RevsetError::CorruptKvRecord {
+                partition: "derived.ancestry",
+                detail: e.to_string(),
+            })?
+        {
+            let res = (Some(rec.generation), rec.parents.clone());
+            self.ancestry_cache.insert(id, rec);
+            return Ok(res);
+        }
+        let parents = self.get_rev(id)?.parents.clone();
+        Ok((None, parents))
+    }
+
     fn ancestors_of(&mut self, seeds: &BTreeSet<ObjectId>) -> Result<BTreeSet<ObjectId>, RevsetError> {
+        self.ancestors_of_bounded(seeds, None)
+    }
+
+    fn ancestors_of_bounded(
+        &mut self,
+        seeds: &BTreeSet<ObjectId>,
+        stream_limit: Option<usize>,
+    ) -> Result<BTreeSet<ObjectId>, RevsetError> {
+        if seeds.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        if let Some(lim) = stream_limit {
+            // Try indexed max-generation streaming first.
+            let mut heap: BinaryHeap<(u64, ObjectId)> = BinaryHeap::new();
+            let mut all_indexed = true;
+            let mut seen = BTreeSet::new();
+            for &s in seeds {
+                let (gen_opt, _) = self.read_gen_and_parents(s)?;
+                if let Some(g) = gen_opt {
+                    if seen.insert(s) {
+                        heap.push((g, s));
+                    }
+                } else {
+                    all_indexed = false;
+                    break;
+                }
+            }
+            if all_indexed {
+                let mut out = BTreeSet::new();
+                while let Some((_, cur)) = heap.pop() {
+                    self.bump_commit_visit()?;
+                    out.insert(cur);
+                    if out.len() >= lim {
+                        return Ok(out);
+                    }
+                    let (_, parents) = self.read_gen_and_parents(cur)?;
+                    for p in parents {
+                        if seen.contains(&p) {
+                            continue;
+                        }
+                        let (pg_opt, _) = self.read_gen_and_parents(p)?;
+                        if let Some(pg) = pg_opt {
+                            seen.insert(p);
+                            heap.push((pg, p));
+                        } else {
+                            all_indexed = false;
+                            break;
+                        }
+                    }
+                    if !all_indexed {
+                        break;
+                    }
+                }
+                if all_indexed {
+                    return Ok(out);
+                }
+            }
+        }
+
         let mut visited: BTreeSet<ObjectId> = seeds.clone();
         let mut queue: VecDeque<ObjectId> = seeds.iter().copied().collect();
         while let Some(cur) = queue.pop_front() {
-            let parents = self.get_rev(cur)?.parents.clone();
+            self.bump_commit_visit()?;
+            let (_, parents) = self.read_gen_and_parents(cur)?;
             for p in parents {
                 if visited.insert(p) {
                     queue.push_back(p);
@@ -783,11 +1014,126 @@ impl<'a> Evaluator<'a> {
         Ok(visited)
     }
 
-    fn descendants_of(&self, seeds: &BTreeSet<ObjectId>) -> BTreeSet<ObjectId> {
+    /// Evaluate `ancestors(include_seeds) \ ancestors(exclude_seeds)` using `wot_derived::ancestry`
+    /// generation numbers so `x..y` / `ancestors(@) & ~ancestors(main)` stops at common ancestors
+    /// instead of scanning to commit #0. Falls back transparently on unindexed DAGs.
+    fn eval_ancestry_diff(
+        &mut self,
+        include_seeds: &BTreeSet<ObjectId>,
+        exclude_seeds: &BTreeSet<ObjectId>,
+        stream_limit: Option<usize>,
+    ) -> Result<BTreeSet<ObjectId>, RevsetError> {
+        if include_seeds.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        if exclude_seeds.is_empty() {
+            return self.ancestors_of_bounded(include_seeds, stream_limit);
+        }
+
+        let mut heap: BinaryHeap<(u64, u8, ObjectId)> = BinaryHeap::new();
+        let mut uninteresting: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut interesting_seen: BTreeSet<ObjectId> = BTreeSet::new();
+        let mut pending_int = 0usize;
+        let mut all_indexed = true;
+
+        for &e in exclude_seeds {
+            let (g_opt, _) = self.read_gen_and_parents(e)?;
+            if let Some(g) = g_opt {
+                if uninteresting.insert(e) {
+                    heap.push((g, 1, e));
+                }
+            } else {
+                all_indexed = false;
+                break;
+            }
+        }
+        if all_indexed {
+            for &i in include_seeds {
+                if uninteresting.contains(&i) {
+                    continue;
+                }
+                let (g_opt, _) = self.read_gen_and_parents(i)?;
+                if let Some(g) = g_opt {
+                    if interesting_seen.insert(i) {
+                        heap.push((g, 0, i));
+                        pending_int += 1;
+                    }
+                } else {
+                    all_indexed = false;
+                    break;
+                }
+            }
+        }
+
+        if all_indexed {
+            let mut out = BTreeSet::new();
+            while let Some((_, flag, cur)) = heap.pop() {
+                if flag == 1 && pending_int == 0 {
+                    break;
+                }
+                self.bump_commit_visit()?;
+                if flag == 1 {
+                    let (_, parents) = self.read_gen_and_parents(cur)?;
+                    for p in parents {
+                        if uninteresting.insert(p) {
+                            let (pg_opt, _) = self.read_gen_and_parents(p)?;
+                            if let Some(pg) = pg_opt {
+                                heap.push((pg, 1, p));
+                            } else {
+                                all_indexed = false;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    pending_int = pending_int.saturating_sub(1);
+                    if uninteresting.contains(&cur) {
+                        continue;
+                    }
+                    out.insert(cur);
+                    if stream_limit.is_some_and(|l| out.len() >= l) {
+                        break;
+                    }
+                    let (_, parents) = self.read_gen_and_parents(cur)?;
+                    for p in parents {
+                        if !uninteresting.contains(&p) && interesting_seen.insert(p) {
+                            let (pg_opt, _) = self.read_gen_and_parents(p)?;
+                            if let Some(pg) = pg_opt {
+                                heap.push((pg, 0, p));
+                                pending_int += 1;
+                            } else {
+                                all_indexed = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !all_indexed {
+                    break;
+                }
+            }
+            if all_indexed {
+                out.retain(|id| !uninteresting.contains(id));
+                return Ok(out);
+            }
+        }
+
+        let anc_from = self.ancestors_of(exclude_seeds)?;
+        let anc_to = self.ancestors_of(include_seeds)?;
+        Ok(anc_to.difference(&anc_from).copied().collect())
+    }
+
+    fn descendants_of(&mut self, seeds: &BTreeSet<ObjectId>) -> Result<BTreeSet<ObjectId>, RevsetError> {
+        self.ensure_universe()?;
         let mut visited: BTreeSet<ObjectId> = seeds.clone();
         let mut queue: VecDeque<ObjectId> = seeds.iter().copied().collect();
         while let Some(cur) = queue.pop_front() {
-            if let Some(children) = self.children_in_universe.get(&cur) {
+            self.bump_commit_visit()?;
+            if let Some(children) = self
+                .children_in_universe
+                .as_ref()
+                .and_then(|m| m.get(&cur))
+            {
                 for &child in children {
                     if visited.insert(child) {
                         queue.push_back(child);
@@ -795,11 +1141,14 @@ impl<'a> Evaluator<'a> {
                 }
             }
         }
-        visited
+        Ok(visited)
     }
 
-    fn tree_has_conflict(&mut self, tree_id: ObjectId) -> Result<bool, RevsetError> {
-        if let Some(&cached) = self.tree_conflict_cache.get(&tree_id) {
+    fn tree_has_conflict(&mut self, tree_id: ObjectId, prefix: &str) -> Result<bool, RevsetError> {
+        self.check_deadline()?;
+        if self.ctx.path_can_read.is_none()
+            && let Some(&cached) = self.tree_conflict_cache.get(&tree_id)
+        {
             return Ok(cached);
         }
         let tree = match self.store.get_model_object(&tree_id)? {
@@ -814,19 +1163,41 @@ impl<'a> Evaluator<'a> {
         };
         let mut found = false;
         for entry in &tree.entries {
+            self.check_deadline()?;
+            let name = String::from_utf8_lossy(&entry.name);
+            let child_path = if prefix.is_empty() {
+                name.into_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            // ACL pre-filter BEFORE inspecting conflict kind or scanning subtrees (zero oracle).
+            if let Some(can_read) = self.ctx.path_can_read
+                && !can_read(&child_path)
+            {
+                continue;
+            }
+            self.scanned_tree_entries += 1;
+            if self.scanned_tree_entries > self.ctx.limits.max_scanned_tree_entries {
+                return Err(RevsetError::BudgetExceeded(format!(
+                    "scanned tree entries exceeded {}",
+                    self.ctx.limits.max_scanned_tree_entries
+                )));
+            }
             if entry.kind == EntryKind::Conflict {
                 found = true;
                 break;
             }
             if entry.kind == EntryKind::Tree
                 && let EntryId::Wot(sub_id) = entry.id
-                && self.tree_has_conflict(sub_id)?
+                && self.tree_has_conflict(sub_id, &child_path)?
             {
                 found = true;
                 break;
             }
         }
-        self.tree_conflict_cache.insert(tree_id, found);
+        if self.ctx.path_can_read.is_none() {
+            self.tree_conflict_cache.insert(tree_id, found);
+        }
         Ok(found)
     }
 
@@ -877,7 +1248,8 @@ impl<'a> Evaluator<'a> {
                     .ctx
                     .current_user_id
                     .ok_or(RevsetError::NoCurrentUser)?;
-                let ids: Vec<ObjectId> = self.universe.iter().copied().collect();
+                self.ensure_universe()?;
+                let ids: Vec<ObjectId> = self.universe.as_ref().expect("ensured").iter().copied().collect();
                 let mut out = BTreeSet::new();
                 for id in ids {
                     if by_matches_user(&self.get_rev(id)?.by, user) {
@@ -887,7 +1259,8 @@ impl<'a> Evaluator<'a> {
                 Ok(out)
             }
             RevsetExpr::By(query) => {
-                let ids: Vec<ObjectId> = self.universe.iter().copied().collect();
+                self.ensure_universe()?;
+                let ids: Vec<ObjectId> = self.universe.as_ref().expect("ensured").iter().copied().collect();
                 let mut out = BTreeSet::new();
                 for id in ids {
                     if by_matches_query(&self.get_rev(id)?.by, query) {
@@ -897,7 +1270,8 @@ impl<'a> Evaluator<'a> {
                 Ok(out)
             }
             RevsetExpr::Delegated => {
-                let ids: Vec<ObjectId> = self.universe.iter().copied().collect();
+                self.ensure_universe()?;
+                let ids: Vec<ObjectId> = self.universe.as_ref().expect("ensured").iter().copied().collect();
                 let mut out = BTreeSet::new();
                 for id in ids {
                     if self.get_rev(id)?.by.has_agent_session() {
@@ -907,11 +1281,12 @@ impl<'a> Evaluator<'a> {
                 Ok(out)
             }
             RevsetExpr::Conflicts => {
-                let ids: Vec<ObjectId> = self.universe.iter().copied().collect();
+                self.ensure_universe()?;
+                let ids: Vec<ObjectId> = self.universe.as_ref().expect("ensured").iter().copied().collect();
                 let mut out = BTreeSet::new();
                 for id in ids {
                     let tree_id = self.get_rev(id)?.tree;
-                    if self.tree_has_conflict(tree_id)? {
+                    if self.tree_has_conflict(tree_id, "")? {
                         out.insert(id);
                     }
                 }
@@ -923,7 +1298,7 @@ impl<'a> Evaluator<'a> {
             }
             RevsetExpr::Descendants(inner) => {
                 let seeds = self.eval_expr(inner)?;
-                Ok(self.descendants_of(&seeds))
+                self.descendants_of(&seeds)
             }
             RevsetExpr::Stack(inner) => {
                 let x_set = self.eval_expr(inner)?;
@@ -937,23 +1312,41 @@ impl<'a> Evaluator<'a> {
                     return Ok(BTreeSet::new());
                 }
                 let anc = self.ancestors_of(&seeds)?;
-                let desc = self.descendants_of(&seeds);
+                let desc = self.descendants_of(&seeds)?;
                 let combined: BTreeSet<ObjectId> = anc.union(&desc).copied().collect();
                 Ok(combined.difference(&main_anc).copied().collect())
             }
             RevsetExpr::Range { from, to } => {
-                // Standard git / jj convention: `x..y` == `ancestors(y) \ ancestors(x)`
                 let from_set = self.eval_expr(from)?;
                 let to_set = self.eval_expr(to)?;
-                let anc_from = self.ancestors_of(&from_set)?;
-                let anc_to = self.ancestors_of(&to_set)?;
-                Ok(anc_to.difference(&anc_from).copied().collect())
+                self.eval_ancestry_diff(&to_set, &from_set, None)
             }
             RevsetExpr::Negate(inner) => {
+                self.ensure_universe()?;
                 let inner_set = self.eval_expr(inner)?;
-                Ok(self.universe.difference(&inner_set).copied().collect())
+                Ok(self
+                    .universe
+                    .as_ref()
+                    .expect("ensured")
+                    .difference(&inner_set)
+                    .copied()
+                    .collect())
             }
             RevsetExpr::Intersect(a, b) => {
+                if let (RevsetExpr::Ancestors(inc), RevsetExpr::Negate(neg)) = (a.as_ref(), b.as_ref())
+                    && let RevsetExpr::Ancestors(exc) = neg.as_ref()
+                {
+                    let inc_seeds = self.eval_expr(inc)?;
+                    let exc_seeds = self.eval_expr(exc)?;
+                    return self.eval_ancestry_diff(&inc_seeds, &exc_seeds, None);
+                }
+                if let (RevsetExpr::Negate(neg), RevsetExpr::Ancestors(inc)) = (a.as_ref(), b.as_ref())
+                    && let RevsetExpr::Ancestors(exc) = neg.as_ref()
+                {
+                    let inc_seeds = self.eval_expr(inc)?;
+                    let exc_seeds = self.eval_expr(exc)?;
+                    return self.eval_ancestry_diff(&inc_seeds, &exc_seeds, None);
+                }
                 let sa = self.eval_expr(a)?;
                 let sb = self.eval_expr(b)?;
                 Ok(sa.intersection(&sb).copied().collect())
@@ -964,6 +1357,41 @@ impl<'a> Evaluator<'a> {
                 sa.extend(sb);
                 Ok(sa)
             }
+        }
+    }
+
+    fn eval_expr_bounded(&mut self, expr: &RevsetExpr, limit: usize) -> Result<BTreeSet<ObjectId>, RevsetError> {
+        if limit == 0 {
+            return Ok(BTreeSet::new());
+        }
+        match expr {
+            RevsetExpr::Ancestors(inner) => {
+                let seeds = self.eval_expr(inner)?;
+                self.ancestors_of_bounded(&seeds, Some(limit))
+            }
+            RevsetExpr::Range { from, to } => {
+                let from_set = self.eval_expr(from)?;
+                let to_set = self.eval_expr(to)?;
+                self.eval_ancestry_diff(&to_set, &from_set, Some(limit))
+            }
+            RevsetExpr::Intersect(a, b) => {
+                if let (RevsetExpr::Ancestors(inc), RevsetExpr::Negate(neg)) = (a.as_ref(), b.as_ref())
+                    && let RevsetExpr::Ancestors(exc) = neg.as_ref()
+                {
+                    let inc_seeds = self.eval_expr(inc)?;
+                    let exc_seeds = self.eval_expr(exc)?;
+                    return self.eval_ancestry_diff(&inc_seeds, &exc_seeds, Some(limit));
+                }
+                if let (RevsetExpr::Negate(neg), RevsetExpr::Ancestors(inc)) = (a.as_ref(), b.as_ref())
+                    && let RevsetExpr::Ancestors(exc) = neg.as_ref()
+                {
+                    let inc_seeds = self.eval_expr(inc)?;
+                    let exc_seeds = self.eval_expr(exc)?;
+                    return self.eval_ancestry_diff(&inc_seeds, &exc_seeds, Some(limit));
+                }
+                self.eval_expr(expr)
+            }
+            _ => self.eval_expr(expr),
         }
     }
 
@@ -978,6 +1406,10 @@ impl<'a> Evaluator<'a> {
                 work.push((root, false));
                 while let Some((id, exited)) = work.pop() {
                     if gen_memo.contains_key(&id) {
+                        continue;
+                    }
+                    if let (Some(gen_val), _) = self.read_gen_and_parents(id)? {
+                        gen_memo.insert(id, usize::try_from(gen_val).unwrap_or(usize::MAX));
                         continue;
                     }
                     let parents = self.get_rev(id)?.parents.clone();
@@ -1007,6 +1439,24 @@ impl<'a> Evaluator<'a> {
         keyed.sort_unstable();
         Ok(keyed.into_iter().map(|(_, _, id)| id).collect())
     }
+}
+
+fn check_commit_budget(visited: usize, started_at: Instant, limits: &QueryLimits) -> Result<(), RevsetError> {
+    if visited > limits.max_visited_commits {
+        return Err(RevsetError::BudgetExceeded(format!(
+            "visited commits exceeded {}",
+            limits.max_visited_commits
+        )));
+    }
+    if let Some(d) = limits.deadline
+        && started_at.elapsed() > d
+    {
+        return Err(RevsetError::BudgetExceeded(format!(
+            "wall deadline {:?} exceeded",
+            d
+        )));
+    }
+    Ok(())
 }
 
 fn fetch_revision<'a>(
@@ -1107,4 +1557,20 @@ pub fn eval_expr(
     let mut evaluator = Evaluator::load(store, ctx)?;
     let set = evaluator.eval_expr(expr)?;
     evaluator.sort_topological_desc(&set)
+}
+
+/// Evaluate a revset expression returning at most `limit` matching revisions lazily in
+/// reverse-topological order, leveraging `wot_derived::ancestry` to avoid full-history walks.
+pub fn eval_revset_bounded(
+    store: &dyn StoreBackend,
+    ctx: &EvalContext<'_>,
+    revset: &str,
+    limit: usize,
+) -> Result<Vec<ObjectId>, RevsetError> {
+    let expr = parse_revset(revset)?;
+    let mut evaluator = Evaluator::load(store, ctx)?;
+    let set = evaluator.eval_expr_bounded(&expr, limit)?;
+    let mut ordered = evaluator.sort_topological_desc(&set)?;
+    ordered.truncate(limit);
+    Ok(ordered)
 }

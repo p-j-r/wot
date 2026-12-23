@@ -16,6 +16,14 @@ use wot_proto::ObjectId;
 
 use crate::lexer::{LexError, Token, TokenKind, tokenize};
 
+/// Hard cap on raw revset query text size (`2 KiB`, §3.1).
+pub const MAX_REVSET_QUERY_BYTES: usize = 2048;
+
+/// Hard cap on parsed revset AST nesting depth (`16`, §3.1).
+pub const MAX_REVSET_AST_DEPTH: usize = 16;
+
+const MAX_PARSER_RECURSION: usize = 64;
+
 /// Parsed revset abstract syntax tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevsetExpr {
@@ -103,15 +111,57 @@ pub enum ParseError {
     /// Chained `a..b..c` without parentheses.
     #[error("chained range `..` at byte {offset} requires parentheses")]
     ChainedRange { offset: usize },
+
+    /// Query text exceeded maximum byte limit (`MAX_REVSET_QUERY_BYTES`).
+    #[error("revset query exceeds maximum size of {max} bytes (got {len})")]
+    QueryTooLarge { len: usize, max: usize },
+
+    /// AST nesting exceeded `MAX_REVSET_AST_DEPTH`.
+    #[error("revset expression exceeds maximum AST nesting depth of {max}")]
+    MaxDepthExceeded { max: usize },
 }
 
-/// Parse a revset string into a `RevsetExpr` AST.
+/// Compute the maximum AST depth of a `RevsetExpr`.
+#[must_use]
+pub fn ast_depth(expr: &RevsetExpr) -> usize {
+    match expr {
+        RevsetExpr::At
+        | RevsetExpr::MainTip
+        | RevsetExpr::MainSeq(_)
+        | RevsetExpr::Rev(_)
+        | RevsetExpr::Change(_)
+        | RevsetExpr::Symbol(_)
+        | RevsetExpr::Mine
+        | RevsetExpr::By(_)
+        | RevsetExpr::Delegated
+        | RevsetExpr::Conflicts => 1,
+        RevsetExpr::FirstParent(e)
+        | RevsetExpr::Stack(e)
+        | RevsetExpr::Ancestors(e)
+        | RevsetExpr::Descendants(e)
+        | RevsetExpr::Negate(e) => 1 + ast_depth(e),
+        RevsetExpr::Range { from, to } => 1 + ast_depth(from).max(ast_depth(to)),
+        RevsetExpr::Intersect(a, b) | RevsetExpr::Union(a, b) => 1 + ast_depth(a).max(ast_depth(b)),
+    }
+}
+
+/// Parse a revset string into a `RevsetExpr` AST, enforcing size (`<= 2 KiB`) and depth (`<= 16`) caps.
 pub fn parse_revset(input: &str) -> Result<RevsetExpr, ParseError> {
+    if input.len() > MAX_REVSET_QUERY_BYTES {
+        return Err(ParseError::QueryTooLarge {
+            len: input.len(),
+            max: MAX_REVSET_QUERY_BYTES,
+        });
+    }
     let tokens = tokenize(input)?;
     if tokens.is_empty() {
         return Err(ParseError::EmptyExpression);
     }
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     let expr = parser.parse_union()?;
     if let Some(tok) = parser.peek() {
         return Err(ParseError::UnexpectedToken {
@@ -120,15 +170,32 @@ pub fn parse_revset(input: &str) -> Result<RevsetExpr, ParseError> {
             offset: tok.span.start,
         });
     }
+    if ast_depth(&expr) > MAX_REVSET_AST_DEPTH {
+        return Err(ParseError::MaxDepthExceeded {
+            max: MAX_REVSET_AST_DEPTH,
+        });
+    }
     Ok(expr)
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter_recursion<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
+        if self.depth >= MAX_PARSER_RECURSION {
+            return Err(ParseError::MaxDepthExceeded {
+                max: MAX_REVSET_AST_DEPTH,
+            });
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
     fn peek(&self) -> Option<&Token> {
         self.tokens.get(self.pos)
     }
@@ -188,11 +255,13 @@ impl Parser {
     }
 
     fn parse_negate(&mut self) -> Result<RevsetExpr, ParseError> {
-        if self.eat(|k| matches!(k, TokenKind::Tilde)) {
-            let inner = self.parse_negate()?;
-            return Ok(RevsetExpr::Negate(Box::new(inner)));
-        }
-        self.parse_range()
+        self.enter_recursion(|p| {
+            if p.eat(|k| matches!(k, TokenKind::Tilde)) {
+                let inner = p.parse_negate()?;
+                return Ok(RevsetExpr::Negate(Box::new(inner)));
+            }
+            p.parse_range()
+        })
     }
 
     fn parse_range(&mut self) -> Result<RevsetExpr, ParseError> {
@@ -246,7 +315,7 @@ impl Parser {
                 Ok(RevsetExpr::Symbol(s))
             }
             TokenKind::LParen => {
-                let inner = self.parse_union()?;
+                let inner = self.enter_recursion(Self::parse_union)?;
                 self.expect_rparen()?;
                 Ok(inner)
             }
@@ -372,7 +441,7 @@ impl Parser {
                 offset: fn_offset,
             });
         }
-        let expr = self.parse_union()?;
+        let expr = self.enter_recursion(Self::parse_union)?;
         if let Some(tok) = self.peek()
             && matches!(tok.kind, TokenKind::Comma)
         {

@@ -526,6 +526,131 @@ pub fn local_ops_cursor_snapshot_key(ws_id: &str) -> Vec<u8> {
     k
 }
 
+/// `forge_items` per-repo monotonic counter key: `0x00 | repo_len_u16 | repo`.
+#[must_use]
+pub fn forge_items_counter_key(repo: &str) -> Vec<u8> {
+    let mut k = vec![0x00];
+    push_str16(&mut k, repo);
+    k
+}
+
+/// `forge_items` primary key: `0x01 | repo_len_u16 | repo | item_num_u64/big`.
+#[must_use]
+pub fn forge_items_primary_key(repo: &str, item_num: u64) -> Vec<u8> {
+    let mut k = vec![0x01];
+    push_str16(&mut k, repo);
+    k.extend_from_slice(&item_num.to_be_bytes());
+    k
+}
+
+/// `forge_items` UUID lookup key: `0x02 | uuid(16)`.
+#[must_use]
+pub fn forge_items_uuid_key(uuid16: &[u8; 16]) -> [u8; 17] {
+    let mut k = [0u8; 17];
+    k[0] = 0x02;
+    k[1..].copy_from_slice(uuid16);
+    k
+}
+
+/// `forge_items` sorted index key:
+/// `0x03 | repo_len_u16 | repo | kind_u8 | status_u8 | inv_updated_ns_u64 | item_num_u64`.
+#[must_use]
+pub fn forge_items_sort_key(
+    repo: &str,
+    kind_u8: u8,
+    status_u8: u8,
+    updated_ns: i64,
+    item_num: u64,
+) -> Vec<u8> {
+    let inv_ts = u64::MAX.saturating_sub(u64::try_from(updated_ns.max(0)).unwrap_or(0));
+    let mut k = vec![0x03];
+    push_str16(&mut k, repo);
+    k.push(kind_u8);
+    k.push(status_u8);
+    k.extend_from_slice(&inv_ts.to_be_bytes());
+    k.extend_from_slice(&item_num.to_be_bytes());
+    k
+}
+
+/// `forge_posts` key: `repo_len_u16 | repo | item_num_u64/big | post_seq_u32/big`.
+#[must_use]
+pub fn forge_posts_key(repo: &str, item_num: u64, post_seq: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(2 + repo.len() + 12);
+    push_str16(&mut k, repo);
+    k.extend_from_slice(&item_num.to_be_bytes());
+    k.extend_from_slice(&post_seq.to_be_bytes());
+    k
+}
+
+/// `external_media` primary key: `0x01 | repo_len_u16 | repo | attachment_id(16)`.
+#[must_use]
+pub fn external_media_primary_key(repo: &str, attachment_id: &[u8; 16]) -> Vec<u8> {
+    let mut k = vec![0x01];
+    push_str16(&mut k, repo);
+    k.extend_from_slice(attachment_id);
+    k
+}
+
+/// `external_media` BLAKE3 reverse index: `0x02 | blake3_raw(32) | repo_len_u16 | repo | attachment_id(16)`.
+#[must_use]
+pub fn external_media_blake3_idx_key(
+    blake3_raw: &[u8; 32],
+    repo: &str,
+    attachment_id: &[u8; 16],
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + 32 + 2 + repo.len() + 16);
+    k.push(0x02);
+    k.extend_from_slice(blake3_raw);
+    push_str16(&mut k, repo);
+    k.extend_from_slice(attachment_id);
+    k
+}
+
+/// `external_media` SHA-256 reverse index: `0x03 | sha256_raw(32) | repo_len_u16 | repo | attachment_id(16)`.
+#[must_use]
+pub fn external_media_sha256_idx_key(
+    sha256_raw: &[u8; 32],
+    repo: &str,
+    attachment_id: &[u8; 16],
+) -> Vec<u8> {
+    let mut k = Vec::with_capacity(1 + 32 + 2 + repo.len() + 16);
+    k.push(0x03);
+    k.extend_from_slice(sha256_raw);
+    push_str16(&mut k, repo);
+    k.extend_from_slice(attachment_id);
+    k
+}
+
+/// `external_media` durable S3 purge outbox key: `0x04 | repo_len_u16 | repo | attachment_id(16)`.
+#[must_use]
+pub fn external_media_s3_outbox_key(repo: &str, attachment_id: &[u8; 16]) -> Vec<u8> {
+    let mut k = vec![0x04];
+    push_str16(&mut k, repo);
+    k.extend_from_slice(attachment_id);
+    k
+}
+
+/// FIDO2 WebAuthn passkey primary record key in `KvPartition::WebauthnCreds`:
+/// `0xF1 | user_len_u16 | user_id | sha256(cred_id)(32)`.
+/// Uses `0xF1` prefix tag so it never collides with existing SSHSIG `0x00 | len | user_id | fp` keys.
+#[must_use]
+pub fn webauthn_passkey_primary_key(user_id: &str, cred_sha256: &[u8; 32]) -> Vec<u8> {
+    let mut k = vec![0xF1];
+    push_str16(&mut k, user_id);
+    k.extend_from_slice(cred_sha256);
+    k
+}
+
+/// FIDO2 WebAuthn passkey reverse lookup key in `KvPartition::WebauthnCreds`:
+/// `0xF2 | sha256(cred_id)(32)`.
+#[must_use]
+pub fn webauthn_passkey_reverse_key(cred_sha256: &[u8; 32]) -> [u8; 33] {
+    let mut k = [0u8; 33];
+    k[0] = 0xF2;
+    k[1..].copy_from_slice(cred_sha256);
+    k
+}
+
 // ─────────────────────────────── engine ────────────────────────────────
 
 fn kv_err(e: &fjall::Error) -> StoreError {
@@ -540,7 +665,7 @@ pub struct FjallKvStore {
 }
 
 impl FjallKvStore {
-    /// Open or create the database at `path` with all 28 partitions.
+    /// Open or create the database at `path` with all 32 partitions.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let db = Database::builder(path.as_ref())
             .open()

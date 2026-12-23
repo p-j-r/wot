@@ -452,9 +452,10 @@ impl OwnersMap {
         let norm = path.trim_matches('/');
         let matcher = self.config.protected_matcher()?;
         let is_protected = matcher.is_protected(norm);
-        let requires_root_owner = norm == "OWNERS"
-            || norm == ".wot"
-            || norm.starts_with(".wot/");
+        let folded = wot_model::nfc_case_fold(norm);
+        let requires_root_owner = folded == "owners"
+            || folded == ".wot"
+            || folded.starts_with(".wot/");
 
         if requires_root_owner {
             return Ok(OwnersDecision {
@@ -1005,6 +1006,21 @@ impl AclConfig {
             Some(rule) => self.user_matches(user_id, &rule.write),
             None => false,
         }
+    }
+
+    /// True if `user_id` has read or write access to at least one path prefix in `repo`
+    /// (returns `true` if `repo` has no explicit ACL rules configured).
+    #[must_use]
+    pub fn has_repo_access(&self, repo: &str, user_id: &str) -> bool {
+        let Some(rules) = self.repos.get(repo) else {
+            return true;
+        };
+        if rules.is_empty() {
+            return true;
+        }
+        rules
+            .iter()
+            .any(|r| self.user_matches(user_id, &r.read) || self.user_matches(user_id, &r.write))
     }
 
     /// Evaluate read permission for an authenticated `SessionContext` (combining `acls.toml`

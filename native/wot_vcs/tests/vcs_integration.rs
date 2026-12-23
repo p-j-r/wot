@@ -1,6 +1,7 @@
 //! Comprehensive integration tests for `wot_vcs` (`traits.rs`, `api.rs`, `sync.rs`).
 
 use std::collections::BTreeSet;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::SigningKey;
@@ -2064,4 +2065,925 @@ rules = [
             .code,
         WireErrorCode::CasMismatch
     );
+}
+
+#[test]
+fn multidir_approve_requires_every_owner_and_blocks_case_or_traversal_paths() {
+    let h = Harness::new(VcsConfig {
+        brain_owners: vec!["carol".to_owned()],
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@ex.com", false);
+    h.add_user("bob", "Bob", "bob@ex.com", false);
+    h.add_user("carol", "Carol", "carol@ex.com", true);
+    let alice = h.user_session("alice", 0);
+    let bob = h.user_session("bob", 0);
+    let carol = h.user_session("carol", 0);
+    let carol_agent = h.agent_session(&carol, "agent-c", DelegationGrant::full_user_grant());
+    let eng = h.engine();
+
+    let seed = commit_files(
+        &eng,
+        &carol,
+        "mono",
+        Some(ObjectId::ZERO),
+        &[
+            ("OWNERS", b"owners = [\"carol\"]\n"),
+            ("a/OWNERS", b"owners = [\"alice\"]\ninherit = false\n"),
+            ("b/OWNERS", b"owners = [\"bob\"]\ninherit = false\n"),
+        ],
+        "seed owners",
+    )
+    .unwrap();
+    let seed_cid = eng.parse_change("mono", &seed.change_id).unwrap();
+    eng.land(&carol, "mono", &seed_cid, Some(&seed.rev_id)).unwrap();
+
+    // Case-folded & traversal protected paths blocked for agent and strict API validation.
+    for bad_path in [".WoT/config.toml", "owners", "a/Owners", "a/../OWNERS"] {
+        let code = commit_files(&eng, &carol_agent, "mono", Some(seed.rev_id), &[(bad_path, b"x")], "bad")
+            .unwrap_err()
+            .code;
+        assert!(
+            matches!(code, WireErrorCode::GrantDenied | WireErrorCode::PathInvalid),
+            "unexpected code for `{bad_path}`: {code:?}"
+        );
+    }
+
+    // Multi-dir change touching both `a/x.txt` and `b/y.txt`.
+    let c = commit_files(
+        &eng,
+        &carol,
+        "mono",
+        Some(seed.rev_id),
+        &[("a/x.txt", b"ax\n"), ("b/y.txt", b"by\n")],
+        "touch both dirs",
+    )
+    .unwrap();
+    let cid = eng.parse_change("mono", &c.change_id).unwrap();
+
+    // Non-owner Carol cannot approve `a/` or `b/`.
+    assert_eq!(
+        eng.approve(&carol, "mono", &cid, &c.rev_id, Verdict::Approve)
+            .unwrap_err()
+            .code,
+        WireErrorCode::AclDenied
+    );
+
+    // Alice approves -> only `a` is recorded; land still fails missing `b`.
+    eng.approve(&alice, "mono", &cid, &c.rev_id, Verdict::Approve)
+        .unwrap();
+    let meta1 = read_change_meta(&*h.store, "mono", &cid).unwrap().unwrap();
+    assert_eq!(meta1.approvals.len(), 1);
+    assert_eq!(meta1.approvals[0].approved_dirs, vec!["a".to_owned()]);
+    assert_eq!(
+        eng.land(&carol, "mono", &cid, Some(&c.rev_id))
+            .unwrap_err()
+            .code,
+        WireErrorCode::OwnersApprovalMissing
+    );
+
+    // Bob approves `b` -> now landing succeeds.
+    eng.approve(&bob, "mono", &cid, &c.rev_id, Verdict::Approve)
+        .unwrap();
+    eng.land(&carol, "mono", &cid, Some(&c.rev_id)).unwrap();
+}
+
+#[test]
+fn webauthn_session_record_and_brain_rejection() {
+    use wot_model::{CborValue, IntKeyMap};
+    use wot_store::KvPartition;
+    use wot_vcs::{login_key_fingerprint, webauthn_cred_key, webauthn_key_fingerprint};
+
+    let h = Harness::new(VcsConfig::default());
+    h.add_user("alice", "Alice", "alice@ex.com", true);
+    let dir = KvPrincipalDirectory::new(&*h.store);
+    let now = h.clock.now_ns();
+
+    let cred_id = b"cred-id-1";
+    let cose_pk = b"cose-pubkey-1";
+    let fp = webauthn_key_fingerprint(cred_id, cose_pk);
+    let cred_key = webauthn_cred_key("alice", &fp);
+
+    let mut active_m = IntKeyMap::new();
+    active_m.insert(0, CborValue::bytes(cred_id));
+    active_m.insert(1, CborValue::bytes(cose_pk));
+    active_m.insert(2, CborValue::uint(1));
+    active_m.insert(3, CborValue::Bool(false));
+    active_m.insert(4, CborValue::Bool(false));
+    active_m.insert(5, CborValue::text("TouchID"));
+    active_m.insert(6, CborValue::sint(now));
+    h.store
+        .kv_put(KvPartition::WebauthnCreds, &cred_key, &active_m.encode().unwrap())
+        .unwrap();
+
+    let rec = SessionRecord {
+        principal_kind: PrincipalKind::User,
+        user_id: "alice".to_owned(),
+        via: vec![],
+        grant: None,
+        expires_ns: now + 60_000_000_000,
+        revoked: false,
+        login_key_fp: fp,
+        login_ns: now,
+        hw_flags: SK_FLAG_USER_PRESENCE,
+        auth_method_u8: 1,
+        channel_u8: 1,
+    };
+    let roundtrip = SessionRecord::decode(&rec.encode().unwrap()).unwrap();
+    assert_eq!(roundtrip.auth_method_u8, 1);
+    assert_eq!(roundtrip.channel_u8, 1);
+
+    dir.put_session("tok-web-wa", &rec).unwrap();
+    let stored_rec = dir
+        .session(&wot_vcs::token_sha256("tok-web-wa"))
+        .unwrap()
+        .unwrap();
+    let ctx = dir
+        .session_context(&stored_rec, now + 1000)
+        .expect("active webauthn cred must authenticate");
+    assert_eq!(ctx.user_id, "alice");
+
+    // Revoking the credential immediately rejects session validation.
+    let mut rev_m = IntKeyMap::new();
+    rev_m.insert(0, CborValue::bytes(cred_id));
+    rev_m.insert(1, CborValue::bytes(cose_pk));
+    rev_m.insert(2, CborValue::uint(2));
+    rev_m.insert(3, CborValue::Bool(false));
+    rev_m.insert(4, CborValue::Bool(true));
+    rev_m.insert(5, CborValue::text("TouchID"));
+    rev_m.insert(6, CborValue::sint(now));
+    h.store
+        .kv_put(KvPartition::WebauthnCreds, &cred_key, &rev_m.encode().unwrap())
+        .unwrap();
+    assert_eq!(
+        dir.session_context(&stored_rec, now + 1000)
+            .unwrap_err()
+            .code,
+        WireErrorCode::Unauthenticated
+    );
+
+    // `@brain` external session is always rejected.
+    h.add_user("@brain", "Brain", "b@ex.com", true);
+    let brain_rec = SessionRecord {
+        principal_kind: PrincipalKind::User,
+        user_id: "@brain".to_owned(),
+        via: vec![],
+        grant: None,
+        expires_ns: now + 60_000_000_000,
+        revoked: false,
+        login_key_fp: login_key_fingerprint(b"key-@brain"),
+        login_ns: now,
+        hw_flags: 0,
+        auth_method_u8: 0,
+        channel_u8: 0,
+    };
+    dir.put_session("tok-brain", &brain_rec).unwrap();
+    assert_eq!(
+        dir.session_context(&brain_rec, now + 1000)
+            .unwrap_err()
+            .code,
+        WireErrorCode::Unauthenticated
+    );
+}
+
+#[test]
+fn forge_threads_cas_body_attachments_review_compat_and_promote() {
+    let h = Harness::new(VcsConfig::default());
+    h.add_user("alice", "Alice", "a@ex.com", true);
+    h.add_user("bob", "Bob", "b@ex.com", false);
+    let eng = h.engine();
+    let alice = h.user_session("alice", 0);
+    let bob = h.user_session("bob", 0);
+
+    let big_body = "B".repeat(16 * 1024);
+    // 1. Metadata > 4 KiB is rejected even though Markdown body lives in CAS (no inline bloat).
+    let oversized_labels: Vec<String> = (0..32).map(|i| format!("{i:02}-{}", "x".repeat(200))).collect();
+    let err = eng
+        .thread_create(
+            &alice,
+            "app",
+            wot_vcs::ForgeKind::Issue,
+            "Too much metadata",
+            "short",
+            oversized_labels,
+            vec![],
+            None,
+            None,
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(err.code, WireErrorCode::SizeLimitExceeded);
+
+    // 2. Stage attachment as Alice and create Issue #1 with CAS Markdown body + attachment.
+    let png_bytes = b"\x89PNG\r\n\x1a\nfakepngpayload";
+    let staged = eng
+        .attachment_stage(&alice, "app", "shot.png", "image/png", png_bytes)
+        .unwrap();
+    let upload_id = staged["upload_id"].as_str().unwrap().to_owned();
+    let att_id = staged["attachment_id"].as_str().unwrap().to_owned();
+
+    // Wrong principal cannot claim Alice's lease.
+    let wrong_user = eng
+        .thread_create(
+            &bob,
+            "app",
+            wot_vcs::ForgeKind::Issue,
+            "Steal lease",
+            "nope",
+            vec![],
+            vec![],
+            None,
+            None,
+            std::slice::from_ref(&upload_id),
+        )
+        .unwrap_err();
+    assert_eq!(wrong_user.code, WireErrorCode::LeaseRejected);
+
+    // Alice claims lease on Issue #1.
+    let t1 = eng
+        .thread_create(
+            &alice,
+            "app",
+            wot_vcs::ForgeKind::Issue,
+            "First issue",
+            &big_body,
+            vec!["bug".to_owned()],
+            vec![],
+            None,
+            None,
+            std::slice::from_ref(&upload_id),
+        )
+        .unwrap();
+    assert_eq!(t1["num"], 1);
+    assert_eq!(t1["kind"], "issue");
+
+    // Replaying consumed upload_id fails with LeaseRejected.
+    let replay = eng
+        .thread_create(
+            &alice,
+            "app",
+            wot_vcs::ForgeKind::Issue,
+            "Replay lease",
+            "nope",
+            vec![],
+            vec![],
+            None,
+            None,
+            &[upload_id],
+        )
+        .unwrap_err();
+    assert_eq!(replay.code, WireErrorCode::LeaseRejected);
+
+    // Expired lease is rejected cleanly.
+    let staged_exp = eng
+        .attachment_stage(&alice, "app", "exp.txt", "text/plain", b"hello")
+        .unwrap();
+    let exp_uid = staged_exp["upload_id"].as_str().unwrap().to_owned();
+    h.clock.advance_secs(1000); // > 15m TTL
+    assert_eq!(
+        eng.thread_create(
+            &alice,
+            "app",
+            wot_vcs::ForgeKind::Issue,
+            "Expired upload",
+            "body",
+            vec![],
+            vec![],
+            None,
+            None,
+            &[exp_uid],
+        )
+        .unwrap_err()
+        .code,
+        WireErrorCode::LeaseRejected
+    );
+
+    // Independent repo numbering starts at #1 in `other`, while `app` allocates #2 cleanly.
+    let other_t1 = eng
+        .thread_create(
+            &alice,
+            "other",
+            wot_vcs::ForgeKind::Issue,
+            "Other repo issue",
+            "body",
+            vec![],
+            vec![],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(other_t1["num"], 1);
+
+    let d2 = eng
+        .thread_create(
+            &bob,
+            "app",
+            wot_vcs::ForgeKind::Discussion,
+            "RFC: Split UI tabs",
+            "How should we structure this?",
+            vec![],
+            vec![],
+            Some("q_and_a"),
+            None,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(d2["num"], 2);
+    assert_eq!(d2["kind"], "discussion");
+
+    let reply = eng
+        .thread_post_create(&alice, "app", 2, "Use one storage backend and two UI tabs.", None, &[])
+        .unwrap();
+    assert_eq!(reply["post_seq"], 1);
+    let answered = eng.thread_accept_answer(&alice, "app", 2, 1).unwrap();
+    assert_eq!(answered["status"], "answered");
+    assert_eq!(answered["answer_post_seq"], 1);
+
+    // Promote Discussion #2 to Issue in place, preserving #2, UUID, and reply posts.
+    let promoted = eng.thread_promote(&alice, "app", 2).unwrap();
+    assert_eq!(promoted["num"], 2);
+    assert_eq!(promoted["uuid"], d2["uuid"]);
+    assert_eq!(promoted["kind"], "issue");
+    assert_eq!(promoted["status"], "open");
+    let got2 = eng.thread_get(&alice, "app", 2).unwrap();
+    assert_eq!(got2["posts"].as_array().unwrap().len(), 1);
+
+    // ReviewComments[7] + v0.3.0 backwards compatibility.
+    let c1 = commit_files(&eng, &alice, "app", None, &[("README.md", b"hi\n")], "init").unwrap();
+    let c1_cid = ChangeId::from_str(&c1.change_id).unwrap();
+    let rev_att = eng
+        .attachment_stage(&alice, "app", "trace.log", "text/plain", b"stacktrace")
+        .unwrap();
+    let rev_uid = rev_att["upload_id"].as_str().unwrap().to_owned();
+    let rev_att_id = rev_att["attachment_id"].as_str().unwrap().to_owned();
+    let _c_new = eng
+        .comment_with_attachments(
+            &alice,
+            "app",
+            &c1_cid,
+            &c1.rev_id,
+            Some("README.md"),
+            Some(1),
+            "",
+            None,
+            &[rev_uid],
+        )
+        .unwrap();
+
+    // Inject raw v0.3.0 ReviewComments row lacking key 7.
+    let old_tid = [0x22u8; 16];
+    let mut old_map = wot_model::IntKeyMap::new();
+    old_map.insert(0, wot_model::CborValue::bytes(c1.rev_id.as_bytes().to_vec()));
+    old_map.insert(3, wot_model::CborValue::text("alice"));
+    old_map.insert(4, wot_model::CborValue::text("legacy v0.3.0 comment"));
+    old_map.insert(5, wot_model::CborValue::uint(0));
+    old_map.insert(6, wot_model::CborValue::sint(h.clock.now_ns()));
+    h.store
+        .kv_put(
+            wot_store::KvPartition::ReviewComments,
+            &wot_store::fjall_kv::review_comments_key("app", c1_cid.as_bytes(), &old_tid, 0),
+            &old_map.encode().unwrap(),
+        )
+        .unwrap();
+
+    let all_threads = eng.comments(&alice, "app", &c1_cid).unwrap();
+    assert_eq!(all_threads.len(), 2);
+    assert!(
+        all_threads
+            .iter()
+            .any(|t| t["comments"][0]["body"] == "legacy v0.3.0 comment" && t["comments"][0]["attachments"] == json!([]))
+    );
+    assert!(
+        all_threads
+            .iter()
+            .any(|t| t["comments"][0]["attachments"].as_array().unwrap().len() == 1)
+    );
+
+    // Live purge flips both issue body and attachment tombstones.
+    let t1_got = eng.thread_get(&alice, "app", 1).unwrap();
+    assert_eq!(t1_got["body"].as_str().unwrap().len(), 16 * 1024);
+    assert_eq!(t1_got["body_purged"], false);
+
+    let att_oid = ObjectId::from_str(staged["blob_id"].as_str().unwrap()).unwrap();
+    let rev_oid = ObjectId::from_str(rev_att["blob_id"].as_str().unwrap()).unwrap();
+    let (body_oid, _) = wot_merge::write_blob_bytes(&*h.store, big_body.as_bytes()).unwrap();
+    h.store.purge_blob_with_chunks(&body_oid, h.clock.now_ns()).unwrap();
+    h.store.purge_blob_with_chunks(&att_oid, h.clock.now_ns()).unwrap();
+    h.store.purge_blob_with_chunks(&rev_oid, h.clock.now_ns()).unwrap();
+
+    let t1_after = eng.thread_get(&alice, "app", 1).unwrap();
+    assert!(t1_after["body"].is_null());
+    assert_eq!(t1_after["body_purged"], true);
+    assert_eq!(t1_after["attachments"][0]["purged"], true);
+
+    let info_after = eng.attachment_info(&alice, "app", &att_id).unwrap();
+    assert_eq!(info_after["purged"], true);
+    assert_eq!(
+        eng.attachment_read_cas(&alice, "app", &att_id).unwrap_err().code,
+        WireErrorCode::Purged
+    );
+    let threads_after = eng.comments(&alice, "app", &c1_cid).unwrap();
+    assert!(
+        threads_after.iter().any(|t| {
+            t["comments"][0]["attachments"].as_array().is_some_and(|a| {
+                a.len() == 1 && a[0]["attachment_id"] == rev_att_id && a[0]["purged"] == true
+            })
+        })
+    );
+}
+
+#[test]
+fn forge_resolves_auto_closes_on_land_and_agent_acls() {
+    let acls = AclConfig::parse_toml(
+        r#"
+[groups]
+dev = ["alice", "bob"]
+
+[[repos.app.rules]]
+path_prefix = ""
+read = ["group:dev"]
+write = ["group:dev"]
+
+[[repos.app.rules]]
+path_prefix = "secrets"
+read = ["alice"]
+write = ["alice"]
+"#,
+    )
+    .unwrap();
+    let cfg = VcsConfig {
+        acls,
+        ..VcsConfig::default()
+    };
+    let h = Harness::new(cfg);
+    h.add_user("alice", "Alice", "a@ex.com", true);
+    h.add_user("bob", "Bob", "b@ex.com", false);
+    let eng = h.engine();
+    let alice = h.user_session("alice", 0);
+    let bob = h.user_session("bob", 0);
+
+    // Seed main@1.
+    let base = commit_files(&eng, &alice, "app", None, &[("README.md", b"v1\n")], "seed").unwrap();
+    let base_cid = ChangeId::from_str(&base.change_id).unwrap();
+    let _ = eng.land(&alice, "app", &base_cid, Some(&base.rev_id)).unwrap();
+
+    // Scoped secret issue #1 + public issue #2 (resolves) + public issue #3 (references).
+    let sec_att = eng
+        .attachment_stage(&alice, "app", "sec.png", "image/png", b"\x89PNG\r\n\x1a\nsec")
+        .unwrap();
+    let sec_uid = sec_att["upload_id"].as_str().unwrap().to_owned();
+    let sec_aid = sec_att["attachment_id"].as_str().unwrap().to_owned();
+
+    eng.thread_create(
+        &alice,
+        "app",
+        wot_vcs::ForgeKind::Issue,
+        "Secret key rotation",
+        "Sensitive details",
+        vec![],
+        vec![],
+        None,
+        Some("secrets/key.txt"),
+        &[sec_uid],
+    )
+    .unwrap();
+    eng.thread_create(
+        &alice,
+        "app",
+        wot_vcs::ForgeKind::Issue,
+        "Fix public bug",
+        "Details",
+        vec![],
+        vec![],
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    eng.thread_create(
+        &alice,
+        "app",
+        wot_vcs::ForgeKind::Issue,
+        "Related tracking bug",
+        "Ref details",
+        vec![],
+        vec![],
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+
+    // Bob cannot see #1 in list, cannot read #1, cannot post on #1, cannot read secret attachment.
+    let bob_list = eng.thread_list(&bob, "app", Some(wot_vcs::ForgeKind::Issue), None, None).unwrap();
+    let nums: Vec<u64> = bob_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["num"].as_u64().unwrap())
+        .collect();
+    assert!(!nums.contains(&1));
+    assert!(nums.contains(&2));
+    assert!(nums.contains(&3));
+    assert_eq!(eng.thread_get(&bob, "app", 1).unwrap_err().code, WireErrorCode::AclDenied);
+    assert_eq!(
+        eng.thread_post_create(&bob, "app", 1, "probe", None, &[]).unwrap_err().code,
+        WireErrorCode::AclDenied
+    );
+    assert_eq!(
+        eng.attachment_info(&bob, "app", &sec_aid).unwrap_err().code,
+        WireErrorCode::AclDenied
+    );
+
+    // Bob commits a change; Alice commits a change to fix #2.
+    let alice_chg = commit_files(&eng, &alice, "app", None, &[("README.md", b"v2\n")], "fix #2").unwrap();
+    let alice_cid = ChangeId::from_str(&alice_chg.change_id).unwrap();
+    let bob_chg = commit_files(&eng, &bob, "app", None, &[("README.md", b"bob\n")], "bob chg").unwrap();
+    let bob_cid = ChangeId::from_str(&bob_chg.change_id).unwrap();
+
+    // Least-privilege agent owned by Alice: only issue:read + issue:link + issue:create.
+    let mut allow_link = BTreeSet::new();
+    allow_link.insert("issue:read".to_owned());
+    allow_link.insert("issue:link".to_owned());
+    let agent_link = h.agent_session(
+        &alice,
+        "sess-link",
+        DelegationGrant {
+            repos: RepoScope::All,
+            ro_prefixes: BTreeSet::from(["".to_owned()]),
+            rw_prefixes: BTreeSet::new(),
+            deny_prefixes: BTreeSet::new(),
+            cli_allow: Some(allow_link),
+            allow_owners_approval: false,
+        },
+    );
+
+    // Agent cannot close, triage, call internal hook, or link Bob's change.
+    assert_eq!(
+        eng.api_call(
+            "thread_close",
+            &agent_link,
+            json!({"repo": "app", "num": 2, "reason": "not_planned"}),
+            &[],
+        )
+        .unwrap_err()
+        .code,
+        WireErrorCode::GrantDenied
+    );
+    assert_eq!(
+        eng.api_call(
+            "thread_edit",
+            &agent_link,
+            json!({"repo": "app", "num": 2, "labels": ["triage"]}),
+            &[],
+        )
+        .unwrap_err()
+        .code,
+        WireErrorCode::GrantDenied
+    );
+    assert_eq!(
+        eng.api_call(
+            "forge_on_change_landed",
+            &agent_link,
+            json!({"repo": "app", "change_id": alice_cid.to_k_to_z(), "main_seq": 2}),
+            &[],
+        )
+        .unwrap_err()
+        .code,
+        WireErrorCode::GrantDenied
+    );
+    assert_eq!(
+        eng.api_call(
+            "thread_link_change",
+            &agent_link,
+            json!({"repo": "app", "num": 2, "change_id": bob_cid.as_uuid(), "kind": "resolves"}),
+            &[],
+        )
+        .unwrap_err()
+        .code,
+        WireErrorCode::GrantDenied
+    );
+
+    // Default-cli_allow (None) agent STILL cannot close or triage.
+    let agent_default = h.agent_session(&alice, "sess-def", DelegationGrant::full_user_grant());
+    assert_eq!(
+        eng.thread_close(&agent_default, "app", 2, wot_vcs::CloseReason::NotPlanned)
+            .unwrap_err()
+            .code,
+        WireErrorCode::GrantDenied
+    );
+    assert_eq!(
+        eng.thread_promote(&agent_default, "app", 2).unwrap_err().code,
+        WireErrorCode::GrantDenied
+    );
+
+    // Restricted `["status"]` agent cannot even read issues (`issue:read` denied!).
+    let agent_status = h.agent_session(
+        &alice,
+        "sess-status",
+        DelegationGrant {
+            repos: RepoScope::All,
+            ro_prefixes: BTreeSet::from(["".to_owned()]),
+            rw_prefixes: BTreeSet::new(),
+            deny_prefixes: BTreeSet::new(),
+            cli_allow: Some(BTreeSet::from(["status".to_owned()])),
+            allow_owners_approval: false,
+        },
+    );
+    assert_eq!(
+        eng.thread_list(&agent_status, "app", None, None, None).unwrap_err().code,
+        WireErrorCode::GrantDenied
+    );
+
+    // Agent CAN link Alice's own change to #2 (`resolves`) and #3 (`references`), plus #1 (`resolves` to unlanded bob_chg by Alice).
+    eng.api_call(
+        "thread_link_change",
+        &agent_link,
+        json!({"repo": "app", "num": 2, "change_id": alice_cid.as_uuid(), "kind": "resolves"}),
+        &[],
+    )
+    .unwrap();
+    eng.api_call(
+        "thread_link_change",
+        &agent_link,
+        json!({"repo": "app", "num": 3, "change_id": alice_cid.as_uuid(), "kind": "references"}),
+        &[],
+    )
+    .unwrap();
+    eng.thread_link_change(
+        &alice,
+        "app",
+        1,
+        &bob_cid,
+        wot_vcs::ChangeEdgeKind::Resolves,
+        true,
+    )
+    .unwrap();
+
+    // Landing `alice_chg` auto-closes #2 (`reason: landed`), leaves #3 (`references`) & #1 (`bob_chg` unlanded) open.
+    let landed = eng
+        .land(&alice, "app", &alice_cid, Some(&alice_chg.rev_id))
+        .unwrap();
+    assert_eq!(landed.main_seq, 2);
+
+    let g2 = eng.thread_get(&alice, "app", 2).unwrap();
+    assert_eq!(g2["status"], "closed");
+    assert_eq!(g2["close_reason"], "landed");
+    assert!(
+        g2["posts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["body"].as_str().unwrap_or("").contains("landing at main@2"))
+    );
+
+    assert_eq!(eng.thread_get(&alice, "app", 3).unwrap()["status"], "open");
+    assert_eq!(eng.thread_get(&alice, "app", 1).unwrap()["status"], "open");
+
+    // GC with min_gc_age_secs = 0 relies strictly on collect_all_gc_roots (no young-object grace):
+    // preserves all live CAS bodies, auto-close comments, and attachments while sweeping empty genesis tree.
+    let gc_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64
+        + 10_000_000_000;
+    let roots = wot_store::collect_all_gc_roots(&*h.store).unwrap();
+    let _gc_rep = h
+        .store
+        .gc(
+            &roots,
+            &wot_store::GcConfig {
+                now_ns: gc_now,
+                min_gc_age_secs: 0,
+                compact: true,
+            },
+        )
+        .unwrap();
+    let rep = wot_store::verify_pack_store(
+        &h.store,
+        &wot_store::VerifyOptions {
+            strict: true,
+            unreachable: true,
+            full: true,
+            roots,
+            overrides: Default::default(),
+        },
+    )
+    .unwrap();
+    assert!(rep.ok, "strict verify failed: {rep:?}");
+    let g1_after_gc = eng.thread_get(&alice, "app", 1).unwrap();
+    assert_eq!(g1_after_gc["body"], "Sensitive details");
+    let (_, sec_bytes) = eng.attachment_read_cas(&alice, "app", &sec_aid).unwrap();
+    assert_eq!(sec_bytes, b"\x89PNG\r\n\x1a\nsec");
+}
+
+#[test]
+fn blame_range_slicing_and_size_limit_enforced() {
+    let h = Harness::new(VcsConfig::default());
+    h.add_user("alice", "Alice", "a@ex.com", true);
+    let eng = h.engine();
+    let alice = h.user_session("alice", 0);
+
+    let ten_lines: Vec<u8> = (1..=10).map(|i| format!("line {i}\n")).collect::<String>().into_bytes();
+    let c1 = commit_files(&eng, &alice, "app", None, &[("ten.txt", &ten_lines)], "add ten lines").unwrap();
+    let cid1 = eng.parse_change("app", &c1.change_id).unwrap();
+    eng.land(&alice, "app", &cid1, Some(&c1.rev_id)).unwrap();
+
+    let sliced = eng
+        .blame_range("app", "ten.txt", &At::MainSeq(1), Some(3), Some(6), &alice)
+        .unwrap();
+    assert_eq!(
+        sliced.iter().map(|l| l.line_no).collect::<Vec<_>>(),
+        vec![3, 4, 5, 6]
+    );
+
+    let rpc = eng
+        .api_call(
+            "blame",
+            &alice,
+            json!({"repo": "app", "path": "ten.txt", "at": "main@1", "start_line": 4, "end_line": 5}),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(rpc.data["lines"].as_array().unwrap().len(), 2);
+    assert_eq!(rpc.data["lines"][0]["line_no"], 4);
+    assert_eq!(rpc.data["lines"][1]["line_no"], 5);
+
+    let span_err = eng
+        .blame_range("app", "ten.txt", &At::MainSeq(1), Some(1), Some(5002), &alice)
+        .unwrap_err();
+    assert_eq!(span_err.code, WireErrorCode::SizeLimitExceeded);
+
+    let oversized = vec![b'x'; 2 * 1024 * 1024 + 1];
+    let c2 = commit_files(&eng, &alice, "app", Some(c1.rev_id), &[("huge.txt", &oversized)], "add >2MiB file").unwrap();
+    let cid2 = eng.parse_change("app", &c2.change_id).unwrap();
+    eng.land(&alice, "app", &cid2, Some(&c2.rev_id)).unwrap();
+
+    let size_err = eng
+        .blame_range("app", "huge.txt", &At::MainSeq(2), Some(1), Some(10), &alice)
+        .unwrap_err();
+    assert_eq!(size_err.code, WireErrorCode::SizeLimitExceeded);
+}
+
+#[test]
+fn s3_external_media_metadata_acl_rewrap_purge_reaper_and_gc_isolation() {
+    let acls = wot_derived::AclConfig::parse_toml(
+        r#"
+[groups]
+dev = ["alice", "bob"]
+
+[[repos.app.rules]]
+path_prefix = ""
+read = ["group:dev"]
+write = ["group:dev"]
+
+[[repos.app.rules]]
+path_prefix = "secrets"
+read = ["alice"]
+write = ["alice"]
+"#,
+    )
+    .unwrap();
+    let cfg = VcsConfig {
+        acls,
+        ..VcsConfig::default()
+    };
+    let h = Harness::new(cfg);
+    h.add_user("alice", "Alice", "a@ex.com", true);
+    h.add_user("bob", "Bob", "b@ex.com", false);
+    let eng = h.engine();
+    let alice = h.user_session("alice", 0);
+    let bob = h.user_session("bob", 0);
+    let bob_agent = h.agent_session(
+        &bob,
+        "agent-1",
+        DelegationGrant {
+            repos: RepoScope::Allow(BTreeSet::from(["app".to_owned()])),
+            ro_prefixes: BTreeSet::from([String::new()]),
+            rw_prefixes: BTreeSet::from(["src".to_owned()]),
+            deny_prefixes: BTreeSet::new(),
+            cli_allow: None,
+            allow_owners_approval: false,
+        },
+    );
+
+    // 1. Stage & complete an S3 attachment (blob_id = None), attach to secret-scoped issue.
+    let staged = eng
+        .attachment_s3_stage(
+            &alice,
+            "app",
+            "secret-vid.mp4",
+            "video/mp4",
+            512 * 1024 * 1024,
+            Some(&"aa".repeat(32)),
+            None,
+            Some("wot-attachments/"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(staged["storage_kind"], "s3");
+    let att_id = staged["attachment_id"].as_str().unwrap().to_owned();
+    let upload_id = staged["upload_id"].as_str().unwrap().to_owned();
+    assert!(staged["s3_key"].as_str().unwrap().starts_with("wot-attachments/enc/"));
+
+    // Fake CBOR S3EncMeta map `{0: 1}` (kek_id = 1) -> 0xa1 0x00 0x01.
+    let meta_v1 = [0xa1u8, 0x00, 0x01];
+    let completed = eng
+        .attachment_s3_complete(
+            &alice,
+            "app",
+            &att_id,
+            512 * 1024 * 1024,
+            Some(&"bb".repeat(32)),
+            &meta_v1,
+        )
+        .unwrap();
+    assert_eq!(completed["byte_len"], 512 * 1024 * 1024);
+
+    eng.thread_create(
+        &alice,
+        "app",
+        wot_vcs::ForgeKind::Issue,
+        "Large S3 crash recording",
+        "Video trace attached",
+        vec![],
+        vec![],
+        None,
+        Some("secrets/key.txt"),
+        &[upload_id],
+    )
+    .unwrap();
+
+    // 2. Public info exposes storage_kind + s3_key without wrapped DEKs; ACL enforces read access.
+    let info = eng.attachment_info(&alice, "app", &att_id).unwrap();
+    assert_eq!(info["storage_kind"], "s3");
+    assert!(info.get("s3_enc_meta_b64").is_none());
+    let read_ok = eng.attachment_s3_read_meta(&alice, "app", &att_id).unwrap();
+    assert!(read_ok.get("s3_enc_meta_b64").is_some());
+    assert_eq!(
+        eng.attachment_s3_read_meta(&bob, "app", &att_id).unwrap_err().code,
+        WireErrorCode::AclDenied
+    );
+
+    // 3. GC roots and strict verify completely ignore S3 records (`blob_id = None`).
+    let roots = wot_store::collect_all_gc_roots(&*h.store).unwrap();
+    let rep = wot_store::verify_pack_store(
+        &h.store,
+        &wot_store::VerifyOptions {
+            strict: true,
+            unreachable: true,
+            full: true,
+            roots,
+            overrides: Default::default(),
+        },
+    )
+    .unwrap();
+    assert!(rep.ok, "verify failed on S3 ExternalMediaRecord: {rep:?}");
+
+    // 4. Agents and non-owners are strictly refused on S3 admin/purge ops.
+    assert_eq!(
+        eng.attachment_s3_list_deks(&bob_agent, None).unwrap_err().code,
+        WireErrorCode::UserSessionRequired
+    );
+    assert_eq!(
+        eng.attachment_s3_purge(&bob_agent, "app", &att_id, None).unwrap_err().code,
+        WireErrorCode::UserSessionRequired
+    );
+    assert_eq!(
+        eng.attachment_s3_list_deks(&bob, None).unwrap_err().code,
+        WireErrorCode::AclDenied
+    );
+
+    // 5. KEK list + rewrap updates S3EncMeta (`kek_id: 1 -> 2`).
+    let deks = eng.attachment_s3_list_deks(&alice, Some(1)).unwrap();
+    assert_eq!(deks["items"].as_array().unwrap().len(), 1);
+    let meta_v2 = [0xa1u8, 0x00, 0x02];
+    eng.attachment_s3_rewrap(&alice, "app", &att_id, &meta_v2).unwrap();
+    assert!(eng.attachment_s3_list_deks(&alice, Some(1)).unwrap()["items"].as_array().unwrap().is_empty());
+    assert_eq!(eng.attachment_s3_list_deks(&alice, Some(2)).unwrap()["items"].as_array().unwrap().len(), 1);
+
+    // 6. Crypto-shredding purge destroys s3_enc_meta & populates [0x04] outbox.
+    let purged = eng.attachment_s3_purge(&alice, "app", &att_id, None).unwrap();
+    assert_eq!(purged["purged"], true);
+    assert_eq!(
+        eng.attachment_s3_read_meta(&alice, "app", &att_id).unwrap_err().code,
+        WireErrorCode::Purged
+    );
+    let outbox = eng.attachment_s3_purge_outbox_list(&alice).unwrap();
+    assert_eq!(outbox["items"].as_array().unwrap().len(), 1);
+    eng.attachment_s3_purge_outbox_ack(&alice, "app", &att_id).unwrap();
+    assert!(eng.attachment_s3_purge_outbox_list(&alice).unwrap()["items"].as_array().unwrap().is_empty());
+
+    // 7. Orphan reaper sweeps pending S3 uploads past TTL + 45m grace (> 1h).
+    let orphan = eng
+        .attachment_s3_stage(&alice, "app", "orphan.bin", "application/octet-stream", 1024, None, None, None, None)
+        .unwrap();
+    let orphan_id = orphan["attachment_id"].as_str().unwrap().to_owned();
+    assert!(eng.attachment_s3_reap_orphans(&alice, None).unwrap()["reaped"].as_array().unwrap().is_empty());
+    h.clock.advance_secs(3700);
+    let reaped = eng.attachment_s3_reap_orphans(&alice, None).unwrap();
+    assert_eq!(reaped["reaped"].as_array().unwrap().len(), 1);
+    assert_eq!(reaped["reaped"][0]["attachment_id"], orphan_id);
+    assert_eq!(eng.attachment_s3_purge_outbox_list(&alice).unwrap()["items"].as_array().unwrap().len(), 1);
 }

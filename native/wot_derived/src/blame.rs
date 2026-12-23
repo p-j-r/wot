@@ -30,6 +30,12 @@ pub struct BlameLine {
     pub text: String,
 }
 
+/// Maximum target/parent file size allowed for line blame (`2 MiB`, §7 / Phase 3).
+pub const MAX_BLAME_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum lines returned in one range-sliced blame call (`5,000`, §7 / Phase 3).
+pub const MAX_BLAME_RANGE_LINES: u32 = 5_000;
+
 /// Build the §20.1 `kind = 2` blame cache key: `repo_len_u16 | repo | 2 | path_id(8) | seq_u64_be(8)`.
 #[must_use]
 pub fn blame_cache_key(repo: &str, path: &str, main_seq: u64) -> Vec<u8> {
@@ -108,6 +114,43 @@ pub fn blame_at_revision(
     }
     let (lines, _) = compute_blame_first_parent(store, repo, path, start_rev_id, None)?;
     Ok(lines)
+}
+
+/// Validate and slice attributed lines to an optional 1-based inclusive `[start_line..=end_line]` range
+/// capped at [`MAX_BLAME_RANGE_LINES`].
+pub fn slice_blame_lines(
+    lines: Vec<BlameLine>,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+) -> Result<Vec<BlameLine>, DerivedError> {
+    if start_line.is_none() && end_line.is_none() {
+        return Ok(lines);
+    }
+    let start = start_line.unwrap_or(1);
+    if start == 0 {
+        return Err(DerivedError::ConfigParse(
+            "blame start_line must be >= 1".to_owned(),
+        ));
+    }
+    if let Some(end) = end_line {
+        if end < start {
+            return Err(DerivedError::ConfigParse(format!(
+                "blame end_line ({end}) must be >= start_line ({start})"
+            )));
+        }
+        if end - start + 1 > MAX_BLAME_RANGE_LINES {
+            return Err(DerivedError::LimitExceeded(format!(
+                "blame line span ({}) exceeds max {} lines",
+                end - start + 1,
+                MAX_BLAME_RANGE_LINES
+            )));
+        }
+    }
+    let cap_end = end_line.unwrap_or_else(|| start.saturating_add(MAX_BLAME_RANGE_LINES - 1));
+    Ok(lines
+        .into_iter()
+        .filter(|l| l.line_no >= start && l.line_no <= cap_end)
+        .collect())
 }
 
 fn store_repo_norm(repo: &str) -> &str {
@@ -344,6 +387,13 @@ fn load_full_blob_bytes(
             obj.tag()
         )));
     };
+    if blob.total_size() > MAX_BLAME_FILE_BYTES as u64 {
+        return Err(DerivedError::LimitExceeded(format!(
+            "file size {} bytes exceeds blame cap of {} bytes",
+            blob.total_size(),
+            MAX_BLAME_FILE_BYTES
+        )));
+    }
     match blob {
         BlobObject::Inline(data) => Ok(data),
         BlobObject::Chunked { total_size, chunks } => {

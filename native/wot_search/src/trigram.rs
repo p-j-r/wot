@@ -59,6 +59,10 @@ pub enum SearchError {
     /// Corrupt derived index metadata or payload.
     #[error("corrupt search index data: {0}")]
     CorruptIndex(String),
+
+    /// Search exceeded configured time or resource ceiling (§3.1).
+    #[error("search budget exceeded: {0}")]
+    BudgetExceeded(String),
 }
 
 /// Build a §20.1 `KvPartition::Derived` key: `repo_len_u16_be | repo_bytes | kind_u8 | subkey`.

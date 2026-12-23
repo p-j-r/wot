@@ -3,6 +3,7 @@
 //! Logs go to stderr only.
 
 mod dispatch;
+mod read_plane;
 
 use std::fs;
 use std::io::{self, BufWriter};
@@ -14,7 +15,8 @@ use wot_derived::AclConfig;
 use wot_store::FjallPackStore;
 use wot_vcs::VcsConfig;
 
-const USAGE: &str = "usage: wot-engine --store <DIR> [--config <PATH>] [--acls <PATH>]";
+const USAGE: &str =
+    "usage: wot-engine --store <DIR> [--config <PATH>] [--acls <PATH>] [--read-sock <PATH>]";
 
 fn take_arg_value(flag: &str, val: Option<String>) -> Result<String, ExitCode> {
     match val {
@@ -31,6 +33,7 @@ fn main() -> ExitCode {
     let mut store_dir: Option<String> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut acls_path: Option<PathBuf> = None;
+    let mut read_sock: Option<PathBuf> = None;
 
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -46,6 +49,10 @@ fn main() -> ExitCode {
                 Ok(v) => acls_path = Some(PathBuf::from(v)),
                 Err(code) => return code,
             },
+            "--read-sock" => match take_arg_value("--read-sock", args.next()) {
+                Ok(v) => read_sock = Some(PathBuf::from(v)),
+                Err(code) => return code,
+            },
             "-h" | "--help" => {
                 eprintln!("{USAGE}");
                 return ExitCode::SUCCESS;
@@ -57,6 +64,8 @@ fn main() -> ExitCode {
                     config_path = Some(PathBuf::from(p));
                 } else if let Some(p) = other.strip_prefix("--acls=") {
                     acls_path = Some(PathBuf::from(p));
+                } else if let Some(p) = other.strip_prefix("--read-sock=") {
+                    read_sock = Some(PathBuf::from(p));
                 } else {
                     eprintln!("wot-engine: unknown argument `{other}`\n{USAGE}");
                     return ExitCode::from(2);
@@ -129,6 +138,22 @@ fn main() -> ExitCode {
     if let Some(ap) = acls_path {
         disp = disp.with_acls_path(ap);
     }
+    let disp = Arc::new(disp);
+
+    let _read_plane = if let Some(sock_path) = read_sock {
+        match read_plane::spawn_read_plane(sock_path.clone(), Arc::clone(&disp)) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                eprintln!(
+                    "wot-engine: cannot bind --read-sock `{}`: {e}",
+                    sock_path.display()
+                );
+                return ExitCode::from(3);
+            }
+        }
+    } else {
+        None
+    };
 
     let stdin = io::stdin();
     let mut reader = stdin.lock();

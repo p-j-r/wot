@@ -301,3 +301,43 @@ jobs:
 
       - name: Syntax-check Neovim plugin
         run: luac5.1 -p ide/neovim-wot/lua/wot/init.lua
+
+  web:
+    name: Web Forge UI & Gateway (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Verify generated API schema and TS client have zero drift
+        run: |
+          cd native && cargo run --release -p wot_proto --example gen_schema
+          cd .. && git diff --exit-code web/src/api/wot-api.schema.json web/src/api/client.ts
+
+      - name: Build and test signed Web UI bundle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Clippy and integration tests for wot-web
+        working-directory: native
+        run: |
+          cargo clippy -p wot_web --all-targets -- -D warnings
+          cargo test --release -p wot_web

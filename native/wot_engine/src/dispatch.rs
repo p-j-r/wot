@@ -10,6 +10,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Cursor, ErrorKind, Read, Write};
+use std::net::{IpAddr, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -21,13 +22,17 @@ use base64::engine::general_purpose::STANDARD as B64;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use wot_derived::AclConfig;
-use wot_model::{BlobObject, ChangeId, WotObject, validate_repo_id};
+use wot_model::{
+    BlobObject, CborValue, ChangeId, IntKeyMap, IntMapReader, RESERVED_BRAIN_USER_ID, WotObject,
+    validate_repo_id,
+};
 use wot_proto::bao::BaoError;
-use wot_proto::ops::MainAppendSpec;
+use wot_proto::ops::{BatchReadItem, MainAppendSpec};
+use wot_proto::schema::{build_api_schema_ir, find_op_spec, validate_batch_plan, validate_field_mask};
 use wot_proto::{
     BaoChunkPacket, BaoStreamVerifier, ERLANG_ETF_VERSION, Frame, FrameError, FrameLimits,
-    ObjectId, RefCommitUpdate, WIRE_PROTOCOL_VERSION, WireError, WireErrorCode, WireOp,
-    WireRequest, read_frame,
+    MAX_STREAM_CHUNK, ObjectId, RefCommitUpdate, WIRE_PROTOCOL_VERSION, WireError, WireErrorCode,
+    WireOp, WireRequest, read_frame,
 };
 use wot_store::fjall_kv::{
     action_cache_key, action_cache_lru_key, lease_key, main_seq_key, sccache_cache_key,
@@ -83,6 +88,8 @@ struct RawServerSection {
     initial_brain_owners: Vec<String>,
     #[serde(default)]
     trusted_bundle_brains: Vec<String>,
+    #[serde(default)]
+    allowed_git_remote_hosts: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -143,6 +150,13 @@ pub fn load_wotd_config(toml_text: &str) -> Result<(VcsConfig, Option<PathBuf>),
         .iter()
         .map(|s| parse_trusted_brain(s))
         .collect::<Result<Vec<_>, _>>()?;
+    cfg.allowed_git_remote_hosts = raw
+        .server
+        .allowed_git_remote_hosts
+        .into_iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect();
 
     let audit_dir = match raw.server.audit_dir {
         Some(dir) if dir.trim().is_empty() => {
@@ -513,8 +527,17 @@ impl EngineDispatcher {
             .with_audit(audit)
     }
 
+    /// Handle one request frame on the concurrent `--read-sock` plane, rejecting all mutations.
+    pub fn handle_read_only_frame(&self, frame: &Frame) -> Vec<Frame> {
+        self.handle_frame_inner(frame, true)
+    }
+
     /// Handle one request frame and return its reply frames (never empty).
     pub fn handle_frame(&self, frame: &Frame) -> Vec<Frame> {
+        self.handle_frame_inner(frame, false)
+    }
+
+    fn handle_frame_inner(&self, frame: &Frame, read_only: bool) -> Vec<Frame> {
         let header = match frame.header_value() {
             Ok(v) if v.is_object() => v,
             Ok(_) => {
@@ -538,6 +561,15 @@ impl EngineDispatcher {
             op_name,
             "reload_acls" | "collect_gc_roots" | "git_check_push"
         ) {
+            if read_only {
+                return vec![err_frame(
+                    &req_id,
+                    &OpError::new(
+                        WireErrorCode::GrantDenied,
+                        format!("op `{op_name}` is forbidden on the read plane"),
+                    ),
+                )];
+            }
             if req_id.is_empty() {
                 return vec![err_frame(&req_id, &OpError::invalid("req_id must be non-empty"))];
             }
@@ -569,7 +601,13 @@ impl EngineDispatcher {
         if let Err(e) = req.validate() {
             return vec![err_frame(&req_id, &OpError::invalid(e.to_string()))];
         }
-        let result = catch_unwind(AssertUnwindSafe(|| self.dispatch(&req, &header, frame)));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if read_only {
+                self.dispatch_read_only(&req, &header)
+            } else {
+                self.dispatch(&req, &header, frame)
+            }
+        }));
         match result {
             Ok(Ok(frames)) => frames,
             Ok(Err(e)) => vec![err_frame(&req_id, &e)],
@@ -681,6 +719,29 @@ impl EngineDispatcher {
                 expected_b64,
                 new_b64,
             } => one(self.kv_cas(part, key_b64, expected_b64.as_deref(), new_b64)),
+            WireOp::KvDelete { part, key_b64 } => one(self.kv_delete(part, key_b64)),
+            WireOp::KvScan {
+                part,
+                prefix_b64,
+                limit,
+                cursor_b64,
+            } => one(self.kv_scan(part, prefix_b64, *limit, cursor_b64.as_deref())),
+            WireOp::BatchRead { ops } => one(self.batch_read(header, req.token.as_deref(), ops)),
+            WireOp::StreamBlob {
+                repo,
+                id,
+                offset,
+                len,
+                attachment_id: _,
+            } => self.stream_blob(
+                rid,
+                header,
+                req.token.as_deref(),
+                repo.as_deref(),
+                *id,
+                *offset,
+                *len,
+            ),
             WireOp::ActionCacheLookup {
                 action_id,
                 acl_domain_hash,
@@ -1184,6 +1245,20 @@ impl EngineDispatcher {
         if let Some(repo) = header.get("repo").and_then(Value::as_str) {
             check_repo_id(repo)?;
         }
+        let principal = header
+            .get("caller_principal")
+            .and_then(Value::as_str);
+        let remote_api = header
+            .get("remote_api")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || principal.is_some_and(|p| p != RESERVED_BRAIN_USER_ID);
+        if remote_api && matches!(op, "git_import" | "git_export") {
+            let field = if op == "git_import" { "url" } else { "target" };
+            let target_url = header.get(field).and_then(Value::as_str).unwrap_or("");
+            let cfg = self.cfg_snapshot();
+            validate_remote_git_url(target_url, &cfg.allowed_git_remote_hosts)?;
+        }
         let data = wot_git::dispatch_git_op(self.backend(), header).map_err(op_err_from_git)?;
         if op == "git_import" {
             self.store.flush_objects()?;
@@ -1552,9 +1627,16 @@ impl EngineDispatcher {
                     blame_rows += 1;
                 }
                 wot_derived::DERIVED_KIND_SCIP => {
-                    let drop_row = if subkey.len() != 32 {
-                        true
-                    } else if let Ok(rev_id) = ObjectId::from_slice(subkey) {
+                    let rev_bytes = if subkey.len() == 32 {
+                        Some(subkey)
+                    } else if subkey.len() >= 33 && matches!(subkey[0], 0..=2) {
+                        Some(&subkey[1..33])
+                    } else {
+                        None
+                    };
+                    let drop_row = if let Some(rb) = rev_bytes
+                        && let Ok(rev_id) = ObjectId::from_slice(rb)
+                    {
                         match self.store.get_model_object(&rev_id) {
                             Ok(_) => self.object_reaches_purged(rev_id, &gone_set),
                             Err(_) => true,
@@ -1582,6 +1664,7 @@ impl EngineDispatcher {
 
         let sccache_rows = self.drop_sccache_refs(&gone_set)?;
         let cache_rows = self.drop_action_cache_refs(&gone)?;
+        let media_rows = self.mark_external_media_purged(&gone_set, rep.epoch, purged_ns)?;
 
         self.record_audit(
             "purge_blob",
@@ -1594,6 +1677,7 @@ impl EngineDispatcher {
                 "derived_rows_dropped": derived_rows,
                 "sccache_rows_dropped": sccache_rows,
                 "action_cache_rows_dropped": cache_rows,
+                "external_media_purged": media_rows,
             }),
         )?;
 
@@ -1609,8 +1693,70 @@ impl EngineDispatcher {
             "derived_rows_dropped": derived_rows,
             "sccache_rows_dropped": sccache_rows,
             "action_cache_rows_dropped": cache_rows,
+            "external_media_purged": media_rows,
             "repos_scrubbed": repos.len(),
         }))
+    }
+
+    fn mark_external_media_purged(
+        &self,
+        gone_set: &HashSet<ObjectId>,
+        epoch: u64,
+        purged_ns: i64,
+    ) -> OpResult<usize> {
+        let mut batch = WriteBatch::new();
+        let mut count = 0usize;
+        for (k, v) in self.store.kv_prefix_scan(KvPartition::ExternalMedia, &[0x01])? {
+            let Ok(CborValue::Map(entries)) = CborValue::decode(&v) else {
+                continue;
+            };
+            let cv = CborValue::Map(entries.clone());
+            let Ok(mut r) = IntMapReader::from_value(&cv) else {
+                continue;
+            };
+            let Some(att_val) = r.take_opt(0) else {
+                continue;
+            };
+            let Ok(mut ar) = IntMapReader::from_value(att_val) else {
+                continue;
+            };
+            if ar.take_opt(0).and_then(|x| x.as_u8().ok()) != Some(0) {
+                continue;
+            }
+            let Some(CborValue::Bytes(blob_raw)) = ar.take_opt(3) else {
+                continue;
+            };
+            let Ok(bid) = ObjectId::from_slice(blob_raw) else {
+                continue;
+            };
+            if !gone_set.contains(&bid) {
+                continue;
+            }
+            let mut updated = IntKeyMap::new();
+            for (k_val, val) in entries {
+                if let Ok(key_u64) = k_val.as_u64()
+                    && key_u64 != 1
+                    && key_u64 != 6
+                {
+                    updated.insert(key_u64, val);
+                }
+            }
+            updated.insert(1, CborValue::uint(2)); // state_u8 = 2 (purged)
+            let mut pmeta = IntKeyMap::new();
+            pmeta.insert(0, CborValue::sint(purged_ns));
+            pmeta.insert(1, CborValue::uint(epoch));
+            updated.insert(6, pmeta.into_value());
+            batch.put(
+                KvPartition::ExternalMedia,
+                k,
+                updated.encode().map_err(StoreError::from)?,
+            );
+            count += 1;
+        }
+        if !batch.is_empty() {
+            self.store.kv_write_batch(batch)?;
+        }
+        Ok(count)
     }
 
     fn store_verify(
@@ -1766,6 +1912,389 @@ impl EngineDispatcher {
         self.store
             .kv_cas(p, &key, expected.as_deref(), Some(&new))?;
         Ok(json!({"ok": true}))
+    }
+
+    fn kv_delete(&self, part: &str, key_b64: &str) -> OpResult<Value> {
+        let p = writable_partition(part)?;
+        let key = b64(key_b64, "key_b64")?;
+        let deleted = self.store.kv_delete(p, &key)?;
+        Ok(json!({"deleted": deleted}))
+    }
+
+    fn kv_scan(
+        &self,
+        part: &str,
+        prefix_b64: &str,
+        limit: Option<usize>,
+        cursor_b64: Option<&str>,
+    ) -> OpResult<Value> {
+        let p = KvPartition::from_str(part)?;
+        let prefix = b64(prefix_b64, "prefix_b64")?;
+        let cursor = cursor_b64.map(|c| b64(c, "cursor_b64")).transpose()?;
+        let cap = limit.unwrap_or(200).clamp(1, 1000);
+        let rows = self.store.kv_prefix_scan(p, &prefix)?;
+        let mut out = Vec::with_capacity(cap.min(rows.len()));
+        let mut has_more = false;
+        for (k, v) in rows {
+            if let Some(ref cur) = cursor
+                && k <= *cur
+            {
+                continue;
+            }
+            if out.len() == cap {
+                has_more = true;
+                break;
+            }
+            out.push((k, v));
+        }
+        let next_cursor_b64 = if has_more {
+            out.last().map(|(k, _)| B64.encode(k))
+        } else {
+            None
+        };
+        let entries: Vec<Value> = out
+            .into_iter()
+            .map(|(k, v)| {
+                json!({
+                    "key_b64": B64.encode(k),
+                    "val_b64": B64.encode(v),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "entries": entries,
+            "next_cursor_b64": next_cursor_b64,
+        }))
+    }
+
+    fn dispatch_read_only(&self, req: &WireRequest, header: &Value) -> OpResult<Vec<Frame>> {
+        let rid = req.req_id.as_str();
+        let one = |v: OpResult<Value>| v.and_then(|d| try_ok_frame(rid, d).map(|f| vec![f]));
+        match &req.op {
+            WireOp::GetObjStart { id } => one(self.get_obj_start(*id)),
+            WireOp::GetObjChunk { id, chunk_idx } => self.get_obj_chunk(rid, *id, *chunk_idx),
+            WireOp::GetObjEnd { id } => {
+                let had = lock(&self.downloads).remove(id).is_some();
+                one(Ok(json!({"released": had})))
+            }
+            WireOp::ApiCall {
+                method,
+                caller_principal,
+                args,
+            } => {
+                if !is_read_plane_method(method) {
+                    return Err(OpError::new(
+                        WireErrorCode::GrantDenied,
+                        format!("method `{method}` is forbidden on the read plane"),
+                    ));
+                }
+                self.api_call(rid, method, caller_principal, args.clone(), &[])
+            }
+            WireOp::BatchRead { ops } => one(self.batch_read(header, req.token.as_deref(), ops)),
+            WireOp::StreamBlob {
+                repo,
+                id,
+                offset,
+                len,
+                attachment_id: _,
+            } => self.stream_blob(
+                rid,
+                header,
+                req.token.as_deref(),
+                repo.as_deref(),
+                *id,
+                *offset,
+                *len,
+            ),
+            other => {
+                let name = serde_json::to_value(other)
+                    .ok()
+                    .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                Err(OpError::new(
+                    WireErrorCode::GrantDenied,
+                    format!("op `{name}` is forbidden on the read plane"),
+                ))
+            }
+        }
+    }
+
+    fn resolve_optional_principal(&self, header: &Value, token: Option<&str>) -> Option<String> {
+        header
+            .get("caller_principal")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| token.map(|t| format!("token:{t}")))
+    }
+
+    fn batch_read(
+        &self,
+        header: &Value,
+        token: Option<&str>,
+        ops: &[BatchReadItem],
+    ) -> OpResult<Value> {
+        let Some(principal) = self.resolve_optional_principal(header, token) else {
+            return Err(OpError::new(
+                WireErrorCode::Unauthenticated,
+                "batch_read requires caller_principal or token",
+            ));
+        };
+        let ir = build_api_schema_ir();
+        let plan: Vec<(&str, Option<&[String]>)> = ops
+            .iter()
+            .map(|item| (item.method.as_str(), item.fields.as_deref()))
+            .collect();
+        if let Err((edge, msg)) = validate_batch_plan(&ir, &plan) {
+            let code = if edge == "mutating_op_in_batch" {
+                WireErrorCode::GrantDenied
+            } else {
+                WireErrorCode::PathInvalid
+            };
+            return Err(OpError::new(code, msg));
+        }
+
+        let vcs = self.vcs();
+        let ctx = vcs.resolve_caller(&principal)?;
+        let mut results = Vec::with_capacity(ops.len());
+        for item in ops {
+            if !is_read_plane_method(&item.method) {
+                return Err(OpError::new(
+                    WireErrorCode::GrantDenied,
+                    format!("method `{}` is forbidden inside batch_read", item.method),
+                ));
+            }
+            if let Some(repo) = item.args.get("repo").and_then(Value::as_str)
+                && let Err(e) = check_repo_id(repo)
+            {
+                results.push(json!({
+                    "id": item.id,
+                    "ok": false,
+                    "err": {"code": e.code, "msg": e.msg},
+                }));
+                continue;
+            }
+            let spec = find_op_spec(&ir, &item.method);
+            let field_mask = spec
+                .and_then(|s| validate_field_mask(s, item.fields.as_deref()).ok());
+            let item_res = if item.method == "read" {
+                (|| -> VcsResult<Value> {
+                    let repo = item
+                        .args
+                        .get("repo")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| VcsError::invalid("missing `repo`"))?;
+                    let path = item
+                        .args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| VcsError::invalid("missing `path`"))?;
+                    let at_raw = item
+                        .args
+                        .get("at")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| VcsError::invalid("missing `at`"))?;
+                    let at: wot_vcs::At = at_raw.parse()?;
+                    let view = vcs.read(repo, path, &at, &ctx)?;
+                    Ok(json!({
+                        "path": view.path,
+                        "at": at_raw,
+                        "size": view.size,
+                        "is_binary": view.bytes.contains(&0),
+                        "content_b64": B64.encode(&view.bytes),
+                    }))
+                })()
+            } else {
+                vcs.api_call(&item.method, &ctx, item.args.clone(), &[])
+                    .map(|r| r.data)
+            };
+            match item_res {
+                Ok(mut data) => {
+                    if item.fields.is_some()
+                        && let Some(obj) = data.as_object_mut()
+                        && let Some(allowed) = field_mask
+                    {
+                        obj.retain(|k, _| allowed.iter().any(|a| a == k));
+                    }
+                    results.push(json!({
+                        "id": item.id,
+                        "ok": true,
+                        "data": data,
+                    }));
+                }
+                Err(e) => {
+                    results.push(json!({
+                        "id": item.id,
+                        "ok": false,
+                        "err": {"code": e.code, "msg": e.msg},
+                    }));
+                }
+            }
+        }
+        Ok(json!({ "results": results }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stream_blob(
+        &self,
+        rid: &str,
+        header: &Value,
+        token: Option<&str>,
+        repo: Option<&str>,
+        id: ObjectId,
+        offset: Option<u64>,
+        len: Option<u64>,
+    ) -> OpResult<Vec<Frame>> {
+        if let Some(r) = repo {
+            check_repo_id(r)?;
+            let Some(principal) = self.resolve_optional_principal(header, token) else {
+                return Err(OpError::new(
+                    WireErrorCode::Unauthenticated,
+                    "repo-scoped stream_blob requires caller_principal or token",
+                ));
+            };
+            let vcs = self.vcs();
+            let ctx = vcs.resolve_caller(&principal)?;
+            vcs.check_repo(&ctx, r)?;
+        }
+
+        let (epoch, obj) = self
+            .store
+            .read_guarded_if_not_purged(&id, None, || self.store.get_model_object(&id))?;
+        let WotObject::Blob(blob) = obj else {
+            return Err(OpError::new(
+                WireErrorCode::PathInvalid,
+                format!("{id} is not a Blob object"),
+            ));
+        };
+        let total_len = blob.total_size();
+        let start = offset.unwrap_or(0).min(total_len);
+        let max_rem = total_len - start;
+        let req_len = len.map_or(max_rem, |l| l.min(max_rem));
+        let end = start + req_len;
+
+        if req_len == 0 {
+            return Ok(vec![try_ok_frame_with_payload(
+                rid,
+                json!({
+                    "id": id,
+                    "offset": start,
+                    "len": 0,
+                    "total_len": total_len,
+                    "purge_epoch": epoch,
+                    "eof": true,
+                }),
+                Vec::new(),
+            )?]);
+        }
+
+        let mut frames = Vec::new();
+        let mut cur_offset = start;
+        match blob {
+            BlobObject::Inline(bytes) => {
+                let slice = &bytes[start as usize..end as usize];
+                for chunk in slice.chunks(MAX_STREAM_CHUNK) {
+                    let (chunk_epoch, ()) = self.store.read_guarded_if_not_purged(
+                        &id,
+                        Some(epoch),
+                        || Ok(()),
+                    )?;
+                    let clen = chunk.len() as u64;
+                    let eof = cur_offset + clen == end;
+                    frames.push(try_ok_frame_with_payload(
+                        rid,
+                        json!({
+                            "id": id,
+                            "offset": cur_offset,
+                            "len": clen,
+                            "total_len": total_len,
+                            "purge_epoch": chunk_epoch,
+                            "eof": eof,
+                        }),
+                        chunk.to_vec(),
+                    )?);
+                    cur_offset += clen;
+                }
+            }
+            BlobObject::Chunked { chunks, .. } => {
+                let mut pos: u64 = 0;
+                let mut buf: Vec<u8> = Vec::with_capacity(MAX_STREAM_CHUNK);
+                for cref in chunks {
+                    let c_start = pos;
+                    let c_end = pos + cref.chunk_len;
+                    pos = c_end;
+                    if c_end <= start {
+                        continue;
+                    }
+                    if c_start >= end {
+                        break;
+                    }
+                    let (_, chunk_obj) = self.store.read_guarded_if_not_purged(
+                        &cref.chunk_id,
+                        Some(epoch),
+                        || {
+                            if self.store.is_purged(&id)? {
+                                return Err(StoreError::Purged(id));
+                            }
+                            self.store.get_model_object(&cref.chunk_id)
+                        },
+                    )?;
+                    let WotObject::Chunk(chunk) = chunk_obj else {
+                        return Err(OpError::new(
+                            WireErrorCode::MissingObject,
+                            format!("chunk {} has unexpected object type", cref.chunk_id),
+                        ));
+                    };
+                    let slice_start = start.saturating_sub(c_start) as usize;
+                    let slice_end = (end.min(c_end) - c_start) as usize;
+                    if slice_end > chunk.data.len() {
+                        return Err(OpError::new(
+                            WireErrorCode::MissingObject,
+                            format!("corrupt chunk length for {}", cref.chunk_id),
+                        ));
+                    }
+                    let mut rem = &chunk.data[slice_start..slice_end];
+                    while !rem.is_empty() {
+                        let space = MAX_STREAM_CHUNK - buf.len();
+                        let take = space.min(rem.len());
+                        buf.extend_from_slice(&rem[..take]);
+                        rem = &rem[take..];
+                        if buf.len() == MAX_STREAM_CHUNK {
+                            let clen = buf.len() as u64;
+                            let eof = cur_offset + clen == end;
+                            frames.push(try_ok_frame_with_payload(
+                                rid,
+                                json!({
+                                    "id": id,
+                                    "offset": cur_offset,
+                                    "len": clen,
+                                    "total_len": total_len,
+                                    "purge_epoch": epoch,
+                                    "eof": eof,
+                                }),
+                                std::mem::take(&mut buf),
+                            )?);
+                            cur_offset += clen;
+                        }
+                    }
+                }
+                if !buf.is_empty() {
+                    let clen = buf.len() as u64;
+                    frames.push(try_ok_frame_with_payload(
+                        rid,
+                        json!({
+                            "id": id,
+                            "offset": cur_offset,
+                            "len": clen,
+                            "total_len": total_len,
+                            "purge_epoch": epoch,
+                            "eof": true,
+                        }),
+                        buf,
+                    )?);
+                }
+            }
+        }
+        Ok(frames)
     }
 
     // ───────────── action cache ─────────────
@@ -2060,6 +2589,18 @@ pub fn run_frame_loop<R: Read, W: Write>(
     r: &mut R,
     w: &mut W,
 ) -> Result<(), FrameError> {
+    run_frame_loop_with(r, w, |f| disp.handle_frame(f))
+}
+
+/// Shared frame loop driving either the main write-enabled dispatcher or the `--read-sock` plane.
+pub(crate) fn run_frame_loop_with<R: Read, W: Write, F>(
+    r: &mut R,
+    w: &mut W,
+    handle: F,
+) -> Result<(), FrameError>
+where
+    F: Fn(&Frame) -> Vec<Frame>,
+{
     let limits = FrameLimits::default();
     loop {
         match read_incoming(r, limits) {
@@ -2068,7 +2609,7 @@ pub fn run_frame_loop<R: Read, W: Write>(
                 return Ok(());
             }
             Ok(Some(Incoming::Frame(f))) => {
-                for reply in disp.handle_frame(&f) {
+                for reply in handle(&f) {
                     reply.write_to(w, limits)?;
                 }
                 w.flush()?;
@@ -2084,6 +2625,105 @@ pub fn run_frame_loop<R: Read, W: Write>(
             }
         }
     }
+}
+
+fn is_read_plane_method(method: &str) -> bool {
+    let ir = build_api_schema_ir();
+    find_op_spec(&ir, method).is_some_and(|spec| !spec.mutating && spec.read_plane_eligible)
+}
+
+fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || oct[0] == 0
+                // Shared Address Space / CGNAT 100.64.0.0/10
+                || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 0b0100_0000)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ssrf_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique Local Address fc00::/7
+                || (seg[0] & 0xfe00) == 0xfc00
+                // Link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn validate_remote_git_url(url: &str, allowed_hosts: &[String]) -> OpResult<()> {
+    let rest = url.strip_prefix("https://").ok_or_else(|| {
+        OpError::new(
+            WireErrorCode::PathInvalid,
+            "remote git_import/git_export requires an https:// URL (local/file/ssh/ext URLs rejected)",
+        )
+    })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
+        return Err(OpError::new(
+            WireErrorCode::PathInvalid,
+            "invalid remote git URL authority",
+        ));
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(OpError::invalid("invalid port in remote git URL"));
+            }
+            h
+        }
+        None => authority,
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower.is_empty()
+        || host_lower == "localhost"
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.parse::<IpAddr>().is_ok()
+    {
+        return Err(OpError::new(
+            WireErrorCode::GrantDenied,
+            "SSRF protection blocked literal IP or local git remote host",
+        ));
+    }
+    if allowed_hosts.is_empty() || !allowed_hosts.iter().any(|h| h == &host_lower) {
+        return Err(OpError::new(
+            WireErrorCode::GrantDenied,
+            format!("host `{host}` is not in allowed_git_remote_hosts"),
+        ));
+    }
+    let addrs = (host, 443)
+        .to_socket_addrs()
+        .map_err(|e| OpError::new(WireErrorCode::BrainUnreachable, format!("DNS resolution failed for `{host}`: {e}")))?;
+    let mut saw_any = false;
+    for addr in addrs {
+        saw_any = true;
+        if is_forbidden_ssrf_ip(addr.ip()) {
+            return Err(OpError::new(
+                WireErrorCode::GrantDenied,
+                format!("DNS for `{host}` resolved to a private/loopback/link-local IP"),
+            ));
+        }
+    }
+    if !saw_any {
+        return Err(OpError::new(
+            WireErrorCode::BrainUnreachable,
+            format!("DNS returned no addresses for `{host}`"),
+        ));
+    }
+    Ok(())
 }
 
 // ─────────────────────────────── tests ───────────────────────────────
@@ -2704,6 +3344,8 @@ mod tests {
             login_key_fp: login_key_fingerprint(key),
             login_ns: now_ns(),
             hw_flags: 0,
+            auth_method_u8: 0,
+            channel_u8: 0,
         }).unwrap();
     }
 
@@ -3062,6 +3704,8 @@ mod tests {
                 login_key_fp: login_key_fingerprint(&key),
                 login_ns: now_ns(),
                 hw_flags: 0,
+                auth_method_u8: 0,
+                channel_u8: 0,
             },
         )
         .unwrap();
@@ -3713,5 +4357,285 @@ rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
             .with_audit_sink(Arc::new(RejectAudit));
         let custom_res = call(&custom, "reload_acls", json!({"acls_toml": ""}));
         assert_eq!(err(&custom_res).0, "enospc");
+    }
+
+    #[test]
+    fn kv_delete_and_paginated_kv_scan() {
+        let (_dir, d) = setup();
+        for k in ["k:01", "k:02", "k:03", "other:01"] {
+            ok(&call(
+                &d,
+                "kv_put",
+                json!({
+                    "part": "derived",
+                    "key_b64": B64.encode(k.as_bytes()),
+                    "val_b64": B64.encode(format!("v-{k}").as_bytes()),
+                }),
+            ));
+        }
+
+        let p1 = ok(&call(
+            &d,
+            "kv_scan",
+            json!({
+                "part": "derived",
+                "prefix_b64": B64.encode(b"k:"),
+                "limit": 2,
+            }),
+        ));
+        assert_eq!(p1["entries"].as_array().unwrap().len(), 2);
+        let cursor = p1["next_cursor_b64"].as_str().unwrap().to_owned();
+
+        let p2 = ok(&call(
+            &d,
+            "kv_scan",
+            json!({
+                "part": "derived",
+                "prefix_b64": B64.encode(b"k:"),
+                "limit": 2,
+                "cursor_b64": cursor,
+            }),
+        ));
+        assert_eq!(p2["entries"].as_array().unwrap().len(), 1);
+        assert!(p2["next_cursor_b64"].is_null());
+
+        let del = ok(&call(
+            &d,
+            "kv_delete",
+            json!({
+                "part": "derived",
+                "key_b64": B64.encode(b"k:02"),
+            }),
+        ));
+        assert_eq!(del["deleted"], true);
+
+        let after = ok(&call(
+            &d,
+            "kv_scan",
+            json!({
+                "part": "derived",
+                "prefix_b64": B64.encode(b"k:"),
+            }),
+        ));
+        assert_eq!(after["entries"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn batch_read_enforces_limits_field_masks_and_rejects_mutations() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+
+        let data = b"hello world\n".to_vec();
+        let ticket = ok(&upload(&d, &data, json!({"caller_principal": "token:tok-alice"})));
+        let c = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "commit",
+                "caller_principal": "token:tok-alice",
+                "args": {
+                    "repo": "r",
+                    "edits": [{"kind": "write_bytes", "path": "hello.txt", "upload_id": ticket["upload_id"]}],
+                    "description": "init",
+                }
+            }),
+        ));
+        ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "land",
+                "caller_principal": "token:tok-alice",
+                "args": {"repo": "r", "change_id": c["change_id"]},
+            }),
+        ));
+
+        // Field masking filters response keys cleanly.
+        let batch_ok = ok(&call(
+            &d,
+            "batch_read",
+            json!({
+                "token": "tok-alice",
+                "ops": [{
+                    "id": "r1",
+                    "method": "read",
+                    "args": {"repo": "r", "path": "hello.txt", "at": "main@tip"},
+                    "fields": ["size"],
+                }]
+            }),
+        ));
+        let item = &batch_ok["results"][0];
+        assert_eq!(item["ok"], true);
+        assert_eq!(item["data"]["size"], 12);
+        assert!(item["data"].get("content_b64").is_none());
+
+        // Mutation inside `batch_read` fails closed with `grant_denied`.
+        let mut_res = call(
+            &d,
+            "batch_read",
+            json!({
+                "token": "tok-alice",
+                "ops": [{"id": "m1", "method": "commit", "args": {"repo": "r"}}]
+            }),
+        );
+        assert_eq!(err(&mut_res).0, "grant_denied");
+
+        // Exceeding `MAX_BATCH_ITEMS` (32) fails closed with `path_invalid`.
+        let too_many: Vec<Value> = (0..33)
+            .map(|i| json!({"id": format!("i{i}"), "method": "list", "args": {"repo": "r", "dir": "", "at": "main@tip"}}))
+            .collect();
+        let cap_res = call(&d, "batch_read", json!({"token": "tok-alice", "ops": too_many}));
+        assert_eq!(err(&cap_res).0, "path_invalid");
+    }
+
+    #[test]
+    fn stream_blob_chunks_and_aborts_on_purge() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+        let payload = vec![0x5Au8; 600_000];
+        let (blob_id, _) = put_blob(&d, &payload);
+
+        let frames = call(
+            &d,
+            "stream_blob",
+            json!({
+                "token": "tok-alice",
+                "id": blob_id,
+                "offset": 100,
+                "len": 250_000,
+            }),
+        );
+        assert_eq!(frames.len(), 1);
+        assert_eq!(ok(&frames)["offset"], 100);
+        assert_eq!(ok(&frames)["len"], 250_000);
+        assert_eq!(ok(&frames)["total_len"], 600_000);
+        assert_eq!(ok(&frames)["eof"], true);
+        assert_eq!(frames[0].1, &payload[100..250_100]);
+
+        ok(&call(
+            &d,
+            "purge_blob",
+            json!({"repo": "r", "blob_id": blob_id, "epoch": 1, "purged_ns": 99}),
+        ));
+        let purged_frames = call(
+            &d,
+            "stream_blob",
+            json!({
+                "token": "tok-alice",
+                "id": blob_id,
+                "offset": 0,
+                "len": 1024,
+            }),
+        );
+        assert_eq!(err(&purged_frames).0, "purged");
+    }
+
+    #[test]
+    fn read_plane_socket_serves_reads_and_denies_writes() {
+        use interprocess::local_socket::traits::Stream as _;
+        #[cfg(unix)]
+        use interprocess::local_socket::{GenericFilePath, ToFsName};
+        #[cfg(windows)]
+        use interprocess::local_socket::{GenericNamespaced, ToNsName};
+
+        let (dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+        let d_arc = Arc::new(d);
+        #[cfg(unix)]
+        let sock_path = dir.path().join("read.sock");
+        #[cfg(windows)]
+        let sock_path = PathBuf::from(format!(r"\\.\pipe\wot-read-test-{}", std::process::id()));
+
+        let _guard = crate::read_plane::spawn_read_plane(sock_path.clone(), Arc::clone(&d_arc)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "read socket must have 0600 permissions");
+        }
+
+        #[cfg(unix)]
+        let stream = {
+            let name = sock_path.to_fs_name::<GenericFilePath>().unwrap();
+            interprocess::local_socket::Stream::connect(name).unwrap()
+        };
+        #[cfg(windows)]
+        let stream = {
+            let raw = sock_path.to_string_lossy();
+            let pipe = raw.strip_prefix(r"\\.\pipe\").unwrap_or(&raw);
+            let name = pipe.to_ns_name::<GenericNamespaced>().unwrap();
+            interprocess::local_socket::Stream::connect(name).unwrap()
+        };
+
+        let mut writer = std::io::BufWriter::new(&stream);
+        let mut reader = std::io::BufReader::new(&stream);
+
+        // Read operation (`kv_scan` via `api_call` `list` or `batch_read` `list`) succeeds cleanly.
+        let read_hdr = header(
+            "batch_read",
+            json!({
+                "token": "tok-alice",
+                "ops": [{"id": "l1", "method": "list", "args": {"repo": "r", "dir": "", "at": "main@0"}}]
+            }),
+        );
+        Frame::from_header(&read_hdr, Vec::new(), FrameLimits::default())
+            .unwrap()
+            .write_to(&mut writer, FrameLimits::default())
+            .unwrap();
+        std::io::Write::flush(&mut writer).unwrap();
+        let reply1 = read_frame(&mut reader, FrameLimits::default())
+            .unwrap()
+            .unwrap()
+            .header_value()
+            .unwrap();
+        assert_eq!(reply1["ok"], true);
+
+        // Write operations MUST be rejected fail-closed on the read plane.
+        for write_hdr in [
+            header("kv_put", json!({"part": "derived", "key_b64": "", "val_b64": ""})),
+            header("kv_delete", json!({"part": "derived", "key_b64": ""})),
+            header("api_call", json!({"method": "commit", "caller_principal": "token:tok-alice", "args": {"repo": "r"}})),
+        ] {
+            Frame::from_header(&write_hdr, Vec::new(), FrameLimits::default())
+                .unwrap()
+                .write_to(&mut writer, FrameLimits::default())
+                .unwrap();
+            std::io::Write::flush(&mut writer).unwrap();
+            let reply = read_frame(&mut reader, FrameLimits::default())
+                .unwrap()
+                .unwrap()
+                .header_value()
+                .unwrap();
+            assert_eq!(reply["ok"], false);
+            assert_eq!(reply["err"]["code"], "grant_denied");
+        }
+    }
+
+    #[test]
+    fn remote_api_git_import_blocks_ssrf_and_unlisted_hosts() {
+        let (_dir, d) = setup();
+        for (bad_url, expected_code) in [
+            ("http://127.0.0.1/repo.git", "path_invalid"),
+            ("https://169.254.169.254/latest/meta-data", "grant_denied"),
+            ("https://localhost/repo.git", "grant_denied"),
+            ("file:///etc/passwd", "path_invalid"),
+            ("https://github.com/org/repo.git", "grant_denied"),
+        ] {
+            let res = call(
+                &d,
+                "git_import",
+                json!({
+                    "repo": "r",
+                    "url": bad_url,
+                    "incremental": false,
+                    "remote_api": true,
+                }),
+            );
+            assert_eq!(
+                err(&res).0,
+                expected_code,
+                "unexpected error code for remote_api git_import `{bad_url}`"
+            );
+        }
     }
 }

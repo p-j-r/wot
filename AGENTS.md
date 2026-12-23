@@ -15,6 +15,7 @@ Run structured discovery before guessing commands or inspecting files manually:
 
 ```bash
 wot schema --json
+wot schema --api forge --fields topic,ops
 wot guide --topic agent --json
 ```
 
@@ -77,6 +78,7 @@ Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$E
 7. **Hand off, bundle, or submit:**
    ```bash
    wot --json inspect                         # Inspect current workspace offline or remote ws via brain
+   wot --json issue list --fields num,title,status
    wot --json handoff <revset> --to <principal> -m "ready for review"
    wot --json submit --stack                  # Brain-connected landing train
    wot --json bundle create @ -o out.wotbundle # Air-gapped / --plain transfer
@@ -110,9 +112,9 @@ Agent sessions (e.g., `WOT_AGENT_TOKEN` or brain `tokens_file` bearer tokens) ar
 | Classification | Commands | Agent Access |
 | :--- | :--- | :--- |
 | **Safe Inspection & Local Ops** | `wot` (overview), `st`, `diff`, `graph`/`log`, `radar`, `inspect`, `schema`, `guide`, `prompt`, `watch --once`, `verify --local` | Allowed (bounded by delegation grant `ro`/`rw`/`deny`/`cli_allow` and `acls.toml`) |
-| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `recover`, `history`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/`rw`/`protected_paths` (`OWNERS`, `.wot/**`) |
-| **User-Session Only (No `WOT_AGENT_TOKEN`)** | `auth login`, `approve`, `token create` | **Forbidden (`exit 3`)** |
-| **Owner / Brain-Admin Only** | `wot admin <machine\|user\|purge\|flaky\|release\|git>` (and top-level aliases `machine`, `user`, `purge`, `flaky`, `release`, `git`), `wot verify --brain` | **Forbidden (`exit 3`)** |
+| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `recover`, `history`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `issue`, `discuss`, `attach`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/forge grant scopes/`rw`/`protected_paths` (`OWNERS`, `.wot/**`) |
+| **User-Session Only (No `WOT_AGENT_TOKEN`)** | `auth login`, `auth web`, `approve`, `token create` | **Forbidden (`exit 3`, `requires_human_stepup` on hardware step-up)** |
+| **Owner / Brain-Admin Only** | `wot admin <machine\|user\|purge\|kek\|flaky\|release\|git>` (and top-level aliases `machine`, `user`, `purge`, `kek`, `flaky`, `release`, `git`), `wot verify --brain` | **Forbidden (`exit 3`)** |
 
 ---
 
@@ -121,10 +123,11 @@ Agent sessions (e.g., `WOT_AGENT_TOKEN` or brain `tokens_file` bearer tokens) ar
 When modifying the Wot monorepo itself:
 
 - **Architecture layout:**
-  - `apps/` — Erlang/OTP 27+ brain (`wot_core`, `wot_api`, `wot_cli_bridge`)
-  - `native/` — 16 Rust 2024 crates and 6 binaries (`wot`, `wot-git-shim`, `wot-engine`, `wot-git`, `wot-node`, `wot-sandbox-exec`)
+  - `apps/` — Erlang/OTP 27+ brain (`wot_core`, `wot_api`, `wot_cli_bridge`) with 3 Hex deps
+  - `native/` — 17 Rust 2024 crates (`wot`, `wot-git-shim`, `wot-engine`, `wot-git`, `wot-node`, `wot-sandbox-exec`, plus optional `wot-web`)
+  - `web/` — Optional standalone Web Forge SPA (`wot-web-ui`, built with Vite/Node 22 + Ed25519/BLAKE3 manifest + `media-sw.js`)
   - `ide/` — VSCodium (`ide/vscodium-wot`) and Neovim (`ide/neovim-wot`) plugins over `scm-server`
-  - `config/` — Brain, ACL, OTP `sys.config`, compute node, and example workstation TOML configs
+  - `config/` — Brain, ACL, OTP `sys.config`, compute node, example workstation, and optional `wot-web.toml` configs
   - `test/` — Erlang Common Test (`test/ct/`), TAP black-box suites (`test/t/`), Git interop (`test/git-compat/`), benchmarks (`test/perf/`)
 - **Required validation before completing any code change:**
   ```bash

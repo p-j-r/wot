@@ -15,9 +15,11 @@ pub use delta::{
     merge_deltas_and_overlay, read_persisted_deltas_range, stage_landing_trigram_step,
 };
 pub use query::{
-    AclEvaluator, AclPathRule, AclRules, MainSeqEntry, SearchHit, SearchOutput, SearchPrincipal,
-    default_ref_shard, encode_main_seq_key, encode_main_seq_value, lookup_main_seq,
-    naive_tree_scan_search, put_main_seq_entry, search, search_with_options,
+    AclEvaluator, AclPathRule, AclRules, DEFAULT_SEARCH_DEADLINE, MAX_LINE_TEXT_BYTES,
+    MAX_REGEX_DFA_BYTES, MAX_REGEX_SIZE_BYTES, MAX_SEARCH_LIMIT, MainSeqEntry, SearchHit,
+    SearchOutput, SearchPrincipal, default_ref_shard, encode_main_seq_key, encode_main_seq_value,
+    lookup_main_seq, naive_tree_scan_search, put_main_seq_entry, search, search_bounded,
+    search_with_options,
 };
 pub use trigram::{
     CHECKPOINT_INTERVAL, CheckpointDoc, CheckpointMeta, DERIVED_KIND_TRIGRAM,

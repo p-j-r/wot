@@ -873,3 +873,60 @@ fn hidden_acl_paths_never_leak_in_total_counts_or_top_k_truncation() {
         assert_eq!(agent_res.hits, charlie_res.hits);
     }
 }
+
+#[test]
+fn bounded_search_caps_limit_truncates_lines_and_early_stops() {
+    use wot_search::{MAX_LINE_TEXT_BYTES, MAX_SEARCH_LIMIT, search_bounded};
+
+    let dir = tempdir().unwrap();
+    let store = LooseStore::open(dir.path()).unwrap();
+    let repo = "bounded-search";
+
+    // Build 250 small files each matching `NEEDLE`, plus one > 12 KiB line file.
+    let mut files = BTreeMap::new();
+    for i in 0..250usize {
+        files.insert(format!("f{i:03}.txt"), format!("NEEDLE_MATCH line {i}\n").into_bytes());
+    }
+    let long_line = format!("LONG_NEEDLE {}", "x".repeat(12_000));
+    files.insert("z_long.txt".to_owned(), long_line.into_bytes());
+    let tree_id = write_tree_from_map(&store, &files);
+    let rev_id = commit_revision(&store, tree_id, vec![], ChangeId::new_v7(), "seed");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 1).unwrap();
+
+    let mut acls = AclRules::default();
+    acls.add_rule(repo, "", ["*"], ["*"]);
+
+    // Asking for limit=500 clamps cleanly to MAX_SEARCH_LIMIT (200) and early-stops (`total_hits == 201`).
+    let out = search_bounded(
+        &store,
+        &acls,
+        "alice",
+        repo,
+        "NEEDLE_MATCH",
+        &AtSelector::Main(1),
+        None,
+        Some(500),
+        None,
+    )
+    .unwrap();
+    assert_eq!(out.hits.len(), MAX_SEARCH_LIMIT);
+    assert!(out.truncated);
+    assert_eq!(out.total_hits, MAX_SEARCH_LIMIT + 1);
+
+    // Matching line longer than 8 KiB is cleanly truncated with `...`.
+    let long_out = search_bounded(
+        &store,
+        &acls,
+        "alice",
+        repo,
+        "LONG_NEEDLE",
+        &AtSelector::Main(1),
+        None,
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert_eq!(long_out.hits.len(), 1);
+    assert!(long_out.hits[0].line_text.len() <= MAX_LINE_TEXT_BYTES + 3);
+    assert!(long_out.hits[0].line_text.ends_with("..."));
+}

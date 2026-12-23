@@ -5784,7 +5784,6 @@ version = "0.3.0"
 dependencies = [
  "blake3",
  "globset",
- "regex",
  "serde",
  "serde_json",
  "tempfile",
@@ -5804,6 +5803,7 @@ dependencies = [
  "blake3",
  "ed25519-dalek",
  "hex",
+ "interprocess",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5861,6 +5861,7 @@ dependencies = [
 name = "wot_model"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "ciborium",
  "ed25519-dalek",
@@ -5869,6 +5870,7 @@ dependencies = [
  "hex",
  "proptest",
  "rand 0.10.5",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -5964,6 +5966,7 @@ dependencies = [
  "serde",
  "tempfile",
  "thiserror 2.0.21",
+ "wot_derived",
  "wot_model",
  "wot_proto",
  "wot_store",
@@ -6028,6 +6031,7 @@ dependencies = [
 name = "wot_vcs"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
  "ed25519-dalek",
  "hex",
@@ -6050,6 +6054,43 @@ dependencies = [
  "wot_revset",
  "wot_search",
  "wot_store",
+]
+
+[[package]]
+name = "wot_web"
+version = "0.3.0"
+dependencies = [
+ "base64 0.23.1",
+ "blake3",
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "interprocess",
+ "rcgen",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "subtle",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "toml",
+ "tracing",
+ "uuid",
+ "wot_model",
+ "wot_proto",
+ "x509-parser",
 ]
 
 [[package]]

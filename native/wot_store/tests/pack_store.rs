@@ -182,7 +182,7 @@ fn obj_idx_bao_idx_and_pack_formats_are_exact() {
 }
 
 #[test]
-fn fixed_width_kv_values_are_exact_and_all_28_partitions_work() {
+fn fixed_width_kv_values_are_exact_and_all_29_partitions_work() {
     let dir = tempdir().unwrap();
     let store = FjallPackStore::open(dir.path()).unwrap();
     let id = ObjectId([9; 32]);
@@ -334,7 +334,7 @@ fn fixed_width_kv_values_are_exact_and_all_28_partitions_work() {
             .unwrap();
         assert_eq!(store.kv_get(p, key.as_bytes()).unwrap().unwrap(), b"new");
     }
-    assert_eq!(KvPartition::ALL.len(), 28);
+    assert_eq!(KvPartition::ALL.len(), 32);
     let mut wb = WriteBatch::new();
     wb.put(KvPartition::Users, b"u1".to_vec(), b"a".to_vec());
     wb.put(KvPartition::Sessions, b"s1".to_vec(), b"b".to_vec());
@@ -993,4 +993,147 @@ fn concurrent_readers_survive_compaction() {
     for r in readers {
         r.join().unwrap();
     }
+}
+
+#[test]
+fn v030_store_upgrades_with_forge_and_media_protects_cas_attachments_from_gc_and_verify() {
+    use wot_model::{BlobObject, CborValue, IntKeyMap, WotObject};
+    use wot_store::fjall_kv::{
+        external_media_primary_key, forge_items_primary_key, forge_posts_key, review_comments_key,
+    };
+    use wot_store::gc::{GcConfig, GcReport};
+    use wot_store::verify::{VerifyOptions, collect_all_gc_roots, verify_pack_store};
+
+    let dir = tempdir().unwrap();
+    let store = FjallPackStore::open_with(dir.path(), PackConfig::default()).unwrap();
+
+    // 1. Store CAS bodies & attachments plus one unreferenced blob that should be swept.
+    let issue_body_id = store
+        .put_model_object(&WotObject::Blob(BlobObject::Inline(b"Issue #1 body".to_vec())))
+        .unwrap();
+    let post_body_id = store
+        .put_model_object(&WotObject::Blob(BlobObject::Inline(b"Post #1 reply".to_vec())))
+        .unwrap();
+    let media_blob_id = store
+        .put_model_object(&WotObject::Blob(BlobObject::Inline(b"\x89PNG\r\n\x1a\npng".to_vec())))
+        .unwrap();
+    let rc_attach_id = store
+        .put_model_object(&WotObject::Blob(BlobObject::Inline(b"review attachment".to_vec())))
+        .unwrap();
+    let orphan_id = store
+        .put_model_object(&WotObject::Blob(BlobObject::Inline(b"orphan blob".to_vec())))
+        .unwrap();
+
+    let att_map = |blob_id: ObjectId, att_id: [u8; 16]| {
+        let mut m = IntKeyMap::new();
+        m.insert(0, CborValue::uint(0)); // storage_kind_u8 = cas
+        m.insert(1, CborValue::bytes(&att_id[..]));
+        m.insert(2, CborValue::bytes([0x11u8; 32].as_slice()));
+        m.insert(3, CborValue::bytes(blob_id.as_bytes().as_slice()));
+        m.insert(5, CborValue::text("shot.png"));
+        m.insert(6, CborValue::text("image/png"));
+        m.insert(7, CborValue::uint(12));
+        m.insert(8, CborValue::text("user:alice"));
+        m.insert(9, CborValue::sint(100));
+        m.into_value()
+    };
+
+    // ForgeItems primary row (0x01)
+    let mut fi = IntKeyMap::new();
+    fi.insert(0, CborValue::uint(0));
+    fi.insert(1, CborValue::bytes([0x01u8; 16].as_slice()));
+    fi.insert(2, CborValue::text("Title"));
+    fi.insert(3, CborValue::bytes(issue_body_id.as_bytes().as_slice()));
+    fi.insert(4, CborValue::text("user:alice"));
+    fi.insert(5, CborValue::uint(0));
+    fi.insert(10, CborValue::sint(100));
+    fi.insert(11, CborValue::sint(100));
+    fi.insert(16, CborValue::Array(vec![att_map(media_blob_id, [0xAAu8; 16])]));
+    store
+        .kv_put(KvPartition::ForgeItems, &forge_items_primary_key("r", 1), &fi.encode().unwrap())
+        .unwrap();
+
+    // ForgePosts row
+    let mut fp = IntKeyMap::new();
+    fp.insert(0, CborValue::text("user:alice"));
+    fp.insert(1, CborValue::bytes(post_body_id.as_bytes().as_slice()));
+    fp.insert(2, CborValue::sint(101));
+    store
+        .kv_put(KvPartition::ForgePosts, &forge_posts_key("r", 1, 1), &fp.encode().unwrap())
+        .unwrap();
+
+    // Backwards-compatible v0.3.0 ReviewComments (keys 0..=6) AND v0.4.0 with key 7 attachments
+    let cid = [0x02u8; 16];
+    let rev = ObjectId::hash_bytes(b"rev");
+    let mut rc_old = IntKeyMap::new();
+    rc_old.insert(0, CborValue::bytes(rev.as_bytes().as_slice()));
+    rc_old.insert(3, CborValue::text("user:alice"));
+    rc_old.insert(4, CborValue::text("old comment"));
+    rc_old.insert(5, CborValue::uint(0));
+    rc_old.insert(6, CborValue::sint(100));
+    store
+        .kv_put(KvPartition::ReviewComments, &review_comments_key("r", &cid, &[0x03u8; 16], 0), &rc_old.encode().unwrap())
+        .unwrap();
+
+    let mut rc_new = IntKeyMap::new();
+    rc_new.insert(0, CborValue::bytes(rev.as_bytes().as_slice()));
+    rc_new.insert(3, CborValue::text("user:alice"));
+    rc_new.insert(4, CborValue::text("new comment with image"));
+    rc_new.insert(5, CborValue::uint(0));
+    rc_new.insert(6, CborValue::sint(102));
+    rc_new.insert(7, CborValue::Array(vec![att_map(rc_attach_id, [0xBBu8; 16])]));
+    store
+        .kv_put(KvPartition::ReviewComments, &review_comments_key("r", &cid, &[0x03u8; 16], 1), &rc_new.encode().unwrap())
+        .unwrap();
+
+    // ExternalMedia attached row
+    let mut em = IntKeyMap::new();
+    em.insert(0, att_map(media_blob_id, [0xAAu8; 16]));
+    em.insert(1, CborValue::uint(1)); // attached
+    em.insert(2, CborValue::uint(1)); // issue
+    store
+        .kv_put(KvPartition::ExternalMedia, &external_media_primary_key("r", &[0xAAu8; 16]), &em.encode().unwrap())
+        .unwrap();
+
+    let roots = collect_all_gc_roots(&store).unwrap();
+    assert!(roots.contains(&issue_body_id));
+    assert!(roots.contains(&post_body_id));
+    assert!(roots.contains(&media_blob_id));
+    assert!(roots.contains(&rc_attach_id));
+    assert!(!roots.contains(&orphan_id));
+
+    let future_now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    )
+    .unwrap()
+        + 3_600_000_000_000;
+    let gc_report: GcReport = store
+        .gc(
+            &roots,
+            &GcConfig {
+                now_ns: future_now_ns,
+                min_gc_age_secs: 0,
+                compact: true,
+            },
+        )
+        .unwrap();
+    assert!(gc_report.swept.contains(&orphan_id));
+    assert!(!gc_report.swept.contains(&issue_body_id));
+    assert!(!gc_report.swept.contains(&post_body_id));
+    assert!(!gc_report.swept.contains(&media_blob_id));
+    assert!(!gc_report.swept.contains(&rc_attach_id));
+
+    let ver = verify_pack_store(
+        &store,
+        &VerifyOptions {
+            strict: true,
+            unreachable: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ver.error_count, 0, "verify findings: {:?}", ver.findings);
 }

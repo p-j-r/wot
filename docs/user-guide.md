@@ -330,4 +330,38 @@ wot verify --local --check case_collision=ignore
 wot verify --store ~/.local/state/wot/local_store --json
 ```
 
-You can persist check severity overrides (`ignore`, `warn`, or `error`) under `[verify]` in `.wot/config.toml`. Fatal corruption checks (`bad_pack_header`, `bad_pack_footer`, `bad_record_crc`, `bad_compression`, `bad_blake3`, `bad_bao`, `missing_object`, `broken_ref_log_chain`, `index_mismatch`, `invalid_cbor`, `invalid_object_tag`) cannot be downgraded.
+You can persist check severity overrides (`ignore`, `warn`, or `error`) under `[verify]` in `.wot/config.toml`. Fatal corruption checks (`bad_pack_header`, `bad_record_crc`, `bad_compression`, `bad_blake3`, `bad_bao`, `missing_object`, `broken_ref_log_chain`, `index_mismatch`, `invalid_cbor`, `invalid_object_tag`) cannot be downgraded.
+
+---
+
+## 11. Web Forge, Browser Login, Issues, Discussions & Attachments
+
+When the brain runs alongside the optional `wot-web` gateway, every CLI workflow shares the same unified backend model as the browser UI:
+
+### Browser Login (`wot auth web`)
+
+```bash
+wot auth web                     # Mints a single-use 60s code/URL for browser session login
+```
+
+Visit the printed `/login#code=...` URL on your `wot-web` gateway origin to mint an `__Host-wot_session` cookie (optionally enroll a FIDO2 hardware passkey in Settings for JIT step-up).
+
+### Unified Issues, Discussions & Content-Addressed Attachments
+
+```bash
+# Manage repository issues and Q&A/RFC discussions
+wot issue create -t "Fix race in derive fence" -m "Steps to reproduce" -l bug --attach trace.log
+wot issue list --status open --fields num,title,status
+wot issue link 12 --change kmqw --kind resolves
+wot issue close 12 -r completed
+
+wot discuss create -t "RFC: Lazy revset range planner" --category rfc -m "Proposal details"
+wot discuss comment 15 -m "LGTM after chunk cap check" --attach bench.png
+wot discuss accept-answer 15 --post 2
+wot discuss promote 15           # Promotes a discussion into a tracked issue
+
+# Standalone CAS or S3/R2 attachment upload, inspection, and download
+wot attach upload ./screenshot.png
+wot attach info <attachment_id>
+wot attach download <attachment_id> -o ./downloaded.png
+```

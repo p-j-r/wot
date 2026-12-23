@@ -11,7 +11,7 @@ Use this skill whenever working inside a Wot-managed repository (identified by `
 1. **Never run mutating `git` commands** (`commit`, `add`, `checkout`, `stash`, `push`, `pull`, `rebase`, `merge`, `reset`, `init`, `clone`) inside a Wot workspace. `wot` rejects Git verbs (exit `2`) and `wot-git-shim` blocks mutating Git commands (exit `1`).
 2. **Never expect `.git` or `ours`/`theirs` labels.** Wot uses `.wot-ws/workspace.toml` and viewpoint-neutral conflict origin labels: `your change:`, `base:`, and `incoming:`.
 3. **Always run non-interactively with `--json` when automating.** Pass `-m "..."` to `desc`/`start`/`comment`/`handoff`, explicit paths to `split`, `--keep-mine|--keep-incoming|--keep-base|--file` to `resolve`, and `--summary` to `review`. Never trigger a TUI or `$EDITOR` in an automated loop.
-4. **Respect `WOT_AGENT_TOKEN` / admin boundaries.** Do not invoke `wot auth login`, `wot approve`, `wot token create`, `wot verify --brain`, or `wot admin <machine|user|purge|flaky|release|git>` from an agent session (they exit `3`).
+4. **Respect `WOT_AGENT_TOKEN` / admin boundaries.** Do not invoke `wot auth login`, `wot auth web`, `wot approve`, `wot token create`, `wot verify --brain`, or `wot admin <machine|user|purge|kek|flaky|release|git>` from an agent session (they exit `3`; errors needing hardware keys include `"requires_human_stepup": true`).
 
 ---
 
@@ -21,6 +21,7 @@ Use this skill whenever working inside a Wot-managed repository (identified by `
 Run machine-readable discovery first if unsure of flags or workspace mode:
 ```bash
 wot schema --json
+wot schema --api forge --fields topic,ops
 wot guide --topic agent --json
 ```
 Check `.wot-ws/workspace.toml` (or run `wot --json st`):
@@ -91,6 +92,8 @@ wot --json recover <rev>           # Recover a superseded revision onto `@`
   ```bash
   wot --json sync --dry-run          # Preview sync + rebase updates
   wot --json sync --rebase           # Push local changes and rebase onto main@tip
+  wot --json issue list --status open --fields num,title,status
+  wot --json attach upload ./trace.log
   wot --json handoff @ --to <user> -m "ready for human review"
   wot --json submit                  # Submit `@` (or add `--stack` for ancestor stack)
   ```

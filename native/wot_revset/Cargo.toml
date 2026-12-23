@@ -9,6 +9,7 @@ authors.workspace = true
 wot_proto.workspace = true
 wot_model.workspace = true
 wot_store.workspace = true
+wot_derived.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 

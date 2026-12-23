@@ -2,8 +2,9 @@
 //! and pre-ranking/pre-counting/pre-truncation ACL enforcement (§6, §21.2, §22.2 item 7, §24.2).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use wot_model::{
     ByChain, CborValue, ChangeId, IntMapReader, OpenChangeIndex, PrefixResolveError,
@@ -20,6 +21,21 @@ use crate::trigram::{
     SearchError, collect_tree_file_blobs, extract_trigram_query, load_searchable_blob,
     read_all_checkpoint_docs, read_checkpoint_doc, read_checkpoint_meta,
 };
+
+/// Default maximum hits returned by bounded `search_bounded` calls (`200`, §3.1).
+pub const MAX_SEARCH_LIMIT: usize = 200;
+
+/// Maximum UTF-8 bytes retained per matched line in `SearchHit::line_text` (`8 KiB`, §3.1).
+pub const MAX_LINE_TEXT_BYTES: usize = 8192;
+
+/// Maximum compiled regex size (`256 KiB`, §3.1).
+pub const MAX_REGEX_SIZE_BYTES: usize = 256 * 1024;
+
+/// Maximum regex DFA size (`1 MiB`, §3.1).
+pub const MAX_REGEX_DFA_BYTES: usize = 1024 * 1024;
+
+/// Default wall-clock search deadline (`3s`, §3.1).
+pub const DEFAULT_SEARCH_DEADLINE: Duration = Duration::from_secs(3);
 
 /// Single confirmed regex line match returned by `search` (§22.2 item 6 & 7).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -752,37 +768,48 @@ fn build_execution_plan(
     let checkpoint_seq = checkpoint.as_ref().map_or(0, |m| m.checkpoint_seq);
     let doc_count = checkpoint.as_ref().map_or(0, |m| m.doc_count);
 
+    let plan_main_entry = |seq: u64, entry: MainSeqEntry| -> Result<ExecutionPlan, SearchError> {
+        // Historical `main@N < C` MUST use tree-scan fallback (§6, §22.2 item 7).
+        if seq < checkpoint_seq {
+            return Ok(ExecutionPlan::TreeScan {
+                tree_id: Some(entry.tree_id),
+                overlay: caller_overlay.cloned(),
+            });
+        }
+        // If `seq == checkpoint_seq` (with an actual checkpoint) OR all deltas `C+1..=seq` exist:
+        if let Some(deltas) = read_persisted_deltas_range(store, repo, checkpoint_seq, seq)?
+            && (checkpoint.is_some() || !deltas.is_empty())
+        {
+            return Ok(ExecutionPlan::Indexed {
+                doc_count,
+                persisted_deltas: deltas,
+                overlay: caller_overlay.cloned(),
+            });
+        }
+        // Unindexed repository fallback: scan tree directly.
+        Ok(ExecutionPlan::TreeScan {
+            tree_id: Some(entry.tree_id),
+            overlay: caller_overlay.cloned(),
+        })
+    };
+
     match at_rev {
         AtSelector::Main(0) => Ok(ExecutionPlan::TreeScan {
             tree_id: None,
             overlay: caller_overlay.cloned(),
         }),
+        AtSelector::MainTip => match scan_all_main_seqs(store, repo)?.into_iter().next_back() {
+            Some((seq, entry)) => plan_main_entry(seq, entry),
+            None => Ok(ExecutionPlan::TreeScan {
+                tree_id: None,
+                overlay: caller_overlay.cloned(),
+            }),
+        },
         AtSelector::Main(seq) => {
             let Some(entry) = lookup_main_seq(store, repo, *seq)? else {
                 return Err(SearchError::NotFound(format!("main@{seq}")));
             };
-            // Historical `main@N < C` MUST use tree-scan fallback (§6, §22.2 item 7).
-            if *seq < checkpoint_seq {
-                return Ok(ExecutionPlan::TreeScan {
-                    tree_id: Some(entry.tree_id),
-                    overlay: caller_overlay.cloned(),
-                });
-            }
-            // If `seq == checkpoint_seq` (with an actual checkpoint) OR all deltas `C+1..=seq` exist:
-            if let Some(deltas) = read_persisted_deltas_range(store, repo, checkpoint_seq, *seq)?
-                && (checkpoint.is_some() || !deltas.is_empty())
-            {
-                return Ok(ExecutionPlan::Indexed {
-                    doc_count,
-                    persisted_deltas: deltas,
-                    overlay: caller_overlay.cloned(),
-                });
-            }
-            // Unindexed repository fallback: scan tree directly.
-            Ok(ExecutionPlan::TreeScan {
-                tree_id: Some(entry.tree_id),
-                overlay: caller_overlay.cloned(),
-            })
+            plan_main_entry(*seq, entry)
         }
         AtSelector::Rev(rev_id) => {
             plan_for_revision(store, repo, *rev_id, checkpoint_seq, doc_count, checkpoint.is_some(), caller_overlay)
@@ -929,10 +956,74 @@ where
     A: AclEvaluator + ?Sized,
     P: SearchPrincipal + ?Sized,
 {
-    let compiled_re = Regex::new(regex_str).map_err(|e| SearchError::InvalidRegex {
-        pattern: regex_str.to_owned(),
-        err: e.to_string(),
-    })?;
+    search_with_bounds(
+        store,
+        acls,
+        principal,
+        repo,
+        regex_str,
+        at_rev,
+        path_filter,
+        limit,
+        false,
+        Some(DEFAULT_SEARCH_DEADLINE),
+        overlay,
+    )
+}
+
+/// Bounded §3.1 search entry point: enforces `limit <= 200`, early-stops once `hits.len() == limit`,
+/// truncates long lines at `8 KiB`, caps regex size (`256 KiB` / `1 MiB` DFA), and enforces `3s` deadline.
+#[allow(clippy::too_many_arguments)]
+pub fn search_bounded<A, P>(
+    store: &dyn StoreBackend,
+    acls: &A,
+    principal: &P,
+    repo: &str,
+    regex_str: &str,
+    at_rev: &AtSelector,
+    path_filter: Option<&[String]>,
+    limit: Option<usize>,
+    overlay: Option<&OverlayDelta>,
+) -> Result<SearchOutput, SearchError>
+where
+    A: AclEvaluator + ?Sized,
+    P: SearchPrincipal + ?Sized,
+{
+    let eff_limit = limit.unwrap_or(MAX_SEARCH_LIMIT).clamp(1, MAX_SEARCH_LIMIT);
+    search_with_bounds(
+        store,
+        acls,
+        principal,
+        repo,
+        regex_str,
+        at_rev,
+        path_filter,
+        Some(eff_limit),
+        true,
+        Some(DEFAULT_SEARCH_DEADLINE),
+        overlay,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_with_bounds<A, P>(
+    store: &dyn StoreBackend,
+    acls: &A,
+    principal: &P,
+    repo: &str,
+    regex_str: &str,
+    at_rev: &AtSelector,
+    path_filter: Option<&[String]>,
+    limit: Option<usize>,
+    early_stop: bool,
+    deadline: Option<Duration>,
+    overlay: Option<&OverlayDelta>,
+) -> Result<SearchOutput, SearchError>
+where
+    A: AclEvaluator + ?Sized,
+    P: SearchPrincipal + ?Sized,
+{
+    let compiled_re = compile_bounded_regex(regex_str)?;
     let compiled_filter = CompiledPathFilter::compile(path_filter)?;
     let plan = build_execution_plan(store, repo, at_rev, overlay)?;
 
@@ -1061,7 +1152,15 @@ where
     }
 
     // Confirm surviving ACL-permitted candidates with `regex::Regex` in deterministic `(path, line_no)` order.
-    confirm_and_truncate_candidates(store, candidates, &compiled_re, limit, used_trigram_index)
+    confirm_and_truncate_candidates(
+        store,
+        candidates,
+        &compiled_re,
+        limit,
+        early_stop,
+        deadline,
+        used_trigram_index,
+    )
 }
 
 /// Reference naive full-tree scan (bypassing the trigram index completely while enforcing identical
@@ -1082,10 +1181,7 @@ where
     A: AclEvaluator + ?Sized,
     P: SearchPrincipal + ?Sized,
 {
-    let compiled_re = Regex::new(regex_str).map_err(|e| SearchError::InvalidRegex {
-        pattern: regex_str.to_owned(),
-        err: e.to_string(),
-    })?;
+    let compiled_re = compile_bounded_regex(regex_str)?;
     let compiled_filter = CompiledPathFilter::compile(path_filter)?;
     let mut candidates: BTreeMap<String, CandidateBlobSource> = BTreeMap::new();
 
@@ -1125,7 +1221,40 @@ where
         }
     }
 
-    confirm_and_truncate_candidates(store, candidates, &compiled_re, limit, false)
+    confirm_and_truncate_candidates(
+        store,
+        candidates,
+        &compiled_re,
+        limit,
+        false,
+        Some(DEFAULT_SEARCH_DEADLINE),
+        false,
+    )
+}
+
+fn compile_bounded_regex(regex_str: &str) -> Result<Regex, SearchError> {
+    RegexBuilder::new(regex_str)
+        .size_limit(MAX_REGEX_SIZE_BYTES)
+        .dfa_size_limit(MAX_REGEX_DFA_BYTES)
+        .build()
+        .map_err(|e| SearchError::InvalidRegex {
+            pattern: regex_str.to_owned(),
+            err: e.to_string(),
+        })
+}
+
+fn truncate_utf8_line(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 3);
+    out.push_str(&line[..end]);
+    out.push_str("...");
+    out
 }
 
 fn confirm_and_truncate_candidates(
@@ -1133,12 +1262,23 @@ fn confirm_and_truncate_candidates(
     candidates: BTreeMap<String, CandidateBlobSource>,
     compiled_re: &Regex,
     limit: Option<usize>,
+    early_stop: bool,
+    deadline: Option<Duration>,
     used_trigram_index: bool,
 ) -> Result<SearchOutput, SearchError> {
+    let started_at = Instant::now();
     let mut hits = Vec::new();
     let mut total_hits: usize = 0;
 
     for (path, source) in candidates {
+        if let Some(d) = deadline
+            && started_at.elapsed() > d
+        {
+            return Err(SearchError::BudgetExceeded(format!(
+                "search exceeded deadline {:?}",
+                d
+            )));
+        }
         let text = match source {
             CandidateBlobSource::StoredBlob(blob_id) => {
                 let Some(t) = load_searchable_blob(store, &blob_id)? else {
@@ -1156,7 +1296,14 @@ fn confirm_and_truncate_candidates(
                     hits.push(SearchHit {
                         path: path.clone(),
                         line_no: u32::try_from(idx + 1).unwrap_or(u32::MAX),
-                        line_text: line.to_owned(),
+                        line_text: truncate_utf8_line(line, MAX_LINE_TEXT_BYTES),
+                    });
+                } else if early_stop {
+                    return Ok(SearchOutput {
+                        hits,
+                        total_hits,
+                        truncated: true,
+                        used_trigram_index,
                     });
                 }
             }

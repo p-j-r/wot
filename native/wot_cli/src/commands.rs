@@ -21,7 +21,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use wot_model::ChangeId;
 use wot_proto::{
-    MachineCapability, ObjectId, WireErrorCode, WireOp, WireVerdict, WsCmdAction,
+    MachineCapability, ObjectId, WebLoginMintResp, WireErrorCode, WireOp, WireVerdict, WsCmdAction,
 };
 use wot_tui::{
     ConflictFileItem, ConflictResolution, GraphAction, GraphNode, LogGraphState, ResolveAction,
@@ -50,7 +50,8 @@ use crate::local_mode::{
 use crate::manpages::generate_manpages;
 use crate::overview::{GraphEntryView, format_graph_dag, format_mode_badge, format_overview};
 use crate::prompt::run_prompt;
-use crate::schema::{CommandAudience, GuideTopic, SchemaCategory, build_grouped_help_template, build_schema_json, render_guide};
+use std::io::Write as _;
+use crate::schema::{ApiSchemaTopic, CommandAudience, GuideTopic, SchemaCategory, build_api_schema_json, build_grouped_help_template, build_schema_json, render_guide};
 use crate::{
     CliError, PersistedWorkspaceEntry, WorkspaceMarker, WorkspaceMarkerMode,
     apply_git_identity_fallback, build_caller_session, find_workspace_root,
@@ -86,6 +87,10 @@ pub struct Cli {
     /// Emit structured JSON output.
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Comma-separated field mask to project JSON output objects or list rows.
+    #[arg(long, global = true, value_name = "MASK")]
+    pub fields: Option<String>,
 
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -167,6 +172,15 @@ pub enum Commands {
     /// Add a review comment on a change or specific file line.
     Comment(CommentArgs),
 
+    /// Manage repository issues linked to changes.
+    Issue(IssueCmd),
+
+    /// Manage Q&A, RFC, and general discussion threads.
+    Discuss(DiscussCmd),
+
+    /// Upload, inspect, or download CAS attachments.
+    Attach(AttachCmd),
+
     /// Manage exported git-visible names for changes.
     ExportName(ExportNameCmd),
 
@@ -202,6 +216,9 @@ pub enum Commands {
 
     /// Physically purge a blob across brain and workstations (root owner only).
     Purge(PurgeArgs),
+
+    /// Manage external S3 media key-encryption keyfile and re-wrap stored DEKs (owner only).
+    Kek(KekCmd),
 
     /// Pair, revoke, or list compute machines (brain owner only).
     Machine(MachineCmd),
@@ -268,6 +285,12 @@ pub enum AuthSub {
     Status,
     /// Clear the saved local session token.
     Logout,
+    /// Mint a one-time 60-second code to sign in to the Wot Web UI.
+    Web {
+        /// Optional Wot Web Forge origin URL (e.g. https://wot.example.com) to display the sign-in URL.
+        #[arg(long, value_name = "URL")]
+        origin: Option<String>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -590,6 +613,253 @@ pub struct CommentArgs {
     /// Optional existing thread UUID to reply to.
     #[arg(long, value_name = "THREAD_ID")]
     pub thread: Option<String>,
+    /// Local file(s) to stage and attach to this review comment.
+    #[arg(long = "attach", value_name = "PATH")]
+    pub attach: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct IssueCmd {
+    #[command(subcommand)]
+    pub sub: IssueSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum IssueSub {
+    /// List repository issues.
+    List {
+        /// Status filter (`open`, `closed`, `all`).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// Maximum rows to return.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+    /// View one issue thread and its posts.
+    View {
+        /// Issue number (`#N`).
+        num: u64,
+    },
+    /// Create a new issue.
+    Create {
+        /// Issue title.
+        #[arg(short = 't', long, value_name = "TITLE")]
+        title: String,
+        /// Issue Markdown body.
+        #[arg(short = 'b', long = "body", alias = "message", short_alias = 'm', default_value = "", value_name = "TEXT")]
+        body: String,
+        /// Label to apply (repeatable).
+        #[arg(short = 'l', long = "label", value_name = "LABEL")]
+        labels: Vec<String>,
+        /// Assignee user ID (repeatable).
+        #[arg(short = 'a', long = "assignee", value_name = "USER")]
+        assignees: Vec<String>,
+        /// Optional path prefix scope for ACL inheritance.
+        #[arg(long = "path-scope", value_name = "PATH")]
+        path_scope: Option<String>,
+        /// Local file(s) to upload and attach cleanly.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
+    },
+    /// Edit an existing issue title, body, labels, or assignees.
+    Edit {
+        /// Issue number (`#N`).
+        num: u64,
+        /// Updated title.
+        #[arg(short = 't', long, value_name = "TITLE")]
+        title: Option<String>,
+        /// Updated Markdown body.
+        #[arg(short = 'b', long = "body", alias = "message", short_alias = 'm', value_name = "TEXT")]
+        body: Option<String>,
+        /// Replace labels list (repeatable; empty string clears when omitted).
+        #[arg(short = 'l', long = "label", value_name = "LABEL")]
+        labels: Option<Vec<String>>,
+        /// Replace assignees list (repeatable).
+        #[arg(short = 'a', long = "assignee", value_name = "USER")]
+        assignees: Option<Vec<String>>,
+    },
+    /// Comment on an issue.
+    Comment {
+        /// Issue number (`#N`).
+        num: u64,
+        /// Comment Markdown body.
+        #[arg(short = 'm', long = "message", alias = "body", short_alias = 'b', value_name = "TEXT")]
+        body: String,
+        /// Optional parent post sequence number to reply to.
+        #[arg(long = "reply-to", value_name = "SEQ")]
+        reply_to: Option<u32>,
+        /// Local file(s) to upload and attach cleanly.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
+    },
+    /// Link or unlink a change (`resolves` or `references`) to/from an issue.
+    Link {
+        /// Issue number (`#N`).
+        num: u64,
+        /// Target change (`revset`, `k..z` prefix, or Change UUID).
+        change: String,
+        /// Link kind (`resolves` or `references`).
+        #[arg(long, default_value = "resolves", value_name = "KIND")]
+        kind: String,
+        /// Remove the link instead of adding it.
+        #[arg(long)]
+        unlink: bool,
+    },
+    /// Close an issue with an optional structured close reason.
+    Close {
+        /// Issue number (`#N`).
+        num: u64,
+        /// Close reason (`completed`, `wontfix`, `duplicate`, etc.).
+        #[arg(short = 'm', long, value_name = "REASON")]
+        reason: Option<String>,
+    },
+    /// Reopen a closed issue.
+    Reopen {
+        /// Issue number (`#N`).
+        num: u64,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct DiscussCmd {
+    #[command(subcommand)]
+    pub sub: DiscussSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DiscussSub {
+    /// List repository discussions.
+    List {
+        /// Status filter (`open`, `closed`, `all`).
+        #[arg(long, value_name = "STATUS")]
+        status: Option<String>,
+        /// Maximum rows to return.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+    },
+    /// View one discussion thread and its replies.
+    View {
+        /// Discussion number (`#N`).
+        num: u64,
+    },
+    /// Start a new discussion (`general`, `qa`, or `rfc`).
+    Create {
+        /// Discussion title.
+        #[arg(short = 't', long, value_name = "TITLE")]
+        title: String,
+        /// Discussion Markdown body.
+        #[arg(short = 'b', long = "body", alias = "message", short_alias = 'm', default_value = "", value_name = "TEXT")]
+        body: String,
+        /// Discussion category (`general`, `qa`, `rfc`).
+        #[arg(short = 'c', long, default_value = "general", value_name = "CATEGORY")]
+        category: String,
+        /// Optional path prefix scope for ACL inheritance.
+        #[arg(long = "path-scope", value_name = "PATH")]
+        path_scope: Option<String>,
+        /// Local file(s) to upload and attach cleanly.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
+    },
+    /// Reply in a discussion thread.
+    Comment {
+        /// Discussion number (`#N`).
+        num: u64,
+        /// Reply Markdown body.
+        #[arg(short = 'm', long = "message", alias = "body", short_alias = 'b', value_name = "TEXT")]
+        body: String,
+        /// Optional parent post sequence number to reply to.
+        #[arg(long = "reply-to", value_name = "SEQ")]
+        reply_to: Option<u32>,
+        /// Local file(s) to upload and attach cleanly.
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<PathBuf>,
+    },
+    /// Mark a reply post sequence as the accepted Q&A answer.
+    #[command(name = "accept-answer")]
+    AcceptAnswer {
+        /// Discussion number (`#N`).
+        num: u64,
+        /// Post sequence number to accept.
+        post_seq: u32,
+    },
+    /// Promote a discussion thread into an actionable issue.
+    Promote {
+        /// Discussion number (`#N`).
+        num: u64,
+    },
+    /// Lock or unlock a discussion thread against further posts.
+    Lock {
+        /// Discussion number (`#N`).
+        num: u64,
+        /// Unlock instead of locking.
+        #[arg(long)]
+        unlock: bool,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct AttachCmd {
+    #[command(subcommand)]
+    pub sub: AttachSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AttachSub {
+    /// Upload a local file as a single-use staged attachment (`upload_id` + `attachment_id`).
+    Upload {
+        /// Path to local file to upload.
+        file: PathBuf,
+        /// Override uploaded filename (defaults to file basename).
+        #[arg(long, value_name = "NAME")]
+        filename: Option<String>,
+    },
+    /// Fetch attachment metadata (`purged`, `byte_len`, `filename`, `content_type`).
+    Info {
+        /// Attachment ID.
+        attachment_id: String,
+    },
+    /// Download an attachment via ACL-checked CAS streaming (`-o -` writes stdout).
+    Download {
+        /// Attachment ID.
+        attachment_id: String,
+        /// Output file path (use `-` for stdout; defaults to attachment filename in cwd).
+        #[arg(short = 'o', long = "out", value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct KekCmd {
+    #[command(subcommand)]
+    pub sub: KekSub,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KekSub {
+    /// Initialize a new 0600 sealed KEK file containing KEK[1] (works offline).
+    Init {
+        /// Destination KEK keyfile path.
+        #[arg(long, value_name = "PATH", default_value = "/etc/wotd/media.kek")]
+        path: PathBuf,
+        /// Overwrite an existing KEK keyfile if present.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Rotate to a fresh active KEK version while retaining older versions for unwrap (works offline).
+    Rotate {
+        /// KEK keyfile path.
+        #[arg(long, value_name = "PATH", default_value = "/etc/wotd/media.kek")]
+        path: PathBuf,
+    },
+    /// Re-wrap stored S3 attachment DEKs under the active KEK without re-uploading S3 objects.
+    Rewrap {
+        /// KEK keyfile path.
+        #[arg(long, value_name = "PATH", default_value = "/etc/wotd/media.kek")]
+        path: PathBuf,
+        /// Only re-wrap records currently wrapped under this older KEK ID.
+        #[arg(long = "old-kek-id", value_name = "ID")]
+        old_kek_id: Option<u32>,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -710,6 +980,9 @@ pub enum AdminSub {
     User(UserCmd),
     /// Physically purge a blob across brain and workstations (root owner only).
     Purge(PurgeArgs),
+
+    /// Manage external S3 media key-encryption keyfile and re-wrap stored DEKs (owner only).
+    Kek(KekCmd),
     /// Clear quarantined flaky checks (owner action).
     Flaky(FlakyCmd),
     /// Manage release branches (owner action).
@@ -937,6 +1210,10 @@ pub struct SchemaArgs {
     /// Filter schema commands by caller audience.
     #[arg(long, value_enum, value_name = "AUDIENCE")]
     pub audience: Option<CommandAudience>,
+
+    /// Emit sliced HTTP/WebSocket/RPC API schema IR (`all`, `rpc`, `batch`, `events`, `errors`, `forge`, `media`, `auth`).
+    #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "all", value_name = "TOPIC")]
+    pub api: Option<ApiSchemaTopic>,
 }
 
 #[derive(Debug, Args)]
@@ -975,15 +1252,20 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
             return Ok(());
         }
         Some(Commands::Schema(args)) => {
-            let payload = build_schema_json(
-                args.category,
-                args.audience,
-                cli.ws.as_deref(),
-                cli.plain,
-            );
+            let payload = if let Some(topic) = args.api {
+                build_api_schema_json(topic)
+            } else {
+                build_schema_json(
+                    args.category,
+                    args.audience,
+                    cli.ws.as_deref(),
+                    cli.plain,
+                )
+            };
+            let filtered = apply_json_fields(payload, cli.fields.as_deref());
             println!(
                 "{}",
-                serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_owned())
+                serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "{}".to_owned())
             );
             return Ok(());
         }
@@ -1014,6 +1296,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
 
 async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliError> {
     let json_out = cli.json;
+    let fields_mask = cli.fields.clone();
     let plain_flag = cli.plain;
     let config_path = cli.config.clone();
     let ws_override = cli.ws.clone();
@@ -1687,22 +1970,40 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     })
                 })
                 .transpose()?;
-            let brain = TlsBrainClient::new(&addr, pk)?;
             let norm_comment_path = args.path.as_deref().map(normalize_cli_repo_path);
-            let data = brain
-                .comment(
-                    &tok,
-                    &ctx.repo_id,
-                    cid,
-                    tip,
-                    norm_comment_path.as_deref(),
-                    args.line,
-                    &args.message,
-                    thread_id.map(|u| *u.as_bytes()),
-                )
-                .await?;
-            print_json_or_pretty(&data, json_out);
+            let upload_ids = stage_cli_attachments(&addr, pk, &tok, &ctx.repo_id, &args.attach).await?;
+            let (data, _) = call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "comment",
+                WireOp::Comment {
+                    repo: ctx.repo_id.clone(),
+                    change_id: cid.as_uuid(),
+                    revision_id: tip,
+                    path: norm_comment_path,
+                    line: args.line,
+                    body: args.message,
+                    thread_id,
+                    upload_ids,
+                },
+                Vec::new(),
+            )
+            .await?;
+            print_json_or_pretty(&apply_json_fields(data, fields_mask.as_deref()), json_out);
             Ok(())
+        }
+        Some(Commands::Issue(cmd)) => {
+            let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            handle_issue(&cfg, config_path.as_deref(), &ctx, cmd, fields_mask.as_deref(), json_out).await
+        }
+        Some(Commands::Discuss(cmd)) => {
+            let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            handle_discuss(&ctx, &cfg, cmd, fields_mask.as_deref(), json_out).await
+        }
+        Some(Commands::Attach(cmd)) => {
+            let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            handle_attach(&ctx, &cfg, cmd, fields_mask.as_deref(), json_out).await
         }
         Some(Commands::ExportName(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1819,6 +2120,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             AdminSub::Machine(sub) => handle_machine(&cfg, sub, json_out).await,
             AdminSub::User(sub) => handle_user(&cfg, sub, json_out).await,
             AdminSub::Purge(sub) => handle_purge(&cfg, sub, json_out).await,
+            AdminSub::Kek(sub) => handle_kek(&cfg, sub, json_out).await,
             AdminSub::Flaky(sub) => handle_flaky(&cfg, sub, json_out).await,
             AdminSub::Release(sub) => handle_release(&cfg, sub, json_out).await,
             AdminSub::Git(sub) => handle_git_bridge(&cfg, sub, json_out).await,
@@ -1875,6 +2177,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         Some(Commands::Release(cmd)) => handle_release(&cfg, cmd, json_out).await,
         Some(Commands::Git(cmd)) => handle_git_bridge(&cfg, cmd, json_out).await,
         Some(Commands::Purge(args)) => handle_purge(&cfg, args, json_out).await,
+        Some(Commands::Kek(cmd)) => handle_kek(&cfg, cmd, json_out).await,
         Some(Commands::Machine(cmd)) => handle_machine(&cfg, cmd, json_out).await,
         Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out).await,
         Some(Commands::Token(cmd)) => {
@@ -2509,7 +2812,12 @@ fn require_brain_only(
     cfg: &WorkstationConfig,
     action: &str,
 ) -> Result<(String, [u8; 32], String), CliError> {
-    let addr = cfg.workstation.brain_addr.clone().ok_or_else(|| {
+    let addr = env::var("WOT_BRAIN_ADDR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| cfg.workstation.brain_addr.clone())
+        .ok_or_else(|| {
         CliError::from_wire(
             WireErrorCode::BrainUnreachable,
             format!("No Wot brain address configured for 'wot {action}'."),
@@ -2608,6 +2916,55 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
                 println!("Signed out and cleared local session.");
             } else {
                 println!("No active local session found.");
+            }
+            Ok(())
+        }
+        AuthSub::Web { origin } => {
+            ensure_not_agent_token("wot auth web")?;
+            let (addr, pk, tok) = require_brain_only(cfg, "auth web")?;
+            let (val, _) = call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "auth web",
+                WireOp::WebLoginMint {},
+                Vec::new(),
+            )
+            .await?;
+            let resp: WebLoginMintResp = serde_json::from_value(val).map_err(|e| {
+                CliError::domain(
+                    format!("Invalid web_login_mint response from brain: {e}"),
+                    vec![addr.clone()],
+                    "wot auth web",
+                )
+            })?;
+            let normalized_origin = origin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches('/').to_owned());
+            let redeem_url = normalized_origin
+                .as_ref()
+                .map(|o| format!("{o}/auth/redeem"));
+            if json_out {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "code": resp.code,
+                        "exp_ns": resp.exp_ns,
+                        "origin": normalized_origin,
+                        "redeem_url": redeem_url,
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                println!("One-time web login code (valid for 60s; single-use):");
+                println!("  {}", resp.code);
+                if let Some(url) = &redeem_url {
+                    println!("Open {url} and paste the code above to sign in.");
+                } else {
+                    println!("Open your Wot Web UI `/auth/redeem` page and paste the code above to sign in.");
+                }
             }
             Ok(())
         }
@@ -3908,6 +4265,780 @@ fn run_review_tui(mut state: ReviewState) -> Result<Vec<ReviewAction>, CliError>
         {
             return Ok(state.actions);
         }
+    }
+}
+
+// ─────────────────────────────── Forge & Attachments ─────────────────────────────
+
+const CLI_INLINE_STAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const CLI_UPLOAD_CHUNK_BYTES: usize = 1024 * 1024;
+
+fn sniff_cli_content_type(bytes: &[u8], filename: &str) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(b"\xff\xd8\xff") {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if bytes.starts_with(b"%PDF-") {
+        return "application/pdf";
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return "application/zip";
+    }
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return "video/mp4";
+    }
+    if bytes.starts_with(b"\x1a\x45\xdf\xa3") {
+        return "video/webm";
+    }
+    let ext = filename.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(ext.as_str(), "txt" | "log" | "md" | "json" | "toml" | "csv")
+        && std::str::from_utf8(bytes).is_ok()
+    {
+        return "text/plain";
+    }
+    "application/octet-stream"
+}
+
+async fn upload_one_cli_attachment(
+    addr: &str,
+    pk: [u8; 32],
+    tok: &str,
+    repo: &str,
+    file_path: &Path,
+    filename_override: Option<&str>,
+) -> Result<serde_json::Value, CliError> {
+    let bytes = std::fs::read(file_path).map_err(|e| {
+        CliError::domain(
+            format!("Cannot read attachment '{}': {e}", file_path.display()),
+            vec![format!("path: {}", file_path.display())],
+            "Check file path and retry.",
+        )
+    })?;
+    if bytes.is_empty() {
+        return Err(CliError::syntax(
+            format!("Attachment '{}' is empty (0 bytes).", file_path.display()),
+            "Attach a non-empty file.",
+        ));
+    }
+    let default_name = file_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin");
+    let filename = filename_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_name)
+        .to_owned();
+    let content_type = sniff_cli_content_type(&bytes[..bytes.len().min(4096)], &filename).to_owned();
+
+    if bytes.len() <= CLI_INLINE_STAGE_MAX_BYTES {
+        let (val, _) = call_brain_op(
+            addr,
+            pk,
+            Some(tok),
+            "attach upload",
+            WireOp::AttachmentStage {
+                repo: repo.to_owned(),
+                filename,
+                content_type,
+                data_b64: None,
+            },
+            bytes,
+        )
+        .await?;
+        return Ok(val);
+    }
+
+    let total_len = bytes.len() as u64;
+    let (init_val, _) = call_brain_op(
+        addr,
+        pk,
+        Some(tok),
+        "attach upload init",
+        WireOp::AttachmentUploadInit {
+            repo: repo.to_owned(),
+            filename,
+            content_type,
+            total_len,
+        },
+        Vec::new(),
+    )
+    .await?;
+    let stage_id = init_val
+        .get("stage_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| CliError::domain("Brain omitted stage_id on attachment_upload_init", Vec::new(), "wot attach upload"))?
+        .to_owned();
+
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + CLI_UPLOAD_CHUNK_BYTES).min(bytes.len());
+        let chunk = bytes[offset..end].to_vec();
+        let _ = call_brain_op(
+            addr,
+            pk,
+            Some(tok),
+            "attach upload chunk",
+            WireOp::AttachmentUploadChunk {
+                repo: repo.to_owned(),
+                stage_id: stage_id.clone(),
+                offset: offset as u64,
+                chunk_b64: None,
+            },
+            chunk,
+        )
+        .await?;
+        offset = end;
+    }
+
+    let (finish_val, _) = call_brain_op(
+        addr,
+        pk,
+        Some(tok),
+        "attach upload finish",
+        WireOp::AttachmentUploadFinish {
+            repo: repo.to_owned(),
+            stage_id,
+        },
+        Vec::new(),
+    )
+    .await?;
+    Ok(finish_val)
+}
+
+async fn stage_cli_attachments(
+    addr: &str,
+    pk: [u8; 32],
+    tok: &str,
+    repo: &str,
+    paths: &[PathBuf],
+) -> Result<Vec<String>, CliError> {
+    let mut ids = Vec::with_capacity(paths.len());
+    for p in paths {
+        let staged = upload_one_cli_attachment(addr, pk, tok, repo, p, None).await?;
+        let uid = staged
+            .get("upload_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| CliError::domain("Brain omitted upload_id after staging attachment", Vec::new(), "wot attach upload"))?;
+        ids.push(uid.to_owned());
+    }
+    Ok(ids)
+}
+
+async fn handle_issue(
+    cfg: &WorkstationConfig,
+    config_path: Option<&Path>,
+    ctx: &WorkspaceContext,
+    cmd: IssueCmd,
+    fields: Option<&str>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    let (addr, pk, tok) = require_brain_and_token(cfg, ctx, "issue")?;
+    let data = match cmd.sub {
+        IssueSub::List { status, limit } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue list",
+                WireOp::ThreadList {
+                    repo: ctx.repo_id.clone(),
+                    kind: Some("issue".to_owned()),
+                    status,
+                    limit,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        IssueSub::View { num } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue view",
+                WireOp::ThreadGet {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        IssueSub::Create {
+            title,
+            body,
+            labels,
+            assignees,
+            path_scope,
+            attach,
+        } => {
+            let upload_ids = stage_cli_attachments(&addr, pk, &tok, &ctx.repo_id, &attach).await?;
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue create",
+                WireOp::ThreadCreate {
+                    repo: ctx.repo_id.clone(),
+                    kind: "issue".to_owned(),
+                    title,
+                    body,
+                    labels,
+                    assignees,
+                    category: None,
+                    path_scope: path_scope.map(|p| normalize_cli_repo_path(&p)),
+                    upload_ids,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        IssueSub::Edit {
+            num,
+            title,
+            body,
+            labels,
+            assignees,
+        } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue edit",
+                WireOp::ThreadEdit {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                    title,
+                    body,
+                    labels,
+                    assignees,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        IssueSub::Comment {
+            num,
+            body,
+            reply_to,
+            attach,
+        } => {
+            let upload_ids = stage_cli_attachments(&addr, pk, &tok, &ctx.repo_id, &attach).await?;
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue comment",
+                WireOp::ThreadPostCreate {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                    body,
+                    reply_to_seq: reply_to,
+                    upload_ids,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        IssueSub::Link {
+            num,
+            change,
+            kind,
+            unlink,
+        } => {
+            let cid = resolve_change_uuid(cfg, config_path, ctx, Some(&change)).await?;
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue link",
+                WireOp::ThreadLinkChange {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                    change_id: cid.as_uuid().to_string(),
+                    kind: Some(kind),
+                    active: Some(!unlink),
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        IssueSub::Close { num, reason } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue close",
+                WireOp::ThreadClose {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                    reason,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        IssueSub::Reopen { num } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "issue reopen",
+                WireOp::ThreadReopen {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+    };
+    print_json_or_pretty(&apply_json_fields(data, fields), json_out);
+    Ok(())
+}
+
+async fn handle_discuss(
+    ctx: &WorkspaceContext,
+    cfg: &WorkstationConfig,
+    cmd: DiscussCmd,
+    fields: Option<&str>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    let (addr, pk, tok) = require_brain_and_token(cfg, ctx, "discuss")?;
+    let data = match cmd.sub {
+        DiscussSub::List { status, limit } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "discuss list",
+                WireOp::ThreadList {
+                    repo: ctx.repo_id.clone(),
+                    kind: Some("discussion".to_owned()),
+                    status,
+                    limit,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        DiscussSub::View { num } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "discuss view",
+                WireOp::ThreadGet {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        DiscussSub::Create {
+            title,
+            body,
+            category,
+            path_scope,
+            attach,
+        } => {
+            let upload_ids = stage_cli_attachments(&addr, pk, &tok, &ctx.repo_id, &attach).await?;
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "discuss create",
+                WireOp::ThreadCreate {
+                    repo: ctx.repo_id.clone(),
+                    kind: "discussion".to_owned(),
+                    title,
+                    body,
+                    labels: Vec::new(),
+                    assignees: Vec::new(),
+                    category: Some(category),
+                    path_scope: path_scope.map(|p| normalize_cli_repo_path(&p)),
+                    upload_ids,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        DiscussSub::Comment {
+            num,
+            body,
+            reply_to,
+            attach,
+        } => {
+            let upload_ids = stage_cli_attachments(&addr, pk, &tok, &ctx.repo_id, &attach).await?;
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "discuss comment",
+                WireOp::ThreadPostCreate {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                    body,
+                    reply_to_seq: reply_to,
+                    upload_ids,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        DiscussSub::AcceptAnswer { num, post_seq } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "discuss accept-answer",
+                WireOp::ThreadAcceptAnswer {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                    post_seq,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        DiscussSub::Promote { num } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "discuss promote",
+                WireOp::ThreadPromote {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+        DiscussSub::Lock { num, unlock } => {
+            call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "discuss lock",
+                WireOp::ThreadLock {
+                    repo: ctx.repo_id.clone(),
+                    num,
+                    locked: !unlock,
+                },
+                Vec::new(),
+            )
+            .await?
+            .0
+        }
+    };
+    print_json_or_pretty(&apply_json_fields(data, fields), json_out);
+    Ok(())
+}
+
+async fn handle_attach(
+    ctx: &WorkspaceContext,
+    cfg: &WorkstationConfig,
+    cmd: AttachCmd,
+    fields: Option<&str>,
+    json_out: bool,
+) -> Result<(), CliError> {
+    let (addr, pk, tok) = require_brain_and_token(cfg, ctx, "attach")?;
+    match cmd.sub {
+        AttachSub::Upload { file, filename } => {
+            let val = upload_one_cli_attachment(&addr, pk, &tok, &ctx.repo_id, &file, filename.as_deref()).await?;
+            print_json_or_pretty(&apply_json_fields(val, fields), json_out);
+            Ok(())
+        }
+        AttachSub::Info { attachment_id } => {
+            let (val, _) = call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "attach info",
+                WireOp::AttachmentInfo {
+                    repo: ctx.repo_id.clone(),
+                    attachment_id,
+                },
+                Vec::new(),
+            )
+            .await?;
+            print_json_or_pretty(&apply_json_fields(val, fields), json_out);
+            Ok(())
+        }
+        AttachSub::Download { attachment_id, out } => {
+            let (info, _) = call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "attach info",
+                WireOp::AttachmentInfo {
+                    repo: ctx.repo_id.clone(),
+                    attachment_id: attachment_id.clone(),
+                },
+                Vec::new(),
+            )
+            .await?;
+            if info.get("purged").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err(CliError::from_wire(
+                    wot_proto::WireErrorCode::Purged,
+                    "Attachment has been physically purged (410 Gone).",
+                    vec![format!("attachment_id: {attachment_id}")],
+                    "Continue reading the thread or request a redacted replacement.",
+                ));
+            }
+            let blob_str = info
+                .get("blob_id")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliError::domain("Attachment info lacks blob_id", Vec::new(), "wot attach info"))?;
+            let blob_id: ObjectId = blob_str.parse().map_err(|_| {
+                CliError::from_wire(wot_proto::WireErrorCode::MissingObject, "Invalid blob digest", Vec::new(), "wot verify")
+            })?;
+            let total_len = info.get("byte_len").and_then(|v| v.as_u64()).unwrap_or(0);
+            let default_fname = info
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Path::new(s).file_name())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+                .unwrap_or("attachment.bin")
+                .to_owned();
+
+            let mut all_bytes = Vec::with_capacity(usize::try_from(total_len).unwrap_or(0).min(16 * 1024 * 1024));
+            let mut offset = 0u64;
+            while offset < total_len || offset == 0 {
+                let (hdr, chunk) = call_brain_op(
+                    &addr,
+                    pk,
+                    Some(&tok),
+                    "attach download",
+                    WireOp::StreamBlob {
+                        repo: Some(ctx.repo_id.clone()),
+                        id: blob_id,
+                        offset: Some(offset),
+                        len: Some(CLI_UPLOAD_CHUNK_BYTES as u64),
+                        attachment_id: Some(attachment_id.clone()),
+                    },
+                    Vec::new(),
+                )
+                .await?;
+                let eof = hdr.get("eof").and_then(|v| v.as_bool()).unwrap_or(true);
+                if !chunk.is_empty() {
+                    offset = offset.saturating_add(chunk.len() as u64);
+                    all_bytes.extend_from_slice(&chunk);
+                }
+                if eof || chunk.is_empty() {
+                    break;
+                }
+            }
+
+            let write_stdout = out.as_ref().is_some_and(|p| p == Path::new("-"));
+            if write_stdout {
+                io::stdout().write_all(&all_bytes)?;
+                io::stdout().flush()?;
+            } else {
+                let dest = out.unwrap_or_else(|| PathBuf::from(&default_fname));
+                std::fs::write(&dest, &all_bytes)?;
+                let meta = serde_json::json!({
+                    "attachment_id": attachment_id,
+                    "path": dest.display().to_string(),
+                    "byte_len": all_bytes.len(),
+                    "blob_id": blob_str,
+                });
+                if json_out {
+                    print_json_or_pretty(&apply_json_fields(meta, fields), true);
+                } else {
+                    println!("Downloaded {} ({} bytes) -> {}", attachment_id, all_bytes.len(), dest.display());
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+async fn handle_kek(cfg: &WorkstationConfig, cmd: KekCmd, json_out: bool) -> Result<(), CliError> {
+    use base64::Engine as _;
+    use wot_model::kek::SealedKekFile;
+
+    let map_kek_err = |e: wot_model::kek::KekError| {
+        CliError::domain(
+            format!("KEK error: {e}"),
+            Vec::new(),
+            "Verify `--path` exists with 0600 permissions or run `wot kek init --path ...`.",
+        )
+    };
+
+    match cmd.sub {
+        KekSub::Init { path, force } => {
+            let kek = SealedKekFile::init_new(&path, force).map_err(map_kek_err)?;
+            let out = serde_json::json!({
+                "path": path.display().to_string(),
+                "version": kek.version,
+                "active_kek_id": kek.active_kek_id,
+                "initialized": true,
+            });
+            print_json_or_pretty(&out, json_out);
+            Ok(())
+        }
+        KekSub::Rotate { path } => {
+            let mut kek = SealedKekFile::load_checked(&path).map_err(map_kek_err)?;
+            let new_id = kek.rotate().map_err(map_kek_err)?;
+            kek.save_atomic(&path).map_err(map_kek_err)?;
+            let out = serde_json::json!({
+                "path": path.display().to_string(),
+                "active_kek_id": new_id,
+                "key_count": kek.keys.len(),
+                "rotated": true,
+            });
+            print_json_or_pretty(&out, json_out);
+            Ok(())
+        }
+        KekSub::Rewrap { path, old_kek_id } => {
+            ensure_not_agent_token("wot kek rewrap")?;
+            let kek = SealedKekFile::load_checked(&path).map_err(map_kek_err)?;
+            let (addr, pk, tok) = require_brain_only(cfg, "kek rewrap")?;
+            let (list_val, _) = call_brain_op(
+                &addr,
+                pk,
+                Some(&tok),
+                "kek rewrap list",
+                WireOp::AttachmentS3ListDeks { old_kek_id },
+                Vec::new(),
+            )
+            .await?;
+
+            let empty = Vec::new();
+            let items = list_val
+                .get("items")
+                .and_then(|v| v.as_array())
+                .unwrap_or(&empty);
+            let b64 = base64::engine::general_purpose::STANDARD;
+            let mut rewrapped_count = 0usize;
+            let mut skipped_count = 0usize;
+
+            for item in items {
+                let Some(repo) = item.get("repo").and_then(|v| v.as_str()) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                let Some(att_str) = item.get("attachment_id").and_then(|v| v.as_str()) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                let Some(meta_b64) = item.get("s3_enc_meta_b64").and_then(|v| v.as_str()) else {
+                    skipped_count += 1;
+                    continue;
+                };
+                let cur_kek_id = item.get("kek_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                if cur_kek_id == u64::from(kek.active_kek_id) {
+                    skipped_count += 1;
+                    continue;
+                }
+                let att_uuid = uuid::Uuid::parse_str(att_str).map_err(|_| {
+                    CliError::domain(format!("Invalid attachment UUID `{att_str}`"), Vec::new(), "Check attachment record")
+                })?;
+                let old_meta = b64.decode(meta_b64.as_bytes()).map_err(|_| {
+                    CliError::domain("Invalid base64 in s3_enc_meta_b64", Vec::new(), "Check attachment record")
+                })?;
+                let (_next_meta, next_encoded) = kek
+                    .rewrap_meta(repo, att_uuid.as_bytes(), &old_meta)
+                    .map_err(map_kek_err)?;
+                let next_b64 = b64.encode(next_encoded);
+                let _ = call_brain_op(
+                    &addr,
+                    pk,
+                    Some(&tok),
+                    "kek rewrap update",
+                    WireOp::AttachmentS3Rewrap {
+                        repo: repo.to_owned(),
+                        attachment_id: att_str.to_owned(),
+                        s3_enc_meta_b64: next_b64,
+                    },
+                    Vec::new(),
+                )
+                .await?;
+                rewrapped_count += 1;
+            }
+
+            let out = serde_json::json!({
+                "path": path.display().to_string(),
+                "active_kek_id": kek.active_kek_id,
+                "rewrapped_count": rewrapped_count,
+                "skipped_count": skipped_count,
+            });
+            print_json_or_pretty(&out, json_out);
+            Ok(())
+        }
+    }
+}
+
+fn apply_json_fields(val: serde_json::Value, mask: Option<&str>) -> serde_json::Value {
+    let Some(raw_mask) = mask.map(str::trim).filter(|s| !s.is_empty()) else {
+        return val;
+    };
+    let wanted: Vec<&str> = raw_mask
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return val;
+    }
+    project_value(&val, &wanted)
+}
+
+fn project_value(val: &serde_json::Value, wanted: &[&str]) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let direct: serde_json::Map<String, serde_json::Value> = map
+                .iter()
+                .filter(|(k, _)| wanted.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !direct.is_empty() {
+                return serde_json::Value::Object(direct);
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if let serde_json::Value::Array(arr) = v {
+                    out.insert(
+                        k.clone(),
+                        serde_json::Value::Array(arr.iter().map(|item| project_value(item, wanted)).collect()),
+                    );
+                } else {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(|item| project_value(item, wanted)).collect())
+        }
+        other => other.clone(),
     }
 }
 

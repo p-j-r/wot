@@ -34,11 +34,13 @@ pub enum OpsError {
 }
 
 /// Target revision/tree selector (§21.2):
-/// `"main@<u64>" | "rev:<blake3>" | "change:<uuid>" | "k_to_z:<prefix>" | "ws:<ws_id>"`.
+/// `"main@<u64>" | "main@tip" | "rev:<blake3>" | "change:<uuid>" | "k_to_z:<prefix>" | "ws:<ws_id>"`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum AtSelector {
     /// Permanent main sequence entry `main@<u64>`.
     Main(u64),
+    /// Current tip of `main` (`main@tip`).
+    MainTip,
     /// Immutable revision `rev:blake3:<64-lowercase-hex>`.
     Rev(ObjectId),
     /// Change UUID `change:<uuid>`.
@@ -53,6 +55,7 @@ impl fmt::Display for AtSelector {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Main(seq) => write!(f, "main@{seq}"),
+            Self::MainTip => f.write_str("main@tip"),
             Self::Rev(id) => write!(f, "rev:{id}"),
             Self::Change(uuid) => write!(f, "change:{uuid}"),
             Self::KToZ(prefix) => write!(f, "k_to_z:{prefix}"),
@@ -65,6 +68,9 @@ impl FromStr for AtSelector {
     type Err = OpsError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s == "main@tip" {
+            return Ok(Self::MainTip);
+        }
         if let Some(seq_str) = s.strip_prefix("main@") {
             if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(OpsError::InvalidAtSelector(s.to_owned()));
@@ -474,6 +480,18 @@ pub enum WireOp {
         expected_b64: Option<String>,
         new_b64: String,
     },
+    KvDelete {
+        part: String,
+        key_b64: String,
+    },
+    KvScan {
+        part: String,
+        prefix_b64: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor_b64: Option<String>,
+    },
     CheckGetRatified {
         repo: String,
         main_seq: u64,
@@ -639,6 +657,8 @@ pub enum WireOp {
         body: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thread_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upload_ids: Vec<String>,
     },
     Comments {
         repo: String,
@@ -865,6 +885,216 @@ pub enum WireOp {
         release_name: String,
         main_seq: u64,
     },
+    SubscribeEvents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<u64>,
+    },
+    BatchRead {
+        ops: Vec<BatchReadItem>,
+    },
+    StreamBlob {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        id: ObjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        len: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attachment_id: Option<String>,
+    },
+
+    // ── Web Gateway Auth & Resumable Event Catch-up ───────────────────────
+    WebLoginMint {},
+    WebLoginRedeem {
+        code: String,
+    },
+    WebLogout {},
+    WebLogoutAll {},
+    AuthMe {},
+    EventsSince {
+        after_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+
+    // ── Unified Forge Threads & Attachments (§4, §5) ────────────────────────
+    ThreadCreate {
+        repo: String,
+        kind: String,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        assignees: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upload_ids: Vec<String>,
+    },
+    ThreadList {
+        repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    ThreadGet {
+        repo: String,
+        num: u64,
+    },
+    ThreadEdit {
+        repo: String,
+        num: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignees: Option<Vec<String>>,
+    },
+    ThreadPostCreate {
+        repo: String,
+        num: u64,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to_seq: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        upload_ids: Vec<String>,
+    },
+    ThreadLinkChange {
+        repo: String,
+        num: u64,
+        change_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active: Option<bool>,
+    },
+    ThreadClose {
+        repo: String,
+        num: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ThreadReopen {
+        repo: String,
+        num: u64,
+    },
+    ThreadPromote {
+        repo: String,
+        num: u64,
+    },
+    ThreadAcceptAnswer {
+        repo: String,
+        num: u64,
+        post_seq: u32,
+    },
+    ThreadLock {
+        repo: String,
+        num: u64,
+        #[serde(default)]
+        locked: bool,
+    },
+    AttachmentStage {
+        repo: String,
+        filename: String,
+        content_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_b64: Option<String>,
+    },
+    AttachmentInfo {
+        repo: String,
+        attachment_id: String,
+    },
+    AttachmentUploadInit {
+        repo: String,
+        filename: String,
+        content_type: String,
+        total_len: u64,
+    },
+    AttachmentUploadChunk {
+        repo: String,
+        stage_id: String,
+        offset: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chunk_b64: Option<String>,
+    },
+    AttachmentUploadFinish {
+        repo: String,
+        stage_id: String,
+    },
+    AttachmentS3ListDeks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        old_kek_id: Option<u32>,
+    },
+    AttachmentS3Rewrap {
+        repo: String,
+        attachment_id: String,
+        s3_enc_meta_b64: String,
+    },
+    WebauthnCredPut {
+        cred_id_sha256: String,
+        cred_id_b64: String,
+        cose_pubkey_b64: String,
+        backup_eligible: bool,
+        #[serde(default)]
+        backup_state: bool,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        aaguid_b64: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        transports: Vec<String>,
+    },
+    WebauthnCredGet {
+        cred_id_sha256: String,
+    },
+    WebauthnCredList {},
+    WebauthnCredRevoke {
+        cred_id_sha256: String,
+    },
+    WebauthnCredUpdateSignCount {
+        cred_id_sha256: String,
+        sign_count: u32,
+        #[serde(default)]
+        backup_state: bool,
+    },
+    WebauthnSessionMint {
+        cred_id_sha256: String,
+        hw_flags: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action_note: Option<String>,
+    },
+    WebauthnStepupRecord {
+        hw_flags: u8,
+        action_digest: String,
+    },
+}
+
+/// Single read-only sub-request inside [`WireOp::BatchRead`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchReadItem {
+    /// Caller correlation ID echoed per batch result.
+    pub id: String,
+    /// Read-only RPC method name (validated against canonical schema).
+    pub method: String,
+    /// Method arguments object.
+    #[serde(default)]
+    pub args: serde_json::Value,
+    /// Optional projection field mask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<Vec<String>>,
 }
 
 // ── Structured responses (§21.2) ────────────────────────────────────────────
@@ -920,6 +1150,23 @@ pub struct ResolvePrefixResp {
     pub change_ids: Vec<Uuid>,
 }
 
+/// Response to `web_login_mint`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebLoginMintResp {
+    pub code: String,
+    pub exp_ns: i64,
+}
+
+/// Response to `web_login_redeem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebLoginRedeemResp {
+    pub session_token: String,
+    pub expires_ns: i64,
+    pub csrf_token: String,
+    pub hw_flags: u8,
+    pub user: serde_json::Value,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -931,6 +1178,7 @@ mod tests {
 
         let cases = [
             (AtSelector::Main(4812), "main@4812"),
+            (AtSelector::MainTip, "main@tip"),
             (AtSelector::Rev(rev), &format!("rev:{rev}")),
             (AtSelector::Change(uuid), "change:0193a8b2-1111-7222-8333-444455556666"),
             (AtSelector::KToZ("kmqw".to_owned()), "k_to_z:kmqw"),
@@ -1017,6 +1265,153 @@ mod tests {
             let s = serde_json::to_string(&action).unwrap();
             let back: WsCmdAction = serde_json::from_str(&s).unwrap();
             assert_eq!(back, action);
+        }
+
+        // Phase 0 new WireOp variants round-trip
+        let new_ops = [
+            WireOp::KvDelete {
+                part: "sessions".to_owned(),
+                key_b64: "dG9r".to_owned(),
+            },
+            WireOp::KvScan {
+                part: "sessions".to_owned(),
+                prefix_b64: "".to_owned(),
+                limit: Some(50),
+                cursor_b64: None,
+            },
+            WireOp::SubscribeEvents {
+                repo: Some("wot".to_owned()),
+                after_seq: Some(42),
+            },
+            WireOp::BatchRead {
+                ops: vec![BatchReadItem {
+                    id: "r1".to_owned(),
+                    method: "stat".to_owned(),
+                    args: serde_json::json!({"repo": "wot", "path": "README.md", "at": "main@tip"}),
+                    fields: Some(vec!["kind".to_owned(), "size".to_owned()]),
+                }],
+            },
+            WireOp::StreamBlob {
+                repo: Some("wot".to_owned()),
+                id: ObjectId::hash_bytes(b"blob1"),
+                offset: Some(0),
+                len: Some(1024),
+                attachment_id: Some("att_01".to_owned()),
+            },
+            WireOp::WebLoginMint {},
+            WireOp::WebLoginRedeem {
+                code: "wcode_1234".to_owned(),
+            },
+            WireOp::WebLogout {},
+            WireOp::WebLogoutAll {},
+            WireOp::AuthMe {},
+            WireOp::EventsSince {
+                after_seq: 10,
+                repo: Some("wot".to_owned()),
+                limit: Some(100),
+            },
+            WireOp::ThreadCreate {
+                repo: "wot".to_owned(),
+                kind: "issue".to_owned(),
+                title: "Bug in parser".to_owned(),
+                body: "Steps to reproduce".to_owned(),
+                labels: vec!["bug".to_owned()],
+                assignees: vec!["alice".to_owned()],
+                category: None,
+                path_scope: None,
+                upload_ids: vec!["att_01".to_owned()],
+            },
+            WireOp::ThreadList {
+                repo: "wot".to_owned(),
+                kind: Some("issue".to_owned()),
+                status: Some("open".to_owned()),
+                limit: Some(25),
+            },
+            WireOp::ThreadGet {
+                repo: "wot".to_owned(),
+                num: 42,
+            },
+            WireOp::ThreadEdit {
+                repo: "wot".to_owned(),
+                num: 42,
+                title: Some("Updated title".to_owned()),
+                body: None,
+                labels: None,
+                assignees: None,
+            },
+            WireOp::ThreadPostCreate {
+                repo: "wot".to_owned(),
+                num: 42,
+                body: "Reply text".to_owned(),
+                reply_to_seq: Some(1),
+                upload_ids: Vec::new(),
+            },
+            WireOp::ThreadLinkChange {
+                repo: "wot".to_owned(),
+                num: 42,
+                change_id: "0193a8b2-1111-7222-8333-444455556666".to_owned(),
+                kind: Some("resolves".to_owned()),
+                active: Some(true),
+            },
+            WireOp::ThreadClose {
+                repo: "wot".to_owned(),
+                num: 42,
+                reason: Some("not_planned".to_owned()),
+            },
+            WireOp::ThreadReopen {
+                repo: "wot".to_owned(),
+                num: 42,
+            },
+            WireOp::ThreadPromote {
+                repo: "wot".to_owned(),
+                num: 42,
+            },
+            WireOp::ThreadAcceptAnswer {
+                repo: "wot".to_owned(),
+                num: 42,
+                post_seq: 3,
+            },
+            WireOp::ThreadLock {
+                repo: "wot".to_owned(),
+                num: 42,
+                locked: true,
+            },
+            WireOp::AttachmentStage {
+                repo: "wot".to_owned(),
+                filename: "shot.png".to_owned(),
+                content_type: "image/png".to_owned(),
+                data_b64: Some("iVBORw==".to_owned()),
+            },
+            WireOp::AttachmentInfo {
+                repo: "wot".to_owned(),
+                attachment_id: "0193a8b2-1111-7222-8333-444455556666".to_owned(),
+            },
+            WireOp::AttachmentUploadInit {
+                repo: "wot".to_owned(),
+                filename: "big.mp4".to_owned(),
+                content_type: "video/mp4".to_owned(),
+                total_len: 8_388_608,
+            },
+            WireOp::WebauthnSessionMint {
+                cred_id_sha256: "00".repeat(32),
+                hw_flags: 5,
+                action_note: Some("passkey".to_owned()),
+            },
+            WireOp::AttachmentS3ListDeks {
+                old_kek_id: Some(1),
+            },
+            WireOp::AttachmentS3Rewrap {
+                repo: "wot".to_owned(),
+                attachment_id: "0193a8b2-1111-7222-8333-444455556666".to_owned(),
+                s3_enc_meta_b64: "AAAA".to_owned(),
+            },
+        ];
+        for op in new_ops {
+            let req = WireRequest::new("req-new", None, op);
+            let encoded = serde_json::to_string(&req).unwrap();
+            let decoded: WireRequest = serde_json::from_str(&encoded).unwrap();
+            decoded.validate().unwrap();
+            assert_eq!(decoded, req);
         }
     }
 }

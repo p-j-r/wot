@@ -1,0 +1,5388 @@
+{
+  "$defs": {
+    "BatchRequest": {
+      "properties": {
+        "items": {
+          "items": {
+            "properties": {
+              "args": {
+                "type": "object"
+              },
+              "fields": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "method": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "method"
+            ],
+            "type": "object"
+          },
+          "maxItems": 16,
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
+    "EdgeErrorCode": {
+      "enum": [
+        "csrf_origin_denied",
+        "rate_limited",
+        "batch_cost_exceeded",
+        "mutating_op_in_batch",
+        "cursor_expired",
+        "unsupported_media_type",
+        "payload_too_large",
+        "gateway_timeout",
+        "step_up_required",
+        "challenge_expired"
+      ],
+      "type": "string"
+    },
+    "RpcArgs": {
+      "approve": {
+        "additionalProperties": false,
+        "description": "Record scoped directory owner approval on a specific revision.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "Exact revision being approved",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "verdict": {
+            "description": "approve | request_changes",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "revision_id",
+          "verdict"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "revision_id",
+          "verdict",
+          "approved_dirs",
+          "missing_dirs",
+          "ready"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "revision_id",
+          "verdict",
+          "approved_dirs",
+          "ready"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "attachment_info": {
+        "additionalProperties": false,
+        "description": "Inspect metadata and live purge status for an attachment.",
+        "properties": {
+          "attachment_id": {
+            "description": "Attachment UUID or upload_id",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "attachment_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "attachment_id",
+          "storage_kind",
+          "purged",
+          "filename",
+          "content_type",
+          "byte_len",
+          "sha256",
+          "blob_id",
+          "s3_key",
+          "uploaded_by",
+          "uploaded_ns",
+          "state",
+          "acl_path"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "attachment_id",
+          "storage_kind",
+          "purged",
+          "filename",
+          "content_type",
+          "byte_len",
+          "sha256",
+          "blob_id",
+          "s3_key",
+          "uploaded_by",
+          "uploaded_ns",
+          "state",
+          "acl_path"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "attachment_stage": {
+        "additionalProperties": false,
+        "description": "Stage a media attachment into CAS storage and mint a single-use upload_id lease.",
+        "properties": {
+          "content_type": {
+            "description": "Verified MIME type",
+            "type": "string"
+          },
+          "data_b64": {
+            "description": "Optional base64 file bytes when binary payload is empty",
+            "type": "string"
+          },
+          "filename": {
+            "description": "Original filename",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "filename",
+          "content_type"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "upload_id",
+          "attachment_id",
+          "blob_id",
+          "sha256",
+          "filename",
+          "content_type",
+          "byte_len",
+          "expires_ns"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "upload_id",
+          "attachment_id",
+          "sha256",
+          "filename",
+          "content_type",
+          "byte_len",
+          "expires_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "blame": {
+        "additionalProperties": false,
+        "description": "Compute ACL-filtered line attribution (optionally range-sliced).",
+        "properties": {
+          "at": {
+            "description": "Target selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "end_line": {
+            "description": "1-based inclusive end line",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Canonical file path",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "start_line": {
+            "description": "1-based inclusive start line",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo",
+          "path",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "path",
+          "at",
+          "lines",
+          "start_line",
+          "end_line"
+        ],
+        "x-wot-batch-cost": 4,
+        "x-wot-default-fields": [
+          "path",
+          "at",
+          "lines"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "change_create": {
+        "additionalProperties": false,
+        "description": "Open a new Change tracked by stable UUID and k..z short ID.",
+        "properties": {
+          "base": {
+            "description": "Optional parent selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "description": {
+            "description": "Change description",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "ws_id": {
+            "description": "Optional workspace ID",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "description"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "k_to_z",
+          "head_rev",
+          "base_rev"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "k_to_z",
+          "head_rev"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "check": {
+        "additionalProperties": false,
+        "description": "Execute or verify required checks on a change.",
+        "properties": {
+          "affected": {
+            "description": "Run affected checks only",
+            "type": "boolean"
+          },
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "passed",
+          "checks",
+          "affected_targets"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "passed",
+          "checks"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "comment": {
+        "additionalProperties": false,
+        "description": "Post an inline review comment or reply on a change revision.",
+        "properties": {
+          "body": {
+            "description": "Markdown comment text",
+            "type": "string"
+          },
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "line": {
+            "description": "Optional 1-based line",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "description": "Optional file path",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "revision_id": {
+            "description": "Target revision digest",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "thread_id": {
+            "description": "Reply thread UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "upload_ids": {
+            "description": "Single-use upload lease IDs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "revision_id",
+          "body"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "comment_id",
+          "thread_id",
+          "created_ns"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "comment_id",
+          "thread_id"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "comments": {
+        "additionalProperties": false,
+        "description": "Read inline review comment threads on a change.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque cursor",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Page size",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "threads",
+          "change_id",
+          "comments",
+          "next_cursor",
+          "attachments"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "threads",
+          "change_id",
+          "comments",
+          "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "commit": {
+        "additionalProperties": false,
+        "description": "Create a revision or amend an existing change atomically.",
+        "properties": {
+          "base_rev": {
+            "description": "Expected base revision",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "change_id": {
+            "description": "Target change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "description": {
+            "description": "Commit description",
+            "type": "string"
+          },
+          "edits": {
+            "description": "Canonical edit operations"
+          },
+          "expected_change_rev": {
+            "description": "CAS revision guard",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "base_rev",
+          "edits",
+          "description"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "rev",
+          "change_id",
+          "tree",
+          "description"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "rev",
+          "change_id",
+          "tree"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "describe": {
+        "additionalProperties": false,
+        "description": "Update the description of a mutable change.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "text": {
+            "description": "Updated change description",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "text"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "description",
+          "head_rev"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "description"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "diff": {
+        "additionalProperties": false,
+        "description": "Compute bounded structural diff between two selectors.",
+        "properties": {
+          "a": {
+            "description": "Base selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "b": {
+            "description": "Target selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque hunk cursor",
+            "type": "string"
+          },
+          "max_bytes": {
+            "description": "Bounded diff byte budget",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paths": {
+            "description": "Optional path filter",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "a",
+          "b"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "a",
+          "b",
+          "files",
+          "hunks",
+          "stats",
+          "truncated",
+          "next_cursor"
+        ],
+        "x-wot-batch-cost": 3,
+        "x-wot-default-fields": [
+          "a",
+          "b",
+          "files",
+          "truncated",
+          "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "drop_change": {
+        "additionalProperties": false,
+        "description": "Abandon an open unlanded change.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "dropped"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "dropped"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "events_since": {
+        "additionalProperties": false,
+        "description": "Replay ACL-filtered events after a monotonic event_seq.",
+        "properties": {
+          "after_seq": {
+            "description": "Last seen monotonic event_seq",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "limit": {
+            "description": "Max events to replay",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Optional repo filter",
+            "type": "string"
+          }
+        },
+        "required": [
+          "after_seq"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "events",
+          "head_seq",
+          "resync_required"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "events",
+          "head_seq",
+          "resync_required"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": false
+      },
+      "export_name_delete": {
+        "additionalProperties": false,
+        "description": "Remove a Git bridge export alias.",
+        "properties": {
+          "name": {
+            "description": "Export bookmark name",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "name"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "name",
+          "deleted"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "name",
+          "deleted"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "export_name_list": {
+        "additionalProperties": false,
+        "description": "List configured mutable Git export names for a repository.",
+        "properties": {
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "names"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "names"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "export_name_set": {
+        "additionalProperties": false,
+        "description": "Set a mutable Git bridge export alias.",
+        "properties": {
+          "change_id": {
+            "description": "Target change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "description": "Export bookmark name",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "name",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "name",
+          "change_id"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "name",
+          "change_id"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "findings": {
+        "additionalProperties": false,
+        "description": "Inspect check diagnostics attached to a change revision.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "rev": {
+            "description": "Optional revision digest",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "rev",
+          "findings",
+          "checks"
+        ],
+        "x-wot-batch-cost": 2,
+        "x-wot-default-fields": [
+          "change_id",
+          "findings",
+          "checks"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "fold_change": {
+        "additionalProperties": false,
+        "description": "Fold source change into destination change.",
+        "properties": {
+          "dst": {
+            "description": "Destination change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "src": {
+            "description": "Source change UUID",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "dst",
+          "src"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "handoff": {
+        "additionalProperties": false,
+        "description": "Transfer change ownership / next-step responsibility to another human or agent.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "note": {
+            "description": "Handoff instructions",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "target": {
+            "description": "Target user:<id> or agent",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "target"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "target",
+          "status"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "target",
+          "status"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "list": {
+        "additionalProperties": false,
+        "description": "List directory entries at a revision with bounded pagination.",
+        "properties": {
+          "at": {
+            "description": "Target revision selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque pagination cursor",
+            "type": "string"
+          },
+          "dir": {
+            "description": "Canonical directory path",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Page size cap (max 500)",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "dir",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "dir",
+          "at",
+          "entries",
+          "next_cursor"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "dir",
+          "entries",
+          "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "log": {
+        "additionalProperties": false,
+        "description": "Evaluate a bounded revision history log or revset slice.",
+        "properties": {
+          "cursor": {
+            "description": "Opaque pagination cursor",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Bounded page size (default 50, max 200)",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "range": {
+            "description": "Main sequence range",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "revset_or_path": {
+            "description": "Revset expression or path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "items",
+          "next_cursor"
+        ],
+        "x-wot-batch-cost": 2,
+        "x-wot-default-fields": [
+          "items",
+          "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "merge_base": {
+        "additionalProperties": false,
+        "description": "Find nearest common ancestor revision.",
+        "properties": {
+          "a": {
+            "description": "First selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "b": {
+            "description": "Second selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "a",
+          "b"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "rev",
+          "main_seq"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "rev"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "move_change": {
+        "additionalProperties": false,
+        "description": "Rebase a change onto a new base revision.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "onto_rev": {
+            "description": "Target parent revision",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "onto_rev"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "head_rev",
+          "conflicts"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "head_rev",
+          "conflicts"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "purge_blob": {
+        "additionalProperties": false,
+        "description": "Physically purge a secret/object and advance purge_epoch.",
+        "properties": {
+          "blob_id": {
+            "description": "Blob digest to purge",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "blob_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "purged",
+          "epoch",
+          "blob_id",
+          "scrubbed_chunks"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "purged",
+          "epoch",
+          "blob_id"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "radar": {
+        "additionalProperties": false,
+        "description": "Detect ACL-visible overlapping active work across open changes and workspaces.",
+        "properties": {
+          "paths": {
+            "description": "Paths to check for overlap",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "paths"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "overlaps",
+          "open_changes",
+          "local_active"
+        ],
+        "x-wot-batch-cost": 2,
+        "x-wot-default-fields": [
+          "overlaps",
+          "open_changes"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "read": {
+        "additionalProperties": false,
+        "description": "Read a file blob slice or metadata at a revision.",
+        "properties": {
+          "at": {
+            "description": "Target revision selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "path": {
+            "description": "Canonical repository path",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "path",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "path",
+          "at",
+          "blob_id",
+          "size",
+          "mime",
+          "is_binary",
+          "content_b64"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "path",
+          "at",
+          "size",
+          "content_b64"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "release_cherry_pick": {
+        "additionalProperties": false,
+        "description": "Cherry-pick a landed main_seq revision onto a release lane.",
+        "properties": {
+          "main_seq": {
+            "description": "Main sequence number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "release_name": {
+            "description": "Target release train",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "release_name",
+          "main_seq"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "release_name",
+          "main_seq",
+          "rev"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "release_name",
+          "main_seq",
+          "rev"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "reload_acls": {
+        "additionalProperties": false,
+        "description": "Reload server-configured ACLs on the central brain.",
+        "properties": {},
+        "required": [],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "reloaded",
+          "acl_domain_hash"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "reloaded",
+          "acl_domain_hash"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "resolve_conflict": {
+        "additionalProperties": false,
+        "description": "Resolve a recorded structured conflict on a change.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "path": {
+            "description": "Conflicted file path",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "resolution": {
+            "description": "Structured conflict choice"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "path",
+          "resolution"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "head_rev",
+          "remaining_conflicts"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "head_rev",
+          "remaining_conflicts"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "resolve_prefix": {
+        "additionalProperties": false,
+        "description": "Resolve a deterministic k..z change prefix to candidate ChangeIds.",
+        "properties": {
+          "k_to_z_prefix": {
+            "description": "Short k..z identifier",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "k_to_z_prefix"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_ids"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "change_ids"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "search": {
+        "additionalProperties": false,
+        "description": "Search ACL-visible source files using bounded trigram + line verification.",
+        "properties": {
+          "at": {
+            "description": "Target selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque hit cursor",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max matches returned",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paths": {
+            "description": "Optional path globs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "regex": {
+            "description": "Bounded regex pattern",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "regex",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "hits",
+          "truncated",
+          "next_cursor",
+          "indexed"
+        ],
+        "x-wot-batch-cost": 8,
+        "x-wot-default-fields": [
+          "hits",
+          "truncated",
+          "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "session_delegate": {
+        "additionalProperties": false,
+        "description": "Mint a strictly attenuated child agent session token.",
+        "properties": {
+          "grant_cbor": {
+            "description": "Base64 canonical grant CBOR",
+            "type": "string"
+          },
+          "ttl_secs": {
+            "description": "Delegated session lifetime",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "grant_cbor",
+          "ttl_secs"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "session_id",
+          "session_token",
+          "expires_ns"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "session_id",
+          "session_token",
+          "expires_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "set_push_policy": {
+        "additionalProperties": false,
+        "description": "Update direct-push policy (admin/owner action).",
+        "properties": {
+          "allow_direct_push": {
+            "description": "Allow direct pushes",
+            "type": "boolean"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "allow_direct_push"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "allow_direct_push"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "allow_direct_push"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "show": {
+        "additionalProperties": false,
+        "description": "Inspect an immutable revision object.",
+        "properties": {
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "rev": {
+            "description": "Revision ObjectId",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "rev"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "rev",
+          "tree",
+          "description",
+          "by",
+          "parents",
+          "main_seq",
+          "change_id",
+          "timestamps",
+          "changed_paths"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "rev",
+          "tree",
+          "description",
+          "by",
+          "parents",
+          "main_seq"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "split_by_owner": {
+        "additionalProperties": false,
+        "description": "Partition a multi-owner change cleanly by OWNERS boundaries.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "changes"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "changes"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "split_change": {
+        "additionalProperties": false,
+        "description": "Split a change into two stacked changes.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "paths_or_hunks": {
+            "description": "Paths or hunk selectors"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "paths_or_hunks"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "primary_change_id",
+          "split_change_id"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "primary_change_id",
+          "split_change_id"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "stat": {
+        "additionalProperties": false,
+        "description": "Return entry kind, object digest, and size metadata.",
+        "properties": {
+          "at": {
+            "description": "Target revision selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "path": {
+            "description": "Canonical path",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "path",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "path",
+          "kind",
+          "size",
+          "id",
+          "mode",
+          "purged"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "path",
+          "kind",
+          "size",
+          "id"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "status": {
+        "additionalProperties": false,
+        "description": "Read open changes, stack dependencies, approvals, and checks.",
+        "properties": {
+          "change_id": {
+            "description": "Optional single change filter",
+            "format": "uuid",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque pagination cursor",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Page size cap",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "changes",
+          "main_seq",
+          "open_changes",
+          "next_cursor"
+        ],
+        "x-wot-batch-cost": 2,
+        "x-wot-default-fields": [
+          "repo",
+          "changes",
+          "main_seq",
+          "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "submit": {
+        "additionalProperties": false,
+        "description": "Land an approved change (or stack) onto main atomically.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "expected_revision_id": {
+            "description": "CAS revision guard",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "stack": {
+            "description": "Land ancestor stack cleanly",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "expected_revision_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "main_seq",
+          "landed_rev",
+          "landed_stack"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "main_seq",
+          "landed_rev"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "symbols": {
+        "additionalProperties": false,
+        "description": "Query derived SCIP symbol definitions with strict path ACL filtering.",
+        "properties": {
+          "at": {
+            "description": "Target selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "Opaque cursor",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Optional symbol kind filter",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Max hits",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "Symbol prefix/query",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "name",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "symbols",
+          "next_cursor"
+        ],
+        "x-wot-batch-cost": 6,
+        "x-wot-default-fields": [
+          "symbols",
+          "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "thread_accept_answer": {
+        "additionalProperties": false,
+        "description": "Mark a reply on a Q&A Discussion as the accepted answer.",
+        "properties": {
+          "num": {
+            "description": "Discussion number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "post_seq": {
+            "description": "Accepted reply sequence number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num",
+          "post_seq"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "status",
+          "answer_post_seq",
+          "updated_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_close": {
+        "additionalProperties": false,
+        "description": "Close an Issue or Discussion with an explicit close reason.",
+        "properties": {
+          "num": {
+            "description": "Thread number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "Close reason: landed | not_planned | duplicate",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "status",
+          "close_reason",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_create": {
+        "additionalProperties": false,
+        "description": "Create a new Issue or Discussion thread with CAS-stored Markdown body.",
+        "properties": {
+          "assignees": {
+            "description": "Optional assignee user IDs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "body": {
+            "description": "CAS-stored Markdown body",
+            "type": "string"
+          },
+          "category": {
+            "description": "Discussion category: q_and_a | rfc | general",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Thread kind: issue | discussion",
+            "type": "string"
+          },
+          "labels": {
+            "description": "Optional labels",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "path_scope": {
+            "description": "Optional ACL path restriction",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "title": {
+            "description": "Thread title (1..=256 bytes)",
+            "type": "string"
+          },
+          "upload_ids": {
+            "description": "Single-use upload lease IDs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repo",
+          "title"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "status",
+          "title",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "status",
+          "title",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_edit": {
+        "additionalProperties": false,
+        "description": "Edit a thread title, body, labels, or assignees.",
+        "properties": {
+          "assignees": {
+            "description": "Replaced assignees (requires issue:triage)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "body": {
+            "description": "Updated Markdown body",
+            "type": "string"
+          },
+          "labels": {
+            "description": "Replaced label list (requires issue:triage)",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "num": {
+            "description": "Thread number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "title": {
+            "description": "Updated title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "title",
+          "status",
+          "labels",
+          "assignees",
+          "updated_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_get": {
+        "additionalProperties": false,
+        "description": "Read one Issue or Discussion with full Markdown body, attachments, and posts.",
+        "properties": {
+          "num": {
+            "description": "Monotonic repository thread number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "body",
+          "body_purged",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "attachments",
+          "posts",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "body",
+          "body_purged",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "attachments",
+          "posts",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "thread_link_change": {
+        "additionalProperties": false,
+        "description": "Attach or remove a structured Change edge (resolves | references) on a thread.",
+        "properties": {
+          "active": {
+            "description": "Set active link state (false unlinks)",
+            "type": "boolean"
+          },
+          "change_id": {
+            "description": "Target Change UUID or k..z ID",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Edge kind: resolves | references",
+            "type": "string"
+          },
+          "num": {
+            "description": "Thread number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "linked_changes",
+          "updated_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_list": {
+        "additionalProperties": false,
+        "description": "List Issues or Discussions in a repository.",
+        "properties": {
+          "kind": {
+            "description": "Optional thread kind: issue | discussion",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Bounded page size (1..=200)",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "status": {
+            "description": "Optional status: open | in_progress | closed | locked | answered",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "items",
+          "truncated"
+        ],
+        "x-wot-batch-cost": 3,
+        "x-wot-default-fields": [
+          "repo",
+          "items",
+          "truncated"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "thread_lock": {
+        "additionalProperties": false,
+        "description": "Lock or unlock replies on an Issue or Discussion thread.",
+        "properties": {
+          "locked": {
+            "description": "Lock state (default true)",
+            "type": "boolean"
+          },
+          "num": {
+            "description": "Thread number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "status",
+          "updated_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_post_create": {
+        "additionalProperties": false,
+        "description": "Append a reply post to an Issue or Discussion thread.",
+        "properties": {
+          "body": {
+            "description": "Reply Markdown body",
+            "type": "string"
+          },
+          "num": {
+            "description": "Thread number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reply_to_seq": {
+            "description": "Optional parent reply sequence number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "upload_ids": {
+            "description": "Single-use upload lease IDs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repo",
+          "num"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "post_seq",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "post_seq",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_promote": {
+        "additionalProperties": false,
+        "description": "Losslessly promote a Discussion to an Issue in place without changing its #num or posts.",
+        "properties": {
+          "num": {
+            "description": "Discussion number to promote to Issue",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "kind",
+          "status",
+          "updated_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "thread_reopen": {
+        "additionalProperties": false,
+        "description": "Reopen a closed Issue or Discussion.",
+        "properties": {
+          "num": {
+            "description": "Thread number",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "num"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "num",
+          "status",
+          "updated_ns"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "undo_change": {
+        "additionalProperties": false,
+        "description": "Restore a change back to a previous snapshot.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "target_rev": {
+            "description": "Optional prior snapshot revision",
+            "pattern": "^blake3:[0-9a-f]{64}$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      }
+    },
+    "WireErrorCode": {
+      "enum": [
+        "not_found",
+        "cas_mismatch",
+        "missing_object",
+        "grant_denied",
+        "acl_denied",
+        "unauthenticated",
+        "purged",
+        "lease_rejected",
+        "purged_content_present",
+        "path_invalid",
+        "case_collision",
+        "size_limit_exceeded",
+        "exact_match_ambiguous",
+        "exact_match_missing",
+        "ambiguous_prefix",
+        "waiting_on_parent",
+        "check_failed",
+        "owners_approval_missing",
+        "enospc",
+        "frame_too_large",
+        "brain_unreachable",
+        "windows_unsafe_path",
+        "user_session_required",
+        "hardware_key_required",
+        "capability_missing",
+        "attribution_mismatch"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "ir": {
+    "edge_errors": [
+      {
+        "code": "csrf_origin_denied",
+        "description": "Origin or Sec-Fetch-Site mismatch on state-changing browser request.",
+        "http_status": 403,
+        "retryable": false
+      },
+      {
+        "code": "rate_limited",
+        "description": "Per-IP, per-user, or auth-challenge rate limit exceeded.",
+        "http_status": 429,
+        "retryable": true
+      },
+      {
+        "code": "batch_cost_exceeded",
+        "description": "Batch exceeded max items (16) or max weighted cost (32).",
+        "http_status": 400,
+        "retryable": false
+      },
+      {
+        "code": "mutating_op_in_batch",
+        "description": "Mutating RPC is forbidden inside POST /api/v1/batch; use POST /api/v1/rpc.",
+        "http_status": 400,
+        "retryable": false
+      },
+      {
+        "code": "cursor_expired",
+        "description": "Opaque pagination cursor signature invalid, expired, or bound to wrong user/op.",
+        "http_status": 400,
+        "retryable": false
+      },
+      {
+        "code": "unsupported_media_type",
+        "description": "Missing or disallowed Content-Type header.",
+        "http_status": 415,
+        "retryable": false
+      },
+      {
+        "code": "payload_too_large",
+        "description": "Request body exceeded configured gateway limit.",
+        "http_status": 413,
+        "retryable": false
+      },
+      {
+        "code": "gateway_timeout",
+        "description": "Upstream brain or read-plane request timed out.",
+        "http_status": 504,
+        "retryable": true
+      },
+      {
+        "code": "step_up_required",
+        "description": "Fresh WebAuthn passkey step-up assertion required for this action.",
+        "http_status": 403,
+        "retryable": true
+      },
+      {
+        "code": "challenge_expired",
+        "description": "Browser login or WebAuthn challenge expired or already consumed.",
+        "http_status": 401,
+        "retryable": false
+      }
+    ],
+    "max_batch_cost": 32,
+    "max_batch_items": 16,
+    "ops": [
+      {
+        "allowed_fields": [
+          "path",
+          "at",
+          "blob_id",
+          "size",
+          "mime",
+          "is_binary",
+          "content_b64"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "path",
+          "at",
+          "size",
+          "content_b64"
+        ],
+        "description": "Read a file blob slice or metadata at a revision.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "read",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Canonical repository path",
+            "kind": "string",
+            "name": "path",
+            "required": true
+          },
+          {
+            "description": "Target revision selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "dir",
+          "at",
+          "entries",
+          "next_cursor"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "dir",
+          "entries",
+          "next_cursor"
+        ],
+        "description": "List directory entries at a revision with bounded pagination.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "list",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Canonical directory path",
+            "kind": "string",
+            "name": "dir",
+            "required": true
+          },
+          {
+            "description": "Target revision selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          },
+          {
+            "description": "Opaque pagination cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Page size cap (max 500)",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "path",
+          "kind",
+          "size",
+          "id",
+          "mode",
+          "purged"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "path",
+          "kind",
+          "size",
+          "id"
+        ],
+        "description": "Return entry kind, object digest, and size metadata.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "stat",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Canonical path",
+            "kind": "string",
+            "name": "path",
+            "required": true
+          },
+          {
+            "description": "Target revision selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "rev",
+          "tree",
+          "description",
+          "by",
+          "parents",
+          "main_seq",
+          "change_id",
+          "timestamps",
+          "changed_paths"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "rev",
+          "tree",
+          "description",
+          "by",
+          "parents",
+          "main_seq"
+        ],
+        "description": "Inspect an immutable revision object.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "show",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Revision ObjectId",
+            "kind": "object_id",
+            "name": "rev",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "a",
+          "b",
+          "files",
+          "hunks",
+          "stats",
+          "truncated",
+          "next_cursor"
+        ],
+        "batch_cost": 3,
+        "channel": "shared",
+        "default_fields": [
+          "a",
+          "b",
+          "files",
+          "truncated",
+          "next_cursor"
+        ],
+        "description": "Compute bounded structural diff between two selectors.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "diff",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Base selector",
+            "kind": "at_selector",
+            "name": "a",
+            "required": true
+          },
+          {
+            "description": "Target selector",
+            "kind": "at_selector",
+            "name": "b",
+            "required": true
+          },
+          {
+            "description": "Optional path filter",
+            "kind": "string_array",
+            "name": "paths",
+            "required": false
+          },
+          {
+            "description": "Opaque hunk cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Bounded diff byte budget",
+            "kind": "integer",
+            "name": "max_bytes",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "items",
+          "next_cursor"
+        ],
+        "batch_cost": 2,
+        "channel": "shared",
+        "default_fields": [
+          "items",
+          "next_cursor"
+        ],
+        "description": "Evaluate a bounded revision history log or revset slice.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "log",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Revset expression or path",
+            "kind": "string",
+            "name": "revset_or_path",
+            "required": false
+          },
+          {
+            "description": "Main sequence range",
+            "kind": "string",
+            "name": "range",
+            "required": false
+          },
+          {
+            "description": "Opaque pagination cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Bounded page size (default 50, max 200)",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "path",
+          "at",
+          "lines",
+          "start_line",
+          "end_line"
+        ],
+        "batch_cost": 4,
+        "channel": "shared",
+        "default_fields": [
+          "path",
+          "at",
+          "lines"
+        ],
+        "description": "Compute ACL-filtered line attribution (optionally range-sliced).",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "blame",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Canonical file path",
+            "kind": "string",
+            "name": "path",
+            "required": true
+          },
+          {
+            "description": "Target selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          },
+          {
+            "description": "1-based inclusive start line",
+            "kind": "integer",
+            "name": "start_line",
+            "required": false
+          },
+          {
+            "description": "1-based inclusive end line",
+            "kind": "integer",
+            "name": "end_line",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "rev",
+          "main_seq"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "rev"
+        ],
+        "description": "Find nearest common ancestor revision.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "merge_base",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "First selector",
+            "kind": "at_selector",
+            "name": "a",
+            "required": true
+          },
+          {
+            "description": "Second selector",
+            "kind": "at_selector",
+            "name": "b",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "hits",
+          "truncated",
+          "next_cursor",
+          "indexed"
+        ],
+        "batch_cost": 8,
+        "channel": "shared",
+        "default_fields": [
+          "hits",
+          "truncated",
+          "next_cursor"
+        ],
+        "description": "Search ACL-visible source files using bounded trigram + line verification.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "search",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Bounded regex pattern",
+            "kind": "string",
+            "name": "regex",
+            "required": true
+          },
+          {
+            "description": "Target selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          },
+          {
+            "description": "Optional path globs",
+            "kind": "string_array",
+            "name": "paths",
+            "required": false
+          },
+          {
+            "description": "Opaque hit cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Max matches returned",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "symbols",
+          "next_cursor"
+        ],
+        "batch_cost": 6,
+        "channel": "shared",
+        "default_fields": [
+          "symbols",
+          "next_cursor"
+        ],
+        "description": "Query derived SCIP symbol definitions with strict path ACL filtering.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "symbols",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Symbol prefix/query",
+            "kind": "string",
+            "name": "name",
+            "required": true
+          },
+          {
+            "description": "Target selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          },
+          {
+            "description": "Optional symbol kind filter",
+            "kind": "string",
+            "name": "kind",
+            "required": false
+          },
+          {
+            "description": "Opaque cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Max hits",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "changes",
+          "main_seq",
+          "open_changes",
+          "next_cursor"
+        ],
+        "batch_cost": 2,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "changes",
+          "main_seq",
+          "next_cursor"
+        ],
+        "description": "Read open changes, stack dependencies, approvals, and checks.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "status",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Optional single change filter",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": false
+          },
+          {
+            "description": "Opaque pagination cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Page size cap",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "rev",
+          "findings",
+          "checks"
+        ],
+        "batch_cost": 2,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "findings",
+          "checks"
+        ],
+        "description": "Inspect check diagnostics attached to a change revision.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "findings",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Optional revision digest",
+            "kind": "object_id",
+            "name": "rev",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "threads",
+          "change_id",
+          "comments",
+          "next_cursor",
+          "attachments"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "threads",
+          "change_id",
+          "comments",
+          "next_cursor"
+        ],
+        "description": "Read inline review comment threads on a change.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "comments",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Opaque cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Page size",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "items",
+          "truncated"
+        ],
+        "batch_cost": 3,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "items",
+          "truncated"
+        ],
+        "description": "List Issues or Discussions in a repository.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "thread_list",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Optional thread kind: issue | discussion",
+            "kind": "string",
+            "name": "kind",
+            "required": false
+          },
+          {
+            "description": "Optional status: open | in_progress | closed | locked | answered",
+            "kind": "string",
+            "name": "status",
+            "required": false
+          },
+          {
+            "description": "Bounded page size (1..=200)",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "body",
+          "body_purged",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "attachments",
+          "posts",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "body",
+          "body_purged",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "attachments",
+          "posts",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "description": "Read one Issue or Discussion with full Markdown body, attachments, and posts.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "thread_get",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Monotonic repository thread number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "attachment_id",
+          "storage_kind",
+          "purged",
+          "filename",
+          "content_type",
+          "byte_len",
+          "sha256",
+          "blob_id",
+          "s3_key",
+          "uploaded_by",
+          "uploaded_ns",
+          "state",
+          "acl_path"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "attachment_id",
+          "storage_kind",
+          "purged",
+          "filename",
+          "content_type",
+          "byte_len",
+          "sha256",
+          "blob_id",
+          "s3_key",
+          "uploaded_by",
+          "uploaded_ns",
+          "state",
+          "acl_path"
+        ],
+        "description": "Inspect metadata and live purge status for an attachment.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "attachment_info",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Attachment UUID or upload_id",
+            "kind": "string",
+            "name": "attachment_id",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "overlaps",
+          "open_changes",
+          "local_active"
+        ],
+        "batch_cost": 2,
+        "channel": "shared",
+        "default_fields": [
+          "overlaps",
+          "open_changes"
+        ],
+        "description": "Detect ACL-visible overlapping active work across open changes and workspaces.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "radar",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Paths to check for overlap",
+            "kind": "string_array",
+            "name": "paths",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_ids"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "change_ids"
+        ],
+        "description": "Resolve a deterministic k..z change prefix to candidate ChangeIds.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "resolve_prefix",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Short k..z identifier",
+            "kind": "string",
+            "name": "k_to_z_prefix",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "names"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "names"
+        ],
+        "description": "List configured mutable Git export names for a repository.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "export_name_list",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "events",
+          "head_seq",
+          "resync_required"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "events",
+          "head_seq",
+          "resync_required"
+        ],
+        "description": "Replay ACL-filtered events after a monotonic event_seq.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "events_since",
+        "params": [
+          {
+            "description": "Optional repo filter",
+            "kind": "string",
+            "name": "repo",
+            "required": false
+          },
+          {
+            "description": "Last seen monotonic event_seq",
+            "kind": "integer",
+            "name": "after_seq",
+            "required": true
+          },
+          {
+            "description": "Max events to replay",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "rev",
+          "change_id",
+          "tree",
+          "description"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "rev",
+          "change_id",
+          "tree"
+        ],
+        "description": "Create a revision or amend an existing change atomically.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "commit",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Expected base revision",
+            "kind": "object_id",
+            "name": "base_rev",
+            "required": true
+          },
+          {
+            "description": "Target change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": false
+          },
+          {
+            "description": "CAS revision guard",
+            "kind": "object_id",
+            "name": "expected_change_rev",
+            "required": false
+          },
+          {
+            "description": "Canonical edit operations",
+            "kind": "json_value",
+            "name": "edits",
+            "required": true
+          },
+          {
+            "description": "Commit description",
+            "kind": "string",
+            "name": "description",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "k_to_z",
+          "head_rev",
+          "base_rev"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "k_to_z",
+          "head_rev"
+        ],
+        "description": "Open a new Change tracked by stable UUID and k..z short ID.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "change_create",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Optional workspace ID",
+            "kind": "string",
+            "name": "ws_id",
+            "required": false
+          },
+          {
+            "description": "Change description",
+            "kind": "string",
+            "name": "description",
+            "required": true
+          },
+          {
+            "description": "Optional parent selector",
+            "kind": "at_selector",
+            "name": "base",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "description",
+          "head_rev"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "description"
+        ],
+        "description": "Update the description of a mutable change.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "describe",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Updated change description",
+            "kind": "string",
+            "name": "text",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "head_rev",
+          "conflicts"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "head_rev",
+          "conflicts"
+        ],
+        "description": "Rebase a change onto a new base revision.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "move_change",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Target parent revision",
+            "kind": "object_id",
+            "name": "onto_rev",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "primary_change_id",
+          "split_change_id"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "primary_change_id",
+          "split_change_id"
+        ],
+        "description": "Split a change into two stacked changes.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "split_change",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Paths or hunk selectors",
+            "kind": "json_value",
+            "name": "paths_or_hunks",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "changes"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "changes"
+        ],
+        "description": "Partition a multi-owner change cleanly by OWNERS boundaries.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "split_by_owner",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "description": "Fold source change into destination change.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "fold_change",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Destination change UUID",
+            "kind": "uuid",
+            "name": "dst",
+            "required": true
+          },
+          {
+            "description": "Source change UUID",
+            "kind": "uuid",
+            "name": "src",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "head_rev"
+        ],
+        "description": "Restore a change back to a previous snapshot.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "undo_change",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Optional prior snapshot revision",
+            "kind": "object_id",
+            "name": "target_rev",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "head_rev",
+          "remaining_conflicts"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "head_rev",
+          "remaining_conflicts"
+        ],
+        "description": "Resolve a recorded structured conflict on a change.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "resolve_conflict",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Conflicted file path",
+            "kind": "string",
+            "name": "path",
+            "required": true
+          },
+          {
+            "description": "Structured conflict choice",
+            "kind": "json_value",
+            "name": "resolution",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "dropped"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "dropped"
+        ],
+        "description": "Abandon an open unlanded change.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "drop_change",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "revision_id",
+          "verdict",
+          "approved_dirs",
+          "missing_dirs",
+          "ready"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "revision_id",
+          "verdict",
+          "approved_dirs",
+          "ready"
+        ],
+        "description": "Record scoped directory owner approval on a specific revision.",
+        "hardware_key_check": true,
+        "mutating": true,
+        "name": "approve",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Exact revision being approved",
+            "kind": "object_id",
+            "name": "revision_id",
+            "required": true
+          },
+          {
+            "description": "approve | request_changes",
+            "kind": "string",
+            "name": "verdict",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": true,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "passed",
+          "checks",
+          "affected_targets"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "passed",
+          "checks"
+        ],
+        "description": "Execute or verify required checks on a change.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "check",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Run affected checks only",
+            "kind": "boolean",
+            "name": "affected",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "main_seq",
+          "landed_rev",
+          "landed_stack"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "main_seq",
+          "landed_rev"
+        ],
+        "description": "Land an approved change (or stack) onto main atomically.",
+        "hardware_key_check": true,
+        "mutating": true,
+        "name": "submit",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "CAS revision guard",
+            "kind": "object_id",
+            "name": "expected_revision_id",
+            "required": true
+          },
+          {
+            "description": "Land ancestor stack cleanly",
+            "kind": "boolean",
+            "name": "stack",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": true,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "comment_id",
+          "thread_id",
+          "created_ns"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "comment_id",
+          "thread_id"
+        ],
+        "description": "Post an inline review comment or reply on a change revision.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "comment",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Target revision digest",
+            "kind": "object_id",
+            "name": "revision_id",
+            "required": true
+          },
+          {
+            "description": "Optional file path",
+            "kind": "string",
+            "name": "path",
+            "required": false
+          },
+          {
+            "description": "Optional 1-based line",
+            "kind": "integer",
+            "name": "line",
+            "required": false
+          },
+          {
+            "description": "Markdown comment text",
+            "kind": "string",
+            "name": "body",
+            "required": true
+          },
+          {
+            "description": "Reply thread UUID",
+            "kind": "uuid",
+            "name": "thread_id",
+            "required": false
+          },
+          {
+            "description": "Single-use upload lease IDs",
+            "kind": "string_array",
+            "name": "upload_ids",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "status",
+          "title",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "status",
+          "title",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "description": "Create a new Issue or Discussion thread with CAS-stored Markdown body.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_create",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Thread kind: issue | discussion",
+            "kind": "string",
+            "name": "kind",
+            "required": false
+          },
+          {
+            "description": "Thread title (1..=256 bytes)",
+            "kind": "string",
+            "name": "title",
+            "required": true
+          },
+          {
+            "description": "CAS-stored Markdown body",
+            "kind": "string",
+            "name": "body",
+            "required": false
+          },
+          {
+            "description": "Optional labels",
+            "kind": "string_array",
+            "name": "labels",
+            "required": false
+          },
+          {
+            "description": "Optional assignee user IDs",
+            "kind": "string_array",
+            "name": "assignees",
+            "required": false
+          },
+          {
+            "description": "Discussion category: q_and_a | rfc | general",
+            "kind": "string",
+            "name": "category",
+            "required": false
+          },
+          {
+            "description": "Optional ACL path restriction",
+            "kind": "string",
+            "name": "path_scope",
+            "required": false
+          },
+          {
+            "description": "Single-use upload lease IDs",
+            "kind": "string_array",
+            "name": "upload_ids",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "title",
+          "status",
+          "labels",
+          "assignees",
+          "updated_ns"
+        ],
+        "description": "Edit a thread title, body, labels, or assignees.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_edit",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Thread number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          },
+          {
+            "description": "Updated title",
+            "kind": "string",
+            "name": "title",
+            "required": false
+          },
+          {
+            "description": "Updated Markdown body",
+            "kind": "string",
+            "name": "body",
+            "required": false
+          },
+          {
+            "description": "Replaced label list (requires issue:triage)",
+            "kind": "string_array",
+            "name": "labels",
+            "required": false
+          },
+          {
+            "description": "Replaced assignees (requires issue:triage)",
+            "kind": "string_array",
+            "name": "assignees",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "post_seq",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "post_seq",
+          "by",
+          "via_agent",
+          "created_ns"
+        ],
+        "description": "Append a reply post to an Issue or Discussion thread.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_post_create",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Thread number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          },
+          {
+            "description": "Reply Markdown body",
+            "kind": "string",
+            "name": "body",
+            "required": false
+          },
+          {
+            "description": "Optional parent reply sequence number",
+            "kind": "integer",
+            "name": "reply_to_seq",
+            "required": false
+          },
+          {
+            "description": "Single-use upload lease IDs",
+            "kind": "string_array",
+            "name": "upload_ids",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "linked_changes",
+          "updated_ns"
+        ],
+        "description": "Attach or remove a structured Change edge (resolves | references) on a thread.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_link_change",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Thread number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          },
+          {
+            "description": "Target Change UUID or k..z ID",
+            "kind": "string",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Edge kind: resolves | references",
+            "kind": "string",
+            "name": "kind",
+            "required": false
+          },
+          {
+            "description": "Set active link state (false unlinks)",
+            "kind": "boolean",
+            "name": "active",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "status",
+          "close_reason",
+          "closed_ns",
+          "closed_by"
+        ],
+        "description": "Close an Issue or Discussion with an explicit close reason.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_close",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Thread number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          },
+          {
+            "description": "Close reason: landed | not_planned | duplicate",
+            "kind": "string",
+            "name": "reason",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "status",
+          "updated_ns"
+        ],
+        "description": "Reopen a closed Issue or Discussion.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_reopen",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Thread number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "kind",
+          "status",
+          "updated_ns"
+        ],
+        "description": "Losslessly promote a Discussion to an Issue in place without changing its #num or posts.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_promote",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Discussion number to promote to Issue",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "status",
+          "answer_post_seq",
+          "updated_ns"
+        ],
+        "description": "Mark a reply on a Q&A Discussion as the accepted answer.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_accept_answer",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Discussion number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          },
+          {
+            "description": "Accepted reply sequence number",
+            "kind": "integer",
+            "name": "post_seq",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "num",
+          "uuid",
+          "kind",
+          "title",
+          "by",
+          "via_agent",
+          "status",
+          "close_reason",
+          "labels",
+          "assignees",
+          "category",
+          "answer_post_seq",
+          "path_scope",
+          "linked_changes",
+          "created_ns",
+          "updated_ns",
+          "closed_ns",
+          "closed_by"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "num",
+          "status",
+          "updated_ns"
+        ],
+        "description": "Lock or unlock replies on an Issue or Discussion thread.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "thread_lock",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Thread number",
+            "kind": "integer",
+            "name": "num",
+            "required": true
+          },
+          {
+            "description": "Lock state (default true)",
+            "kind": "boolean",
+            "name": "locked",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "upload_id",
+          "attachment_id",
+          "blob_id",
+          "sha256",
+          "filename",
+          "content_type",
+          "byte_len",
+          "expires_ns"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "upload_id",
+          "attachment_id",
+          "sha256",
+          "filename",
+          "content_type",
+          "byte_len",
+          "expires_ns"
+        ],
+        "description": "Stage a media attachment into CAS storage and mint a single-use upload_id lease.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "attachment_stage",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Original filename",
+            "kind": "string",
+            "name": "filename",
+            "required": true
+          },
+          {
+            "description": "Verified MIME type",
+            "kind": "string",
+            "name": "content_type",
+            "required": true
+          },
+          {
+            "description": "Optional base64 file bytes when binary payload is empty",
+            "kind": "string",
+            "name": "data_b64",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "change_id",
+          "target",
+          "status"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "target",
+          "status"
+        ],
+        "description": "Transfer change ownership / next-step responsibility to another human or agent.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "handoff",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Target user:<id> or agent",
+            "kind": "string",
+            "name": "target",
+            "required": true
+          },
+          {
+            "description": "Handoff instructions",
+            "kind": "string",
+            "name": "note",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "name",
+          "change_id"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "name",
+          "change_id"
+        ],
+        "description": "Set a mutable Git bridge export alias.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "export_name_set",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Export bookmark name",
+            "kind": "string",
+            "name": "name",
+            "required": true
+          },
+          {
+            "description": "Target change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "name",
+          "deleted"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "name",
+          "deleted"
+        ],
+        "description": "Remove a Git bridge export alias.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "export_name_delete",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Export bookmark name",
+            "kind": "string",
+            "name": "name",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "allow_direct_push"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "allow_direct_push"
+        ],
+        "description": "Update direct-push policy (admin/owner action).",
+        "hardware_key_check": true,
+        "mutating": true,
+        "name": "set_push_policy",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Allow direct pushes",
+            "kind": "boolean",
+            "name": "allow_direct_push",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": true,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "release_name",
+          "main_seq",
+          "rev"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "release_name",
+          "main_seq",
+          "rev"
+        ],
+        "description": "Cherry-pick a landed main_seq revision onto a release lane.",
+        "hardware_key_check": true,
+        "mutating": true,
+        "name": "release_cherry_pick",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Target release train",
+            "kind": "string",
+            "name": "release_name",
+            "required": true
+          },
+          {
+            "description": "Main sequence number",
+            "kind": "integer",
+            "name": "main_seq",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": true,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "session_id",
+          "session_token",
+          "expires_ns"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "session_id",
+          "session_token",
+          "expires_ns"
+        ],
+        "description": "Mint a strictly attenuated child agent session token.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "session_delegate",
+        "params": [
+          {
+            "description": "Base64 canonical grant CBOR",
+            "kind": "string",
+            "name": "grant_cbor",
+            "required": true
+          },
+          {
+            "description": "Delegated session lifetime",
+            "kind": "integer",
+            "name": "ttl_secs",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "reloaded",
+          "acl_domain_hash"
+        ],
+        "batch_cost": null,
+        "channel": "internal_or_cli",
+        "default_fields": [
+          "reloaded",
+          "acl_domain_hash"
+        ],
+        "description": "Reload server-configured ACLs on the central brain.",
+        "hardware_key_check": true,
+        "mutating": true,
+        "name": "reload_acls",
+        "params": [],
+        "read_plane_eligible": false,
+        "requires_user_session": true,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "purged",
+          "epoch",
+          "blob_id",
+          "scrubbed_chunks"
+        ],
+        "batch_cost": null,
+        "channel": "internal_or_cli",
+        "default_fields": [
+          "purged",
+          "epoch",
+          "blob_id"
+        ],
+        "description": "Physically purge a secret/object and advance purge_epoch.",
+        "hardware_key_check": true,
+        "mutating": true,
+        "name": "purge_blob",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Blob digest to purge",
+            "kind": "object_id",
+            "name": "blob_id",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": true,
+        "supports_cursor": false
+      }
+    ],
+    "schema_version": "wot-api-0.4.0",
+    "sse_events": [
+      {
+        "acl_scoped": true,
+        "description": "Emitted when main advances after landing.",
+        "event": "main_advanced",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "main_seq",
+          "rev"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when an open change is created, amended, rebased, or dropped.",
+        "event": "change_updated",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "rev",
+          "status"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a verification check finishes.",
+        "event": "check_finished",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "check_name",
+          "passed"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a rebase or merge introduces structured conflicts.",
+        "event": "workspace_conflict",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "paths"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a review comment is posted.",
+        "event": "review_comment",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "thread_id",
+          "author"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when change ownership is handed off.",
+        "event": "handoff",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "target"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when an issue is created or promoted from a discussion.",
+        "event": "issue_created",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "num",
+          "uuid",
+          "title",
+          "by"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when an issue is edited, linked, closed, reopened, or auto-closed on land.",
+        "event": "issue_updated",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "num",
+          "status"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a post is added to an issue.",
+        "event": "issue_commented",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "num",
+          "post_seq",
+          "by"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a discussion thread is created.",
+        "event": "discussion_created",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "num",
+          "uuid",
+          "title",
+          "by"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a discussion receives a reply or accepted answer.",
+        "event": "discussion_commented",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "num",
+          "post_seq",
+          "by"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when an attachment is physically purged to 410 Gone.",
+        "event": "attachment_purged",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "attachment_id",
+          "epoch"
+        ],
+        "redacted_for_non_owners": true
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a purge epoch advances (blob_id redacted for non-owners).",
+        "event": "purge_epoch_advanced",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "epoch"
+        ],
+        "redacted_for_non_owners": true
+      },
+      {
+        "acl_scoped": false,
+        "description": "Control notice emitted when requested Last-Event-ID is older than replay ring.",
+        "event": "resync_required",
+        "payload_fields": [
+          "event_seq",
+          "oldest_retained_seq"
+        ],
+        "redacted_for_non_owners": false
+      }
+    ],
+    "wire_errors": [
+      {
+        "client_action": "none",
+        "code": "not_found",
+        "code_str": "not_found",
+        "exit_code": 1,
+        "http_status": 404,
+        "retryable": false
+      },
+      {
+        "client_action": "refetch_and_retry",
+        "code": "cas_mismatch",
+        "code_str": "cas_mismatch",
+        "exit_code": 1,
+        "http_status": 409,
+        "retryable": true
+      },
+      {
+        "client_action": "none",
+        "code": "missing_object",
+        "code_str": "missing_object",
+        "exit_code": 1,
+        "http_status": 404,
+        "retryable": false
+      },
+      {
+        "client_action": "request_expanded_grant",
+        "code": "grant_denied",
+        "code_str": "grant_denied",
+        "exit_code": 3,
+        "http_status": 403,
+        "retryable": false
+      },
+      {
+        "client_action": "none",
+        "code": "acl_denied",
+        "code_str": "acl_denied",
+        "exit_code": 3,
+        "http_status": 403,
+        "retryable": false
+      },
+      {
+        "client_action": "reauthenticate",
+        "code": "unauthenticated",
+        "code_str": "unauthenticated",
+        "exit_code": 3,
+        "http_status": 401,
+        "retryable": false
+      },
+      {
+        "client_action": "tombstone_notice",
+        "code": "purged",
+        "code_str": "purged",
+        "exit_code": 1,
+        "http_status": 410,
+        "retryable": false
+      },
+      {
+        "client_action": "renew_lease",
+        "code": "lease_rejected",
+        "code_str": "lease_rejected",
+        "exit_code": 1,
+        "http_status": 409,
+        "retryable": true
+      },
+      {
+        "client_action": "scrub_and_resync",
+        "code": "purged_content_present",
+        "code_str": "purged_content_present",
+        "exit_code": 1,
+        "http_status": 409,
+        "retryable": true
+      },
+      {
+        "client_action": "fix_request",
+        "code": "path_invalid",
+        "code_str": "path_invalid",
+        "exit_code": 1,
+        "http_status": 400,
+        "retryable": false
+      },
+      {
+        "client_action": "rename_path",
+        "code": "case_collision",
+        "code_str": "case_collision",
+        "exit_code": 1,
+        "http_status": 409,
+        "retryable": false
+      },
+      {
+        "client_action": "use_streaming_or_tier2",
+        "code": "size_limit_exceeded",
+        "code_str": "size_limit_exceeded",
+        "exit_code": 1,
+        "http_status": 413,
+        "retryable": false
+      },
+      {
+        "client_action": "narrow_predicate",
+        "code": "exact_match_ambiguous",
+        "code_str": "exact_match_ambiguous",
+        "exit_code": 1,
+        "http_status": 409,
+        "retryable": false
+      },
+      {
+        "client_action": "refresh_base_file",
+        "code": "exact_match_missing",
+        "code_str": "exact_match_missing",
+        "exit_code": 1,
+        "http_status": 422,
+        "retryable": false
+      },
+      {
+        "client_action": "use_longer_prefix",
+        "code": "ambiguous_prefix",
+        "code_str": "ambiguous_prefix",
+        "exit_code": 1,
+        "http_status": 409,
+        "retryable": false
+      },
+      {
+        "client_action": "land_parent_first",
+        "code": "waiting_on_parent",
+        "code_str": "waiting_on_parent",
+        "exit_code": 1,
+        "http_status": 409,
+        "retryable": true
+      },
+      {
+        "client_action": "inspect_findings",
+        "code": "check_failed",
+        "code_str": "check_failed",
+        "exit_code": 1,
+        "http_status": 422,
+        "retryable": false
+      },
+      {
+        "client_action": "request_owner_approval",
+        "code": "owners_approval_missing",
+        "code_str": "owners_approval_missing",
+        "exit_code": 1,
+        "http_status": 412,
+        "retryable": false
+      },
+      {
+        "client_action": "free_storage_or_retry",
+        "code": "enospc",
+        "code_str": "enospc",
+        "exit_code": 4,
+        "http_status": 507,
+        "retryable": true
+      },
+      {
+        "client_action": "reduce_payload_or_stream",
+        "code": "frame_too_large",
+        "code_str": "frame_too_large",
+        "exit_code": 5,
+        "http_status": 413,
+        "retryable": false
+      },
+      {
+        "client_action": "backoff_and_retry",
+        "code": "brain_unreachable",
+        "code_str": "brain_unreachable",
+        "exit_code": 5,
+        "http_status": 503,
+        "retryable": true
+      },
+      {
+        "client_action": "rename_path",
+        "code": "windows_unsafe_path",
+        "code_str": "windows_unsafe_path",
+        "exit_code": 1,
+        "http_status": 400,
+        "retryable": false
+      },
+      {
+        "client_action": "use_human_session",
+        "code": "user_session_required",
+        "code_str": "user_session_required",
+        "exit_code": 3,
+        "http_status": 403,
+        "retryable": false
+      },
+      {
+        "client_action": "webauthn_step_up",
+        "code": "hardware_key_required",
+        "code_str": "hardware_key_required",
+        "exit_code": 3,
+        "http_status": 403,
+        "retryable": true
+      },
+      {
+        "client_action": "pair_capability",
+        "code": "capability_missing",
+        "code_str": "capability_missing",
+        "exit_code": 3,
+        "http_status": 403,
+        "retryable": false
+      },
+      {
+        "client_action": "fix_author_attribution",
+        "code": "attribution_mismatch",
+        "code_str": "attribution_mismatch",
+        "exit_code": 3,
+        "http_status": 422,
+        "retryable": false
+      }
+    ],
+    "wire_protocol_version": 1
+  },
+  "maxBatchCost": 32,
+  "maxBatchItems": 16,
+  "title": "Wot Web & Control-Plane API",
+  "version": "wot-api-0.4.0",
+  "wireProtocolVersion": 1
+}

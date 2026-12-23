@@ -67,6 +67,11 @@ impl VcsError {
         Self::new(WireErrorCode::PathInvalid, msg)
     }
 
+    #[must_use]
+    pub(crate) fn corrupt(msg: impl Into<String>) -> Self {
+        Self::new(WireErrorCode::PathInvalid, msg)
+    }
+
     /// Convert into the wire error envelope payload.
     #[must_use]
     pub fn to_wire(&self) -> WireError {
@@ -104,6 +109,7 @@ from_err!(serde_json::Error, |_e| WireErrorCode::PathInvalid);
 from_err!(SearchError, |e| match &e {
     SearchError::NotFound(_) => WireErrorCode::NotFound,
     SearchError::AmbiguousPrefix { .. } => WireErrorCode::AmbiguousPrefix,
+    SearchError::BudgetExceeded(_) => WireErrorCode::SizeLimitExceeded,
     SearchError::Store(s) => s.wire_error_code(),
     _ => WireErrorCode::PathInvalid,
 });
@@ -111,6 +117,7 @@ from_err!(DerivedError, |e| match &e {
     DerivedError::Store(s) => s.wire_error_code(),
     DerivedError::NotFound(_) => WireErrorCode::NotFound,
     DerivedError::AmbiguousPrefix { .. } => WireErrorCode::AmbiguousPrefix,
+    DerivedError::LimitExceeded(_) => WireErrorCode::SizeLimitExceeded,
     _ => WireErrorCode::PathInvalid,
 });
 
@@ -148,6 +155,8 @@ pub struct VcsConfig {
     pub acl_epoch: u64,
     /// `radar_window_secs` (§22.1).
     pub radar_window_secs: u64,
+    /// Optional allowlisted `https://` hosts permitted for remote API `git_import`/`git_export`.
+    pub allowed_git_remote_hosts: Vec<String>,
 }
 
 impl Default for VcsConfig {
@@ -167,6 +176,7 @@ impl Default for VcsConfig {
             acls: AclConfig::default(),
             acl_epoch: 0,
             radar_window_secs: 3600,
+            allowed_git_remote_hosts: Vec::new(),
         }
     }
 }
@@ -325,6 +335,15 @@ pub struct UserRecord {
     pub disabled: bool,
 }
 
+/// Auth method tag stored in `SessionRecord::auth_method_u8` (CBOR key `9`).
+pub const AUTH_METHOD_SSH_ED25519: u8 = 0;
+pub const AUTH_METHOD_WEBAUTHN: u8 = 1;
+
+/// Client channel tag stored in `SessionRecord::channel_u8` (CBOR key `10`).
+pub const CHANNEL_CLI: u8 = 0;
+pub const CHANNEL_WEB: u8 = 1;
+pub const CHANNEL_AGENT: u8 = 2;
+
 /// `sessions` record (§20.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
@@ -337,6 +356,30 @@ pub struct SessionRecord {
     pub login_key_fp: [u8; 32],
     pub login_ns: i64,
     pub hw_flags: u8,
+    pub auth_method_u8: u8,
+    pub channel_u8: u8,
+}
+
+/// Canonical WebAuthn key fingerprint: `SHA256("webauthn:" || cred_id || cose_pubkey_cbor)`.
+#[must_use]
+pub fn webauthn_key_fingerprint(cred_id: &[u8], cose_pubkey_cbor: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"webauthn:");
+    h.update(cred_id);
+    h.update(cose_pubkey_cbor);
+    h.finalize().into()
+}
+
+/// Canonical `KvPartition::WebauthnCreds` key: `user_len_u16_be | user_id | key_fp(32)`.
+#[must_use]
+pub fn webauthn_cred_key(user_id: &str, key_fp: &[u8; 32]) -> Vec<u8> {
+    let ub = user_id.as_bytes();
+    let ulen = u16::try_from(ub.len()).expect("user_id len fits in u16");
+    let mut out = Vec::with_capacity(2 + ub.len() + 32);
+    out.extend_from_slice(&ulen.to_be_bytes());
+    out.extend_from_slice(ub);
+    out.extend_from_slice(key_fp);
+    out
 }
 
 /// `machines` record (§20.1).
@@ -373,6 +416,9 @@ pub trait PrincipalDirectory {
     fn machine(&self, machine_id: &str) -> VcsResult<Option<MachineRecord>>;
     fn machine_by_pubkey(&self, pubkey: &[u8; 32]) -> VcsResult<Option<(String, MachineRecord)>>;
     fn repo(&self, repo_id: &str) -> VcsResult<Option<RepoRecord>>;
+    fn webauthn_cred(&self, _user_id: &str, _key_fp: &[u8; 32]) -> VcsResult<Option<Vec<u8>>> {
+        Ok(None)
+    }
 
     /// Build an active [`SessionContext`] from a bearer token (checks revocation, expiry, disabled
     /// users and replaced login keys — §9.1, §22.2 item 5).
@@ -392,22 +438,59 @@ pub trait PrincipalDirectory {
                 "session is revoked or expired; run `wot auth login`",
             ));
         }
+        if rec.user_id == wot_model::RESERVED_BRAIN_USER_ID {
+            return Err(VcsError::new(
+                WireErrorCode::Unauthenticated,
+                "reserved brain principal cannot authenticate via external session",
+            ));
+        }
         let user = self.user(&rec.user_id)?.ok_or_else(|| {
             VcsError::new(WireErrorCode::Unauthenticated, "session user does not exist")
         })?;
         if user.disabled {
             return Err(VcsError::new(WireErrorCode::Unauthenticated, "user is disabled"));
         }
-        if rec.login_key_fp != [0u8; 32]
-            && !user
-                .login_keys
-                .iter()
-                .any(|k| login_key_fingerprint(k) == rec.login_key_fp)
-        {
-            return Err(VcsError::new(
-                WireErrorCode::Unauthenticated,
-                "the login key of this session was replaced; sign in again",
-            ));
+        match rec.auth_method_u8 {
+            AUTH_METHOD_SSH_ED25519 => {
+                if rec.login_key_fp != [0u8; 32]
+                    && !user
+                        .login_keys
+                        .iter()
+                        .any(|k| login_key_fingerprint(k) == rec.login_key_fp)
+                {
+                    return Err(VcsError::new(
+                        WireErrorCode::Unauthenticated,
+                        "the login key of this session was replaced; sign in again",
+                    ));
+                }
+            }
+            AUTH_METHOD_WEBAUTHN => {
+                let cred_raw = self
+                    .webauthn_cred(&rec.user_id, &rec.login_key_fp)?
+                    .ok_or_else(|| {
+                        VcsError::new(
+                            WireErrorCode::Unauthenticated,
+                            "webauthn credential not found or revoked; sign in again",
+                        )
+                    })?;
+                let val = CborValue::decode(&cred_raw)?;
+                let mut r = reader(&val)?;
+                let cred_id = bytes(req(&mut r, 0)?)?;
+                let cose_pubkey = bytes(req(&mut r, 1)?)?;
+                let revoked = boolean(req(&mut r, 4)?)?;
+                if revoked || webauthn_key_fingerprint(&cred_id, &cose_pubkey) != rec.login_key_fp {
+                    return Err(VcsError::new(
+                        WireErrorCode::Unauthenticated,
+                        "webauthn credential is revoked or invalid; sign in again",
+                    ));
+                }
+            }
+            _ => {
+                return Err(VcsError::new(
+                    WireErrorCode::Unauthenticated,
+                    "unsupported session authentication method",
+                ));
+            }
         }
         let grant = rec
             .grant
@@ -616,6 +699,12 @@ impl SessionRecord {
         m.insert(6, CborValue::bytes(self.login_key_fp.to_vec()));
         m.insert(7, CborValue::sint(self.login_ns));
         m.insert(8, CborValue::uint(u64::from(self.hw_flags)));
+        if self.auth_method_u8 != 0 {
+            m.insert(9, CborValue::uint(u64::from(self.auth_method_u8)));
+        }
+        if self.channel_u8 != 0 {
+            m.insert(10, CborValue::uint(u64::from(self.channel_u8)));
+        }
         Ok(m.encode()?)
     }
 
@@ -635,6 +724,16 @@ impl SessionRecord {
             login_key_fp: arr32(req(&mut r, 6)?)?,
             login_ns: req(&mut r, 7)?.as_i64()?,
             hw_flags: req(&mut r, 8)?.as_u8()?,
+            auth_method_u8: r
+                .take_opt(9)
+                .map(|v| v.as_u8().map_err(VcsError::from))
+                .transpose()?
+                .unwrap_or(AUTH_METHOD_SSH_ED25519),
+            channel_u8: r
+                .take_opt(10)
+                .map(|v| v.as_u8().map_err(VcsError::from))
+                .transpose()?
+                .unwrap_or(CHANNEL_CLI),
         })
     }
 
@@ -651,6 +750,12 @@ impl SessionRecord {
             login_key_fp: ctx.login_key_fp,
             login_ns: ctx.login_ns,
             hw_flags: ctx.hw_flags,
+            auth_method_u8: AUTH_METHOD_SSH_ED25519,
+            channel_u8: if ctx.principal_kind == PrincipalKind::AgentSession || !ctx.via.is_empty() {
+                CHANNEL_AGENT
+            } else {
+                CHANNEL_CLI
+            },
         }
     }
 }
@@ -802,6 +907,12 @@ impl PrincipalDirectory for KvPrincipalDirectory<'_> {
             .map(|b| RepoRecord::decode(&b))
             .transpose()
     }
+
+    fn webauthn_cred(&self, user_id: &str, key_fp: &[u8; 32]) -> VcsResult<Option<Vec<u8>>> {
+        Ok(self
+            .store
+            .kv_get(KvPartition::WebauthnCreds, &webauthn_cred_key(user_id, key_fp))?)
+    }
 }
 
 // ─────────────────────────────── keys & shards ───────────────────────────────
@@ -880,6 +991,8 @@ pub struct Approval {
     pub verdict: Verdict,
     pub ts_ns: i64,
     pub hw_key: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_dirs: Vec<String>,
 }
 
 /// `change_meta.imported_from` (§9.1 bundles).
@@ -939,6 +1052,9 @@ impl ChangeMeta {
                         am.insert(2, CborValue::uint(u64::from(a.verdict.to_u8())));
                         am.insert(3, CborValue::sint(a.ts_ns));
                         am.insert(4, CborValue::Bool(a.hw_key));
+                        if !a.approved_dirs.is_empty() {
+                            am.insert(5, texts_cbor(&a.approved_dirs));
+                        }
                         am.into_value()
                     })
                     .collect(),
@@ -981,6 +1097,7 @@ impl ChangeMeta {
                         verdict: Verdict::from_u8(req(&mut ar, 2)?.as_u8()?)?,
                         ts_ns: req(&mut ar, 3)?.as_i64()?,
                         hw_key: boolean(req(&mut ar, 4)?)?,
+                        approved_dirs: ar.take_opt(5).map(text_array).transpose()?.unwrap_or_default(),
                     })
                 })
                 .collect::<VcsResult<Vec<_>>>()?,

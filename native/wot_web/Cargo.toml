@@ -1,0 +1,45 @@
+[package]
+name = "wot_web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "wot-web"
+path = "src/main.rs"
+
+[dependencies]
+wot_proto.workspace = true
+wot_model = { workspace = true, features = ["kek"] }
+base64.workspace = true
+blake3.workspace = true
+bytes = "1.12.2"
+clap.workspace = true
+ed25519-dalek.workspace = true
+hex.workspace = true
+http = "1.6.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper.workspace = true
+hyper-util = { version = "0.1.22", features = ["tokio", "server", "http1", "http2"] }
+interprocess.workspace = true
+ring = "0.17.14"
+rustls.workspace = true
+rustls-pki-types = "1.16.0"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle = "2.6.1"
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-stream = "0.1.19"
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true

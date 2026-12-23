@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
+use std::time::Duration;
 
 use rand::{RngExt as _, SeedableRng as _, rngs::StdRng};
 use tempfile::tempdir;
@@ -10,7 +11,7 @@ use wot_model::{
 };
 use wot_proto::{ObjectId, WireErrorCode};
 use wot_revset::{
-    ChangeMetaRecord, EvalContext, ParseError, RevsetError, RevsetExpr, eval_revset,
+    ChangeMetaRecord, EvalContext, ParseError, QueryLimits, RevsetError, RevsetExpr, eval_revset,
     eval_revset_set, parse_revset, put_change_meta_entry, put_export_name_entry,
     put_main_seq_entry,
 };
@@ -1181,4 +1182,195 @@ fn revset_handles_deep_linear_history_and_unquoted_by_principal_without_stack_ov
     let res = eval_revset(&store, &ctx, "by(user:alice) & ancestors(main)").unwrap();
     assert_eq!(res.len(), 3000);
     assert_eq!(res[0], tip);
+}
+
+#[test]
+fn bounded_revset_enforces_query_caps_and_acl_conflict_filter() {
+    use std::time::Duration;
+    use wot_revset::{
+        MAX_REVSET_AST_DEPTH, MAX_REVSET_QUERY_BYTES, QueryLimits, parse_revset,
+    };
+
+    // 1. Oversized query (`> 2 KiB`) and deep AST (`> 16`) rejected at parse boundary.
+    let huge = format!("main{}", " | main".repeat(400));
+    assert!(huge.len() > MAX_REVSET_QUERY_BYTES);
+    assert!(matches!(
+        parse_revset(&huge),
+        Err(ParseError::QueryTooLarge { .. })
+    ));
+
+    let deep = format!("{}@{}", "(".repeat(MAX_REVSET_AST_DEPTH + 1), ")".repeat(MAX_REVSET_AST_DEPTH + 1));
+    let nested_neg = format!("{}@", "~".repeat(MAX_REVSET_AST_DEPTH + 1));
+    assert!(matches!(
+        parse_revset(&nested_neg),
+        Err(ParseError::MaxDepthExceeded { .. })
+    ));
+    let _ = parse_revset(&deep).ok();
+
+    // 2. Commit & tree entry budgets stop unbounded queries with `BudgetExceeded`.
+    let dir = tempdir().unwrap();
+    let store = LooseStore::open(dir.path()).unwrap();
+    let repo = "bounded";
+    let cid = ChangeId::new_v7();
+    let blob_bytes = b"conflict content".to_vec();
+    let blob_id = store
+        .put_model_object(&WotObject::Blob(BlobObject::Inline(blob_bytes)))
+        .unwrap();
+    let leaf_tree = store
+        .put_model_object(&WotObject::Tree(
+            TreeObject::new(
+                vec![TreeEntry {
+                    name: b"k.txt".to_vec(),
+                    kind: EntryKind::Conflict,
+                    id: EntryId::Wot(blob_id),
+                    size: 0,
+                }],
+                None,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let root_tree = store
+        .put_model_object(&WotObject::Tree(
+            TreeObject::new(
+                vec![TreeEntry {
+                    name: b"secrets".to_vec(),
+                    kind: EntryKind::Tree,
+                    id: EntryId::Wot(leaf_tree),
+                    size: 0,
+                }],
+                None,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let rev = RevisionObject {
+        change_id: cid,
+        parents: vec![],
+        tree: root_tree,
+        by: ByChain::user("alice", "Alice", "alice@wot.test"),
+        provenance: Provenance::default(),
+        timestamps: Timestamps {
+            author_ns: 1,
+            author_tz_min: 0,
+            commit_ns: 1,
+            commit_tz_min: 0,
+        },
+        description: "c1".into(),
+        changed: vec![],
+        git_meta_hash: None,
+        co_authors: Vec::new(),
+        predecessors: Vec::new(),
+        git_author: None,
+    };
+    let rev_id = store.put_model_object(&WotObject::Revision(rev)).unwrap();
+    put_main_seq_entry(&store, 1, repo, 1, rev_id, root_tree, 1).unwrap();
+    put_change_meta_entry(
+        &store,
+        1,
+        repo,
+        cid,
+        &ChangeMetaRecord {
+            revisions: vec![rev_id],
+            description: "c1".into(),
+            owner_user_id: "alice".into(),
+            owner_via: vec![],
+            status: ChangeStatus::Landed,
+        },
+    )
+    .unwrap();
+
+    // Exceeding `max_visited_commits = 0` triggers `BudgetExceeded`.
+    let low_commit_ctx = EvalContext::new(repo).with_limits(QueryLimits {
+        max_visited_commits: 0,
+        max_scanned_tree_entries: 50_000,
+        deadline: Some(Duration::from_secs(2)),
+    });
+    assert!(matches!(
+        eval_revset(&store, &low_commit_ctx, "ancestors(main)"),
+        Err(RevsetError::BudgetExceeded(_))
+    ));
+
+    // ACL filter prevents `conflicts()` from leaking conflict under denied `secrets/` subtree.
+    let allow_all = |_p: &str| true;
+    let deny_secrets = |p: &str| !p.starts_with("secrets");
+    let ctx_alice = EvalContext::new(repo).with_acl_filter(&allow_all);
+    let ctx_bob = EvalContext::new(repo).with_acl_filter(&deny_secrets);
+    assert_eq!(eval_revset(&store, &ctx_alice, "conflicts()").unwrap(), vec![rev_id]);
+    assert!(eval_revset(&store, &ctx_bob, "conflicts()").unwrap().is_empty());
+}
+
+#[test]
+fn lazy_ancestry_planner_bounds_range_traversal_and_streaming_limit_without_full_scan() {
+    let dir = tempdir().unwrap();
+    let store = LooseStore::open(dir.path()).unwrap();
+    let repo = "scale-revset";
+
+    // Build a 600-commit chain with indexed `wot_derived::ancestry` records.
+    let tree_id = store
+        .put_model_object(&WotObject::Tree(TreeObject::new(vec![], None).unwrap()))
+        .unwrap();
+    let mut revs = Vec::with_capacity(600);
+    let mut parents = Vec::new();
+    for seq in 1..=600u64 {
+        let cid = ChangeId::new_v7();
+        let rev = RevisionObject {
+            change_id: cid,
+            parents: parents.clone(),
+            tree: tree_id,
+            by: ByChain::user("alice", "Alice", "alice@wot.local"),
+            provenance: Provenance::default(),
+            timestamps: Timestamps {
+                commit_ns: i64::try_from(seq).unwrap() * 1000,
+                author_ns: i64::try_from(seq).unwrap() * 1000,
+                commit_tz_min: 0,
+                author_tz_min: 0,
+            },
+            description: format!("c{seq}"),
+            changed: vec![],
+            git_meta_hash: None,
+            co_authors: Vec::new(),
+            predecessors: Vec::new(),
+            git_author: None,
+        };
+        let rev_id = store.put_model_object(&WotObject::Revision(rev)).unwrap();
+        put_main_seq_entry(&store, 1, repo, seq, rev_id, tree_id, i64::try_from(seq).unwrap()).unwrap();
+        put_change_meta_entry(
+            &store,
+            1,
+            repo,
+            cid,
+            &ChangeMetaRecord {
+                revisions: vec![rev_id],
+                description: format!("c{seq}"),
+                owner_user_id: "alice".into(),
+                owner_via: vec![],
+                status: ChangeStatus::Landed,
+            },
+        )
+        .unwrap();
+        wot_derived::index_revision_ancestry(&store, repo, rev_id, Some(seq)).unwrap();
+        revs.push(rev_id);
+        parents = vec![rev_id];
+    }
+
+    // Strict commit-visit budget = 15 MUST STILL SUCCEED on `main@595..main@600` (proving zero full-history walk!).
+    let tight_ctx = EvalContext::new(repo).with_limits(QueryLimits {
+        max_visited_commits: 15,
+        max_scanned_tree_entries: 100,
+        deadline: Some(Duration::from_secs(2)),
+    });
+    let res = eval_revset(&store, &tight_ctx, "main@595..main@600").unwrap();
+    assert_eq!(res.len(), 5);
+    assert_eq!(res[0], revs[599]);
+    assert_eq!(res[4], revs[595]);
+
+    // `ancestors(main@600) & ~ancestors(main@596)` uses the exact same lazy ancestry diff.
+    let diff_res = eval_revset(&store, &tight_ctx, "ancestors(main@600) & ~ancestors(main@596)").unwrap();
+    assert_eq!(diff_res.len(), 4);
+    assert_eq!(diff_res[0], revs[599]);
+
+    // Streaming limit stops traversal cleanly within tight commit budget!
+    let limited = wot_revset::eval_revset_bounded(&store, &tight_ctx, "ancestors(main@600)", 3).unwrap();
+    assert_eq!(limited, vec![revs[599], revs[598], revs[597]]);
 }

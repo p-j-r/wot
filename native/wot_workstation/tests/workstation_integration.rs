@@ -1897,6 +1897,8 @@ async fn daemon_ipc_api_call_binary_streaming_and_agent_grant_isolation() {
         login_key_fp: [0u8; 32],
         login_ns: 1,
         hw_flags: 0,
+        auth_method_u8: 0,
+        channel_u8: 2,
     };
     KvPrincipalDirectory::new(store.as_ref())
         .put_session(agent_tok, &agent_sess_rec)

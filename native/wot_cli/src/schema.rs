@@ -517,6 +517,57 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         summary: "Post a review comment on a change or specific file line",
     },
     CommandMeta {
+        name: "issue",
+        canonical: "wot issue",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        requires_user_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        agent_restrictions: "issue:read/create/comment/link allowed with grant; triage labels/assignees, close, and reopen require opt-in forge grant",
+        summary: "Manage issues linked to changes (list, view, create, edit, comment, link, close, reopen)",
+    },
+    CommandMeta {
+        name: "discuss",
+        canonical: "wot discuss",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        requires_user_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        agent_restrictions: "discussion:read/comment allowed with grant; accept-answer, promote, and lock require opt-in forge grant",
+        summary: "Manage Q&A, RFC, and general discussion threads",
+    },
+    CommandMeta {
+        name: "attach",
+        canonical: "wot attach",
+        aliases: &[],
+        category: CommandCategory::ReviewChecksLanding,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: true,
+        requires_owner_session: false,
+        requires_user_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        agent_restrictions: "attachment:read and quota-limited upload allowed with grant; purge requires human + hardware step-up",
+        summary: "Upload, inspect, or download CAS attachments for threads and review comments",
+    },
+    CommandMeta {
         name: "approve",
         canonical: "wot approve",
         aliases: &[],
@@ -738,6 +789,23 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         supports_dry_run: false,
         agent_restrictions: "Brain owner human session required (WOT_AGENT_TOKEN refused)",
         summary: "Physically purge a blob across brain and workstations",
+    },
+    CommandMeta {
+        name: "kek",
+        canonical: "wot kek",
+        aliases: &[],
+        category: CommandCategory::AdminOwner,
+        audience: CommandAudience::OwnerOnly,
+        safe_for_agents: false,
+        mutates_state: true,
+        works_in_plain_mode: false,
+        requires_brain: false,
+        requires_owner_session: true,
+        requires_user_session: true,
+        supports_json: true,
+        supports_dry_run: false,
+        agent_restrictions: "Brain owner human session required for rewrap (init and rotate run locally offline)",
+        summary: "Initialize, rotate, and rewrap external S3 media encryption keyfiles",
     },
     CommandMeta {
         name: "flaky",
@@ -1114,6 +1182,111 @@ pub fn build_schema_json(
         "categories": categories,
         "commands": commands,
     })
+}
+
+/// Topic filter for `wot schema --api [TOPIC]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+#[value(rename_all = "kebab-case")]
+pub enum ApiSchemaTopic {
+    All,
+    Rpc,
+    Batch,
+    Events,
+    Errors,
+    Forge,
+    Media,
+    Auth,
+}
+
+/// Emit sliced API schema JSON for web/CLI/agent consumption (`wot_proto` single IR).
+#[must_use]
+pub fn build_api_schema_json(topic: ApiSchemaTopic) -> serde_json::Value {
+    let ir = wot_proto::schema::build_api_schema_ir();
+    match topic {
+        ApiSchemaTopic::All => wot_proto::schema::generate_json_schema(),
+        ApiSchemaTopic::Rpc => serde_json::json!({
+            "topic": "rpc",
+            "version": ir.schema_version,
+            "wireProtocolVersion": ir.wire_protocol_version,
+            "ops": ir.ops,
+        }),
+        ApiSchemaTopic::Batch => {
+            let batch_ops: Vec<_> = ir
+                .ops
+                .iter()
+                .filter(|op| op.batch_cost.is_some())
+                .collect();
+            serde_json::json!({
+                "topic": "batch",
+                "version": ir.schema_version,
+                "maxBatchItems": ir.max_batch_items,
+                "maxBatchCost": ir.max_batch_cost,
+                "batchOps": batch_ops,
+            })
+        }
+        ApiSchemaTopic::Events => serde_json::json!({
+            "topic": "events",
+            "version": ir.schema_version,
+            "sseEvents": ir.sse_events,
+        }),
+        ApiSchemaTopic::Errors => serde_json::json!({
+            "topic": "errors",
+            "version": ir.schema_version,
+            "wireErrors": ir.wire_errors,
+            "edgeErrors": ir.edge_errors,
+            "exitCodes": exit_code_entries(),
+        }),
+        ApiSchemaTopic::Forge => {
+            let ops: Vec<_> = ir
+                .ops
+                .iter()
+                .filter(|op| op.name.starts_with("thread_") || op.name == "comment" || op.name == "comments")
+                .collect();
+            let events: Vec<_> = ir
+                .sse_events
+                .iter()
+                .filter(|ev| ev.event.starts_with("issue_") || ev.event.starts_with("discussion_") || ev.event == "review_comment")
+                .collect();
+            serde_json::json!({
+                "topic": "forge",
+                "version": ir.schema_version,
+                "ops": ops,
+                "sseEvents": events,
+            })
+        }
+        ApiSchemaTopic::Media => {
+            let ops: Vec<_> = ir
+                .ops
+                .iter()
+                .filter(|op| op.name.starts_with("attachment_") || op.name == "stream_blob")
+                .collect();
+            let events: Vec<_> = ir
+                .sse_events
+                .iter()
+                .filter(|ev| ev.event == "attachment_purged" || ev.event == "purge_epoch_advanced")
+                .collect();
+            serde_json::json!({
+                "topic": "media",
+                "version": ir.schema_version,
+                "ops": ops,
+                "sseEvents": events,
+            })
+        }
+        ApiSchemaTopic::Auth => {
+            let ops: Vec<_> = ir
+                .ops
+                .iter()
+                .filter(|op| op.name.contains("auth") || op.name.contains("login") || op.name.contains("session"))
+                .collect();
+            serde_json::json!({
+                "topic": "auth",
+                "version": ir.schema_version,
+                "ops": ops,
+                "requiresHumanStepupCodes": ["hardware_key_required", "user_session_required"],
+            })
+        }
+    }
 }
 
 /// Topic selector for `wot guide --topic <TOPIC>`.

@@ -408,6 +408,171 @@ jobs:
             dist/*.zip
             dist/*.zip.sha256
 
+  web:
+    name: Web Gateway Bundle (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Determine release version and target
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            if [ -z "$raw" ]; then
+              raw="0.3.0-${GITHUB_SHA::7}"
+            fi
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          version="${raw#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "target=${{ matrix.target }}" >> "$GITHUB_OUTPUT"
+
+      - name: Build wot-web binary
+        working-directory: native
+        run: cargo build --release -p wot_web --target "${{ matrix.target }}"
+
+      - name: Assemble wot-web archive and checksum (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          target="${{ steps.meta.outputs.target }}"
+          pkg="wot-web-${version}-${target}"
+          stage="stage/${pkg}"
+
+          mkdir -p "${stage}/bin" "${stage}/config" "${stage}/docs" dist
+          cp "native/target/${target}/release/wot-web" "${stage}/bin/wot-web"
+          chmod +x "${stage}/bin/wot-web"
+          cp config/wot-web.toml "${stage}/config/wot-web.toml"
+          cp docs/operator-guide.md "${stage}/docs/operator-guide.md"
+
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+          (
+            cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            else
+              shasum -a 256 "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Assemble wot-web archive and checksum (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = "${{ steps.meta.outputs.version }}"
+          $target = "${{ steps.meta.outputs.target }}"
+          $pkg = "wot-web-$version-$target"
+          $stage = "stage/$pkg"
+
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/config", "$stage/docs", "dist" | Out-Null
+          Copy-Item "native/target/$target/release/wot-web.exe" "$stage/bin/wot-web.exe" -Force
+          Copy-Item "config/wot-web.toml" "$stage/config/wot-web.toml" -Force
+          Copy-Item "docs/operator-guide.md" "$stage/docs/operator-guide.md" -Force
+
+          $zipRel = "dist/$pkg.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipRel -Force
+          $hash = (Get-FileHash -LiteralPath $zipRel -Algorithm SHA256).Hash.ToLowerInvariant()
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "$pkg.zip.sha256"), "$hash  $pkg.zip`n", $utf8)
+
+      - name: Upload wot-web release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-${{ matrix.target }}
+          retention-days: 1
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+            dist/*.zip
+            dist/*.zip.sha256
+
+  web-ui:
+    name: Signed Web Forge UI (Linux Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Determine release version
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            raw="${{ inputs.version }}"
+            if [ -z "$raw" ]; then
+              raw="0.3.0-${GITHUB_SHA::7}"
+            fi
+          else
+            raw="${GITHUB_REF_NAME}"
+          fi
+          version="${raw#v}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify signed Web UI bundle
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+          npm test
+
+      - name: Assemble wot-web-ui archive and checksum
+        shell: bash
+        run: |
+          version="${{ steps.meta.outputs.version }}"
+          pkg="wot-web-ui-${version}"
+          stage="stage/${pkg}"
+          mkdir -p "${stage}/dist" dist
+          cp -RPp web/dist/. "${stage}/dist/"
+          cp web/src/api/wot-api.schema.json "${stage}/wot-api.schema.json"
+          tar -C stage -czf "dist/${pkg}.tar.gz" "${pkg}"
+          (
+            cd dist
+            sha256sum "${pkg}.tar.gz" > "${pkg}.tar.gz.sha256"
+          )
+
+      - name: Upload wot-web-ui artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web-ui
+          retention-days: 1
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
   vsix:
     name: VSCodium Extension (.vsix)
     runs-on: ubuntu-latest
@@ -463,7 +628,7 @@ jobs:
 
   publish:
     name: Publish Release Bundle
-    needs: [client, server, node, vsix]
+    needs: [client, server, node, web, web-ui, vsix]
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts

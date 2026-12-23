@@ -5,6 +5,8 @@ pub mod casefold;
 pub mod cbor;
 pub mod change_id;
 pub mod fastcdc;
+#[cfg(feature = "kek")]
+pub mod kek;
 pub mod objects;
 pub mod paths;
 pub mod principal;
@@ -34,7 +36,8 @@ pub use paths::{
     MAX_TREE_ENTRIES, PathValidationError, ProtectedPathMatcher, SENTINEL_WOT_WS,
     TreeAuditWarnings, WindowsUnsafePath, audit_tree_paths, check_windows_unsafe,
     is_builtin_protected_path, is_forbidden_git_component, is_forbidden_wot_ws_component,
-    validate_raw_repo_path_bytes, validate_repo_id, validate_repo_path, validate_symlink_target,
+    validate_raw_repo_path_bytes, validate_repo_id, validate_repo_path,
+    validate_strict_api_path, validate_symlink_target,
 };
 pub use principal::{
     ByChain, DEFAULT_HARDWARE_LOGIN_FRESH_SECS, DelegationGrant, PrincipalError, PrincipalKind,

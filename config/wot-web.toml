@@ -1,0 +1,88 @@
+# Optional Standalone Wot Web Forge & Hardened Gateway Configuration
+#
+# Usage: wot-web --config config/wot-web.toml
+# Disabled by default (`enabled = false`). Keep `wot-web` isolated from `wotd` and `wot-engine`
+# storage internals; communicate over local Unix socket / Named Pipe or SPKI-pinned TLS 1.3 (:9443).
+
+[web]
+enabled = false                         # Explicit opt-in required
+listen_addr = "127.0.0.1:8443"
+tls_mode = "pem"                        # "pem" | "acme" | "plain_loopback_only" (refuses non-loopback)
+tls_cert_path = ""
+tls_key_path = ""
+public_origin = ""                      # REQUIRED if enabled = true; startup fails closed if empty
+blob_sandbox_origin = ""                # Optional isolated origin for sandboxed preview assets
+trusted_proxies = []                    # Explicit CIDR allowlist; empty ignores X-Forwarded-* headers
+max_rpc_body_bytes = 4194304            # 4 MiB
+max_batch_ops = 16
+max_batch_cost = 32
+max_concurrent_streams_per_conn = 16
+http2_max_reset_streams_per_min = 60
+max_sse_per_user = 4
+static_dir = ""                         # Directory holding built UI (`wot-web-ui`) and signed manifest
+static_manifest_pubkey_hex = ""         # 64-hex Ed25519 verifying key pinning static_manifest.json
+
+[web.auth]
+cookie_name = "__Host-wot_session"
+session_ttl_secs = 43200                # 12h absolute
+session_idle_secs = 7200                # 2h idle
+max_sessions_per_user = 16
+webauthn_rp_id = ""
+webauthn_rp_name = "Wot Forge"
+webauthn_allow_synced_passkeys_for_owner_actions = false
+allow_bearer_header = true
+allow_anonymous_read = false
+
+[web.auth.oidc]
+enabled = false                         # Requires static issuer/jwks_uri, PKCE S256, {issuer,sub} binding
+issuer = ""
+jwks_uri = ""
+client_id = ""
+
+[web.rate_limit]
+enabled = true
+auth_rpm_per_ip = 20
+unauth_rpm_per_ip = 60
+rpc_weighted_rpm_per_user = 600
+sensitive_read_rpm_per_user = 120
+upload_rpm_per_user = 30
+upload_bytes_per_hour_per_user = 1073741824
+
+[web.media]
+backend = "cas"                         # "cas" | "s3" | "hybrid"
+max_attachment_bytes = 67108864         # 64 MiB default CAS attachment cap (max 268435456)
+s3_threshold_bytes = 67108864           # In "hybrid" mode, spill >64 MiB uploads to S3/R2
+allowed_mime_types = [
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "text/plain",
+  "application/pdf",
+  "video/mp4",
+  "video/webm",
+  "application/zip",
+]
+inline_mime_types = ["image/png", "image/jpeg", "image/webp", "image/gif"]
+
+[web.media.s3]
+enabled = false
+endpoint = ""
+region = "auto"
+bucket = ""
+prefix = "wot-attachments/"
+force_path_style = true
+access_key_id_env = "WOT_S3_ACCESS_KEY_ID"
+secret_access_key_env = "WOT_S3_SECRET_ACCESS_KEY"
+kek_source = "keyfile"                  # "keyfile" | "kms"
+kek_path = "/etc/wotd/media.kek"        # Atomic 0600 sealed keyfile (`wot kek init`)
+delivery_mode = "proxy"                 # "proxy" | "direct_encrypted"
+presign_ttl_secs = 60
+allow_insecure_http = false
+allow_private_endpoints = false
+
+[web.upstream]
+wotd_unix_socket = "/var/run/wotd/api.sock"
+# wotd_tls_addr = "127.0.0.1:9443"
+brain_ed25519_pubkey = ""
+# engine_read_sock = "/var/run/wotd/engine-read.sock"

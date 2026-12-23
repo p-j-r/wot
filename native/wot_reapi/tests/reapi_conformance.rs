@@ -85,6 +85,8 @@ fn seed_user_session(store: &dyn StoreBackend, user_id: &str, token: &str) {
             login_key_fp: [0u8; 32],
             login_ns: 1_700_000_000_000_000_000,
             hw_flags: 0,
+            auth_method_u8: 0,
+            channel_u8: 0,
         },
     )
     .expect("put_session");
@@ -1527,6 +1529,8 @@ async fn cas_and_bytestream_enforce_bearer_auth_acls_grants_and_repo_id_fail_clo
             login_key_fp: [0u8; 32],
             login_ns: 1_700_000_000_000_000_000,
             hw_flags: 0,
+            auth_method_u8: 0,
+            channel_u8: 0,
         },
     )
     .unwrap();
@@ -1549,6 +1553,8 @@ async fn cas_and_bytestream_enforce_bearer_auth_acls_grants_and_repo_id_fail_clo
             login_key_fp: [0u8; 32],
             login_ns: 1_700_000_000_000_000_000,
             hw_flags: 0,
+            auth_method_u8: 0,
+            channel_u8: 2,
         },
     )
     .unwrap();

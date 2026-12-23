@@ -7,7 +7,7 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use thiserror::Error;
 use wot_proto::WireErrorCode;
 
-use crate::casefold::{CaseCollision, detect_case_collisions};
+use crate::casefold::{CaseCollision, detect_case_collisions, nfc_case_fold};
 
 /// Maximum entries permitted in a repository tree snapshot (§4.3, §22.1).
 pub const MAX_TREE_ENTRIES: usize = 250_000;
@@ -235,6 +235,39 @@ pub fn validate_repo_path(path: &str) -> Result<Vec<&str>, PathValidationError> 
     Ok(parts)
 }
 
+/// Strictly validate an API ingress path (`read`, `stat`, `list`, `commit`, `blame`, etc.).
+///
+/// Rejects `.`, `..`, empty components (`//`), leading/trailing `/` (except exact `""` or `"/"`
+/// when `allow_empty_dir == true`), backslashes `\`, Windows drive prefixes (`C:...`), ASCII control
+/// characters (`< 0x20` / `0x7f`), NUL bytes, and `.git` / `.wot-ws` components.
+pub fn validate_strict_api_path(
+    path: &str,
+    allow_empty_dir: bool,
+) -> Result<String, PathValidationError> {
+    if allow_empty_dir && (path.is_empty() || path == "/") {
+        return Ok(String::new());
+    }
+    if path.is_empty() {
+        return Err(PathValidationError::InvalidPath {
+            path: String::new(),
+            reason: "empty path".to_owned(),
+        });
+    }
+    if path.contains('\\') || has_windows_drive_prefix(path) {
+        return Err(PathValidationError::InvalidPath {
+            path: path.to_owned(),
+            reason: "backslashes and drive prefixes are forbidden in API paths".to_owned(),
+        });
+    }
+    if path.chars().any(|ch| (ch as u32) < 0x20 || ch == '\x7f') {
+        return Err(PathValidationError::InvalidPath {
+            path: path.to_owned(),
+            reason: "control characters are forbidden in API paths".to_owned(),
+        });
+    }
+    Ok(validate_repo_path(path)?.join("/"))
+}
+
 /// Validate raw path bytes (allowing non-UTF-8 on git import while still enforcing
 /// NUL, `.`, `..`, empty components, `.git*`, and `.wot-ws`).
 pub fn validate_raw_repo_path_bytes(raw_path: &[u8]) -> Result<(), PathValidationError> {
@@ -458,14 +491,25 @@ impl ProtectedPathMatcher {
     }
 }
 
-/// Check built-in protected path rules: `(^|.*/)OWNERS$`, `.wot/**`.
+/// Check built-in protected path rules: `(^|.*/)OWNERS$` and `.wot/**`
+/// (case-folded and normalized across `/`, `\`, `.`, and `..` segments).
 #[must_use]
 pub fn is_builtin_protected_path(path: &str) -> bool {
-    let trimmed = path.trim_start_matches('/');
-    if trimmed == "OWNERS" || trimmed.ends_with("/OWNERS") {
+    let mut stack: Vec<String> = Vec::new();
+    for raw_comp in path.split(['/', '\\']) {
+        if raw_comp.is_empty() || raw_comp == "." {
+            continue;
+        }
+        if raw_comp == ".." {
+            let _ = stack.pop();
+            continue;
+        }
+        stack.push(nfc_case_fold(raw_comp));
+    }
+    if stack.first().is_some_and(|first| first == ".wot") {
         return true;
     }
-    if trimmed == ".wot" || trimmed.starts_with(".wot/") {
+    if stack.last().is_some_and(|last| last == "owners") {
         return true;
     }
     false
@@ -578,13 +622,43 @@ mod tests {
     fn protected_path_matcher_covers_builtin_and_custom_globs() {
         let matcher = ProtectedPathMatcher::new(["infra/**", "*.pem"]).unwrap();
         assert!(matcher.is_protected("OWNERS"));
+        assert!(matcher.is_protected("owners"));
         assert!(matcher.is_protected("apps/wot_core/OWNERS"));
+        assert!(matcher.is_protected("apps/wot_core/Owners"));
+        assert!(matcher.is_protected("foo/../OWNERS"));
+        assert!(matcher.is_protected("./OWNERS"));
         assert!(!matcher.is_protected("apps/OWNERS_GUIDE.md"));
         assert!(matcher.is_protected(".wot/config.toml"));
+        assert!(matcher.is_protected(".WoT/config.toml"));
+        assert!(matcher.is_protected(".wot//config.toml"));
         assert!(matcher.is_protected(".wot/checks/cargo-test.toml"));
         assert!(matcher.is_protected("infra/prod/main.tf"));
         assert!(matcher.is_protected("certs/key.pem"));
         assert!(!matcher.is_protected("src/lib.rs"));
+    }
+
+    #[test]
+    fn strict_api_path_rejects_traversal_backslash_drive_and_control_chars() {
+        assert_eq!(validate_strict_api_path("src/lib.rs", false).unwrap(), "src/lib.rs");
+        assert_eq!(validate_strict_api_path("/", true).unwrap(), "");
+        assert_eq!(validate_strict_api_path("", true).unwrap(), "");
+        for bad in [
+            "",
+            "/",
+            "/etc/passwd",
+            "foo/../OWNERS",
+            "./OWNERS",
+            ".wot//config.toml",
+            "a\\b",
+            "C:foo.txt",
+            "a\nb.txt",
+            "a\x7fb.txt",
+        ] {
+            assert!(
+                validate_strict_api_path(bad, false).is_err(),
+                "expected strict API path `{bad}` to be rejected"
+            );
+        }
     }
 
     #[test]

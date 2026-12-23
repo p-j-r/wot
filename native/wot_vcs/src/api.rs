@@ -17,6 +17,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -31,13 +32,13 @@ use wot_merge::{
 };
 use wot_model::{
     ByChain, ChangeId, ChangeStatus, ChangedEntry, ChangedOp, CoAuthor, EntryId, EntryKind,
-    OpenChangeIndex, PrincipalKind, ProtectedPathMatcher, Provenance, RevisionObject,
-    SessionContext, Timestamps, TreeEntry, TreeObject, Verdict, WotObject, check_owner_action,
-    parse_diagnostics_json, validate_repo_path,
+    OpenChangeIndex, PrincipalKind, ProtectedPathMatcher, Provenance, RESERVED_BRAIN_USER_ID,
+    RevisionObject, SessionContext, Timestamps, TreeEntry, TreeObject, Verdict, WotObject,
+    check_owner_action, parse_diagnostics_json, validate_repo_path, validate_strict_api_path,
 };
 use wot_proto::{AtSelector, ObjectId, WireErrorCode};
 use wot_store::fjall_kv::{MainSeqEntry, export_names_key, review_comments_key};
-use wot_store::{KvPartition, StoreBackend};
+use wot_store::{KvPartition, StoreBackend, WriteBatch};
 
 use crate::traits::{
     Approval, AuditEvent, AuditEventSink, ChangeMeta, CheckExecutor, CheckOutcome,
@@ -85,6 +86,7 @@ impl From<AtSelector> for At {
     fn from(a: AtSelector) -> Self {
         match a {
             AtSelector::Main(n) => Self::MainSeq(n),
+            AtSelector::MainTip => Self::MainTip,
             AtSelector::Rev(id) => Self::Rev(id),
             AtSelector::Change(u) => Self::Change(ChangeId::from(u)),
             AtSelector::KToZ(p) => Self::KToZ(p),
@@ -367,7 +369,7 @@ fn utf8(p: &[u8]) -> String {
     String::from_utf8_lossy(p).into_owned()
 }
 
-fn is_agent(c: &SessionContext) -> bool {
+pub(crate) fn is_agent(c: &SessionContext) -> bool {
     c.principal_kind == PrincipalKind::AgentSession
         || c.via.iter().any(|v| v.kind == PrincipalKind::AgentSession)
 }
@@ -385,7 +387,7 @@ fn entry_oid(e: &TreeEntry) -> Option<ObjectId> {
     }
 }
 
-fn changed_paths(changed: &[ChangedEntry]) -> Vec<String> {
+pub(crate) fn changed_paths(changed: &[ChangedEntry]) -> Vec<String> {
     let mut out = BTreeSet::new();
     for c in changed {
         out.insert(utf8(&c.path));
@@ -404,7 +406,7 @@ fn conflict_paths(changed: &[ChangedEntry]) -> Vec<String> {
         .collect()
 }
 
-fn status_str(s: ChangeStatus) -> &'static str {
+pub(crate) fn status_str(s: ChangeStatus) -> &'static str {
     match s {
         ChangeStatus::Open => "open",
         ChangeStatus::Landing => "landing",
@@ -829,7 +831,7 @@ impl<'s> WotVcsEngine<'s> {
         Ok(ctx)
     }
 
-    fn ensure_active(&self, c: &SessionContext) -> VcsResult<()> {
+    pub(crate) fn ensure_active(&self, c: &SessionContext) -> VcsResult<()> {
         if c.revoked || self.now() >= c.expires_ns {
             return Err(VcsError::new(
                 WireErrorCode::Unauthenticated,
@@ -839,18 +841,26 @@ impl<'s> WotVcsEngine<'s> {
         Ok(())
     }
 
-    pub(crate) fn check_repo(&self, c: &SessionContext, repo: &str) -> VcsResult<()> {
+    pub fn check_repo(&self, c: &SessionContext, repo: &str) -> VcsResult<()> {
         self.ensure_active(c)?;
         if repo.is_empty() || repo.len() > 1024 || repo.contains('\0') {
             return Err(VcsError::invalid("invalid repository id"));
         }
-        if let wot_model::RepoScope::Allow(set) = &c.grant.repos
-            && !set.contains(repo)
-        {
-            return Err(VcsError::new(
-                WireErrorCode::GrantDenied,
-                format!("this session's grant does not include repository `{repo}`"),
-            ));
+        if c.user_id != RESERVED_BRAIN_USER_ID {
+            if let wot_model::RepoScope::Allow(set) = &c.grant.repos
+                && !set.contains(repo)
+            {
+                return Err(VcsError::new(
+                    WireErrorCode::GrantDenied,
+                    format!("this session's grant does not include repository `{repo}`"),
+                ));
+            }
+            if !self.cfg.acls.has_repo_access(repo, &c.user_id) {
+                return Err(VcsError::new(
+                    WireErrorCode::AclDenied,
+                    format!("access lists do not allow `{}` to access repository `{repo}`", c.user_id),
+                ));
+            }
         }
         Ok(())
     }
@@ -861,7 +871,7 @@ impl<'s> WotVcsEngine<'s> {
         c.grant.allows_read(repo, path) && self.cfg.acls.can_read(repo, &c.user_id, path)
     }
 
-    fn check_read(&self, c: &SessionContext, repo: &str, path: &str) -> VcsResult<()> {
+    pub(crate) fn check_read(&self, c: &SessionContext, repo: &str, path: &str) -> VcsResult<()> {
         if !c.grant.allows_read(repo, path) {
             return Err(VcsError::new(
                 WireErrorCode::GrantDenied,
@@ -904,7 +914,8 @@ impl<'s> WotVcsEngine<'s> {
 
     pub(crate) fn check_changed_writable(&self, c: &SessionContext, repo: &str, changed: &[ChangedEntry], protected: &ProtectedPathMatcher) -> VcsResult<()> {
         for p in changed_paths(changed) {
-            self.check_write(c, repo, &p, protected)?;
+            let strict = norm_path(&p)?;
+            self.check_write(c, repo, &strict, protected)?;
         }
         Ok(())
     }
@@ -928,7 +939,7 @@ impl<'s> WotVcsEngine<'s> {
             .any(|p| self.can_read(c, repo, &p))
     }
 
-    fn brain_owners(&self) -> VcsResult<Vec<String>> {
+    pub(crate) fn brain_owners(&self) -> VcsResult<Vec<String>> {
         let mut out: BTreeSet<String> = self.cfg.brain_owners.iter().cloned().collect();
         out.extend(KvPrincipalDirectory::new(self.store).brain_owners()?);
         Ok(out.into_iter().collect())
@@ -957,7 +968,7 @@ impl<'s> WotVcsEngine<'s> {
         self.cfg.hardware_key_for_owner_actions || tc.owners.config.access.hardware_key_for_owner_actions
     }
 
-    fn is_root_owner(&self, tc: &TipConfig, user: &str) -> VcsResult<bool> {
+    pub(crate) fn is_root_owner(&self, tc: &TipConfig, user: &str) -> VcsResult<bool> {
         Ok(tc
             .owners
             .is_root_owner(user, Some(&self.cfg.acls.groups), &self.brain_owners()?))
@@ -1055,7 +1066,7 @@ impl<'s> WotVcsEngine<'s> {
         })
     }
 
-    fn change_tip(&self, repo: &str, cid: &ChangeId) -> VcsResult<(ChangeMeta, ObjectId)> {
+    pub(crate) fn change_tip(&self, repo: &str, cid: &ChangeId) -> VcsResult<(ChangeMeta, ObjectId)> {
         let meta = read_change_meta(self.store, repo, cid)?
             .ok_or_else(|| VcsError::not_found(format!("change {} not found", cid.to_k_to_z())))?;
         let tip = meta
@@ -1156,6 +1167,7 @@ impl<'s> WotVcsEngine<'s> {
             let mut ed = TreeEditor::new(self.store, &base_tree)?;
             for (k, val) in entries {
                 let wot_model::CborValue::Text(path) = k else { continue };
+                let path = norm_path(path)?;
                 let mut er = reader(val)?;
                 let kind = req(&mut er, 0)?.as_u8()?;
                 match (kind, er.take_opt(1)) {
@@ -1169,10 +1181,10 @@ impl<'s> WotVcsEngine<'s> {
                         } else {
                             write_blob_bytes(self.store, b)?
                         };
-                        ed.set(path, TreeEntry { name: Vec::new(), kind: ek, id: EntryId::Wot(id), size })?;
+                        ed.set(&path, TreeEntry { name: Vec::new(), kind: ek, id: EntryId::Wot(id), size })?;
                     }
                     _ => {
-                        ed.remove(path)?;
+                        ed.remove(&path)?;
                     }
                 }
             }
@@ -1251,11 +1263,8 @@ impl WotVcsEngine<'_> {
     /// `read(repo, path, at)`: ACL-checked before the tree walk; never by object ID.
     pub fn read(&self, repo: &str, path: &str, at: &At, c: &SessionContext) -> VcsResult<ReadView> {
         self.check_repo(c, repo)?;
-        let comps = split_path(path)?;
-        if comps.is_empty() {
-            return Err(VcsError::invalid("the repository root is a directory; use `list`"));
-        }
-        let norm = comps.join("/");
+        let norm = norm_path(path)?;
+        let comps: Vec<&str> = norm.split('/').collect();
         self.check_read(c, repo, &norm)?;
         let r = self.resolve_at(repo, at, c)?;
         let e = lookup_entry(self.store, &r.tree, &comps)?
@@ -1338,8 +1347,8 @@ impl WotVcsEngine<'_> {
     /// `list(repo, dir, at)`: entries the caller may not read are skipped.
     pub fn list(&self, repo: &str, dir: &str, at: &At, c: &SessionContext) -> VcsResult<Vec<DirEntryView>> {
         self.check_repo(c, repo)?;
-        let comps = if dir == "/" { Vec::new() } else { split_path(dir)? };
-        let norm = comps.join("/");
+        let norm = norm_dir_path(dir)?;
+        let comps: Vec<&str> = if norm.is_empty() { Vec::new() } else { norm.split('/').collect() };
         if !self.may_read_below(c, repo, &norm) {
             self.check_read(c, repo, &norm)?;
         }
@@ -1372,8 +1381,8 @@ impl WotVcsEngine<'_> {
     /// `stat(repo, path, at)`.
     pub fn stat(&self, repo: &str, path: &str, at: &At, c: &SessionContext) -> VcsResult<StatView> {
         self.check_repo(c, repo)?;
-        let comps = if path == "/" { Vec::new() } else { split_path(path)? };
-        let norm = comps.join("/");
+        let norm = norm_dir_path(path)?;
+        let comps: Vec<&str> = if norm.is_empty() { Vec::new() } else { norm.split('/').collect() };
         if !(comps.is_empty() && self.may_read_below(c, repo, "")) {
             self.check_read(c, repo, &norm)?;
         }
@@ -1393,11 +1402,13 @@ impl WotVcsEngine<'_> {
     pub fn diff(&self, repo: &str, a: &At, b: &At, paths: Option<&[String]>, c: &SessionContext) -> VcsResult<Vec<ChangedView>> {
         let ra = self.resolve_at(repo, a, c)?;
         let rb = self.resolve_at(repo, b, c)?;
+        let norm_filters = paths
+            .map(|ps| ps.iter().map(|f| norm_filter_path(f)).collect::<VcsResult<Vec<String>>>())
+            .transpose()?;
         let changed = compute_changed_entries(self.store, ra.tree, rb.tree)?;
         let selected = |p: &str| {
-            paths.is_none_or(|ps| {
+            norm_filters.as_ref().is_none_or(|ps| {
                 ps.iter().any(|f| {
-                    let f = f.trim_matches('/');
                     f.is_empty() || p == f || p.starts_with(&format!("{f}/"))
                 })
             })
@@ -1546,7 +1557,10 @@ impl WotVcsEngine<'_> {
         if let Some((seq, _)) = mains.last() {
             self.fence(repo, *seq)?;
         }
-        let mut ctx = wot_revset::EvalContext::new(repo).with_user(&c.user_id);
+        let can_read_fn = |p: &str| self.can_read(c, repo, p);
+        let mut ctx = wot_revset::EvalContext::new(repo)
+            .with_user(&c.user_id)
+            .with_acl_filter(&can_read_fn);
         if let Some(cid) = current_change {
             ctx = ctx.with_current_change(cid);
         }
@@ -1563,8 +1577,10 @@ impl WotVcsEngine<'_> {
                 }
             }
             Err(revset_err) => {
-                let comps = split_path(revset_or_path).map_err(|_| VcsError::from(revset_err))?;
-                let norm = comps.join("/");
+                if matches!(revset_err, wot_revset::RevsetError::BudgetExceeded(_)) {
+                    return Err(VcsError::from(revset_err));
+                }
+                let norm = norm_path(revset_or_path).map_err(|_| VcsError::from(revset_err))?;
                 self.check_read(c, repo, &norm)?;
                 let mut seqs = wot_derived::get_path_history(self.store, repo, &norm)?;
                 seqs.sort_unstable_by(|a, b| b.cmp(a));
@@ -1589,18 +1605,32 @@ impl WotVcsEngine<'_> {
 
     /// `blame(repo, path, at)`.
     pub fn blame(&self, repo: &str, path: &str, at: &At, c: &SessionContext) -> VcsResult<Vec<wot_derived::BlameLine>> {
+        self.blame_range(repo, path, at, None, None, c)
+    }
+
+    /// `blame_range(repo, path, at, start_line, end_line)` enforcing file size and span caps.
+    pub fn blame_range(
+        &self,
+        repo: &str,
+        path: &str,
+        at: &At,
+        start_line: Option<u32>,
+        end_line: Option<u32>,
+        c: &SessionContext,
+    ) -> VcsResult<Vec<wot_derived::BlameLine>> {
         self.check_repo(c, repo)?;
-        let norm = split_path(path)?.join("/");
+        let norm = norm_path(path)?;
         self.check_read(c, repo, &norm)?;
         let r = self.resolve_at(repo, at, c)?;
-        match (r.main_seq, r.rev) {
+        let lines = match (r.main_seq, r.rev) {
             (Some(n), Some(_)) if n > 0 => {
                 self.fence(repo, n)?;
-                Ok(wot_derived::blame_at_main_seq(self.store, repo, &norm, n)?)
+                wot_derived::blame_at_main_seq(self.store, repo, &norm, n)?
             }
-            (_, Some(rev)) => Ok(wot_derived::blame_at_revision(self.store, repo, &norm, rev)?),
-            _ => Err(VcsError::not_found(format!("`{norm}` has no history at {at}"))),
-        }
+            (_, Some(rev)) => wot_derived::blame_at_revision(self.store, repo, &norm, rev)?,
+            _ => return Err(VcsError::not_found(format!("`{norm}` has no history at {at}"))),
+        };
+        Ok(wot_derived::slice_blame_lines(lines, start_line, end_line)?)
     }
 
     /// `merge_base(repo, a, b)`.
@@ -1625,13 +1655,22 @@ impl WotVcsEngine<'_> {
         }
         let all = scan_change_metas(self.store, repo)?;
         let idx = self.open_index(repo)?;
+        let readable_change = |m: &ChangeMeta| -> bool {
+            if c.user_id == RESERVED_BRAIN_USER_ID || m.owner_user_id == c.user_id {
+                return true;
+            }
+            let Some(tip) = m.tip() else { return true };
+            let Ok(rev) = self.rev(&tip) else { return false };
+            let ps = changed_paths(&rev.changed);
+            ps.is_empty() || ps.iter().any(|path| self.can_read(c, repo, path))
+        };
         let matches = |c: &ChangeId| c.to_k_to_z().starts_with(p);
         let open: Vec<&(ChangeId, ChangeMeta)> = all
             .iter()
-            .filter(|(c, m)| matches(c) && matches!(m.status, ChangeStatus::Open | ChangeStatus::Landing | ChangeStatus::WaitingOnParent))
+            .filter(|(cid, m)| matches(cid) && matches!(m.status, ChangeStatus::Open | ChangeStatus::Landing | ChangeStatus::WaitingOnParent) && readable_change(m))
             .collect();
         let chosen: Vec<&(ChangeId, ChangeMeta)> = if open.is_empty() {
-            all.iter().filter(|(c, _)| matches(c)).collect()
+            all.iter().filter(|(cid, m)| matches(cid) && readable_change(m)).collect()
         } else {
             open
         };
@@ -1650,19 +1689,37 @@ impl WotVcsEngine<'_> {
 
     /// `search(repo, regex, at, paths?)`: ACL filtering happens before ranking/counting.
     pub fn search(&self, repo: &str, regex: &str, at: &At, paths: Option<&[String]>, c: &SessionContext) -> VcsResult<Vec<wot_search::SearchHit>> {
+        Ok(self.search_bounded(repo, regex, at, paths, None, c)?.hits)
+    }
+
+    /// Bounded search (`limit <= 200` with early-stop and `truncated` flag, §3.1).
+    pub fn search_bounded(
+        &self,
+        repo: &str,
+        regex: &str,
+        at: &At,
+        paths: Option<&[String]>,
+        limit: Option<usize>,
+        c: &SessionContext,
+    ) -> VcsResult<wot_search::SearchOutput> {
+        let norm_paths = paths
+            .map(|ps| ps.iter().map(|p| norm_filter_path(p)).collect::<VcsResult<Vec<String>>>())
+            .transpose()?;
         let r = self.resolve_at(repo, at, c)?;
         if let Some(n) = r.main_seq {
             self.fence(repo, n)?;
         }
         let sel = self.at_selector(repo, at, &r);
-        Ok(wot_search::search(
+        Ok(wot_search::search_bounded(
             self.store,
             &AclAdapter(&self.cfg.acls),
             c,
             repo,
             regex,
             &sel,
-            paths,
+            norm_paths.as_deref(),
+            limit,
+            None,
         )?)
     }
 
@@ -1715,8 +1772,24 @@ impl WotVcsEngine<'_> {
 
 // ─────────────────────────────── write helpers ───────────────────────────────
 
-fn norm_path(path: &str) -> VcsResult<String> {
-    Ok(validate_repo_path(path)?.join("/"))
+pub(crate) fn norm_path(path: &str) -> VcsResult<String> {
+    Ok(validate_strict_api_path(path, false)?)
+}
+
+fn norm_dir_path(dir: &str) -> VcsResult<String> {
+    Ok(validate_strict_api_path(dir, true)?)
+}
+
+fn norm_filter_path(path: &str) -> VcsResult<String> {
+    if path.is_empty() || path == "/" {
+        return Ok(String::new());
+    }
+    let trimmed = if path.len() > 1 && path.ends_with('/') {
+        &path[..path.len() - 1]
+    } else {
+        path
+    };
+    Ok(validate_strict_api_path(trimmed, false)?)
 }
 
 fn count_overlapping(hay: &[u8], needle: &[u8]) -> usize {
@@ -2490,11 +2563,14 @@ impl WotVcsEngine<'_> {
         let parent_tree = self.parent_tree(&tip_rev)?;
         let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
         self.check_changed_writable(c, repo, &changed, &tc.protected)?;
+        let norm_selectors: Vec<String> = selectors
+            .iter()
+            .map(|s| norm_filter_path(s))
+            .collect::<VcsResult<Vec<_>>>()?;
         let matches = |p: &[u8]| {
             let p = utf8(p);
-            selectors.iter().any(|s| {
-                let s = s.trim_matches('/');
-                !s.is_empty() && (p == s || p.starts_with(&format!("{s}/")))
+            norm_selectors.iter().any(|s| {
+                !s.is_empty() && (p == *s || p.starts_with(&format!("{s}/")))
             })
         };
         let selected: Vec<ChangedEntry> = changed
@@ -2869,6 +2945,17 @@ impl WotVcsEngine<'_> {
             let val = wot_model::CborValue::decode(&v)?;
             let mut r = reader(&val)?;
             let cid = ChangeId::from_slice(&bytes(req(&mut r, 0)?)?).map_err(|e| VcsError::invalid(e.to_string()))?;
+            if c.user_id != RESERVED_BRAIN_USER_ID
+                && let Ok(Some(meta)) = read_change_meta(self.store, repo, &cid)
+                && meta.owner_user_id != c.user_id
+                && let Some(tip) = meta.tip()
+                && let Ok(rev) = self.rev(&tip)
+            {
+                let ps = changed_paths(&rev.changed);
+                if !ps.is_empty() && !ps.iter().any(|p| self.can_read(c, repo, p)) {
+                    continue;
+                }
+            }
             out.push(json!({
                 "name": name,
                 "change_id": cid_str(&cid),
@@ -2890,13 +2977,18 @@ impl WotVcsEngine<'_> {
         Ok(json!({"name": name, "deleted": true}))
     }
 
-    fn approver_ids(meta: &ChangeMeta, rev: &ObjectId) -> (BTreeSet<String>, bool, bool) {
+    fn approver_ids_for_dir(meta: &ChangeMeta, rev: &ObjectId, matched_dir: &str) -> (BTreeSet<String>, bool, bool) {
         let mut users = BTreeSet::new();
         let mut agent_approval = false;
         let mut blocked = false;
         for a in meta.approvals.iter().filter(|a| &a.rev == rev) {
             match a.verdict {
                 Verdict::Approve => {
+                    let dir_covered =
+                        a.approved_dirs.is_empty() || a.approved_dirs.iter().any(|d| d == matched_dir);
+                    if !dir_covered {
+                        continue;
+                    }
                     if let Some(u) = a.by_principal.strip_prefix("user:")
                         && !u.contains('<')
                     {
@@ -2922,16 +3014,23 @@ impl WotVcsEngine<'_> {
         let (cid, meta) = change;
         let (tip, tip_rev) = tip;
         let brain_owners = self.brain_owners()?;
-        let (approvers, agent_approval, blocked) = Self::approver_ids(meta, tip);
         let checks_passed = {
             let runs = self.stored_check_runs(repo, cid, tip)?;
             !runs.is_empty() && runs.iter().all(|r| r.passed)
         };
+        let mut any_blocked = meta
+            .approvals
+            .iter()
+            .any(|a| &a.rev == tip && matches!(a.verdict, Verdict::Reject | Verdict::RequestChanges));
         let mut missing = Vec::new();
         let parent_tree = self.parent_tree(tip_rev)?;
         let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
         for path in changed_paths(&changed) {
             let d = tc.owners.resolve(&path, Some(&self.cfg.acls.groups), &brain_owners)?;
+            let (approvers, agent_approval, blocked) = Self::approver_ids_for_dir(meta, tip, &d.matched_dir);
+            if blocked {
+                any_blocked = true;
+            }
             let owner_ok = d.required_approvers.is_empty() || d.required_approvers.iter().any(|o| approvers.contains(o));
             let auto_ok = match d.auto_approve_if {
                 AutoApprovePolicy::None => false,
@@ -2951,7 +3050,7 @@ impl WotVcsEngine<'_> {
             }
         }
         Ok(ApprovalState {
-            satisfied: !blocked && missing.is_empty(),
+            satisfied: !any_blocked && missing.is_empty(),
             missing,
         })
     }
@@ -2977,11 +3076,16 @@ impl WotVcsEngine<'_> {
                 return Err(VcsError::new(WireErrorCode::AclDenied, format!("you cannot read `{p}` in this change")));
             }
         }
+        let mut approved_dirs = Vec::new();
         if verdict == Verdict::Approve {
             let brain_owners = self.brain_owners()?;
             let mut decisions = Vec::new();
-            for p in &paths {
-                decisions.push(tc.owners.resolve(p, Some(&self.cfg.acls.groups), &brain_owners)?);
+            if paths.is_empty() {
+                decisions.push(tc.owners.resolve("", Some(&self.cfg.acls.groups), &brain_owners)?);
+            } else {
+                for p in &paths {
+                    decisions.push(tc.owners.resolve(p, Some(&self.cfg.acls.groups), &brain_owners)?);
+                }
             }
             let agent_like = is_agent(c) || !c.is_user_own_session() || !c.grant.allow_owners_approval;
             if agent_like {
@@ -2993,11 +3097,26 @@ impl WotVcsEngine<'_> {
                         "this approval needs an owner, from the owner's own session (agent sessions and tokens cannot approve)",
                     ));
                 }
-            } else {
-                let has_permission = decisions
+                approved_dirs = decisions
                     .iter()
-                    .all(|d| d.required_approvers.is_empty() || d.required_approvers.contains(&c.user_id));
+                    .map(|d| d.matched_dir.clone())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
+            } else {
+                let any_explicit_required = decisions.iter().any(|d| !d.required_approvers.is_empty());
+                let owned: BTreeSet<String> = if any_explicit_required {
+                    decisions
+                        .iter()
+                        .filter(|d| d.required_approvers.contains(&c.user_id))
+                        .map(|d| d.matched_dir.clone())
+                        .collect()
+                } else {
+                    decisions.iter().map(|d| d.matched_dir.clone()).collect()
+                };
+                let has_permission = !owned.is_empty();
                 check_owner_action(c, has_permission, self.hw_required(&tc), self.cfg.hardware_login_fresh_secs, self.now())?;
+                approved_dirs = owned.into_iter().collect();
             }
         }
         let approval = Approval {
@@ -3006,6 +3125,7 @@ impl WotVcsEngine<'_> {
             verdict,
             ts_ns: self.now(),
             hw_key: c.hw_flags & wot_proto::SK_FLAG_USER_PRESENCE != 0,
+            approved_dirs,
         };
         meta.approvals.retain(|a| !(a.rev == *revision && a.by_principal == approval.by_principal));
         meta.approvals.push(approval.clone());
@@ -3020,6 +3140,12 @@ impl WotVcsEngine<'_> {
     /// change, so they survive moves and amends.
     #[allow(clippy::too_many_arguments)]
     pub fn comment(&self, c: &SessionContext, repo: &str, cid: &ChangeId, revision: &ObjectId, path: Option<&str>, line: Option<u32>, body: &str, thread: Option<Uuid>) -> VcsResult<Value> {
+        self.comment_with_attachments(c, repo, cid, revision, path, line, body, thread, &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn comment_with_attachments(&self, c: &SessionContext, repo: &str, cid: &ChangeId, revision: &ObjectId, path: Option<&str>, line: Option<u32>, body: &str, thread: Option<Uuid>, upload_ids: &[String]) -> VcsResult<Value> {
+        use crate::forge::{MediaOwnerKind, consume_attachment_leases, encode_attachment_refs_array};
         use crate::traits::{bytes, reader};
         self.check_repo(c, repo)?;
         let (meta, _) = self.change_tip(repo, cid)?;
@@ -3037,7 +3163,7 @@ impl WotVcsEngine<'_> {
             }
             None => None,
         };
-        if body.trim().is_empty() {
+        if body.trim().is_empty() && upload_ids.is_empty() {
             return Err(VcsError::invalid("a comment needs a body"));
         }
         let _g = self.lock();
@@ -3069,6 +3195,20 @@ impl WotVcsEngine<'_> {
             }
         }
         let seq = u32::try_from(existing).unwrap_or(u32::MAX);
+        let now_ns = self.now();
+        let comment_key = review_comments_key(repo, cid.as_bytes(), &thread_bytes, seq);
+        let mut batch = WriteBatch::new();
+        let attachments = consume_attachment_leases(
+            self.store,
+            repo,
+            &principal_of(c),
+            MediaOwnerKind::ReviewComment,
+            comment_key.clone(),
+            norm.as_deref(),
+            upload_ids,
+            now_ns,
+            &mut batch,
+        )?;
         let mut m = wot_model::IntKeyMap::new();
         m.insert(0, wot_model::CborValue::bytes(revision.as_bytes().to_vec()));
         if let Some(n) = &norm {
@@ -3080,12 +3220,12 @@ impl WotVcsEngine<'_> {
         m.insert(3, wot_model::CborValue::text(principal_of(c)));
         m.insert(4, wot_model::CborValue::text(body));
         m.insert(5, wot_model::CborValue::uint(0));
-        m.insert(6, wot_model::CborValue::sint(self.now()));
-        self.store.kv_put(
-            KvPartition::ReviewComments,
-            &review_comments_key(repo, cid.as_bytes(), &thread_bytes, seq),
-            &m.encode()?,
-        )?;
+        m.insert(6, wot_model::CborValue::sint(now_ns));
+        if !attachments.is_empty() {
+            m.insert(7, encode_attachment_refs_array(&attachments));
+        }
+        batch.put(KvPartition::ReviewComments, comment_key, m.encode()?);
+        self.store.kv_write_batch(batch)?;
         let thread_id = Uuid::from_bytes(thread_bytes);
         self.audit("review_commented", Some(repo), c, json!({"change_id": cid_str(cid), "thread_id": thread_id.to_string()}))?;
         Ok(json!({"thread_id": thread_id.to_string(), "comment_seq": seq}))
@@ -3111,6 +3251,15 @@ impl WotVcsEngine<'_> {
             let rev = oid(req(&mut r, 0)?)?;
             let path = r.take_opt(1).map(bytes).transpose()?.map(|b| utf8(&b));
             let line = r.take_opt(2).map(wot_model::CborValue::as_u32).transpose()?;
+            let attachments = match r.take_opt(7) {
+                Some(v) => {
+                    let refs = crate::forge::decode_attachment_refs_array(v)?;
+                    refs.iter()
+                        .map(|a| crate::forge::attachment_json_with_live_purge(self.store, repo, a))
+                        .collect::<Vec<_>>()
+                }
+                None => Vec::new(),
+            };
             let entry = json!({
                 "seq": seq,
                 "rev": rev,
@@ -3120,6 +3269,7 @@ impl WotVcsEngine<'_> {
                 "body": text(req(&mut r, 4)?)?,
                 "status": if req(&mut r, 5)?.as_u8()? == 0 { "open" } else { "resolved" },
                 "ts_ns": req(&mut r, 6)?.as_i64()?,
+                "attachments": attachments,
             });
             raw_threads.entry(thread).or_default().push((seq, path, entry));
         }
@@ -3164,6 +3314,8 @@ impl WotVcsEngine<'_> {
             let now = self.now();
             for (_, v) in self.store.kv_prefix_scan(KvPartition::Sessions, &[])? {
                 if let Ok(rec) = crate::traits::SessionRecord::decode(&v)
+                    && !rec.revoked
+                    && now < rec.expires_ns
                     && rec.via.last().is_some_and(|h| h.kind == PrincipalKind::AgentSession && h.id == sid)
                 {
                     return dir.session_context(&rec, now);
@@ -3172,6 +3324,9 @@ impl WotVcsEngine<'_> {
             return Err(VcsError::not_found(format!("agent session `{sid}` not found")));
         }
         let uid = target.strip_prefix("user:").unwrap_or(target);
+        if uid == RESERVED_BRAIN_USER_ID {
+            return Err(VcsError::invalid("cannot hand off a change to internal `@brain` principal"));
+        }
         let user = dir
             .user(uid)?
             .ok_or_else(|| VcsError::not_found(format!("user `{uid}` does not exist")))?;
@@ -3204,6 +3359,7 @@ impl WotVcsEngine<'_> {
         let tip_rev = self.rev(&tip)?;
         self.ensure_change_writer(c, &meta, &tip_rev, cid)?;
         let t = self.handoff_target(target)?;
+        self.check_repo(&t, repo)?;
         let parent_tree = self.parent_tree(&tip_rev)?;
         let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
         for p in changed_paths(&changed) {
@@ -3316,8 +3472,29 @@ impl WotVcsEngine<'_> {
         self.check_repo(c, repo)?;
         let (meta, tip) = self.change_tip(repo, cid)?;
         let tip_rev = self.rev(&tip)?;
+        let changed = compute_changed_entries(self.store, self.parent_tree(&tip_rev)?, tip_rev.tree)?;
+        let ps = changed_paths(&changed);
+        if !ps.is_empty()
+            && meta.owner_user_id != c.user_id
+            && c.user_id != RESERVED_BRAIN_USER_ID
+            && !ps.iter().any(|p| self.can_read(c, repo, p))
+        {
+            return Err(VcsError::new(
+                WireErrorCode::AclDenied,
+                "you cannot read any paths in this change",
+            ));
+        }
         let tc = self.tip_config(repo)?;
         let state = self.approval_state(repo, &tc, (cid, &meta), (&tip, &tip_rev), None)?;
+        let missing_approvals: Vec<Value> = state
+            .missing
+            .into_iter()
+            .filter(|m| {
+                m.get("path")
+                    .and_then(Value::as_str)
+                    .is_none_or(|p| self.can_read(c, repo, p))
+            })
+            .collect();
         Ok(ChangeStatusView {
             change_id: cid_str(cid),
             change_prefix: self.prefix_of(repo, cid),
@@ -3331,7 +3508,7 @@ impl WotVcsEngine<'_> {
                 .collect(),
             approvals: meta.approvals.iter().filter(|a| a.rev == tip).cloned().collect(),
             approvals_satisfied: state.satisfied,
-            missing_approvals: state.missing,
+            missing_approvals,
             checks: self.stored_check_runs(repo, cid, &tip)?,
             split_parent: meta.split_parent.as_ref().map(cid_str),
             imported_from: meta.imported_from.clone(),
@@ -3505,7 +3682,22 @@ impl WotVcsEngine<'_> {
         meta.status = ChangeStatus::Landed;
         stage_change_meta(&mut txn.batch, repo, cid, &meta)?;
         self.commit_txn(txn)?;
+        let closed_issues = self.on_change_landed_auto_close_issues(repo, cid, seq, landed_ns)?;
         self.audit("change_landed", Some(repo), c, json!({"change_id": cid_str(cid), "main_seq": seq, "rev": final_id}))?;
+        for num in closed_issues {
+            self.audit(
+                "issue_updated",
+                Some(repo),
+                c,
+                json!({
+                    "num": num,
+                    "status": "closed",
+                    "reason": "landed",
+                    "main_seq": seq,
+                    "change_id": cid_str(cid),
+                }),
+            )?;
+        }
         Ok(LandResult { main_seq: seq, rev_id: final_id, tree_id: final_rev.tree })
     }
 
@@ -3515,7 +3707,10 @@ impl WotVcsEngine<'_> {
         let cutoff = self.now().saturating_sub(
             i64::try_from(self.cfg.radar_window_secs).unwrap_or(3600).saturating_mul(1_000_000_000),
         );
-        let wanted: Vec<String> = paths.iter().map(|p| p.trim_matches('/').to_owned()).collect();
+        let wanted: Vec<String> = paths
+            .iter()
+            .map(|p| norm_filter_path(p))
+            .collect::<VcsResult<Vec<_>>>()?;
         let overlaps = |p: &str| {
             wanted.is_empty()
                 || wanted.iter().any(|w| w.is_empty() || p == w || p.starts_with(&format!("{w}/")) || w.starts_with(&format!("{p}/")))
@@ -3848,7 +4043,7 @@ impl WotVcsEngine<'_> {
     ) -> VcsResult<ApiReply> {
         self.ensure_active(c)?;
         if let Some(allow) = &c.grant.cli_allow
-            && !allow.contains(method)
+            && !api_method_allowed(allow, method)
         {
             return Err(VcsError::new(
                 WireErrorCode::GrantDenied,
@@ -3899,7 +4094,18 @@ impl WotVcsEngine<'_> {
                 let repo = req_str(&args, "repo")?;
                 let path = req_str(&args, "path")?;
                 let at: At = req_from(&args, "at")?;
-                Ok(ApiReply::json(json!({"lines": self.blame(repo, path, &at, c)?})))
+                let start_line: Option<u32> = opt_from(&args, "start_line")?;
+                let end_line: Option<u32> = opt_from(&args, "end_line")?;
+                let lines = self.blame_range(repo, path, &at, start_line, end_line, c)?;
+                let first_ln = start_line.or_else(|| lines.first().map(|l| l.line_no));
+                let last_ln = end_line.or_else(|| lines.last().map(|l| l.line_no));
+                Ok(ApiReply::json(json!({
+                    "path": path,
+                    "at": at,
+                    "lines": lines,
+                    "start_line": first_ln,
+                    "end_line": last_ln,
+                })))
             }
             "merge_base" => {
                 let repo = req_str(&args, "repo")?;
@@ -3919,7 +4125,12 @@ impl WotVcsEngine<'_> {
                 let regex = req_str(&args, "regex")?;
                 let at: At = req_from(&args, "at")?;
                 let paths: Option<Vec<String>> = opt_from(&args, "paths")?;
-                Ok(ApiReply::json(json!({"hits": self.search(repo, regex, &at, paths.as_deref(), c)?})))
+                let limit: Option<usize> = opt_from(&args, "limit")?;
+                let out = self.search_bounded(repo, regex, &at, paths.as_deref(), limit, c)?;
+                Ok(ApiReply::json(json!({
+                    "hits": out.hits,
+                    "truncated": out.truncated,
+                })))
             }
             "findings" => {
                 let repo = req_str(&args, "repo")?;
@@ -4117,17 +4328,19 @@ impl WotVcsEngine<'_> {
                 let rev: ObjectId = req_from(&args, "revision_id")?;
                 let path: Option<String> = opt_from(&args, "path")?;
                 let line: Option<u32> = opt_from(&args, "line")?;
-                let body = req_str(&args, "body")?;
+                let body: Option<String> = opt_from(&args, "body")?;
                 let thread: Option<Uuid> = opt_from(&args, "thread_id")?;
-                Ok(ApiReply::json(self.comment(
+                let upload_ids: Vec<String> = opt_from(&args, "upload_ids")?.unwrap_or_default();
+                Ok(ApiReply::json(self.comment_with_attachments(
                     c,
                     repo,
                     &cid,
                     &rev,
                     path.as_deref(),
                     line,
-                    body,
+                    body.as_deref().unwrap_or(""),
                     thread,
+                    &upload_ids,
                 )?))
             }
             "comments" => {
@@ -4235,7 +4448,352 @@ impl WotVcsEngine<'_> {
                 )?;
                 Ok(ApiReply::json(json!({"changes": res})))
             }
+            "thread_create" => {
+                let repo = req_str(&args, "repo")?;
+                let kind_str: Option<String> = opt_from(&args, "kind")?;
+                let kind = crate::forge::ForgeKind::from_str_arg(kind_str.as_deref().unwrap_or("issue"))?;
+                let title = req_str(&args, "title")?;
+                let body: Option<String> = opt_from(&args, "body")?;
+                let labels: Vec<String> = opt_from(&args, "labels")?.unwrap_or_default();
+                let assignees: Vec<String> = opt_from(&args, "assignees")?.unwrap_or_default();
+                let category: Option<String> = opt_from(&args, "category")?;
+                let path_scope: Option<String> = opt_from(&args, "path_scope")?;
+                let upload_ids: Vec<String> = opt_from(&args, "upload_ids")?.unwrap_or_default();
+                Ok(ApiReply::json(self.thread_create(
+                    c,
+                    repo,
+                    kind,
+                    title,
+                    body.as_deref().unwrap_or(""),
+                    labels,
+                    assignees,
+                    category.as_deref(),
+                    path_scope.as_deref(),
+                    &upload_ids,
+                )?))
+            }
+            "thread_list" => {
+                let repo = req_str(&args, "repo")?;
+                let kind_str: Option<String> = opt_from(&args, "kind")?;
+                let kind = kind_str.as_deref().map(crate::forge::ForgeKind::from_str_arg).transpose()?;
+                let status_str: Option<String> = opt_from(&args, "status")?;
+                let status = status_str.as_deref().map(crate::forge::ForgeStatus::from_str_arg).transpose()?;
+                let limit: Option<usize> = opt_from(&args, "limit")?;
+                Ok(ApiReply::json(self.thread_list(c, repo, kind, status, limit)?))
+            }
+            "thread_get" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                Ok(ApiReply::json(self.thread_get(c, repo, num)?))
+            }
+            "thread_edit" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                let title: Option<String> = opt_from(&args, "title")?;
+                let body: Option<String> = opt_from(&args, "body")?;
+                let labels: Option<Vec<String>> = opt_from(&args, "labels")?;
+                let assignees: Option<Vec<String>> = opt_from(&args, "assignees")?;
+                Ok(ApiReply::json(self.thread_edit(
+                    c,
+                    repo,
+                    num,
+                    title.as_deref(),
+                    body.as_deref(),
+                    labels,
+                    assignees,
+                )?))
+            }
+            "thread_post_create" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                let body: Option<String> = opt_from(&args, "body")?;
+                let reply_to_seq: Option<u32> = opt_from(&args, "reply_to_seq")?;
+                let upload_ids: Vec<String> = opt_from(&args, "upload_ids")?.unwrap_or_default();
+                Ok(ApiReply::json(self.thread_post_create(
+                    c,
+                    repo,
+                    num,
+                    body.as_deref().unwrap_or(""),
+                    reply_to_seq,
+                    &upload_ids,
+                )?))
+            }
+            "thread_link_change" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let kind_str: Option<String> = opt_from(&args, "kind")?;
+                let edge_kind = crate::forge::ChangeEdgeKind::from_str_arg(
+                    kind_str.as_deref().unwrap_or("resolves"),
+                )?;
+                let active = opt_from(&args, "active")?.unwrap_or(true);
+                Ok(ApiReply::json(
+                    self.thread_link_change(c, repo, num, &cid, edge_kind, active)?,
+                ))
+            }
+            "thread_close" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                let reason_str: Option<String> = opt_from(&args, "reason")?;
+                let reason = crate::forge::CloseReason::from_str_arg(
+                    reason_str.as_deref().unwrap_or("not_planned"),
+                )?;
+                Ok(ApiReply::json(self.thread_close(c, repo, num, reason)?))
+            }
+            "thread_reopen" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                Ok(ApiReply::json(self.thread_reopen(c, repo, num)?))
+            }
+            "thread_promote" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                Ok(ApiReply::json(self.thread_promote(c, repo, num)?))
+            }
+            "thread_accept_answer" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                let post_seq: u32 = req_from(&args, "post_seq")?;
+                Ok(ApiReply::json(self.thread_accept_answer(c, repo, num, post_seq)?))
+            }
+            "thread_lock" => {
+                let repo = req_str(&args, "repo")?;
+                let num: u64 = req_from(&args, "num")?;
+                let locked = opt_from(&args, "locked")?.unwrap_or(true);
+                Ok(ApiReply::json(self.thread_lock(c, repo, num, locked)?))
+            }
+            "attachment_stage" => {
+                let repo = req_str(&args, "repo")?;
+                let filename = req_str(&args, "filename")?;
+                let content_type = req_str(&args, "content_type")?;
+                let owned_bytes;
+                let data = if !payload.is_empty() {
+                    payload
+                } else if let Some(b64) = opt_from::<String>(&args, "data_b64")? {
+                    owned_bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_bytes())
+                        .map_err(|_| VcsError::invalid("invalid base64 in `data_b64`"))?;
+                    owned_bytes.as_slice()
+                } else {
+                    payload
+                };
+                Ok(ApiReply::json(
+                    self.attachment_stage(c, repo, filename, content_type, data)?,
+                ))
+            }
+            "attachment_info" => {
+                let repo = req_str(&args, "repo")?;
+                let att_id = req_str(&args, "attachment_id")?;
+                Ok(ApiReply::json(self.attachment_info(c, repo, att_id)?))
+            }
+            "attachment_upload_init" => {
+                let repo = req_str(&args, "repo")?;
+                let filename = req_str(&args, "filename")?;
+                let content_type = req_str(&args, "content_type")?;
+                let total_len: u64 = req_from(&args, "total_len")?;
+                Ok(ApiReply::json(self.attachment_upload_init(
+                    c,
+                    repo,
+                    filename,
+                    content_type,
+                    total_len,
+                )?))
+            }
+            "attachment_upload_chunk" => {
+                let repo = req_str(&args, "repo")?;
+                let stage_id = req_str(&args, "stage_id")?;
+                let offset: u64 = req_from(&args, "offset")?;
+                let owned_bytes;
+                let data = if !payload.is_empty() {
+                    payload
+                } else if let Some(b64) = opt_from::<String>(&args, "chunk_b64")? {
+                    owned_bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_bytes())
+                        .map_err(|_| VcsError::invalid("invalid base64 in `chunk_b64`"))?;
+                    owned_bytes.as_slice()
+                } else {
+                    payload
+                };
+                Ok(ApiReply::json(
+                    self.attachment_upload_chunk(c, repo, stage_id, offset, data)?,
+                ))
+            }
+            "attachment_upload_finish" => {
+                let repo = req_str(&args, "repo")?;
+                let stage_id = req_str(&args, "stage_id")?;
+                Ok(ApiReply::json(
+                    self.attachment_upload_finish(c, repo, stage_id)?,
+                ))
+            }
+            "attachment_s3_stage" => {
+                let repo = req_str(&args, "repo")?;
+                let filename = req_str(&args, "filename")?;
+                let content_type = req_str(&args, "content_type")?;
+                let byte_len: u64 = opt_from(&args, "byte_len")?.unwrap_or(0);
+                let sha256_hex: Option<String> = opt_from(&args, "sha256")?;
+                let s3_key: Option<String> = opt_from(&args, "s3_key")?;
+                let s3_prefix: Option<String> = opt_from(&args, "s3_prefix")?;
+                let decoded_meta: Option<Vec<u8>> = opt_from::<String>(&args, "s3_enc_meta_b64")?
+                    .map(|b64| {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64.as_bytes())
+                            .map_err(|_| VcsError::invalid("invalid base64 in `s3_enc_meta_b64`"))
+                    })
+                    .transpose()?;
+                let meta_slice = if !payload.is_empty() {
+                    Some(payload)
+                } else {
+                    decoded_meta.as_deref()
+                };
+                Ok(ApiReply::json(self.attachment_s3_stage(
+                    c,
+                    repo,
+                    filename,
+                    content_type,
+                    byte_len,
+                    sha256_hex.as_deref(),
+                    s3_key.as_deref(),
+                    s3_prefix.as_deref(),
+                    meta_slice,
+                )?))
+            }
+            "attachment_s3_complete" => {
+                let repo = req_str(&args, "repo")?;
+                let att_id = req_str(&args, "attachment_id")?;
+                let byte_len: u64 = req_from(&args, "byte_len")?;
+                let sha256_hex: Option<String> = opt_from(&args, "sha256")?;
+                let decoded_meta: Vec<u8> = if !payload.is_empty() {
+                    payload.to_vec()
+                } else {
+                    use base64::Engine as _;
+                    let b64 = req_str(&args, "s3_enc_meta_b64")?;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_bytes())
+                        .map_err(|_| VcsError::invalid("invalid base64 in `s3_enc_meta_b64`"))?
+                };
+                Ok(ApiReply::json(self.attachment_s3_complete(
+                    c,
+                    repo,
+                    att_id,
+                    byte_len,
+                    sha256_hex.as_deref(),
+                    &decoded_meta,
+                )?))
+            }
+            "attachment_s3_read_meta" => {
+                let repo = req_str(&args, "repo")?;
+                let att_id = req_str(&args, "attachment_id")?;
+                Ok(ApiReply::json(
+                    self.attachment_s3_read_meta(c, repo, att_id)?,
+                ))
+            }
+            "attachment_s3_purge" => {
+                let repo = req_str(&args, "repo")?;
+                let att_id = req_str(&args, "attachment_id")?;
+                let epoch_opt: Option<u64> = opt_from(&args, "epoch")?;
+                Ok(ApiReply::json(
+                    self.attachment_s3_purge(c, repo, att_id, epoch_opt)?,
+                ))
+            }
+            "attachment_s3_purge_outbox_list" => {
+                Ok(ApiReply::json(self.attachment_s3_purge_outbox_list(c)?))
+            }
+            "attachment_s3_purge_outbox_ack" => {
+                let repo = req_str(&args, "repo")?;
+                let att_id = req_str(&args, "attachment_id")?;
+                Ok(ApiReply::json(
+                    self.attachment_s3_purge_outbox_ack(c, repo, att_id)?,
+                ))
+            }
+            "attachment_s3_list_deks" => {
+                let old_kek_id: Option<u32> = opt_from(&args, "old_kek_id")?;
+                Ok(ApiReply::json(self.attachment_s3_list_deks(c, old_kek_id)?))
+            }
+            "attachment_s3_rewrap" => {
+                let repo = req_str(&args, "repo")?;
+                let att_id = req_str(&args, "attachment_id")?;
+                let decoded_meta: Vec<u8> = if !payload.is_empty() {
+                    payload.to_vec()
+                } else {
+                    use base64::Engine as _;
+                    let b64 = req_str(&args, "s3_enc_meta_b64")?;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_bytes())
+                        .map_err(|_| VcsError::invalid("invalid base64 in `s3_enc_meta_b64`"))?
+                };
+                Ok(ApiReply::json(
+                    self.attachment_s3_rewrap(c, repo, att_id, &decoded_meta)?,
+                ))
+            }
+            "attachment_s3_reap_orphans" => {
+                let min_expired_age_secs: Option<u64> = opt_from(&args, "min_expired_age_secs")?;
+                Ok(ApiReply::json(
+                    self.attachment_s3_reap_orphans(c, min_expired_age_secs)?,
+                ))
+            }
+            "forge_on_change_landed" => {
+                if c.user_id != RESERVED_BRAIN_USER_ID
+                    || !matches!(c.principal_kind, PrincipalKind::User)
+                {
+                    return Err(VcsError::new(
+                        WireErrorCode::AclDenied,
+                        "forge_on_change_landed is restricted to @brain",
+                    ));
+                }
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let main_seq: u64 = req_from(&args, "main_seq")?;
+                let landed_ns = opt_from(&args, "landed_ns")?.unwrap_or_else(|| self.now());
+                let closed_nums =
+                    self.on_change_landed_auto_close_issues(repo, &cid, main_seq, landed_ns)?;
+                for num in &closed_nums {
+                    self.audit(
+                        "issue_updated",
+                        Some(repo),
+                        c,
+                        json!({
+                            "num": num,
+                            "status": "closed",
+                            "reason": "landed",
+                            "main_seq": main_seq,
+                            "change_id": cid_str(&cid),
+                        }),
+                    )?;
+                }
+                Ok(ApiReply::json(json!({"closed_issues": closed_nums})))
+            }
             other => Err(VcsError::not_found(format!("unknown server API method `{other}`"))),
         }
+    }
+}
+
+fn api_method_allowed(allow: &BTreeSet<String>, method: &str) -> bool {
+    if allow.contains(method) || allow.contains("*") {
+        return true;
+    }
+    match method {
+        "thread_list" | "thread_get" => allow.contains("issue:read") || allow.contains("discussion:read"),
+        "attachment_info" | "attachment_s3_read_meta" => allow.contains("attachment:read"),
+        "thread_create" => allow.contains("issue:create") || allow.contains("discussion:comment"),
+        "thread_edit" => {
+            allow.contains("issue:triage")
+                || allow.contains("issue:create")
+                || allow.contains("discussion:comment")
+        }
+        "thread_post_create" => allow.contains("issue:comment") || allow.contains("discussion:comment"),
+        "thread_link_change" => allow.contains("issue:link"),
+        "thread_close" => allow.contains("issue:close"),
+        "thread_reopen" => allow.contains("issue:reopen"),
+        "thread_promote" => allow.contains("issue:triage"),
+        "thread_accept_answer" => allow.contains("discussion:accept_answer"),
+        "thread_lock" => allow.contains("discussion:lock"),
+        "attachment_stage"
+        | "attachment_upload_init"
+        | "attachment_upload_chunk"
+        | "attachment_upload_finish"
+        | "attachment_s3_stage"
+        | "attachment_s3_complete" => allow.contains("attachment:upload"),
+        _ => false,
     }
 }

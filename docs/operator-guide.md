@@ -13,6 +13,7 @@ This guide covers deploying, configuring, securing, and administering Project Wo
 
 Download only the archive matching the host's role:
 - **Central Brain:** `wot-server-<version>-<target>.tar.gz` (or `.zip` on Windows: `wotd` portable ERTS release, `wot-engine`/`wot-engine.exe`, `wot-git`/`wot-git.exe`, and sample `wotd.toml`, `acls.toml`, `sys.config`). On Windows, `wotd` serves TLS 1.3 (`:9443`) with Unix domain sockets automatically disabled.
+- **Web Forge Gateway *(Optional)*:** `wot-web-<version>-<target>.tar.gz` (or `.zip` on Windows: `wot-web`/`wot-web.exe`, `config/wot-web.toml`) + platform-independent `wot-web-ui-<version>.tar.gz` (`dist/` static bundle, `media-sw.js`, Ed25519/BLAKE3 `static_manifest.json`, `wot-api.schema.json`).
 - **Build Runner:** `wot-node-<version>-<target>.tar.gz` (or `.zip` on Windows: `wot-node`/`wot-node.exe`, `wot-sandbox-exec`/`wot-sandbox-exec.exe`, and sample `node.toml`).
 
 ### Building from Source
@@ -126,6 +127,7 @@ Owner operations live under `wot admin <subcommand>` (and retain top-level alias
 | **Rotate key** | `wot admin user set-key <user_id> --login-key <path_or_key>` | Replaces login key and revokes prior sessions for `<user_id>` |
 | **Disable user** | `wot admin user disable <user_id>` | Disables account and revokes active sessions |
 | **Purge blob** | `wot admin purge <repo> blake3:<64hex> [--allow-purged-stub]` | Physically rewrites `64 MiB` pack segments, bumps `purge_epoch`, and triggers `[PURGED]` scrubbing on nodes & workstations |
+| **KEK management** | `wot admin kek <init\|rotate\|rewrap> --path <PATH> [--old-kek-id N]` | Manages `0600` S3 media KEK keyfile (`init`/`rotate` run locally offline; `rewrap` updates DEK wrappers on brain without re-uploading S3 objects) |
 | **Clear flaky check** | `wot admin flaky clear <repo> <check_name>` | Unquarantines a flaky check in Mode B (`post_submit`) |
 | **Release cherry-pick** | `wot admin release cherry-pick <repo> <release> main@<N>` | Cherry-picks a permanent `main@N` revision onto `release/<release>` |
 | **Git bridge import** | `wot admin git import <repo> <url> [--branch <branch>] [--incremental]` | Imports external Git history via quarantined `wot-git` (`gix`, zero hooks/filters) |
@@ -154,3 +156,22 @@ Fatal integrity checks (`bad_pack_header`, `bad_pack_footer`, `bad_record_crc`, 
 - Erlang emits `:telemetry` events (`[wot, port, call]` and `[wot, event]`).
 - Watch `disk.low_watermark_pct` (`15%`), `disk.critical_watermark_pct` (`5%`), and `audit_dir` free space continuously—if `audit_dir` fills up, mutations stop fail-closed until space is freed.
 - Back up `data_dir`, `audit_dir`, `wotd.toml`, `acls.toml`, `sys.config`, and `brain.key` consistently; verify restored snapshots offline with `wot verify --store <data_dir> --strict --full`.
+
+---
+
+## 6. Optional Web Forge Gateway (`wot-web` + `wot-web-ui`)
+
+Deploy `wot-web` separately from `wotd` when browser access, Issues/Discussions UI, or WebAuthn passkeys are desired. Keeping `[web].enabled = false` leaves `wot-server` headless.
+
+1. **Configure upstream dual-plane & UI assets ([`../config/wot-web.toml`](../config/wot-web.toml)):**
+   - Unpack `wot-web-ui-<version>.tar.gz` into `static_dir` and set `static_manifest_pubkey_hex` from `static_manifest.pubkey.hex`.
+   - Set `tls_mode = "pem"` with TLS 1.3 certs and explicit `public_origin` (`plain_loopback_only` refuses non-loopback `listen_addr`).
+   - Connect `wot-web` to `wotd` (`[web.upstream]` `wotd_unix_socket` or SPKI-pinned `wotd_tls_addr` + `brain_ed25519_pubkey`) and optionally `engine_read_sock` (`wot-engine --read-sock`).
+2. **WebAuthn FIDO2 Hardware Keys:**
+   - `webauthn_rp_id` and `public_origin` bind passkey assertions (`ES256`/`EdDSA`/`RS256`).
+   - `webauthn_allow_synced_passkeys_for_owner_actions = false` (default) enforces `BE=0` device-bound hardware keys and monotonic `signCount` on JIT owner step-up (`approve`, `purge`, `token`).
+3. **Optional S3/R2 Encrypted Media (`[web.media.s3].enabled = true`):**
+   - Generate an isolated `0600` KEK keyfile outside `data_dir` and S3: `wot admin kek init --path /etc/wotd/media.kek`.
+   - Provide `WOT_S3_ACCESS_KEY_ID` and `WOT_S3_SECRET_ACCESS_KEY` via environment variables; set `allow_insecure_http = false` and `allow_private_endpoints = false` in production (redirect loops `3xx` and private/IMDS IPs are blocked).
+   - Rotate keys cleanly without re-uploading objects: `wot admin kek rotate --path /etc/wotd/media.kek && wot admin kek rewrap --path /etc/wotd/media.kek`.
+   - Note S3 media lives outside `FjallPackStore` and never triggers `MissingObject` during `wot verify`; disable bucket versioning (or configure immediate version deletion) so crypto-shredding purge + S3 `DeleteObject` + orphan reaping remain permanent.

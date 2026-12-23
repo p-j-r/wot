@@ -9,8 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use wot_model::{CborError, CborValue, EntryId, EntryKind, IntKeyMap, IntMapReader, WotObject};
 use wot_proto::{AtSelector, ObjectId};
-use wot_store::{KvPartition, StoreBackend, StoreError};
+use wot_store::{KvPartition, StoreBackend, StoreError, WriteBatch};
 
+use crate::history::blake3_trunc8;
 use crate::owners::{AclConfig, read_raw_blob_opt, read_utf8_blob_opt};
 use crate::{DERIVED_KIND_SCIP, DerivedError, derived_key, resolve_at_to_revision};
 
@@ -139,10 +140,110 @@ pub struct ScipRevIndex {
     pub records: Vec<SymbolRecord>,
 }
 
-/// Build the §20.1 `kind = 6, subkey = rev(32)` key for SCIP symbol data.
+/// Build the §20.1 `kind = 6, subkey = rev(32)` legacy monolithic key (read-compatible with `v0.3.0`).
 #[must_use]
 pub fn scip_index_key(repo: &str, rev_id: &ObjectId) -> Vec<u8> {
     derived_key(repo, DERIVED_KIND_SCIP, rev_id.as_bytes())
+}
+
+/// Sharded SCIP manifest key (`subkey = 0x00 | rev(32)`).
+#[must_use]
+pub fn scip_manifest_key(repo: &str, rev_id: &ObjectId) -> Vec<u8> {
+    let mut sub = Vec::with_capacity(33);
+    sub.push(0x00);
+    sub.extend_from_slice(rev_id.as_bytes());
+    derived_key(repo, DERIVED_KIND_SCIP, &sub)
+}
+
+/// Per-file SCIP shard key (`subkey = 0x01 | rev(32) | path_hash(8)`).
+#[must_use]
+pub fn scip_file_shard_key(repo: &str, rev_id: &ObjectId, path: &str) -> Vec<u8> {
+    let mut sub = Vec::with_capacity(41);
+    sub.push(0x01);
+    sub.extend_from_slice(rev_id.as_bytes());
+    sub.extend_from_slice(&blake3_trunc8(path.as_bytes()));
+    derived_key(repo, DERIVED_KIND_SCIP, &sub)
+}
+
+/// Symbol-bucket SCIP shard key (`subkey = 0x02 | rev(32) | sym_hash(8)`).
+#[must_use]
+pub fn scip_symbol_shard_key(repo: &str, rev_id: &ObjectId, sym_or_name: &str) -> Vec<u8> {
+    let mut sub = Vec::with_capacity(41);
+    sub.push(0x02);
+    sub.extend_from_slice(rev_id.as_bytes());
+    sub.extend_from_slice(&blake3_trunc8(sym_or_name.as_bytes()));
+    derived_key(repo, DERIVED_KIND_SCIP, &sub)
+}
+
+fn scip_file_shard_prefix(repo: &str, rev_id: &ObjectId) -> Vec<u8> {
+    let mut sub = Vec::with_capacity(33);
+    sub.push(0x01);
+    sub.extend_from_slice(rev_id.as_bytes());
+    derived_key(repo, DERIVED_KIND_SCIP, &sub)
+}
+
+fn scip_symbol_shard_prefix(repo: &str, rev_id: &ObjectId) -> Vec<u8> {
+    let mut sub = Vec::with_capacity(33);
+    sub.push(0x02);
+    sub.extend_from_slice(rev_id.as_bytes());
+    derived_key(repo, DERIVED_KIND_SCIP, &sub)
+}
+
+fn persist_sharded_scip_index(
+    store: &dyn StoreBackend,
+    repo: &str,
+    rev_id: &ObjectId,
+    index: &ScipRevIndex,
+) -> Result<(), DerivedError> {
+    let mut batch = WriteBatch::new();
+    for pfx in [scip_file_shard_prefix(repo, rev_id), scip_symbol_shard_prefix(repo, rev_id)] {
+        for (old_k, _) in store.kv_prefix_scan(KvPartition::Derived, &pfx)? {
+            batch.delete(KvPartition::Derived, old_k);
+        }
+    }
+
+    let mut by_file: BTreeMap<[u8; 8], Vec<SymbolRecord>> = BTreeMap::new();
+    let mut by_sym: BTreeMap<[u8; 8], Vec<SymbolRecord>> = BTreeMap::new();
+    for rec in &index.records {
+        by_file
+            .entry(blake3_trunc8(rec.path.as_bytes()))
+            .or_default()
+            .push(rec.clone());
+        let name_h = blake3_trunc8(rec.name.as_bytes());
+        by_sym.entry(name_h).or_default().push(rec.clone());
+        let sym_h = blake3_trunc8(rec.symbol.as_bytes());
+        if sym_h != name_h {
+            by_sym.entry(sym_h).or_default().push(rec.clone());
+        }
+    }
+
+    let file_pfx = scip_file_shard_prefix(repo, rev_id);
+    for (fh, recs) in &by_file {
+        let mut k = file_pfx.clone();
+        k.extend_from_slice(fh);
+        let shard = ScipRevIndex {
+            records: recs.clone(),
+        };
+        batch.put(KvPartition::Derived, k, shard.to_cbor_bytes()?);
+    }
+
+    let sym_pfx = scip_symbol_shard_prefix(repo, rev_id);
+    for (sh, recs) in &by_sym {
+        let mut k = sym_pfx.clone();
+        k.extend_from_slice(sh);
+        let mut shard = ScipRevIndex {
+            records: recs.clone(),
+        };
+        shard.normalize();
+        batch.put(KvPartition::Derived, k, shard.to_cbor_bytes()?);
+    }
+
+    let mut m = IntKeyMap::new();
+    m.insert(0, CborValue::uint(by_file.len() as u64));
+    m.insert(1, CborValue::uint(index.records.len() as u64));
+    batch.put(KvPartition::Derived, scip_manifest_key(repo, rev_id), m.encode()?);
+    store.kv_write_batch(batch)?;
+    Ok(())
 }
 
 impl ScipRevIndex {
@@ -289,6 +390,8 @@ pub fn symbols(
 }
 
 /// Query SCIP symbols enforcing optional `AclConfig` read filtering BEFORE returning records.
+/// Uses O(1) sharded symbol-bucket lookups when sharded (`[0x00 | rev_id]` manifest exists), falling
+/// back cleanly to legacy monolithic `v0.3.0` SCIP records if present.
 pub fn symbols_with_acl(
     store: &dyn StoreBackend,
     acls: Option<&AclConfig>,
@@ -298,23 +401,52 @@ pub fn symbols_with_acl(
     at: &AtSelector,
 ) -> Result<Vec<SymbolRecord>, DerivedError> {
     let rev_id = resolve_at_to_revision(store, repo, at)?;
-    let index = load_or_build_scip_index(store, repo, &rev_id)?;
-    let mut hits = index.query(name);
+    let mut hits = if store
+        .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))?
+        .is_some()
+    {
+        match store.kv_get(KvPartition::Derived, &scip_symbol_shard_key(repo, &rev_id, name))? {
+            Some(bytes) => ScipRevIndex::from_cbor_bytes(&bytes)?.query(name),
+            None => Vec::new(),
+        }
+    } else if let Some(legacy) = store.kv_get(KvPartition::Derived, &scip_index_key(repo, &rev_id))? {
+        ScipRevIndex::from_cbor_bytes(&legacy)?.query(name)
+    } else {
+        let _ = load_or_build_scip_index(store, repo, &rev_id)?;
+        match store.kv_get(KvPartition::Derived, &scip_symbol_shard_key(repo, &rev_id, name))? {
+            Some(bytes) => ScipRevIndex::from_cbor_bytes(&bytes)?.query(name),
+            None => Vec::new(),
+        }
+    };
     if let Some(acl_cfg) = acls {
         hits.retain(|rec| acl_cfg.can_read(repo, user_id, &rec.path));
     }
     Ok(hits)
 }
 
-/// Load a cached `ScipRevIndex` for `(repo, rev_id)`, or extract & persist it from the revision's
-/// Rust / TypeScript sources (plus any `.scip` binary index files in the tree).
+/// Load a cached `ScipRevIndex` for `(repo, rev_id)`, or extract & persist sharded records from
+/// the revision's Rust / TypeScript sources (plus any `.scip` binary index files in the tree).
 pub fn load_or_build_scip_index(
     store: &dyn StoreBackend,
     repo: &str,
     rev_id: &ObjectId,
 ) -> Result<ScipRevIndex, DerivedError> {
-    let key = scip_index_key(repo, rev_id);
-    if let Some(bytes) = store.kv_get(KvPartition::Derived, &key)? {
+    if store
+        .kv_get(KvPartition::Derived, &scip_manifest_key(repo, rev_id))?
+        .is_some()
+    {
+        let mut records = Vec::new();
+        for (_k, val) in store.kv_prefix_scan(KvPartition::Derived, &scip_file_shard_prefix(repo, rev_id))? {
+            let shard = ScipRevIndex::from_cbor_bytes(&val)?;
+            records.extend(shard.records);
+        }
+        let mut index = ScipRevIndex { records };
+        index.normalize();
+        return Ok(index);
+    }
+
+    let legacy_key = scip_index_key(repo, rev_id);
+    if let Some(bytes) = store.kv_get(KvPartition::Derived, &legacy_key)? {
         return ScipRevIndex::from_cbor_bytes(&bytes);
     }
 
@@ -326,12 +458,12 @@ pub fn load_or_build_scip_index(
     };
 
     let index = build_scip_index_from_tree(store, &rev.tree)?;
-    store.kv_put(KvPartition::Derived, &key, &index.to_cbor_bytes()?)?;
+    persist_sharded_scip_index(store, repo, rev_id, &index)?;
     Ok(index)
 }
 
 /// Ingest an external standard `.scip` binary protobuf payload into `(repo, rev_id)`, merging with
-/// any existing records for `rev_id` and persisting in `KvPartition::Derived` (`kind = 6`).
+/// any existing records for `rev_id` and persisting sharded entries in `KvPartition::Derived` (`kind = 6`).
 pub fn ingest_scip_binary_for_rev(
     store: &dyn StoreBackend,
     repo: &str,
@@ -339,13 +471,19 @@ pub fn ingest_scip_binary_for_rev(
     scip_bytes: &[u8],
 ) -> Result<ScipRevIndex, DerivedError> {
     let mut ingested = parse_scip_protobuf_bytes(scip_bytes)?;
-    let key = scip_index_key(repo, rev_id);
-    if let Some(existing_cbor) = store.kv_get(KvPartition::Derived, &key)? {
+    if store
+        .kv_get(KvPartition::Derived, &scip_manifest_key(repo, rev_id))?
+        .is_some()
+    {
+        for (_k, val) in store.kv_prefix_scan(KvPartition::Derived, &scip_file_shard_prefix(repo, rev_id))? {
+            ingested.records.extend(ScipRevIndex::from_cbor_bytes(&val)?.records);
+        }
+    } else if let Some(existing_cbor) = store.kv_get(KvPartition::Derived, &scip_index_key(repo, rev_id))? {
         let existing = ScipRevIndex::from_cbor_bytes(&existing_cbor)?;
         ingested.records.extend(existing.records);
     }
     ingested.normalize();
-    store.kv_put(KvPartition::Derived, &key, &ingested.to_cbor_bytes()?)?;
+    persist_sharded_scip_index(store, repo, rev_id, &ingested)?;
     Ok(ingested)
 }
 

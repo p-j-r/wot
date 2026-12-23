@@ -560,6 +560,18 @@ pub fn sync_pull(
             if let Some(meta) = read_change_meta(engine.store, repo, cid)?
                 && let Some(tip) = meta.tip()
             {
+                if caller.user_id != wot_model::RESERVED_BRAIN_USER_ID
+                    && meta.owner_user_id != caller.user_id
+                    && let Ok(rev) = load_revision(engine.store, &tip)
+                    && let Ok(parent_tree) = engine.parent_tree(&rev)
+                {
+                    let touched = compute_changed_entries(engine.store, parent_tree, rev.tree)
+                        .map(|entries| crate::api::changed_paths(&entries))
+                        .unwrap_or_default();
+                    if !touched.is_empty() && !touched.iter().any(|p| engine.can_read(caller, repo, p)) {
+                        continue;
+                    }
+                }
                 rev_roots.push(tip);
                 heads.push(SyncChangeHead {
                     change_id: *cid,

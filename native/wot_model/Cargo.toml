@@ -5,8 +5,14 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+kek = ["dep:ring", "dep:base64"]
+
 [dependencies]
 wot_proto.workspace = true
+base64 = { workspace = true, optional = true }
+ring = { version = "0.17.14", optional = true }
 blake3.workspace = true
 ed25519-dalek.workspace = true
 fastcdc.workspace = true

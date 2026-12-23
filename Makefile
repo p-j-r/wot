@@ -32,7 +32,7 @@ define ATOMIC_COPY_BINS
 	done
 endef
 
-.PHONY: all build-cli install-cli release-server build build-rust stage-bins lint test-rust test-erlang test-t test-git-compat test perf-quick perf help
+.PHONY: all build-cli install-cli release-server build build-rust stage-bins build-web test-web gen-schema lint test-rust test-erlang test-t test-git-compat test perf-quick perf help
 
 all: build
 
@@ -64,6 +64,17 @@ release-server:
 	mkdir -p $(PRIV_BIN_DIR)
 	$(call ATOMIC_COPY_BINS,$(SERVER_BINS),$(PRIV_BIN_DIR))
 	rebar3 as prod release
+
+build-web:
+	cd $(NATIVE_DIR) && cargo build --release -p wot_web
+	cd web && npm run build
+
+test-web: build-web
+	cd $(NATIVE_DIR) && cargo test --release -p wot_web
+	cd web && npm test
+
+gen-schema:
+	cd $(NATIVE_DIR) && cargo run --release -p wot_proto --example gen_schema
 
 build-rust:
 	cd $(NATIVE_DIR) && cargo build --release --bins
@@ -118,3 +129,8 @@ help:
 	@echo "  test             Run all test suites (Rust, Erlang, TAP, Git compat)"
 	@echo "  perf-quick       Run quick performance smoke suite (--vs-git)"
 	@echo "  perf             Run performance suite (PERF_SCALE=$(PERF_SCALE), PERF_OUT=$(PERF_OUT))"
+	@echo ""
+	@echo "Optional Web Forge Targets (Node 22+ only for UI; never needed for wot CLI or wotd):"
+	@echo "  build-web        Build wot-web gateway binary and signed web/dist bundle"
+	@echo "  test-web         Run wot_web integration/security tests and web/ unit tests"
+	@echo "  gen-schema       Regenerate web/src/api/wot-api.schema.json and client.ts from wot_proto"

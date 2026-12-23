@@ -15,7 +15,7 @@ path = "src/git_shim_main.rs"
 
 [dependencies]
 wot_proto.workspace = true
-wot_model.workspace = true
+wot_model = { workspace = true, features = ["kek"] }
 wot_store.workspace = true
 wot_merge.workspace = true
 wot_revset.workspace = true

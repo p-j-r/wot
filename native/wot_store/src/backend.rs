@@ -40,6 +40,10 @@ pub enum KvPartition {
     Machines,
     ExportNames,
     ReviewComments,
+    WebauthnCreds,
+    ForgeItems,
+    ForgePosts,
+    ExternalMedia,
 
     // ── Workstation local partitions ──────────────────────────────────────
     LocalOps,
@@ -47,8 +51,8 @@ pub enum KvPartition {
 }
 
 impl KvPartition {
-    /// All 28 canonical partition variants.
-    pub const ALL: [KvPartition; 28] = [
+    /// All 32 canonical partition variants.
+    pub const ALL: [KvPartition; 32] = [
         Self::ObjIdx,
         Self::BaoIdx,
         Self::RefHeads,
@@ -75,6 +79,10 @@ impl KvPartition {
         Self::Machines,
         Self::ExportNames,
         Self::ReviewComments,
+        Self::WebauthnCreds,
+        Self::ForgeItems,
+        Self::ForgePosts,
+        Self::ExternalMedia,
         Self::LocalOps,
         Self::WsState,
     ];
@@ -109,6 +117,10 @@ impl KvPartition {
             Self::Machines => "machines",
             Self::ExportNames => "export_names",
             Self::ReviewComments => "review_comments",
+            Self::WebauthnCreds => "webauthn_creds",
+            Self::ForgeItems => "forge_items",
+            Self::ForgePosts => "forge_posts",
+            Self::ExternalMedia => "external_media",
             Self::LocalOps => "local_ops",
             Self::WsState => "ws_state",
         }

@@ -23,9 +23,11 @@
     subscribe/0,
     subscribe/1,
     subscribe/2,
+    subscribe/3,
     unsubscribe/0,
     unsubscribe/1,
     emit/2,
+    events_since/2,
     recent_events/0,
     recent_events/1,
     clear_events/0,
@@ -54,18 +56,44 @@
     post_submit_culprit |
     approval_requested |
     review_commented |
-    handoff_requested.
+    handoff_requested |
+    issue_created |
+    issue_updated |
+    issue_commented |
+    discussion_created |
+    discussion_commented |
+    attachment_purged |
+    radar_updated |
+    check_completed |
+    landing_queue_updated |
+    approval_recorded |
+    purge_epoch_advanced |
+    main_advanced |
+    change_updated |
+    check_finished |
+    workspace_conflict |
+    review_comment |
+    handoff |
+    issue_created |
+    issue_updated |
+    issue_commented |
+    discussion_created |
+    discussion_commented |
+    attachment_purged.
 
 -record(sub, {
     id :: reference() | pid(),
     target :: {pid, pid()} | {fun_cb, fun((event_name(), map()) -> term())},
     mon_ref :: reference() | undefined,
-    filter :: all | [event_name()]
+    filter :: all | [event_name()],
+    caller_ctx = undefined :: map() | undefined,
+    repo = undefined :: binary() | undefined
 }).
 
 -record(state, {
     subs = #{} :: #{reference() | pid() => #sub{}},
-    recent = [] :: [{event_name(), map(), integer()}],
+    recent = [] :: [{pos_integer(), event_name(), map(), integer()}],
+    next_seq = 1 :: pos_integer(),
     exec_handler :: fun((binary(), binary(), non_neg_integer()) -> {ok, binary()} | {error, term()}) | undefined,
     space_handler :: map() | undefined
 }).
@@ -115,7 +143,30 @@ supported_events() ->
         post_submit_culprit,
         approval_requested,
         review_commented,
-        handoff_requested
+        handoff_requested,
+        issue_created,
+        issue_updated,
+        issue_commented,
+        discussion_created,
+        discussion_commented,
+        attachment_purged,
+        radar_updated,
+        check_completed,
+        landing_queue_updated,
+        approval_recorded,
+        purge_epoch_advanced,
+        main_advanced,
+        change_updated,
+        check_finished,
+        workspace_conflict,
+        review_comment,
+        handoff,
+        issue_created,
+        issue_updated,
+        issue_commented,
+        discussion_created,
+        discussion_commented,
+        attachment_purged
     ].
 
 %% @doc Subscribe calling process to all §14.1 events.
@@ -141,22 +192,35 @@ subscribe(Filter) ->
 
 -spec subscribe(pid() | fun((event_name(), map()) -> term()), term()) ->
     {ok, reference()} | {error, term()}.
-subscribe(Pid, Filter0) when is_pid(Pid) ->
+subscribe(Target, Filter0) ->
+    subscribe(Target, Filter0, #{}).
+
+-spec subscribe(pid() | fun((event_name(), map()) -> term()), term(), map()) ->
+    {ok, reference()} | {error, term()}.
+subscribe(Pid, Filter0, Opts) when is_pid(Pid), is_map(Opts) ->
     case normalize_filter(Filter0) of
         {ok, Filter} ->
             {ok, Srv} = ensure_started(),
-            gen_server:call(Srv, {subscribe_pid, Pid, Filter});
+            gen_server:call(Srv, {subscribe_pid, Pid, Filter, Opts});
         {error, _} = Err ->
             Err
     end;
-subscribe(Fun, Filter0) when is_function(Fun, 2) ->
+subscribe(Fun, Filter0, Opts) when is_function(Fun, 2), is_map(Opts) ->
     case normalize_filter(Filter0) of
         {ok, Filter} ->
             {ok, Srv} = ensure_started(),
-            gen_server:call(Srv, {subscribe_fun, Fun, Filter});
+            gen_server:call(Srv, {subscribe_fun, Fun, Filter, Opts});
         {error, _} = Err ->
             Err
     end.
+
+%% @doc Replay ACL-filtered events strictly after `AfterSeq` (`0` = all retained).
+%% Returns `{ok, Events, HeadSeq, ResyncRequired}`.
+-spec events_since(non_neg_integer(), map()) ->
+    {ok, [map()], non_neg_integer(), boolean()}.
+events_since(AfterSeq, Opts) when is_integer(AfterSeq), AfterSeq >= 0, is_map(Opts) ->
+    {ok, Srv} = ensure_started(),
+    gen_server:call(Srv, {events_since, AfterSeq, Opts}).
 
 -spec unsubscribe() -> ok.
 unsubscribe() ->
@@ -273,25 +337,35 @@ set_space_handler(Handler) when is_map(Handler); Handler =:= undefined ->
 %%--------------------------------------------------------------------
 
 init([]) ->
+    ok = ensure_pg_started(),
+    _ = try pg:join(wot_auth_events, self()) catch _:_ -> ok end,
     {ok, #state{}}.
 
-handle_call({subscribe_pid, Pid, Filter}, _From, #state{subs = Subs0} = State) ->
+handle_call({subscribe_pid, Pid, Filter, Opts}, _From, #state{subs = Subs0} = State) ->
     Ref = erlang:make_ref(),
     MonRef = erlang:monitor(process, Pid),
+    CallerCtx = maps:get(caller_ctx, Opts, undefined),
+    RepoOpt = normalize_repo_opt(maps:get(repo, Opts, undefined)),
     Sub = #sub{
         id = Ref,
         target = {pid, Pid},
         mon_ref = MonRef,
-        filter = Filter
+        filter = Filter,
+        caller_ctx = CallerCtx,
+        repo = RepoOpt
     },
     {reply, {ok, Ref}, State#state{subs = Subs0#{Ref => Sub}}};
-handle_call({subscribe_fun, Fun, Filter}, _From, #state{subs = Subs0} = State) ->
+handle_call({subscribe_fun, Fun, Filter, Opts}, _From, #state{subs = Subs0} = State) ->
     Ref = erlang:make_ref(),
+    CallerCtx = maps:get(caller_ctx, Opts, undefined),
+    RepoOpt = normalize_repo_opt(maps:get(repo, Opts, undefined)),
     Sub = #sub{
         id = Ref,
         target = {fun_cb, Fun},
         mon_ref = undefined,
-        filter = Filter
+        filter = Filter,
+        caller_ctx = CallerCtx,
+        repo = RepoOpt
     },
     {reply, {ok, Ref}, State#state{subs = Subs0#{Ref => Sub}}};
 handle_call({unsubscribe, Ref}, _From, #state{subs = Subs0} = State) when is_reference(Ref) ->
@@ -320,10 +394,39 @@ handle_call({unsubscribe, Pid}, _From, #state{subs = Subs0} = State) when is_pid
 handle_call({emit, Event, Payload}, _From, State) ->
     State1 = do_emit(Event, Payload, State),
     {reply, ok, State1};
+handle_call({events_since, AfterSeq, Opts}, _From, #state{recent = Recent, next_seq = NextSeq} = State) ->
+    HeadSeq = NextSeq - 1,
+    Ordered = lists:reverse(Recent),
+    OldestSeq = case Ordered of
+        [] -> NextSeq;
+        [{S0, _, _, _} | _] -> S0
+    end,
+    ResyncReq = (AfterSeq > 0) andalso (Ordered =/= []) andalso (AfterSeq + 1 < OldestSeq),
+    CallerCtx = maps:get(caller_ctx, Opts, undefined),
+    RepoFilter = normalize_repo_opt(maps:get(repo, Opts, undefined)),
+    Limit = min(max(maps:get(limit, Opts, ?MAX_RECENT_EVENTS), 1), ?MAX_RECENT_EVENTS),
+    Events0 = lists:filtermap(
+        fun({Seq, Ev, Payload, _Ts}) when Seq > AfterSeq ->
+            case authorize_event(Ev, Payload, CallerCtx, RepoFilter) of
+                {true, FilteredPayload} ->
+                    {true, FilteredPayload#{
+                        <<"event">> => atom_to_binary(Ev, utf8),
+                        <<"event_seq">> => Seq
+                    }};
+                false ->
+                    false
+            end;
+           (_) ->
+            false
+        end,
+        Ordered
+    ),
+    Events = lists:sublist(Events0, Limit),
+    {reply, {ok, Events, HeadSeq, ResyncReq}, State};
 handle_call(recent_events, _From, #state{recent = Recent} = State) ->
-    {reply, lists:reverse(Recent), State};
+    {reply, [{Ev, Payload, Ts} || {_Seq, Ev, Payload, Ts} <- lists:reverse(Recent)], State};
 handle_call(clear_events, _From, State) ->
-    {reply, ok, State#state{recent = []}};
+    {reply, ok, State#state{recent = [], next_seq = 1}};
 handle_call(get_exec_handler, _From, #state{exec_handler = H} = State) ->
     {reply, H, State};
 handle_call({set_exec_handler, H}, _From, State) ->
@@ -350,6 +453,17 @@ handle_info({'DOWN', MonRef, process, _Pid, _Reason}, #state{subs = Subs0} = Sta
         Subs0
     ),
     {noreply, State#state{subs = Subs1}};
+handle_info({auth_invalidation, Kind, Info}, #state{subs = Subs} = State) ->
+    lists:foreach(
+        fun
+            ({_, #sub{target = {pid, Pid}, caller_ctx = Ctx}}) when Ctx =/= undefined ->
+                Pid ! {wot_auth_invalidated, Kind, Info};
+            (_) ->
+                ok
+        end,
+        maps:to_list(Subs)
+    ),
+    {noreply, State};
 handle_info(_Info, State) ->
     {noreply, State}.
 
@@ -480,20 +594,198 @@ filter_matches(all, _Event) ->
 filter_matches(List, Event) when is_list(List) ->
     lists:member(Event, List).
 
-do_emit(Event, Payload, #state{subs = Subs, recent = Recent0} = State) ->
+do_emit(Event, Payload0, #state{subs = Subs, recent = Recent0, next_seq = Seq} = State) ->
     NowNs = erlang:system_time(nanosecond),
+    Payload = Payload0#{<<"event_seq">> => Seq},
     lists:foreach(
         fun({_, Sub}) ->
             case filter_matches(Sub#sub.filter, Event) of
-                true -> deliver_event(Sub#sub.target, Event, Payload);
+                true ->
+                    case authorize_event(Event, Payload, Sub#sub.caller_ctx, Sub#sub.repo) of
+                        {true, OutPayload} ->
+                            deliver_event(Sub#sub.target, Event, OutPayload);
+                        false ->
+                            ok
+                    end;
                 false -> ok
             end
         end,
         maps:to_list(Subs)
     ),
     emit_telemetry(Event, Payload),
-    Recent1 = lists:sublist([{Event, Payload, NowNs} | Recent0], ?MAX_RECENT_EVENTS),
-    State#state{recent = Recent1}.
+    Recent1 = lists:sublist([{Seq, Event, Payload, NowNs} | Recent0], ?MAX_RECENT_EVENTS),
+    State#state{recent = Recent1, next_seq = Seq + 1}.
+
+ensure_pg_started() ->
+    case whereis(pg) of
+        undefined ->
+            case pg:start(pg) of
+                {ok, _} -> ok;
+                {error, {already_started, _}} -> ok;
+                _ -> ok
+            end;
+        _ ->
+            ok
+    end.
+
+normalize_repo_opt(undefined) -> undefined;
+normalize_repo_opt(<<>>) -> undefined;
+normalize_repo_opt(R) -> to_bin(R).
+
+authorize_event(attachment_purged, Payload, undefined, _RepoFilter) ->
+    {true, Payload};
+authorize_event(attachment_purged, Payload, CallerCtx, RepoFilter) when is_map(CallerCtx) ->
+    case authorize_repo_and_paths(Payload, CallerCtx, RepoFilter) of
+        false ->
+            false;
+        {true, Pay1} ->
+            case is_brain_owner_caller(CallerCtx) of
+                true ->
+                    {true, Pay1};
+                false ->
+                    {true, maps:without([<<"filename">>, filename, <<"blob_id">>, blob_id], Pay1)}
+            end
+    end;
+authorize_event(purge_epoch_advanced, Payload, undefined, _RepoFilter) ->
+    {true, Payload};
+authorize_event(purge_epoch_advanced, Payload, CallerCtx, _RepoFilter) when is_map(CallerCtx) ->
+    case is_brain_owner_caller(CallerCtx) of
+        true ->
+            {true, Payload};
+        false ->
+            {true, maps:without([<<"blob_id">>, blob_id, <<"repo">>, repo], Payload)}
+    end;
+authorize_event(_Event, Payload, undefined, undefined) ->
+    {true, Payload};
+authorize_event(_Event, Payload, undefined, RepoFilter) ->
+    case maps:get(<<"repo">>, Payload, maps:get(repo, Payload, undefined)) of
+        undefined -> false;
+        R -> case to_bin(R) =:= RepoFilter of true -> {true, Payload}; false -> false end
+    end;
+authorize_event(_Event, Payload, CallerCtx, RepoFilter) when is_map(CallerCtx) ->
+    authorize_repo_and_paths(Payload, CallerCtx, RepoFilter).
+
+authorize_repo_and_paths(Payload, CallerCtx, RepoFilter) ->
+    RepoVal = maps:get(<<"repo">>, Payload, maps:get(repo, Payload, undefined)),
+    RepoMatches = case {RepoFilter, RepoVal} of
+        {_, undefined} -> false;
+        {_, <<>>} -> false;
+        {undefined, _} -> true;
+        {RF, R} -> to_bin(R) =:= RF
+    end,
+    case RepoMatches of
+        false ->
+            false;
+        true ->
+            RepoBin = to_bin(RepoVal),
+            Uid = maps:get(user_id, CallerCtx, undefined),
+            case caller_can_access_repo(CallerCtx, RepoBin, Uid) of
+                false ->
+                    false;
+                true ->
+                    PathsVal = maps:get(
+                        <<"affected_paths">>,
+                        Payload,
+                        maps:get(affected_paths, Payload, maps:get(<<"paths">>, Payload, maps:get(paths, Payload, undefined)))
+                    ),
+                    check_event_paths_acl(CallerCtx, RepoBin, Uid, PathsVal, Payload)
+            end
+    end.
+
+check_event_paths_acl(CallerCtx, RepoBin, Uid, undefined, Payload) ->
+    %% When paths are absent on a repo event and the repo has ACL rules, fail closed
+    %% so metadata about unreadable subpaths cannot leak; otherwise verify root read.
+    IsRestricted = case erlang:function_exported(wot_auth, is_repo_restricted, 1) of
+        true -> wot_auth:is_repo_restricted(RepoBin);
+        false -> true
+    end,
+    case IsRestricted of
+        true ->
+            false;
+        false ->
+            case safe_check_acl_read(CallerCtx, RepoBin, Uid, <<>>) of
+                {ok, true} -> {true, Payload};
+                _ -> false
+            end
+    end;
+check_event_paths_acl(CallerCtx, RepoBin, Uid, [], Payload) ->
+    case safe_check_acl_read(CallerCtx, RepoBin, Uid, <<>>) of
+        {ok, true} -> {true, Payload};
+        _ -> false
+    end;
+check_event_paths_acl(CallerCtx, RepoBin, Uid, Paths, Payload) when is_list(Paths) ->
+    AllOk = lists:all(
+        fun(P) ->
+            PBin = to_bin(P),
+            case safe_check_acl_read(CallerCtx, RepoBin, Uid, PBin) of
+                {ok, true} -> true;
+                _ -> false
+            end
+        end,
+        Paths
+    ),
+    case AllOk of
+        true -> {true, Payload};
+        false -> false
+    end;
+check_event_paths_acl(_CallerCtx, _RepoBin, _Uid, _Other, _Payload) ->
+    false.
+
+caller_can_access_repo(_CallerCtx, _RepoBin, undefined) ->
+    false;
+caller_can_access_repo(CallerCtx, RepoBin, Uid) ->
+    GrantOk = case wot_grant:check_call(maps:get(grant, CallerCtx, wot_grant:full_user_grant()), RepoBin, <<"read">>, []) of
+        ok -> true;
+        _ -> false
+    end,
+    AclOk = case erlang:function_exported(wot_auth, has_repo_access, 2) of
+        true -> wot_auth:has_repo_access(RepoBin, Uid);
+        false ->
+            case erlang:function_exported(wot_auth, check_acl_read, 3) of
+                true -> wot_auth:check_acl_read(RepoBin, Uid, <<>>);
+                false -> false
+            end
+    end,
+    GrantOk andalso AclOk.
+
+safe_check_acl_read(_CallerCtx, _RepoBin, undefined, _PathBin) ->
+    {ok, false};
+safe_check_acl_read(CallerCtx, RepoBin, Uid, PathBin) ->
+    GrantOk = case PathBin of
+        <<>> ->
+            case wot_grant:check_call(maps:get(grant, CallerCtx, wot_grant:full_user_grant()), RepoBin, <<"read">>, []) of
+                ok -> true;
+                _ -> false
+            end;
+        _ ->
+            case wot_grant:check_call(maps:get(grant, CallerCtx, wot_grant:full_user_grant()), RepoBin, <<"read">>, [PathBin]) of
+                ok -> true;
+                _ -> false
+            end
+    end,
+    case GrantOk of
+        false ->
+            {ok, false};
+        true ->
+            case erlang:function_exported(wot_auth, check_acl_read, 3) of
+                true -> {ok, wot_auth:check_acl_read(RepoBin, Uid, PathBin)};
+                false -> {ok, false}
+            end
+    end.
+
+is_brain_owner_caller(#{brain_owner := true}) -> true;
+is_brain_owner_caller(#{<<"brain_owner">> := true}) -> true;
+is_brain_owner_caller(#{user_id := Uid}) ->
+    case erlang:function_exported(wot_auth, get_user, 1) of
+        true ->
+            case wot_auth:get_user(Uid) of
+                {ok, #{<<"brain_owner">> := true}} -> true;
+                _ -> false
+            end;
+        false ->
+            false
+    end;
+is_brain_owner_caller(_) -> false.
 
 deliver_event({pid, Pid}, Event, Payload) ->
     Pid ! {wot_event, Event, Payload},
@@ -558,6 +850,23 @@ normalize_event("review_commented") -> {ok, review_commented};
 normalize_event(handoff_requested) -> {ok, handoff_requested};
 normalize_event(<<"handoff_requested">>) -> {ok, handoff_requested};
 normalize_event("handoff_requested") -> {ok, handoff_requested};
+normalize_event(Atom) when is_atom(Atom) ->
+    case lists:member(Atom, supported_events()) of
+        true -> {ok, Atom};
+        false -> {error, {unknown_event, Atom}}
+    end;
+normalize_event(Bin) when is_binary(Bin) ->
+    try binary_to_existing_atom(Bin, utf8) of
+        Atom ->
+            case lists:member(Atom, supported_events()) of
+                true -> {ok, Atom};
+                false -> {error, {unknown_event, Bin}}
+            end
+    catch
+        error:badarg -> {error, {unknown_event, Bin}}
+    end;
+normalize_event(Str) when is_list(Str) ->
+    normalize_event(unicode:characters_to_binary(Str));
 normalize_event(Other) -> {error, {unknown_event, Other}}.
 
 is_char_string([]) ->

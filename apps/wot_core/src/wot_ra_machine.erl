@@ -47,8 +47,9 @@
 -define(SNAPSHOT_INTERVAL, 100).
 
 -define(GLOBAL_PARTITIONS, [
-    <<"users">>, <<"sessions">>, <<"machines">>, <<"repos">>, <<"change_ids">>,
-    <<"export_names">>, <<"review_comments">>, <<"leases">>, <<"purge_epochs">>,
+    <<"users">>, <<"sessions">>, <<"machines">>, <<"webauthn_creds">>, <<"repos">>, <<"change_ids">>,
+    <<"export_names">>, <<"review_comments">>, <<"forge_items">>, <<"forge_posts">>,
+    <<"external_media">>, <<"leases">>, <<"purge_epochs">>,
     <<"pins">>, <<"ws_rec">>, <<"derived">>, <<"git_map">>, <<"action_cache">>,
     <<"action_cache_lru">>, <<"sccache_cache">>, <<"sccache_lru">>,
     <<"flaky_checks">>, <<"reapi_digest_map">>

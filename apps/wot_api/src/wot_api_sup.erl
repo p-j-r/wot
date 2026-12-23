@@ -316,9 +316,30 @@ generate_and_maybe_persist_seed(KeyPath) ->
 write_private_seed(KeyPath, Priv32) ->
     case filelib:ensure_dir(KeyPath) of
         ok ->
-            case file:write_file(KeyPath, Priv32) of
-                ok -> _ = file:change_mode(KeyPath, 8#0600), ok;
-                Err -> Err
+            TmpPath = KeyPath ++ ".tmp." ++ integer_to_list(erlang:unique_integer([positive])),
+            case file:open(TmpPath, [write, exclusive, raw, binary]) of
+                {ok, Fd} ->
+                    try
+                        ok = file:change_mode(TmpPath, 8#0600),
+                        ok = file:write(Fd, Priv32),
+                        ok = file:sync(Fd),
+                        ok = file:close(Fd),
+                        case file:rename(TmpPath, KeyPath) of
+                            ok ->
+                                _ = file:change_mode(KeyPath, 8#0600),
+                                ok;
+                            RenameErr ->
+                                _ = file:delete(TmpPath),
+                                RenameErr
+                        end
+                    catch
+                        _:Reason ->
+                            _ = file:close(Fd),
+                            _ = file:delete(TmpPath),
+                            {error, Reason}
+                    end;
+                Err ->
+                    Err
             end;
         Err ->
             Err
