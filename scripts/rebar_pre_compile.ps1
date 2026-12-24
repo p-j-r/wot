@@ -18,8 +18,13 @@ try {
 }
 
 New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+# Cargo ran inside `native\`, so a relative CARGO_TARGET_DIR is relative to that directory.
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+if (-not [System.IO.Path]::IsPathRooted($targetDir)) {
+    $targetDir = Join-Path 'native' $targetDir
+}
 foreach ($b in $bins) {
-    $src = Join-Path 'native' (Join-Path 'target' (Join-Path 'release' "$b.exe"))
+    $src = Join-Path $targetDir (Join-Path 'release' "$b.exe")
     if (-not (Test-Path $src)) {
         throw "Expected compiled binary missing: $src"
     }

@@ -42,11 +42,15 @@ perf_resolve_bin_dir() {
     return 1
   fi
 
+  # Cargo resolves a relative CARGO_TARGET_DIR against `native/`, where the build runs.
+  local target="${CARGO_TARGET_DIR:-target}"
+  case "$target" in /*) ;; *) target="$WOT_ROOT/native/$target" ;; esac
+
   local cand
   for cand in \
     "$WOT_ROOT/apps/wot_core/priv/bin" \
-    "$WOT_ROOT/native/target/release" \
-    "$WOT_ROOT/native/target/debug"
+    "$target/release" \
+    "$target/debug"
   do
     if [ -x "$cand/wot" ] && [ -x "$cand/wot-git" ]; then
       WOT_BIN_DIR="$(cd "$cand" && pwd -P)"

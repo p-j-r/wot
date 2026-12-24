@@ -121,13 +121,16 @@ if ! command -v python3 >/dev/null 2>&1; then
   exit 1
 fi
 
+# Cargo resolves a relative CARGO_TARGET_DIR against `native/`, where the build runs.
+_wot_target="${CARGO_TARGET_DIR:-target}"
+case "$_wot_target" in /*) ;; *) _wot_target="$WOT_ROOT/native/$_wot_target" ;; esac
 if [ -z "$BIN_DIR" ]; then
   if [ -x "$WOT_ROOT/apps/wot_core/priv/bin/wot" ]; then
     BIN_DIR="$WOT_ROOT/apps/wot_core/priv/bin"
-  elif [ -x "$WOT_ROOT/native/target/release/wot" ]; then
-    BIN_DIR="$WOT_ROOT/native/target/release"
-  elif [ -x "$WOT_ROOT/native/target/debug/wot" ]; then
-    BIN_DIR="$WOT_ROOT/native/target/debug"
+  elif [ -x "$_wot_target/release/wot" ]; then
+    BIN_DIR="$_wot_target/release"
+  elif [ -x "$_wot_target/debug/wot" ]; then
+    BIN_DIR="$_wot_target/debug"
   else
     echo "error: cannot find compiled wot binaries; run 'cargo build --release --bins'" >&2
     exit 1
