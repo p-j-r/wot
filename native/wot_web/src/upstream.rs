@@ -2,14 +2,17 @@
 //! `wot-engine --read-sock` (bounded-chunk streaming reads).
 
 use std::future::Future;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use ed25519_dalek::{Signature as Ed25519Signature, Verifier, VerifyingKey};
 use http::StatusCode;
-use interprocess::local_socket::{GenericFilePath, ToFsName, prelude::*};
+use interprocess::local_socket::prelude::*;
+#[cfg(unix)]
+use interprocess::local_socket::{GenericFilePath, ToFsName};
+#[cfg(windows)]
+use interprocess::local_socket::{GenericNamespaced, ToNsName};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, PeerIncompatible, SignatureScheme};
@@ -468,6 +471,17 @@ fn unwrap_wire_reply(reply: WireReply<Value>) -> Result<Value, ApiHttpError> {
     Err(ApiHttpError::from_wire(err.code, err.msg))
 }
 
+/// Name to connect to: a socket file, or on Windows a named pipe, as `wot-engine --read-sock` creates.
+#[cfg(unix)]
+fn socket_name(path: &str) -> std::io::Result<interprocess::local_socket::Name<'_>> {
+    path.to_fs_name::<GenericFilePath>()
+}
+
+#[cfg(windows)]
+fn socket_name(path: &str) -> std::io::Result<interprocess::local_socket::Name<'_>> {
+    path.strip_prefix(r"\\.\pipe\").unwrap_or(path).to_ns_name::<GenericNamespaced>()
+}
+
 async fn send_local_socket(
     path: &str,
     encoded_frame: &[u8],
@@ -477,8 +491,7 @@ async fn send_local_socket(
     let req_bytes = encoded_frame.to_vec();
     tokio::task::spawn_blocking(move || -> Result<Frame, ApiHttpError> {
         use std::io::{Read, Write};
-        let name = PathBuf::from(&sock)
-            .to_fs_name::<GenericFilePath>()
+        let name = socket_name(&sock)
             .map_err(|e| ApiHttpError::from_wire(WireErrorCode::BrainUnreachable, e.to_string()))?;
         let mut conn = interprocess::local_socket::Stream::connect(name).map_err(|e| {
             ApiHttpError::from_wire(WireErrorCode::BrainUnreachable, format!("{sock}: {e}"))
