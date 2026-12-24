@@ -4,6 +4,7 @@
 //! * Inside a Wot workspace (detected via `.wot-ws`, `WOT_WORKSPACE`, or `WOT_REV`):
 //!   - Answers read-only git queries (`rev-parse`, `status --porcelain`, `log -n 1`,
 //!     `describe --always`, `show -s --format=...`).
+//!   - Fails instead of inventing an answer the workspace does not have.
 //!   - Refuses all mutating git commands with exit `1` and a plain-English Wot hint.
 //! * For real git repositories under `$TMPDIR`:
 //!   - Verifies EVERY path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` without
