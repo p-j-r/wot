@@ -4544,7 +4544,11 @@ rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
         #[cfg(unix)]
         let sock_path = dir.path().join("read.sock");
         #[cfg(windows)]
-        let sock_path = PathBuf::from(format!(r"\\.\pipe\wot-read-test-{}", std::process::id()));
+        let sock_path = PathBuf::from(format!(
+            r"\\.\pipe\wot-read-test-{}-{}",
+            std::process::id(),
+            dir.path().file_name().unwrap().to_string_lossy()
+        ));
 
         let _guard = crate::read_plane::spawn_read_plane(sock_path.clone(), Arc::clone(&d_arc)).unwrap();
         #[cfg(unix)]
