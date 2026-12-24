@@ -24,7 +24,6 @@ blake3.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
-hyper.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 serde.workspace = true
@@ -39,7 +38,6 @@ x509-parser.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
-nix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
