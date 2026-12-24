@@ -1489,9 +1489,14 @@ async fn sse_streams_events_enforces_origin_limits_and_terminates_on_revocation(
 #[tokio::test]
 async fn live_upstream_streams_multi_mib_blob_in_bounded_chunks_over_read_sock() {
     // Real Unix domain / local socket `--read-sock` server proving bounded multi-chunk streaming!
+    #[cfg(unix)]
     let td = tempdir().unwrap();
-    let read_sock_path = td.path().join("read_plane.sock");
-    let wotd_sock_path = td.path().join("wotd.sock");
+    #[cfg(unix)]
+    let sock_path = |name: &str| td.path().join(name).to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let sock_path = |name: &str| format!(r"\\.\pipe\wot-web-test-{}-{name}", std::process::id());
+    let read_sock_path = sock_path("read_plane.sock");
+    let wotd_sock_path = sock_path("wotd.sock");
 
     let large_payload: Vec<u8> = (0..(5 * 1024 * 1024 + 123_456))
         .map(|i| ((i * 31 + 7) & 0xFF) as u8)
@@ -1500,16 +1505,22 @@ async fn live_upstream_streams_multi_mib_blob_in_bounded_chunks_over_read_sock()
     let expected_blake3 = *blake3::hash(&large_payload).as_bytes();
 
     // Start local `--read-sock` & `wotd` mock socket servers using `interprocess`.
-    let wotd_listener = {
-        use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
-        let name = wotd_sock_path.clone().to_fs_name::<GenericFilePath>().unwrap();
+    let listen = |path: &str| {
+        use interprocess::local_socket::ListenerOptions;
+        #[cfg(unix)]
+        let name = {
+            use interprocess::local_socket::{GenericFilePath, ToFsName};
+            path.to_fs_name::<GenericFilePath>().unwrap()
+        };
+        #[cfg(windows)]
+        let name = {
+            use interprocess::local_socket::{GenericNamespaced, ToNsName};
+            path.strip_prefix(r"\\.\pipe\").unwrap().to_ns_name::<GenericNamespaced>().unwrap()
+        };
         ListenerOptions::new().name(name).create_sync().unwrap()
     };
-    let read_listener = {
-        use interprocess::local_socket::{GenericFilePath, ListenerOptions, ToFsName};
-        let name = read_sock_path.clone().to_fs_name::<GenericFilePath>().unwrap();
-        ListenerOptions::new().name(name).create_sync().unwrap()
-    };
+    let wotd_listener = listen(&wotd_sock_path);
+    let read_listener = listen(&read_sock_path);
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let blob_arc = Arc::new(large_payload);
@@ -1575,8 +1586,8 @@ async fn live_upstream_streams_multi_mib_blob_in_bounded_chunks_over_read_sock()
     });
 
     let live_upstream = LiveUpstreamClient::from_config(&WebUpstreamConfig {
-        wotd_unix_socket: Some(wotd_sock_path.to_string_lossy().into_owned()),
-        engine_read_sock: Some(read_sock_path.to_string_lossy().into_owned()),
+        wotd_unix_socket: Some(wotd_sock_path),
+        engine_read_sock: Some(read_sock_path),
         ..WebUpstreamConfig::default()
     })
     .unwrap();
