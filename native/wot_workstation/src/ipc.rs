@@ -1930,10 +1930,15 @@ mod tests {
             let _dead = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         }
         assert!(sock.exists());
-        assert!(
-            !is_endpoint_reachable(&endpoint),
-            "dead leftover socket file must NOT count as reachable"
-        );
+        // A process started by a parallel test can hold a copy of the listener until it execs.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while is_endpoint_reachable(&endpoint) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "dead leftover socket file must NOT count as reachable"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
 
         // Starting on a stale socket unlinks it cleanly and succeeds.
         let srv = IpcServer::start(endpoint.clone(), cookie.clone(), Arc::clone(&handler))
