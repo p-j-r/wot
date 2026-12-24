@@ -287,10 +287,11 @@ pub struct WorkspaceRuntime {
     pub sparse_paths: Option<Vec<String>>,
     pub unmounted_prefixes: Vec<String>,
     pub acl_deny_prefixes: Vec<String>,
-    pub base_entries: BTreeMap<String, BaseEntry>,
+    /// Shared, because a copy is expensive in a large workspace.
+    pub base_entries: Arc<BTreeMap<String, BaseEntry>>,
     pub symlink_fallbacks: Vec<String>,
     pub main_seq: u64,
-    pub watcher: WorkspaceWatcher,
+    pub watcher: Arc<WorkspaceWatcher>,
 }
 
 /// Workspace mode stored in `.wot-ws/workspace.toml`.
@@ -425,6 +426,9 @@ struct StagedUpload {
     last_touched_ns: i64,
 }
 
+/// A tree and the conflicted paths in it.
+type TreeConflicts = (ObjectId, Arc<BTreeSet<String>>);
+
 /// Single-writer user workstation daemon (`wot _daemon`, §5.1–5.3, §8.1–8.3).
 ///
 /// Structural security properties:
@@ -440,6 +444,9 @@ pub struct WorkstationDaemon {
     workspaces: Mutex<BTreeMap<String, WorkspaceRuntime>>,
     prompts_dir: PathBuf,
     staged_uploads: Mutex<HashMap<String, StagedUpload>>,
+    /// The conflicts in the tree each workspace was last on, so that a clean `wot st` does not
+    /// have to load every directory of it.
+    conflicts: Mutex<HashMap<String, TreeConflicts>>,
 }
 
 impl std::fmt::Debug for WorkstationDaemon {
@@ -483,6 +490,7 @@ impl WorkstationDaemon {
             workspaces: Mutex::new(BTreeMap::new()),
             prompts_dir,
             staged_uploads: Mutex::new(HashMap::new()),
+            conflicts: Mutex::new(HashMap::new()),
         })
     }
 
@@ -574,12 +582,7 @@ impl WorkstationDaemon {
             reg.scratch_paths
         };
 
-        let mut manifest = BTreeMap::new();
-        for (p, entry) in &reg.base_entries {
-            if let BaseEntry::File { id, .. } = entry {
-                manifest.insert(p.clone(), *id);
-            }
-        }
+        let manifest = file_manifest(&reg.base_entries);
         self.object_cache
             .register_workspace(wot_cache_mount::RegisteredWorkspace {
                 ws_id: reg.ws_id.clone(),
@@ -621,10 +624,10 @@ impl WorkstationDaemon {
             sparse_paths: reg.sparse_paths,
             unmounted_prefixes: reg.unmounted_prefixes,
             acl_deny_prefixes: reg.acl_deny_prefixes,
-            base_entries: reg.base_entries,
+            base_entries: Arc::new(reg.base_entries),
             symlink_fallbacks: reg.symlink_fallbacks,
             main_seq: reg.main_seq,
-            watcher,
+            watcher: Arc::new(watcher),
         };
         let ws_id = reg.ws_id;
         self.workspaces
@@ -670,7 +673,7 @@ impl WorkstationDaemon {
             sparse_paths: rt.sparse_paths.clone(),
             unmounted_prefixes: rt.unmounted_prefixes.clone(),
             acl_deny_prefixes: rt.acl_deny_prefixes.clone(),
-            base_entries: rt.base_entries.clone(),
+            base_entries: Arc::clone(&rt.base_entries),
             symlink_fallbacks: rt.symlink_fallbacks.clone(),
             main_seq: rt.main_seq,
             scratch_paths: rt.watcher.scratch_paths().to_vec(),
@@ -685,12 +688,7 @@ impl WorkstationDaemon {
         symlink_fallbacks: Vec<String>,
         main_seq: u64,
     ) -> Result<()> {
-        let mut manifest = BTreeMap::new();
-        for (p, entry) in &base_entries {
-            if let BaseEntry::File { id, .. } = entry {
-                manifest.insert(p.clone(), *id);
-            }
-        }
+        let manifest = file_manifest(&base_entries);
         let persisted = {
             let mut map = self
                 .workspaces
@@ -702,7 +700,7 @@ impl WorkstationDaemon {
                     format!("workspace `{ws_id}` is not registered"),
                 )
             })?;
-            rt.base_entries = base_entries;
+            rt.base_entries = Arc::new(base_entries);
             rt.symlink_fallbacks = symlink_fallbacks;
             rt.main_seq = main_seq;
             PersistedWorkspaceRuntime {
@@ -870,6 +868,70 @@ impl WorkstationDaemon {
         self.snapshot_working_copy_locked(ws_id, caller)
     }
 
+    /// Conflicts in `tree`, and whether every directory of it could be read.
+    fn conflicts_in_tree(
+        &self,
+        ws_id: &str,
+        tree: &ObjectId,
+    ) -> Result<(Arc<BTreeSet<String>>, bool)> {
+        {
+            let cache = self.conflicts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached, found)) = cache.get(ws_id)
+                && cached == tree
+            {
+                return Ok((Arc::clone(found), true));
+            }
+        }
+        let mut found = BTreeSet::new();
+        let complete = collect_conflict_entries(self.local_store.as_ref(), tree, "", &mut found)?;
+        let found = Arc::new(found);
+        // A missing directory can arrive later under the same tree ID, so do not remember a partial
+        // answer.
+        if complete {
+            self.remember_conflicts(ws_id, *tree, Arc::clone(&found));
+        }
+        Ok((found, complete))
+    }
+
+    fn remember_conflicts(&self, ws_id: &str, tree: ObjectId, found: Arc<BTreeSet<String>>) {
+        self.conflicts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(ws_id.to_owned(), (tree, found));
+    }
+
+    /// Record the new times of files that were touched but not changed, so that later scans need
+    /// not read them again. Very recent times are left out: another write could still get the same
+    /// time on a filesystem with coarse clocks.
+    fn remember_settled_mtimes(
+        &self,
+        ws_id: &str,
+        base: &Arc<BTreeMap<String, BaseEntry>>,
+        scanned: &BTreeMap<String, BaseEntry>,
+    ) {
+        let settled_before = now_ns().saturating_sub(2_000_000_000);
+        let settled: Vec<_> = scanned
+            .iter()
+            .filter(|(path, entry)| {
+                matches!(entry, BaseEntry::File { mtime_ns: Some(t), .. } if *t < settled_before)
+                    && base.get(*path).is_some_and(|old| old != *entry)
+            })
+            .collect();
+        if settled.is_empty() {
+            return;
+        }
+        let mut next = BTreeMap::clone(base);
+        for (path, entry) in settled {
+            next.insert(path.clone(), entry.clone());
+        }
+        let mut map = self.workspaces.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(rt) = map.get_mut(ws_id)
+            && Arc::ptr_eq(&rt.base_entries, base)
+        {
+            rt.base_entries = Arc::new(next);
+        }
+    }
+
     /// Internal snapshot entry point when caller ALREADY holds `ws_lock`.
     pub(crate) fn snapshot_working_copy_locked(
         &self,
@@ -883,7 +945,7 @@ impl WorkstationDaemon {
             unmounted_prefixes,
             symlink_fallbacks,
             main_seq,
-            scan,
+            watcher,
         ) = {
             let map = self
                 .workspaces
@@ -895,19 +957,17 @@ impl WorkstationDaemon {
                     format!("workspace `{ws_id}` is not registered"),
                 )
             })?;
-            let scan = rt
-                .watcher
-                .scan_workspace(&rt.base_entries, &rt.unmounted_prefixes, false)?;
             (
                 rt.ws_root.clone(),
                 rt.repo_id.clone(),
-                rt.base_entries.clone(),
+                Arc::clone(&rt.base_entries),
                 rt.unmounted_prefixes.clone(),
                 rt.symlink_fallbacks.clone(),
                 rt.main_seq,
-                scan,
+                Arc::clone(&rt.watcher),
             )
         };
+        let scan = watcher.scan_workspace(&base_entries, &unmounted_prefixes, false)?;
 
         let (cid_opt, _base_rev) = read_ws_change_and_base(self.local_store.as_ref(), ws_id)?;
         let cid = cid_opt.ok_or_else(|| {
@@ -929,7 +989,7 @@ impl WorkstationDaemon {
         let tip_rev = wot_merge::load_revision(self.local_store.as_ref(), &tip)?;
 
         // Collect existing conflict paths in `@` so we never overwrite or resolve open conflicts.
-        let existing_conflicts = collect_conflict_entries(self.local_store.as_ref(), &tip_rev.tree)?;
+        let (existing_conflicts, conflicts_complete) = self.conflicts_in_tree(ws_id, &tip_rev.tree)?;
 
         // Check if any disk changes exist (excluding `.wot-conflict.*` sidecars, which are rendered artifacts).
         let mut disk_changes = Vec::new();
@@ -958,6 +1018,10 @@ impl WorkstationDaemon {
 
         let files_skipped = scan.scratch_skipped + scan.ignored_skipped;
 
+        if disk_changes_empty_only_if_clean && scan.hashed > 0 {
+            self.remember_settled_mtimes(ws_id, &base_entries, &scan.unchanged);
+        }
+
         if disk_changes_empty_only_if_clean && existing_conflicts.is_empty() {
             return Ok(SnapshotOutcome {
                 change_id: cid,
@@ -973,17 +1037,17 @@ impl WorkstationDaemon {
 
         // Start from `tip_rev.tree`, applying disk changes while respecting open conflict guards.
         let mut next_base = scan.unchanged;
-        let mut tree_map = flatten_tree_entries(self.local_store.as_ref(), &tip_rev.tree, "")?;
+        // What to change in the tree: a new entry, or `None` to remove the path.
+        let mut edits: BTreeMap<String, Option<TreeEntry>> = BTreeMap::new();
         let mut changed_files = Vec::new();
         let mut open_conflicts = Vec::new();
 
-        for (cpath, centry) in &existing_conflicts {
+        for cpath in existing_conflicts.iter() {
             let sidecar_rel = sidecar_rel_path(cpath);
             let still_marked = path_has_unresolved_conflict_markers(&ws_root, cpath)
                 || ws_root.join(&sidecar_rel).exists();
             if still_marked {
                 open_conflicts.push(cpath.clone());
-                tree_map.insert(cpath.clone(), centry.clone());
             }
         }
 
@@ -1005,12 +1069,12 @@ impl WorkstationDaemon {
             }
             match ch.kind {
                 ChangeKind::Deleted => {
-                    if existing_conflicts.contains_key(&ch.path) {
+                    if existing_conflicts.contains(&ch.path) {
                         // User deleted the file and/or resolved away; if sidecar also gone, drop from tree.
-                        tree_map.remove(&ch.path);
+                        edits.insert(ch.path.clone(), None);
                         changed_files.push(ch.path.clone());
                     } else if !is_under_any(&ch.path, &unmounted_prefixes) {
-                        tree_map.remove(&ch.path);
+                        edits.insert(ch.path.clone(), None);
                         changed_files.push(ch.path.clone());
                     }
                 }
@@ -1019,14 +1083,14 @@ impl WorkstationDaemon {
                         let (blob_id, size) =
                             write_blob_bytes(self.local_store.as_ref(), target.as_bytes())?;
                         let _ = self.object_cache.ingest_content(target.as_bytes());
-                        tree_map.insert(
+                        edits.insert(
                             ch.path.clone(),
-                            TreeEntry {
+                            Some(TreeEntry {
                                 name: Vec::new(),
                                 kind: EntryKind::Symlink,
                                 id: EntryId::Wot(blob_id),
                                 size,
-                            },
+                            }),
                         );
                         next_base.insert(
                             ch.path.clone(),
@@ -1038,7 +1102,7 @@ impl WorkstationDaemon {
                     } else {
                         let full = ws_root.join(&ch.path);
                         let bytes = read_file_nofollow(&full)?;
-                        if existing_conflicts.contains_key(&ch.path)
+                        if existing_conflicts.contains(&ch.path)
                             && has_unresolved_conflict_markers(&bytes)
                         {
                             open_conflicts.push(ch.path.clone());
@@ -1052,14 +1116,14 @@ impl WorkstationDaemon {
                         } else {
                             EntryKind::File
                         };
-                        tree_map.insert(
+                        edits.insert(
                             ch.path.clone(),
-                            TreeEntry {
+                            Some(TreeEntry {
                                 name: Vec::new(),
                                 kind,
                                 id: EntryId::Wot(blob_id),
                                 size,
-                            },
+                            }),
                         );
                         next_base.insert(
                             ch.path.clone(),
@@ -1089,7 +1153,7 @@ impl WorkstationDaemon {
             });
         }
 
-        let new_tree = build_tree_from_flat(self.local_store.as_ref(), &tree_map)?;
+        let new_tree = apply_tree_edits(self.local_store.as_ref(), &tip_rev.tree, &edits)?;
         if new_tree == tip_rev.tree {
             self.update_workspace_runtime(ws_id, next_base, symlink_fallbacks.clone(), main_seq)?;
             return Ok(SnapshotOutcome {
@@ -1175,23 +1239,27 @@ impl WorkstationDaemon {
         self.local_store.kv_write_batch(txn.batch)?;
         write_ws_state(self.local_store.as_ref(), ws_id, &ws_state)?;
 
+        let next_base = Arc::new(next_base);
+        let manifest = file_manifest(&next_base);
         let main_seq = {
             let mut map = self
                 .workspaces
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(rt) = map.get_mut(ws_id) {
-                rt.base_entries = next_base.clone();
+                rt.base_entries = Arc::clone(&next_base);
                 rt.main_seq
             } else {
                 0
             }
         };
-        let mut manifest = BTreeMap::new();
-        for (p, entry) in &next_base {
-            if let BaseEntry::File { id, .. } = entry {
-                manifest.insert(p.clone(), *id);
-            }
+        // A snapshot only writes files and symlinks, so it can resolve conflicts but not add any.
+        if conflicts_complete {
+            let mut left = Arc::unwrap_or_clone(existing_conflicts);
+            // An edit of a parent path means that a file replaced the directory.
+            let edited: Vec<String> = edits.keys().cloned().collect();
+            left.retain(|path| !is_under_any(path, &edited));
+            self.remember_conflicts(ws_id, new_tree, Arc::new(left));
         }
         let _ = self.object_cache.update_manifest(ws_id, manifest);
         let _ = self.refresh_prompt(ws_id, false);
@@ -1728,7 +1796,7 @@ pub struct WorkspaceInfo {
     pub sparse_paths: Option<Vec<String>>,
     pub unmounted_prefixes: Vec<String>,
     pub acl_deny_prefixes: Vec<String>,
-    pub base_entries: BTreeMap<String, BaseEntry>,
+    pub base_entries: Arc<BTreeMap<String, BaseEntry>>,
     pub symlink_fallbacks: Vec<String>,
     pub main_seq: u64,
     pub scratch_paths: Vec<String>,
@@ -2044,15 +2112,131 @@ pub(crate) fn read_file_nofollow(path: &Path) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-pub(crate) fn collect_conflict_entries(
+/// Add the conflicted paths below `tree_id` to `found`. Returns `false` if a directory could not be read,
+/// for example because access rules keep it out of `local_store`.
+fn collect_conflict_entries(
     store: &dyn StoreBackend,
     tree_id: &ObjectId,
-) -> Result<BTreeMap<String, TreeEntry>> {
-    let flat = flatten_tree_entries(store, tree_id, "")?;
-    Ok(flat
-        .into_iter()
-        .filter(|(_, e)| e.kind == EntryKind::Conflict)
-        .collect())
+    prefix: &str,
+    found: &mut BTreeSet<String>,
+) -> Result<bool> {
+    let mut complete = true;
+    for e in load_tree(store, tree_id)?.entries {
+        if !matches!(e.kind, EntryKind::Conflict | EntryKind::Tree) {
+            continue;
+        }
+        let path = join_path(prefix, &String::from_utf8_lossy(&e.name));
+        match e.id {
+            _ if e.kind == EntryKind::Conflict => {
+                found.insert(path);
+            }
+            EntryId::Wot(sub) => {
+                complete &= collect_conflict_entries(store, &sub, &path, found).unwrap_or(false);
+            }
+            _ => {}
+        }
+    }
+    Ok(complete)
+}
+
+fn join_path(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() { name.to_owned() } else { format!("{prefix}/{name}") }
+}
+
+/// Repository path to blob ID, for the files in `base`.
+fn file_manifest(base: &BTreeMap<String, BaseEntry>) -> BTreeMap<String, ObjectId> {
+    base.iter()
+        .filter_map(|(path, entry)| match entry {
+            BaseEntry::File { id, .. } => Some((path.clone(), *id)),
+            BaseEntry::Symlink { .. } => None,
+        })
+        .collect()
+}
+
+/// Edits below one directory, grouped by the name they start with.
+#[derive(Default)]
+struct DirEdits<'a> {
+    here: BTreeMap<&'a [u8], Option<&'a TreeEntry>>,
+    below: BTreeMap<&'a [u8], DirEdits<'a>>,
+}
+
+/// Apply `edits` (a new entry, or `None` to remove the path) to `tree`, and return the new tree.
+///
+/// Only the directories that contain an edit are read and written. A directory left without entries
+/// is removed. Fails if an edit is below a directory that is not in `store`, because writing that
+/// directory would drop everything else in it.
+pub(crate) fn apply_tree_edits(
+    store: &dyn StoreBackend,
+    tree: &ObjectId,
+    edits: &BTreeMap<String, Option<TreeEntry>>,
+) -> Result<ObjectId> {
+    fn write_dir(
+        store: &dyn StoreBackend,
+        old: Option<&ObjectId>,
+        path: &str,
+        edits: &DirEdits<'_>,
+    ) -> Result<TreeObject> {
+        let mut entries: BTreeMap<Vec<u8>, TreeEntry> = match old {
+            Some(id) => load_tree(store, id)
+                .map_err(|e| {
+                    WorkstationError::Model(format!(
+                        "cannot record changes in `{path}/`: its other files are not available here ({e})"
+                    ))
+                })?
+                .entries
+                .into_iter()
+                .map(|e| (e.name.clone(), e))
+                .collect(),
+            None => BTreeMap::new(),
+        };
+        for (name, edit) in &edits.here {
+            match edit {
+                Some(entry) => {
+                    let mut entry = (*entry).clone();
+                    entry.name = name.to_vec();
+                    entries.insert(name.to_vec(), entry);
+                }
+                None => {
+                    entries.remove(*name);
+                }
+            }
+        }
+        for (name, below) in &edits.below {
+            let old = match entries.get(*name) {
+                Some(TreeEntry { kind: EntryKind::Tree, id: EntryId::Wot(id), .. }) => Some(*id),
+                _ => None,
+            };
+            let sub_path = join_path(path, &String::from_utf8_lossy(name));
+            let sub = write_dir(store, old.as_ref(), &sub_path, below)?;
+            if sub.entries.is_empty() {
+                // Removing paths below a file that replaced their directory must not remove the file.
+                if old.is_some() {
+                    entries.remove(*name);
+                }
+                continue;
+            }
+            let size = tree_total_size(&sub);
+            let id = store.put_model_object(&WotObject::Tree(sub))?;
+            entries.insert(
+                name.to_vec(),
+                TreeEntry { name: name.to_vec(), kind: EntryKind::Tree, id: EntryId::Wot(id), size },
+            );
+        }
+        Ok(TreeObject::new(entries.into_values().collect(), None)?)
+    }
+
+    let mut root = DirEdits::default();
+    for (path, edit) in edits {
+        let comps = validate_repo_path(path)?;
+        let Some((name, dirs)) = comps.split_last() else { continue };
+        let mut dir = &mut root;
+        for d in dirs {
+            dir = dir.below.entry(d.as_bytes()).or_default();
+        }
+        dir.here.insert(name.as_bytes(), edit.as_ref());
+    }
+    let new_root = write_dir(store, Some(tree), "", &root)?;
+    Ok(store.put_model_object(&WotObject::Tree(new_root))?)
 }
 
 pub(crate) fn flatten_tree_entries(
@@ -2156,6 +2340,7 @@ pub(crate) fn build_tree_from_flat(
 mod tests {
     use super::*;
     use std::time::Instant;
+    use wot_cache_mount::plain::{ScanOptions, scan_workspace_changes};
     use wot_cache_mount::quota::QuotaVerdict;
     use wot_model::{ByChain, DelegationGrant, PrincipalKind};
     use wot_store::fjall_kv::ws_rec_key;
@@ -2509,5 +2694,206 @@ mod tests {
                 .any(|p| p == "src/deleted_offline.txt")
         );
         assert_eq!(daemon2.workspace_info("ws-cw").unwrap().main_seq, 42);
+    }
+
+    /// Random edits, including files that become directories and the reverse, must give the same
+    /// tree as rebuilding everything from the flat list.
+    #[test]
+    fn tree_edits_match_a_full_rebuild() {
+        let td = tempfile::tempdir().unwrap();
+        let daemon = WorkstationDaemon::open(test_config(td.path())).unwrap();
+        let store = daemon.local_store().as_ref();
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+
+        let mut flat: BTreeMap<String, TreeEntry> = BTreeMap::new();
+        let mut tree = build_tree_from_flat(store, &flat).unwrap();
+        for round in 0..400 {
+            let mut edits: BTreeMap<String, Option<TreeEntry>> = BTreeMap::new();
+            for _ in 0..=random(6) {
+                let depth = 1 + random(4);
+                let path = (0..depth)
+                    .map(|_| ["a", "a.b", "b", "c"][random(4) as usize])
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if random(3) == 0 {
+                    if flat.remove(&path).is_some() {
+                        edits.insert(path, None);
+                    }
+                    continue;
+                }
+                // As on disk, a new file replaces a directory, and a new directory replaces a file.
+                let in_the_way: Vec<String> = flat
+                    .keys()
+                    .filter(|p| p.starts_with(&format!("{path}/")) || path.starts_with(&format!("{p}/")))
+                    .cloned()
+                    .collect();
+                for p in in_the_way {
+                    flat.remove(&p);
+                    edits.insert(p, None);
+                }
+                let (id, size) = write_blob_bytes(store, format!("{}", random(50)).as_bytes()).unwrap();
+                let entry = TreeEntry {
+                    name: Vec::new(),
+                    kind: if random(4) == 0 { EntryKind::Exec } else { EntryKind::File },
+                    id: EntryId::Wot(id),
+                    size,
+                };
+                flat.insert(path.clone(), entry.clone());
+                edits.insert(path, Some(entry));
+            }
+            tree = apply_tree_edits(store, &tree, &edits).unwrap();
+            assert_eq!(tree, build_tree_from_flat(store, &flat).unwrap(), "round {round}: {edits:?}");
+        }
+        assert!(flat.len() > 5, "the test must not run on an almost empty tree");
+    }
+
+    #[test]
+    fn tree_edits_never_drop_a_directory_that_is_not_available() {
+        let td = tempfile::tempdir().unwrap();
+        let daemon = WorkstationDaemon::open(test_config(td.path())).unwrap();
+        let store = daemon.local_store().as_ref();
+        let (id, size) = write_blob_bytes(store, b"x").unwrap();
+        let file = TreeEntry { name: b"f".to_vec(), kind: EntryKind::File, id: EntryId::Wot(id), size };
+        let hidden = TreeEntry {
+            name: b"hidden".to_vec(),
+            kind: EntryKind::Tree,
+            id: EntryId::Wot(ObjectId::hash_bytes(b"not in this store")),
+            size: 7,
+        };
+        let root = store
+            .put_model_object(&WotObject::Tree(TreeObject::new(vec![file.clone(), hidden.clone()], None).unwrap()))
+            .unwrap();
+
+        // An edit elsewhere keeps it as it is.
+        let next = apply_tree_edits(store, &root, &BTreeMap::from([("f".to_owned(), None)])).unwrap();
+        assert_eq!(load_tree(store, &next).unwrap().entries, vec![hidden]);
+
+        let inside = BTreeMap::from([("hidden/new".to_owned(), Some(file))]);
+        let err = apply_tree_edits(store, &root, &inside).unwrap_err().to_string();
+        assert!(err.contains("`hidden/`"), "{err}");
+
+        // Its conflicts are unknown, so the answer must not be remembered.
+        assert!(!daemon.conflicts_in_tree("ws", &root).unwrap().1);
+        assert!(daemon.conflicts.lock().unwrap().is_empty());
+    }
+
+    async fn open_plain(daemon: &WorkstationDaemon, dir: &Path) {
+        crate::ws_sync::open_workspace_plain(
+            daemon,
+            &test_user(),
+            crate::ws_sync::OpenWorkspaceRequest {
+                ws_id: "ws".into(),
+                repo: "repo".into(),
+                dir: dir.to_path_buf(),
+                mode: crate::ws_sync::OpenWorkspaceMode::LocalFull,
+                acl_deny_prefixes: Vec::new(),
+                scratch_paths: Vec::new(),
+                clone_policy: wot_cache_mount::cow::ClonePolicy::Auto,
+                symlink_mode: wot_cache_mount::cow::SymlinkMode::Native,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    fn test_user() -> SessionContext {
+        SessionContext {
+            principal_kind: PrincipalKind::User,
+            user_id: "alice".into(),
+            user_name: "Alice".into(),
+            user_email: "alice@example.com".into(),
+            via: vec![],
+            grant: DelegationGrant::full_user_grant(),
+            expires_ns: i64::MAX,
+            revoked: false,
+            login_key_fp: [1; 32],
+            login_ns: 1,
+            hw_flags: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_touched_file_is_read_again_only_until_its_time_has_settled() {
+        let td = tempfile::tempdir().unwrap();
+        let daemon = WorkstationDaemon::open(test_config(td.path())).unwrap();
+        let ws = td.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "same").unwrap();
+        open_plain(&daemon, &ws).await;
+        daemon.snapshot_working_copy("ws", &test_user()).unwrap();
+
+        let touch = |age_secs: u64| {
+            let file = fs::OpenOptions::new().write(true).open(ws.join("a.txt")).unwrap();
+            let time = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            file.set_modified(time).unwrap();
+        };
+        let files_read = || {
+            let info = daemon.workspace_info("ws").unwrap();
+            let opts = ScanOptions::default();
+            scan_workspace_changes(&ws, &info.base_entries, &opts).unwrap().hashed
+        };
+
+        touch(60);
+        assert_eq!(files_read(), 1);
+        assert!(!daemon.snapshot_working_copy("ws", &test_user()).unwrap().amended);
+        assert_eq!(files_read(), 0, "the new time is remembered");
+
+        // A write in the same clock tick would not change the time again, so keep reading the file.
+        touch(0);
+        assert!(!daemon.snapshot_working_copy("ws", &test_user()).unwrap().amended);
+        assert_eq!(files_read(), 1);
+    }
+
+    #[tokio::test]
+    async fn remembered_conflicts_match_the_new_tree_after_edits() {
+        let td = tempfile::tempdir().unwrap();
+        let daemon = WorkstationDaemon::open(test_config(td.path())).unwrap();
+        let store = daemon.local_store().as_ref();
+        let ws = td.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "a").unwrap();
+        open_plain(&daemon, &ws).await;
+        daemon.snapshot_working_copy("ws", &test_user()).unwrap();
+
+        // Put conflicts in the tree of `@`.
+        let info = daemon.workspace_info("ws").unwrap();
+        let cid = read_ws_change_and_base(store, "ws").unwrap().0.unwrap();
+        let mut meta = read_change_meta(store, "repo", &cid).unwrap().unwrap();
+        let mut rev = wot_merge::load_revision(store, &meta.tip().unwrap()).unwrap();
+        let conflict = |path: &str| {
+            let entry = TreeEntry {
+                name: Vec::new(),
+                kind: EntryKind::Conflict,
+                id: EntryId::Wot(ObjectId::hash_bytes(path.as_bytes())),
+                size: 0,
+            };
+            (path.to_owned(), Some(entry))
+        };
+        let paths = ["dir/one", "dir2/two", "three"];
+        rev.tree = apply_tree_edits(store, &rev.tree, &paths.map(conflict).into()).unwrap();
+        let rev_id = store.put_model_object(&WotObject::Revision(rev)).unwrap();
+        meta.revisions = vec![rev_id];
+        let mut txn = RefTxn::new(store);
+        txn.advance(&info.repo_id, &change_ref_name(&cid), rev_id, "user:alice", 1, "test").unwrap();
+        stage_change_meta(&mut txn.batch, "repo", &cid, &meta).unwrap();
+        store.kv_write_batch(txn.batch).unwrap();
+
+        // `dir` becomes a file, `three` is resolved, and `dir2/two` is not touched.
+        fs::write(ws.join("dir"), "now a file").unwrap();
+        fs::write(ws.join("three"), "resolved").unwrap();
+        let snap = daemon.snapshot_working_copy("ws", &test_user()).unwrap();
+        assert!(snap.amended);
+
+        let mut in_tree = BTreeSet::new();
+        assert!(collect_conflict_entries(store, &snap.tree_id, "", &mut in_tree).unwrap());
+        assert_eq!(in_tree, BTreeSet::from(["dir2/two".to_owned()]));
+        let (tree, remembered) = daemon.conflicts.lock().unwrap()["ws"].clone();
+        assert_eq!((tree, &*remembered), (snap.tree_id, &in_tree));
     }
 }

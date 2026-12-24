@@ -1171,8 +1171,9 @@ impl ObjectCache {
         let mut g = self.lock();
         if let Some(w) = g.workspaces.get_mut(ws_id) {
             w.manifest = manifest;
-            let cloned = w.clone();
-            g.persist_workspace(&cloned)?;
+        }
+        if let Some(w) = g.workspaces.get(ws_id) {
+            g.persist_workspace(w)?;
         }
         Ok(())
     }
