@@ -64,7 +64,7 @@ fn parse_git_args(args: &[String]) -> ParsedGitArgs {
             i += 1;
             continue;
         }
-        if a == "--version" {
+        if a == "--version" || a == "-v" {
             global_version = true;
             i += 1;
             continue;
@@ -476,7 +476,9 @@ fn format_unix_secs_utc(commit_ns: i64) -> (i64, u32, u32, u32, u32, u32) {
 fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
     let no_spawn = is_no_spawn_mode();
     let sub = parsed.subcommand.as_deref().unwrap_or("");
+    let read_only_form = is_read_only_form(sub, &parsed.sub_args);
     match sub {
+        "branch" | "tag" | "symbolic-ref" | "rev-list" if read_only_form => {}
         // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint BEFORE
         // touching `wot st` (§8.2).
         "commit" | "push" | "pull" | "fetch" | "merge" | "rebase" | "checkout" | "switch"
@@ -517,6 +519,11 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
     } else {
         load_or_refresh_shim_state(ws_root, no_spawn)?
     };
+
+    if sub == "rev-list" {
+        println!("{}", count_head_ancestors(ws_root, no_spawn)?);
+        return Ok(0);
+    }
 
     let require_rev = || -> Result<String, String> {
         env_rev
@@ -584,17 +591,55 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "wot@example.com".to_owned());
-    let commit_ns = live_state.as_ref().map_or(0, |s| s.commit_ns);
+    // With `WOT_REV` set the state file is only trusted for the time of that same revision.
+    let commit_ns = match env::var("WOT_COMMIT_TIME").ok().filter(|s| !s.is_empty()) {
+        Some(raw) => Some(parse_commit_time(&raw)?),
+        None => live_state
+            .as_ref()
+            .map(|s| s.commit_ns)
+            .or_else(|| {
+                let state = read_shim_state_nofollow(ws_root)?;
+                (env_rev.as_deref() == Some(state.rev_id_40.as_str())).then_some(state.commit_ns)
+            })
+            .filter(|ns| *ns > 0),
+    };
     let env_porcelain = env::var("WOT_GIT_STATUS_PORCELAIN").ok();
     let porcelain_str = env_porcelain
         .clone()
         .or_else(|| live_state.as_ref().map(format_porcelain_from_shim))
         .unwrap_or_default();
 
+    let require_branch = || -> Result<String, String> {
+        branch_opt.clone().ok_or_else(|| {
+            "workspace branch/change prefix is unavailable (missing WOT_BRANCH and .wot-ws/shim-state.json)."
+                .to_owned()
+        })
+    };
+
     match sub {
+        "branch" => {
+            println!("{}", require_branch()?);
+            Ok(0)
+        }
+        "symbolic-ref" => {
+            let branch = require_branch()?;
+            if parsed.sub_args.iter().any(|a| a == "--short") {
+                println!("{branch}");
+            } else {
+                println!("refs/heads/{branch}");
+            }
+            Ok(0)
+        }
+        "tag" => {
+            if let Some(tag) = env::var("WOT_TAG").ok().filter(|t| !t.is_empty()) {
+                println!("{tag}");
+            }
+            Ok(0)
+        }
         "rev-parse" => {
             let mut short_len: Option<usize> = None;
             let mut abbrev_ref = false;
+            let mut symbolic_full = false;
             let mut handled_any = false;
             for arg in &parsed.sub_args {
                 match arg.as_str() {
@@ -610,12 +655,15 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                         println!("false");
                         handled_any = true;
                     }
-                    "--git-dir" => {
+                    "--git-dir" | "--absolute-git-dir" => {
                         println!("{}", ws_root.join(SENTINEL_WOT_WS).display());
                         handled_any = true;
                     }
                     "--abbrev-ref" => {
                         abbrev_ref = true;
+                    }
+                    "--symbolic-full-name" => {
+                        symbolic_full = true;
                     }
                     "--short" => {
                         short_len = Some(12);
@@ -632,11 +680,9 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                     "--verify" | "-q" | "--quiet" => {}
                     "HEAD" | "@" => {
                         if abbrev_ref {
-                            let branch = branch_opt.clone().ok_or_else(|| {
-                                "workspace branch/change prefix is unavailable (missing WOT_BRANCH and .wot-ws/shim-state.json)."
-                                    .to_owned()
-                            })?;
-                            println!("{branch}");
+                            println!("{}", require_branch()?);
+                        } else if symbolic_full {
+                            println!("refs/heads/{}", require_branch()?);
                         } else {
                             let rev = require_rev()?;
                             if let Some(n) = short_len {
@@ -662,11 +708,7 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             }
             if !handled_any {
                 if abbrev_ref {
-                    let branch = branch_opt.ok_or_else(|| {
-                        "workspace branch/change prefix is unavailable (missing WOT_BRANCH and .wot-ws/shim-state.json)."
-                            .to_owned()
-                    })?;
-                    println!("{branch}");
+                    println!("{}", require_branch()?);
                 } else {
                     let rev = require_rev()?;
                     if let Some(n) = short_len {
@@ -712,15 +754,18 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
         "log" => {
             let rev = require_rev()?;
             let short_rev: String = rev.chars().take(12).collect();
-            let fmt = parsed
-                .sub_args
-                .iter()
-                .find_map(|a| a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty=format:")));
+            let fmt = requested_format(&parsed.sub_args);
             if let Some(f) = fmt {
-                println!(
-                    "{}",
-                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email, commit_ns)
-                );
+                let commit = CommitFields {
+                    rev: &rev,
+                    short_rev: &short_rev,
+                    desc: &desc,
+                    author_name: &author_name,
+                    author_email: &author_email,
+                    commit_ns,
+                    date_style: requested_date_style(&parsed.sub_args),
+                };
+                println!("{}", format_git_placeholders(f, &commit)?);
             } else if parsed.sub_args.iter().any(|a| a == "--oneline") {
                 println!("{short_rev} {desc}");
             } else {
@@ -732,11 +777,30 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             Ok(0)
         }
         "describe" => {
-            let want_dirty = parsed.sub_args.iter().any(|a| a == "--dirty" || a.starts_with("--dirty="));
-            let base_desc = if let Ok(tag) = env::var("WOT_TAG")
-                && !tag.is_empty()
-            {
+            let args = &parsed.sub_args;
+            let dirty_mark = args.iter().rev().find_map(|a| match a.as_str() {
+                "--dirty" => Some("-dirty"),
+                other => other.strip_prefix("--dirty="),
+            });
+            // `--abbrev=0` asks for the bare tag, any other length for that much of the hash.
+            let abbrev = args
+                .iter()
+                .rev()
+                .find_map(|a| a.strip_prefix("--abbrev="))
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|n| *n > 0);
+            let base_desc = if let Some(tag) = env::var("WOT_TAG").ok().filter(|t| !t.is_empty()) {
                 tag
+            } else if !args.iter().any(|a| a == "--always") {
+                // Same outcome as git in a repository without tags, so callers use their fallback
+                // instead of treating a change prefix as a version tag.
+                return Err(
+                    "no tag describes this revision; set WOT_TAG or pass --always for the change prefix."
+                        .to_owned(),
+                );
+            } else if let Some(n) = abbrev {
+                let rev = require_rev()?;
+                rev.chars().take(n.max(4)).collect()
             } else if let Some(ref st) = live_state
                 && !st.change_prefix.is_empty()
             {
@@ -745,32 +809,27 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
                 let rev = require_rev()?;
                 rev.chars().take(12).collect()
             };
-            if want_dirty && !porcelain_str.trim().is_empty() {
-                println!("{base_desc}-dirty");
-            } else {
-                println!("{base_desc}");
+            match dirty_mark {
+                Some(mark) if !porcelain_str.trim().is_empty() => println!("{base_desc}{mark}"),
+                _ => println!("{base_desc}"),
             }
             Ok(0)
         }
         "show" => {
             let rev = require_rev()?;
             let short_rev: String = rev.chars().take(12).collect();
-            let fmt = parsed
-                .sub_args
-                .iter()
-                .find_map(|a| a.strip_prefix("--format=").or_else(|| a.strip_prefix("--pretty=format:")))
-                .or_else(|| {
-                    parsed
-                        .sub_args
-                        .windows(2)
-                        .find(|w| w[0] == "--format" || w[0] == "--pretty")
-                        .map(|w| w[1].as_str())
-                });
+            let fmt = requested_format(&parsed.sub_args);
             if let Some(f) = fmt {
-                println!(
-                    "{}",
-                    format_git_placeholders(f, &rev, &short_rev, &desc, &author_name, &author_email, commit_ns)
-                );
+                let commit = CommitFields {
+                    rev: &rev,
+                    short_rev: &short_rev,
+                    desc: &desc,
+                    author_name: &author_name,
+                    author_email: &author_email,
+                    commit_ns,
+                    date_style: requested_date_style(&parsed.sub_args),
+                };
+                println!("{}", format_git_placeholders(f, &commit)?);
             } else {
                 println!("commit {rev}");
                 println!("Author: {author_name} <{author_email}>");
@@ -791,9 +850,9 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
         ),
         // Explicitly refuse mutating git commands with exit 1 & plain-English Wot hint (§8.2).
         "commit" | "push" | "pull" | "fetch" | "merge" | "rebase" | "checkout" | "switch"
-        | "reset" | "revert" | "cherry-pick" | "add" | "rm" | "mv" | "stash" | "tag"
+        | "reset" | "revert" | "cherry-pick" | "add" | "rm" | "mv" | "stash"
         | "init" | "clone" | "am" | "apply" | "clean" | "gc" | "prune" | "remote"
-        | "config" | "branch" => Err(format!(
+        | "config" => Err(format!(
             "mutating git command '{sub}' is disabled inside a Wot workspace. Use 'wot' commands instead (e.g. 'wot st', 'wot start', 'wot sync', 'wot submit')."
         )),
         other => Err(format!(
@@ -1031,38 +1090,235 @@ fn handle_diff(
     Ok(0)
 }
 
-fn format_git_placeholders(
-    fmt: &str,
-    rev: &str,
-    short_rev: &str,
-    desc: &str,
-    author_name: &str,
-    author_email: &str,
-    commit_ns: i64,
-) -> String {
-    let subject = desc.lines().next().unwrap_or("");
-    let (ci, c_iso) = if commit_ns > 0 {
-        let (y, m, d, h, min, sec) = format_unix_secs_utc(commit_ns);
-        (
-            format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{sec:02} +0000"),
-            format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}+00:00"),
-        )
-    } else {
-        (
-            "1970-01-01 00:00:00 +0000".to_owned(),
-            "1970-01-01T00:00:00+00:00".to_owned(),
-        )
+/// `true` for the few read-only spellings of `branch`, `tag`, `symbolic-ref` and `rev-list` that
+/// build scripts use. Every other spelling is refused.
+fn is_read_only_form(sub: &str, args: &[String]) -> bool {
+    let is_head = |a: &str| a == "HEAD" || a == "@";
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match sub {
+        "branch" => args == ["--show-current"],
+        "symbolic-ref" => {
+            args.iter().filter(|a| is_head(a)).count() == 1
+                && args.iter().all(|a| is_head(a) || matches!(*a, "--short" | "-q" | "--quiet"))
+        }
+        "rev-list" => matches!(args.as_slice(), ["--count", h] | [h, "--count"] if is_head(h)),
+        "tag" => matches!(
+            args.as_slice(),
+            ["--contains" | "--points-at", h] | ["-l" | "--list", "--contains" | "--points-at", h]
+                if is_head(h)
+        ),
+        _ => false,
+    }
+}
+
+/// Number of revisions reachable from `@`, for `git rev-list --count HEAD`.
+fn count_head_ancestors(ws_root: &Path, no_spawn: bool) -> Result<u64, String> {
+    if let Some(raw) = env::var("WOT_COMMIT_COUNT").ok().filter(|s| !s.is_empty()) {
+        return raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("WOT_COMMIT_COUNT must be a whole number, got '{raw}'."));
+    }
+    if no_spawn || env::var_os("WOT_SHIM_BOOTSTRAP").is_some_and(|v| !v.is_empty()) {
+        return Err("WOT_SHIM_NO_SPAWN=1 requires WOT_COMMIT_COUNT for 'git rev-list --count'.".to_owned());
+    }
+    let out = Command::new(find_sibling_wot_bin())
+        .arg("--ws")
+        .arg(ws_root)
+        .args(["--json", "graph", "-r", "ancestors(@)"])
+        .env("WOT_SHIM_BOOTSTRAP", "1")
+        .output()
+        .map_err(|e| format!("failed to run 'wot graph' to count revisions: {e}"))?;
+    if !out.status.success() {
+        return Err(format_cmd_failure("wot graph", &out));
+    }
+    serde_json::from_slice::<serde_json::Value>(&out.stdout)
+        .ok()
+        .and_then(|v| v.get("entries").and_then(|e| e.as_array()).map(|e| e.len() as u64))
+        .ok_or_else(|| "'wot graph' returned no revision list.".to_owned())
+}
+
+/// Parse `WOT_COMMIT_TIME` (Unix seconds) into nanoseconds.
+fn parse_commit_time(raw: &str) -> Result<i64, String> {
+    raw.trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|s| *s > 0)
+        .and_then(|s| s.checked_mul(1_000_000_000))
+        .ok_or_else(|| format!("WOT_COMMIT_TIME must be Unix seconds, got '{raw}'."))
+}
+
+/// The custom format given to `git log` or `git show`, if any.
+fn requested_format(args: &[String]) -> Option<&str> {
+    args.iter()
+        .enumerate()
+        .find_map(|(i, a)| {
+            a.strip_prefix("--format=")
+                .or_else(|| a.strip_prefix("--pretty="))
+                .or_else(|| {
+                    (a == "--format" || a == "--pretty")
+                        .then(|| args.get(i + 1).map(String::as_str))
+                        .flatten()
+                        .filter(|v| v.contains('%'))
+                })
+        })
+        .filter(|v| {
+            !matches!(
+                *v,
+                "oneline" | "short" | "medium" | "full" | "fuller" | "reference" | "email" | "raw"
+            )
+        })
+        .map(|v| {
+            v.strip_prefix("format:")
+                .or_else(|| v.strip_prefix("tformat:"))
+                .unwrap_or(v)
+        })
+}
+
+/// Value of `--date=<style>`, used by `%cd` and `%ad`.
+fn requested_date_style(args: &[String]) -> &str {
+    args.iter()
+        .rev()
+        .find_map(|a| a.strip_prefix("--date="))
+        .unwrap_or("default")
+}
+
+/// What `git log` and `git show` can report about `@`.
+struct CommitFields<'a> {
+    rev: &'a str,
+    short_rev: &'a str,
+    desc: &'a str,
+    author_name: &'a str,
+    author_email: &'a str,
+    commit_ns: Option<i64>,
+    date_style: &'a str,
+}
+
+fn format_commit_date(commit_ns: i64, style: &str) -> Result<String, String> {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = commit_ns.div_euclid(1_000_000_000);
+    let (y, m, d, h, min, sec) = format_unix_secs_utc(commit_ns);
+    Ok(match style {
+        "short" => format!("{y:04}-{m:02}-{d:02}"),
+        "iso" | "iso8601" => format!("{y:04}-{m:02}-{d:02} {h:02}:{min:02}:{sec:02} +0000"),
+        "iso-strict" | "iso8601-strict" => {
+            format!("{y:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}+00:00")
+        }
+        "unix" => secs.to_string(),
+        "raw" => format!("{secs} +0000"),
+        "default" => {
+            // 1970-01-01 was a Thursday.
+            let day = DAYS[secs.div_euclid(86_400).rem_euclid(7) as usize];
+            let month = MONTHS[(m - 1) as usize];
+            format!("{day} {month} {d} {h:02}:{min:02}:{sec:02} {y:04} +0000")
+        }
+        other => {
+            return Err(format!(
+                "unsupported 'git --date={other}' style in Wot workspace; use short, iso, iso-strict, unix or raw."
+            ));
+        }
+    })
+}
+
+/// Expand git pretty-format placeholders in one pass, so text that came from the commit is never
+/// expanded again. Placeholders the workspace cannot answer are errors: printing them literally, or
+/// inventing a date, would end up in a build's version string.
+fn format_git_placeholders(fmt: &str, c: &CommitFields<'_>) -> Result<String, String> {
+    let date = |style: &str| -> Result<String, String> {
+        let ns = c.commit_ns.ok_or_else(|| {
+            "commit time is unavailable; set WOT_COMMIT_TIME (Unix seconds) or run 'wot st' first."
+                .to_owned()
+        })?;
+        format_commit_date(ns, style)
     };
-    fmt.replace("%H", rev)
-        .replace("%h", short_rev)
-        .replace("%s", subject)
-        .replace("%B", desc)
-        .replace("%an", author_name)
-        .replace("%cn", author_name)
-        .replace("%ae", author_email)
-        .replace("%ce", author_email)
-        .replace("%ci", &ci)
-        .replace("%cI", &c_iso)
+    let mut lines = c.desc.lines();
+    let subject = lines.next().unwrap_or("");
+    let body = lines.collect::<Vec<_>>().join("\n");
+    let body = body.trim_start_matches('\n');
+
+    let mut out = String::with_capacity(fmt.len() + c.rev.len());
+    let mut rest = fmt;
+    while let Some(pos) = rest.find('%') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos + 1..];
+        let two = tail.get(..2).unwrap_or("");
+        let used = match two {
+            "an" | "cn" | "aN" | "cN" => {
+                out.push_str(c.author_name);
+                2
+            }
+            "ae" | "ce" | "aE" | "cE" => {
+                out.push_str(c.author_email);
+                2
+            }
+            // Wot stores one time per revision for the shim, so author and commit dates agree.
+            "at" | "ct" => {
+                out.push_str(&date("unix")?);
+                2
+            }
+            "ai" | "ci" => {
+                out.push_str(&date("iso")?);
+                2
+            }
+            "aI" | "cI" => {
+                out.push_str(&date("iso-strict")?);
+                2
+            }
+            "as" | "cs" => {
+                out.push_str(&date("short")?);
+                2
+            }
+            "ad" | "cd" => {
+                out.push_str(&date(c.date_style)?);
+                2
+            }
+            _ => match tail.chars().next() {
+                Some('H') => {
+                    out.push_str(c.rev);
+                    1
+                }
+                Some('h') => {
+                    out.push_str(c.short_rev);
+                    1
+                }
+                Some('s') => {
+                    out.push_str(subject);
+                    1
+                }
+                Some('b') => {
+                    out.push_str(body);
+                    1
+                }
+                Some('B') => {
+                    out.push_str(c.desc);
+                    1
+                }
+                Some('n') => {
+                    out.push('\n');
+                    1
+                }
+                Some('%') => {
+                    out.push('%');
+                    1
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "unsupported git format placeholder '%{other}' in Wot workspace; use 'wot --json st' or 'wot --json graph'."
+                    ));
+                }
+                None => {
+                    out.push('%');
+                    0
+                }
+            },
+        };
+        rest = &tail[used..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 // ─────────────────────────────── $TMPDIR Real Git Execution ───────────────────────────────
