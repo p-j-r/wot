@@ -41,5 +41,6 @@ uuid.workspace = true
 x509-parser.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true

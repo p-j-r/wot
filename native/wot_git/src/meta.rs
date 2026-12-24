@@ -456,6 +456,10 @@ fn hex_line(line: &[u8], prefix: &[u8]) -> Option<GitOid> {
     let rest = line.strip_prefix(prefix)?;
     let rest = rest.strip_suffix(b"\n")?;
     let s = std::str::from_utf8(rest).ok()?;
+    // Rebuilding writes lowercase, so uppercase would silently give the commit another ID.
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
     parse_oid(s).ok()
 }
 
@@ -491,6 +495,9 @@ pub fn parse_commit(data: &[u8]) -> Result<ParsedCommit> {
                         ));
                     }
                     parents.push(p);
+                } else if l.starts_with(b"parent ") {
+                    // Keeping it as an ordinary header would import the commit without its parent.
+                    return Err(GitError::Repo("commit has a malformed `parent` line".into()));
                 } else {
                     pos = save;
                     break;

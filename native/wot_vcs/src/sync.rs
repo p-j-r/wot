@@ -1408,12 +1408,12 @@ pub fn bundle_import_changes_with_opts(
     let sig_bytes = &body[off..off + slen];
     off += slen;
 
-    let plen = u64::from_be_bytes(body[off..off + 8].try_into().expect("8")) as usize;
+    let plen = u64::from_be_bytes(body[off..off + 8].try_into().expect("8"));
     off += 8;
-    if off + plen != body.len() {
+    let pack = &body[off..];
+    if plen != pack.len() as u64 {
         return Err(VcsError::invalid("truncated or padded bundle pack segment"));
     }
-    let pack = &body[off..off + plen];
     if ObjectId::hash_bytes(pack) != manifest.pack_blake3 {
         return Err(VcsError::new(
             WireErrorCode::MissingObject,
@@ -1541,4 +1541,67 @@ pub fn bundle_import_changes_with_opts(
     )?;
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod untrusted_input_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn seal(body: &[u8]) -> Vec<u8> {
+        [body, blake3::hash(body).as_bytes()].concat()
+    }
+
+    fn manifest() -> BundleManifest {
+        BundleManifest {
+            source_brain_id: "brain".to_owned(),
+            created_ns: 1_700_000_000_000_000_000,
+            main_range: (1, 9),
+            changes: vec![BundleChangeEntry {
+                change_id: ChangeId::from_slice(&[3; 16]).unwrap(),
+                revisions: vec![ObjectId::hash_bytes(b"rev")],
+                description: "change".to_owned(),
+                owner_user_id: "alice".to_owned(),
+                split_parent: Some(ChangeId::from_slice(&[4; 16]).unwrap()),
+            }],
+            pack_blake3: ObjectId::hash_bytes(b"pack"),
+            repo_id: Some("repo".to_owned()),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(10_000))]
+
+        #[test]
+        fn pack_streams_round_trip(objects in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 0..32), 0..6)) {
+            prop_assert_eq!(decode_pack_stream(&encode_pack_stream(&objects)).unwrap(), objects);
+        }
+
+        /// The checksum only proves the sender computed it, so the lengths inside stay untrusted.
+        #[test]
+        fn pack_streams_with_a_valid_checksum_and_bad_lengths(
+            count in prop_oneof![0..4_u32, any::<u32>()],
+            tail in proptest::collection::vec(prop_oneof![3 => Just(0_u8), 1 => any::<u8>()], 0..48),
+        ) {
+            let bytes = seal(&[SYNC_PACK_MAGIC.as_slice(), &count.to_be_bytes(), &tail].concat());
+            if let Ok(objects) = decode_pack_stream(&bytes) {
+                prop_assert_eq!(encode_pack_stream(&objects), bytes);
+            }
+        }
+
+        #[test]
+        fn damaged_bundle_manifests(edits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4)) {
+            let mut bytes = manifest().encode().unwrap();
+            for (at, value) in &edits {
+                let i = at.index(bytes.len());
+                bytes[i] = *value;
+            }
+            let decoded = BundleManifest::decode(&bytes);
+            if edits.is_empty() {
+                prop_assert_eq!(decoded.unwrap(), manifest());
+            } else if let Ok(m) = decoded {
+                prop_assert_eq!(BundleManifest::decode(&m.encode().unwrap()).unwrap(), m);
+            }
+        }
+    }
 }
