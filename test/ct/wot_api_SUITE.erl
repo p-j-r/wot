@@ -24,6 +24,7 @@
 -export([
     t_tls13_and_unix_streaming_commit_read_blame_log_search/1,
     t_derived_seq_250ms_fence/1,
+    t_cache_lookup_telemetry/1,
     t_acl_pre_truncation_filtering/1,
     t_grant_mandatory_fs_deny/1,
     t_radar_collision_handoff_acl_and_comment_move/1,
@@ -37,6 +38,7 @@ all() ->
     [
         t_tls13_and_unix_streaming_commit_read_blame_log_search,
         t_derived_seq_250ms_fence,
+        t_cache_lookup_telemetry,
         t_acl_pre_truncation_filtering,
         t_grant_mandatory_fs_deny,
         t_radar_collision_handoff_acl_and_comment_move,
@@ -271,6 +273,50 @@ t_tls13_and_unix_streaming_commit_read_blame_log_search(Config) ->
 %%--------------------------------------------------------------------
 %% 2. `derived_seq` `250 ms` fence semantics
 %%--------------------------------------------------------------------
+
+%% Q8: every shared cache lookup emits one `[wot, cache, lookup]` event with its result.
+t_cache_lookup_telemetry(_Config) ->
+    Self = self(),
+    ok = telemetry:attach(?FUNCTION_NAME, [wot, cache, lookup],
+        fun(_Event, Measurements, Meta, _) -> Self ! {lookup, Measurements, Meta} end, undefined),
+    {Pub32, Priv32} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(Pub32)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, Pub32, Priv32),
+    {MachPub, _} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:machine_pair(AliceCtx, <<"m1">>, wot_ct_helpers:openssh_ed25519_pubkey(MachPub), [<<"host">>]),
+    MachCtx = #{principal_kind => machine, machine_id => <<"m1">>, capabilities => [<<"host">>]},
+    Zero = <<"blake3:", (binary:copy(<<"0">>, 64))/binary>>,
+    ActionArgs = #{<<"action_id">> => Zero, <<"acl_domain_hash">> => Zero},
+    Lookup = fun(Method, Args) ->
+        Reply = wot_api_srv:dispatch(MachCtx, Method, Args, <<>>),
+        receive
+            {lookup, #{count := 1}, Meta} -> {Meta, Reply}
+        after 5000 ->
+            ct:fail({no_event_for, Method, Reply})
+        end
+    end,
+    try
+        ?assertMatch({#{level := action_cache, result := miss}, {ok, _}},
+            Lookup(<<"action_cache_lookup">>, ActionArgs)),
+        ?assertMatch({#{level := sccache, result := miss}, _},
+            Lookup(<<"sccache_get">>, #{<<"key_hex">> => <<"deadbeef">>})),
+        ?assertMatch({#{level := sccache, result := error}, {error, _}},
+            Lookup(<<"sccache_get">>, #{<<"key_hex">> => <<"not hex">>})),
+        %% Only `sign_results` machines can store a result, so the engine's hit reply is simulated.
+        ok = meck:new(wot_port, [passthrough, no_link]),
+        ok = meck:expect(wot_port, call, fun(_, _, _, _) ->
+            {ok, #{<<"ok">> => true, <<"data">> => #{<<"hit">> => true}}, <<>>, []}
+        end),
+        try
+            ?assertMatch({#{level := action_cache, result := hit}, {ok, #{<<"hit">> := true}}},
+                Lookup(<<"action_cache_lookup">>, ActionArgs))
+        after
+            meck:unload(wot_port)
+        end,
+        receive {lookup, _, _} = Extra -> ct:fail({unexpected_event, Extra}) after 0 -> ok end
+    after
+        telemetry:detach(?FUNCTION_NAME)
+    end.
 
 t_derived_seq_250ms_fence(_Config) ->
     {Pub32, Priv32} = wot_ct_helpers:gen_ed25519_keypair(),

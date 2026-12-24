@@ -16,7 +16,7 @@ pub mod digest_map;
 pub mod server;
 
 pub use digest_map::{
-    ActionResultProvenance, EMPTY_SHA256_BYTES, EMPTY_SHA256_HEX, ImportedAction,
+    ActionCacheStats, ActionResultProvenance, EMPTY_SHA256_BYTES, EMPTY_SHA256_HEX, ImportedAction,
     META_ACTION_RESULT_SIG, META_DURATION_MS, META_EXECUTOR_PUBKEY, META_PRODUCED_NS,
     ReapiDigestStore, ReapiError, SUPPORTED_NODE_PROPERTIES, build_reapi_digest_key,
     ed25519_pubkey_from_seed, ed25519_sign_with_seed, ed25519_verify_strict,

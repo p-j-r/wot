@@ -4,7 +4,7 @@
 //! verification (Plan v7 §§10, 19.2, 20.1, 22.2 item 10, 23 G8, 24.2 G8).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -384,6 +384,17 @@ pub struct ReapiDigestStore {
     store: Arc<dyn StoreBackend>,
     cfg: Mutex<VcsConfig>,
     last_ts: AtomicI64,
+    action_hits: AtomicU64,
+    action_misses: AtomicU64,
+}
+
+/// `GetActionResult` totals since the store was opened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActionCacheStats {
+    /// Requests answered with a cached result.
+    pub hits: u64,
+    /// Permitted requests without a usable cached result.
+    pub misses: u64,
 }
 
 impl ReapiDigestStore {
@@ -394,6 +405,17 @@ impl ReapiDigestStore {
             store,
             cfg: Mutex::new(cfg),
             last_ts: AtomicI64::new(0),
+            action_hits: AtomicU64::new(0),
+            action_misses: AtomicU64::new(0),
+        }
+    }
+
+    /// `GetActionResult` hit and miss totals.
+    #[must_use]
+    pub fn action_cache_stats(&self) -> ActionCacheStats {
+        ActionCacheStats {
+            hits: self.action_hits.load(Ordering::Relaxed),
+            misses: self.action_misses.load(Ordering::Relaxed),
         }
     }
 
@@ -1730,6 +1752,18 @@ impl ReapiDigestStore {
     /// caller `input_root` read permissions, active `sign_results` machine status, and CAS
     /// output existence/size verification without mutating `store` or `ReapiDigestMap`.
     pub fn get_action_result(
+        &self,
+        repo: &str,
+        caller_token: Option<&str>,
+        req: &proto::GetActionResultRequest,
+    ) -> Result<Option<proto::ActionResult>, ReapiError> {
+        let found = self.lookup_action_result(repo, caller_token, req)?;
+        let counter = if found.is_some() { &self.action_hits } else { &self.action_misses };
+        counter.fetch_add(1, Ordering::Relaxed);
+        Ok(found)
+    }
+
+    fn lookup_action_result(
         &self,
         repo: &str,
         caller_token: Option<&str>,
