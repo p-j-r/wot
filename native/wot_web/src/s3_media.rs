@@ -1698,7 +1698,9 @@ pub fn rx_to_box_body(rx: mpsc::Receiver<Result<BodyFrame<Bytes>, Infallible>>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wot_model::kek::{KekError, decrypt_stream_chunk, encrypt_stream_chunk};
+    #[cfg(unix)]
+    use wot_model::kek::KekError;
+    use wot_model::kek::{decrypt_stream_chunk, encrypt_stream_chunk};
 
     #[test]
     fn sigv4_signed_request_and_presigned_url_match_canonical_format() {
