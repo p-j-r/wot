@@ -1300,6 +1300,7 @@ write = ["alice"]
     let eng2 = h2_trusted.engine();
     let cross_repo_err = bundle_import_changes(&eng2, &alice2, "dst_repo", &signed_bundle).unwrap_err();
     assert_eq!(cross_repo_err.code, WireErrorCode::CasMismatch);
+
     let imported_ok =
         bundle_import_changes_with_opts(&eng2, &alice2, "dst_repo", &signed_bundle, true).unwrap();
     assert_eq!(imported_ok.len(), 1);
@@ -2986,4 +2987,57 @@ write = ["alice"]
     assert_eq!(reaped["reaped"].as_array().unwrap().len(), 1);
     assert_eq!(reaped["reaped"][0]["attachment_id"], orphan_id);
     assert_eq!(eng.attachment_s3_purge_outbox_list(&alice).unwrap()["items"].as_array().unwrap().len(), 1);
+}
+
+/// A sender can compute the checksum over any body, so the checks behind it must refuse damage
+/// without a panic. Damage must never yield a change marked as verified, or move `main`.
+#[test]
+fn damaged_bundles_with_a_valid_checksum_are_refused_or_unverified() {
+    let key = SigningKey::from_bytes(&[5; 32]);
+    let source = Harness::new(VcsConfig { brain_id: "one".to_owned(), ..VcsConfig::default() });
+    source.add_user("alice", "Alice", "alice@ex.com", true);
+    let alice = source.user_session("alice", 0);
+    let eng = source.engine();
+    let commit = eng
+        .api_call(
+            "commit",
+            &alice,
+            json!({"repo": "repo", "description": "add a file", "edits": [
+                {"kind": "write_bytes", "path": "src/a.txt", "total_bytes": 3},
+            ]}),
+            b"abc",
+        )
+        .unwrap();
+    let change = eng.parse_change("repo", commit.data["change_id"].as_str().unwrap()).unwrap();
+    let bundle = bundle_create(&eng, &alice, "repo", &[change], Some(&key)).unwrap();
+
+    let target = Harness::new(VcsConfig {
+        brain_id: "two".to_owned(),
+        trusted_bundle_brains: vec![TrustedBrain {
+            brain_id: "one".to_owned(),
+            pubkey: key.verifying_key().to_bytes(),
+        }],
+        ..VcsConfig::default()
+    });
+    target.add_user("alice", "Alice", "alice@ex.com", true);
+    let alice = target.user_session("alice", 0);
+    let eng = target.engine();
+    let body = &bundle[..bundle.len() - 32];
+    for at in 8..body.len() {
+        for value in [0x00, 0xff, body[at] ^ 0x01] {
+            if body[at] == value {
+                continue;
+            }
+            let mut damaged = body.to_vec();
+            damaged[at] = value;
+            let root = blake3::hash(&damaged);
+            damaged.extend_from_slice(root.as_bytes());
+            if let Ok(done) = bundle_import_changes(&eng, &alice, "repo", &damaged) {
+                assert!(done.iter().all(|c| !c.imported_from.verified), "damage at byte {at}");
+            }
+        }
+    }
+    assert!(wot_vcs::main_tip(&*target.store, "repo").unwrap().is_none());
+    let done = bundle_import_changes(&eng, &alice, "repo", &bundle).unwrap();
+    assert!(done[0].imported_from.verified, "the undamaged bundle still verifies");
 }

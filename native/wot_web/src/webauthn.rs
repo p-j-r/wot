@@ -896,3 +896,46 @@ fn parse_cbor_prefix(input: &[u8], depth: usize) -> Result<(CborItem, &[u8]), St
         _ => unreachable!(),
     }
 }
+
+#[cfg(test)]
+mod untrusted_input_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const RP_ID: &str = "wot.example";
+
+    /// Authenticator data with a valid prefix, so random bytes reach the credential parser.
+    fn auth_data(cred_len: u16, tail: &[u8]) -> Vec<u8> {
+        let mut out = Sha256::digest(RP_ID.as_bytes()).to_vec();
+        out.push(FLAG_UP | FLAG_UV | FLAG_AT);
+        out.extend_from_slice(&[0; 4 + 16]);
+        out.extend_from_slice(&cred_len.to_be_bytes());
+        out.extend_from_slice(tail);
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+        #[test]
+        fn cbor_never_reads_past_its_input(bytes in proptest::collection::vec(any::<u8>(), 0..64)) {
+            if let Ok((_, rest)) = parse_cbor_prefix(&bytes, 0) {
+                prop_assert!(rest.len() < bytes.len());
+                prop_assert!(bytes.ends_with(rest));
+            }
+            let _ = parse_cose_pubkey(&bytes);
+        }
+
+        #[test]
+        fn authenticator_data_survives_any_bytes(
+            raw in proptest::collection::vec(any::<u8>(), 0..96),
+            cred_len in prop_oneof![0..40_u16, any::<u16>()],
+        ) {
+            let _ = verify_auth_data_common(&raw, RP_ID, true);
+            let data = auth_data(cred_len, &raw);
+            if let Ok(parsed) = verify_auth_data_common(&data, RP_ID, true) {
+                prop_assert_eq!(parsed.cred_id.unwrap().len(), usize::from(cred_len));
+            }
+        }
+    }
+}

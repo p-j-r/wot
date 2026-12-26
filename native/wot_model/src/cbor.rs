@@ -22,6 +22,10 @@ pub const REF_LOG_DOMAIN: &[u8] = b"wot-ref-log-v1";
 
 const MAX_CBOR_DEPTH: usize = 128;
 
+/// Most items to reserve room for before reading them. The length in the input is only a claim, and
+/// every nesting level can repeat it, so reserving all of it let 1 MiB of input request over 2 GiB.
+const MAX_RESERVED_ITEMS: usize = 1024;
+
 /// Errors returned during strict deterministic CBOR encoding or decoding.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CborError {
@@ -575,7 +579,7 @@ impl<'a> Decoder<'a> {
                 if len > self.remaining() {
                     return Err(CborError::UnexpectedEof);
                 }
-                let mut items = Vec::with_capacity(len);
+                let mut items = Vec::with_capacity(len.min(MAX_RESERVED_ITEMS));
                 for _ in 0..len {
                     items.push(self.decode_value(depth + 1)?);
                 }
@@ -587,7 +591,7 @@ impl<'a> Decoder<'a> {
                 if len.saturating_mul(2) > self.remaining() {
                     return Err(CborError::UnexpectedEof);
                 }
-                let mut entries = Vec::with_capacity(len);
+                let mut entries = Vec::with_capacity(len.min(MAX_RESERVED_ITEMS));
                 let mut prev_key_bytes: Option<&'a [u8]> = None;
                 for _ in 0..len {
                     let key_start = self.pos;
