@@ -5766,6 +5766,7 @@ dependencies = [
  "uuid",
  "wot_cache_mount",
  "wot_derived",
+ "wot_git",
  "wot_merge",
  "wot_model",
  "wot_proto",

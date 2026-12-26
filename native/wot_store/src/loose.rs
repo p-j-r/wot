@@ -35,6 +35,18 @@ impl LooseStore {
     /// Open or initialize a `LooseStore` rooted at `root`.
     pub fn open(root: impl AsRef<Path>) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
+        if matches!(
+            crate::backend::detect_store_backend(&root)?,
+            Some(crate::backend::StoreBackendKind::FjallPack)
+        ) {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot open LooseStore at {}: directory contains a FjallPackStore (fjall/packs); refusing to create a split-brain store",
+                    root.display()
+                ),
+            )));
+        }
         let objects_dir = root.join("objects");
         let kv_dir = root.join("kv");
         let tmp_dir = root.join("tmp");

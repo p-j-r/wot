@@ -342,6 +342,9 @@ pub struct DiffArgs {
     /// Filter diff to specific paths.
     #[arg(short = 'p', long = "path", value_name = "PATH")]
     pub paths: Vec<String>,
+    /// Show per-file insertion/deletion summary instead of full unified patch.
+    #[arg(long)]
+    pub stat: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1404,14 +1407,21 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            if json_out {
+            let changes = val
+                .get("changes")
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if args.stat {
+                let stat = summarize_diff_stat(changes);
+                if json_out {
+                    println!("{}", serde_json::to_string_pretty(&stat).unwrap_or_default());
+                } else {
+                    print_diff_stat(&stat);
+                }
+            } else if json_out {
                 println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
             } else {
-                let changes = val
-                    .get("changes")
-                    .and_then(|v| v.as_array())
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
                 print_diff_changes(changes);
             }
             Ok(())
@@ -3091,7 +3101,7 @@ async fn handle_open(
                 "No Wot brain configured (workstation.brain_addr is unset); falling back to standalone plain mode ('wot sync' and 'wot submit' require a brain)."
             );
         }
-        let mut rep = init_plain_workspace(cfg, &dir, &repo_id, &ws_id, &caller)?;
+        let mut rep = init_plain_workspace(cfg, &dir, &repo_id, &ws_id, &caller).await?;
         rep.fallback_to_plain = fallback_to_plain;
         if json_out {
             println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
@@ -5369,6 +5379,106 @@ fn print_status_report(st: &WorkstationStatusReport) {
     }
 }
 
+fn summarize_diff_stat(changes: &[serde_json::Value]) -> serde_json::Value {
+    let mut files = Vec::with_capacity(changes.len());
+    let mut total_insertions: usize = 0;
+    let mut total_deletions: usize = 0;
+    for ch in changes {
+        let path = ch.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let op = ch.get("op").and_then(|v| v.as_str()).unwrap_or("mod");
+        let mut insertions: usize = 0;
+        let mut deletions: usize = 0;
+        if let Some(unified) = ch.get("unified").and_then(|v| v.as_str()) {
+            for line in unified.lines() {
+                if line.starts_with('+') && !line.starts_with("+++ ") {
+                    insertions = insertions.saturating_add(1);
+                } else if line.starts_with('-') && !line.starts_with("--- ") {
+                    deletions = deletions.saturating_add(1);
+                }
+            }
+        }
+        total_insertions = total_insertions.saturating_add(insertions);
+        total_deletions = total_deletions.saturating_add(deletions);
+        files.push(serde_json::json!({
+            "path": path,
+            "op": op,
+            "insertions": insertions,
+            "deletions": deletions,
+        }));
+    }
+    serde_json::json!({
+        "files": files,
+        "files_changed": changes.len(),
+        "insertions": total_insertions,
+        "deletions": total_deletions,
+    })
+}
+
+fn print_diff_stat(stat: &serde_json::Value) {
+    let files = stat
+        .get("files")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if files.is_empty() {
+        println!("No changes.");
+        return;
+    }
+    let max_path_len = files
+        .iter()
+        .filter_map(|f| f.get("path").and_then(|v| v.as_str()).map(str::len))
+        .max()
+        .unwrap_or(0);
+    let max_count_width = files
+        .iter()
+        .map(|f| {
+            let ins = f.get("insertions").and_then(|v| v.as_u64()).unwrap_or(0);
+            let del = f.get("deletions").and_then(|v| v.as_u64()).unwrap_or(0);
+            ins.saturating_add(del).to_string().len()
+        })
+        .max()
+        .unwrap_or(1);
+
+    for f in files {
+        let path = f.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        let op = f.get("op").and_then(|v| v.as_str()).unwrap_or("mod");
+        let ins = f.get("insertions").and_then(|v| v.as_u64()).unwrap_or(0);
+        let del = f.get("deletions").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total = ins.saturating_add(del);
+        if total == 0 {
+            println!(" {path:<max_path_len$} | {:>max_count_width$} ({op})", 0);
+        } else {
+            let bar_width = total.min(30);
+            let (plus_len, minus_len) = if ins == 0 {
+                (0, bar_width as usize)
+            } else if del == 0 {
+                (bar_width as usize, 0)
+            } else if bar_width == 1 {
+                if ins >= del { (1, 0) } else { (0, 1) }
+            } else {
+                let raw_plus = ((ins * bar_width) / total) as usize;
+                let p = raw_plus.clamp(1, (bar_width as usize) - 1);
+                (p, (bar_width as usize) - p)
+            };
+            let bar = format!("{}{}", "+".repeat(plus_len), "-".repeat(minus_len));
+            println!(" {path:<max_path_len$} | {total:>max_count_width$} {bar}");
+        }
+    }
+
+    let files_changed = stat.get("files_changed").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total_ins = stat.get("insertions").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total_del = stat.get("deletions").and_then(|v| v.as_u64()).unwrap_or(0);
+    println!(
+        " {} file{} changed, {} insertion{}(+), {} deletion{}(-)",
+        files_changed,
+        if files_changed == 1 { "" } else { "s" },
+        total_ins,
+        if total_ins == 1 { "" } else { "s" },
+        total_del,
+        if total_del == 1 { "" } else { "s" },
+    );
+}
+
 fn print_diff_changes(changes: &[serde_json::Value]) {
     if changes.is_empty() {
         println!("No changes.");
@@ -5483,6 +5593,7 @@ mod tests {
         assert!(Cli::try_parse_from(["wot", "start", "-r", "main@1", "-m", "msg"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "switch", "-r", "kmqw"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "diff", "-r", "kmqw"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "diff", "--stat", "-r", "kmqw"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "graph", "-r", "main"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "graph", "--rev", "main"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "desc", "-r", "kmqw", "-m", "hi"]).is_ok());

@@ -691,6 +691,18 @@ impl FjallPackStore {
 
     pub fn open_with(root: impl AsRef<Path>, cfg: PackConfig) -> Result<Self, StoreError> {
         let root = root.as_ref().to_path_buf();
+        if matches!(
+            crate::backend::detect_store_backend(&root)?,
+            Some(crate::backend::StoreBackendKind::Loose)
+        ) {
+            return Err(StoreError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot open FjallPackStore at {}: directory contains a legacy LooseStore (objects/kv); refusing to create a split-brain store",
+                    root.display()
+                ),
+            )));
+        }
         let fjall_dir = root.join("fjall");
         let fresh_kv = !fjall_dir.exists();
         fs::create_dir_all(root.join("packs"))?;

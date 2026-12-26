@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::path::Path;
 use std::str::FromStr;
 
 use thiserror::Error;
@@ -198,9 +199,40 @@ impl StoreError {
             Self::CasMismatch { .. } => WireErrorCode::CasMismatch,
             Self::InvalidPartition(_) => WireErrorCode::NotFound,
             Self::Model(_) | Self::Cbor(_) => WireErrorCode::PathInvalid,
+            Self::Io(e) if e.kind() == io::ErrorKind::InvalidData => WireErrorCode::PathInvalid,
+            Self::Io(e) if e.kind() == io::ErrorKind::NotFound => WireErrorCode::NotFound,
             Self::Io(e) if e.kind() == io::ErrorKind::StorageFull => WireErrorCode::Enospc,
             Self::Io(_) => WireErrorCode::Enospc,
         }
+    }
+}
+
+/// Recognized on-disk Wot store backend layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreBackendKind {
+    /// Modern `fjall/` + `packs/` store (`FjallPackStore`).
+    FjallPack,
+    /// Legacy `objects/` + `kv/` store (`LooseStore`).
+    Loose,
+}
+
+/// Detect which Wot store backend exists at `path`, failing closed on split-brain directories
+/// that contain both `FjallPackStore` (`fjall`/`packs`) and `LooseStore` (`objects`/`kv`)
+/// artifacts. Returns `Ok(None)` when `path` does not exist yet or contains neither layout.
+pub fn detect_store_backend(path: &Path) -> Result<Option<StoreBackendKind>, StoreError> {
+    let has_pack = path.join("fjall").exists() || path.join("packs").exists();
+    let has_loose = path.join("objects").exists() || path.join("kv").exists();
+    match (has_pack, has_loose) {
+        (true, true) => Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "split-brain Wot store at {}: both FjallPackStore (fjall/packs) and legacy LooseStore (objects/kv) layouts exist; refusing to open to prevent silent data hiding",
+                path.display()
+            ),
+        ))),
+        (true, false) => Ok(Some(StoreBackendKind::FjallPack)),
+        (false, true) => Ok(Some(StoreBackendKind::Loose)),
+        (false, false) => Ok(None),
     }
 }
 

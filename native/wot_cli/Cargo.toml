@@ -49,6 +49,7 @@ libc.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+wot_git = { path = "../wot_git" }
 tempfile.workspace = true
 rcgen.workspace = true
 rustls.workspace = true

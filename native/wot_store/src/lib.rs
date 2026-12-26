@@ -11,8 +11,9 @@ pub mod purge;
 pub mod verify;
 
 pub use backend::{
-    BatchOp, KvEntry, KvPartition, StoreBackend, StoreError, WriteBatch, purge_epoch_tomb_key,
-    purge_tomb_key, record_purge_tombstones_and_delete,
+    BatchOp, KvEntry, KvPartition, StoreBackend, StoreBackendKind, StoreError, WriteBatch,
+    detect_store_backend, purge_epoch_tomb_key, purge_tomb_key,
+    record_purge_tombstones_and_delete,
 };
 pub use compact::{CompactOptions, CompactionReport, RewritePolicy};
 pub use fjall_kv::{

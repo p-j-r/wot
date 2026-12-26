@@ -9,6 +9,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+use wot_cache_mount::cow::{ClonePolicy, SymlinkMode};
 use wot_model::{
     CborValue, ChangeId, ChangeStatus, IntKeyMap, Provenance, RevisionObject, SENTINEL_WOT_WS,
     SessionContext, Timestamps, TreeObject, WotObject,
@@ -20,8 +21,9 @@ use wot_vcs::{ChangeMeta, RefTxn, change_ref_name, principal_of, read_change_met
 use wot_workstation::daemon::resolve_agent_session_from_store;
 use wot_workstation::ws_sync::handle_ws_cmd;
 use wot_workstation::{
-    ChangeSnapshotState, OpenWorkspaceReport, WorkstationConfig, WorkstationDaemon,
-    WsStateSnapshot, now_ns, read_ws_state, write_cursor_snapshot, write_ws_state,
+    ChangeSnapshotState, OpenWorkspaceMode, OpenWorkspaceReport, OpenWorkspaceRequest,
+    WorkstationConfig, WorkstationDaemon, WsStateSnapshot, now_ns, open_workspace_plain,
+    read_ws_state, write_cursor_snapshot, write_ws_state,
     local_ops::WsStateRecord,
 };
 
@@ -70,8 +72,9 @@ fn portable_marker_subpath(ws_root: &Path, default_path: &Path, actual_path: &Pa
     Some(actual_path.to_string_lossy().into_owned())
 }
 
-/// Initialize a fresh G1 plain local workspace at `ws_root` without a brain.
-pub fn init_plain_workspace(
+/// Initialize a fresh G1 plain local workspace at `ws_root` without a brain, preserving and
+/// materializing pre-imported `main` history (`MainSeq`) when present in `local_store`.
+pub async fn init_plain_workspace(
     base_cfg: &WorkstationConfig,
     ws_root: &Path,
     repo_id: &str,
@@ -85,6 +88,41 @@ pub fn init_plain_workspace(
     });
     let cfg = plain_config_for_workspace(base_cfg, &ws_root_abs, None);
     let daemon = WorkstationDaemon::open(cfg.clone())?;
+
+    if wot_vcs::main_tip(daemon.local_store().as_ref(), repo_id)
+        .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?
+        .is_some()
+    {
+        let req = OpenWorkspaceRequest {
+            ws_id: ws_id.to_owned(),
+            repo: repo_id.to_owned(),
+            dir: ws_root_abs.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::default(),
+        };
+        let mut rep = open_workspace_plain(&daemon, caller, req).await?;
+        let default_store = ws_root_abs.join(SENTINEL_WOT_WS).join("local_store");
+        let default_prompts = ws_root_abs.join(SENTINEL_WOT_WS).join("prompts");
+        let actual_store = cfg.resolved_local_store_dir();
+        let actual_prompts = cfg.prompts_dir();
+        let marker = WorkspaceMarker {
+            ws_id: ws_id.to_owned(),
+            repo_id: repo_id.to_owned(),
+            mode: WorkspaceMarkerMode::Plain,
+            brain_addr: None,
+            local_store_dir: portable_marker_subpath(&ws_root_abs, &default_store, &actual_store),
+            prompts_dir: portable_marker_subpath(&ws_root_abs, &default_prompts, &actual_prompts),
+            sparse_paths: Vec::new(),
+        };
+        write_workspace_marker(&ws_root_abs, &marker)?;
+        let _ = daemon.refresh_prompt(ws_id, false);
+        rep.mode = "plain".to_owned();
+        rep.fallback_to_plain = false;
+        return Ok(rep);
+    }
 
     let empty_tree = daemon
         .local_store()

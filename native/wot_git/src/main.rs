@@ -14,15 +14,14 @@ use wot_git::sanitize::{QuarantineContext, check_direct_push};
 use wot_git::source::GitSource;
 use wot_git::worker::{inspect_source, parse_at, serve};
 use wot_git::{GitError, GitHashKind, GitOid, parse_oid};
-use wot_store::{FjallPackStore, LooseStore, StoreBackend};
+use wot_store::{FjallPackStore, LooseStore, StoreBackend, StoreBackendKind, detect_store_backend};
 
-/// Auto-detect store backend (`FjallPackStore` vs `LooseStore`) matching
-/// `wot_store::verify::verify_store_path`.
+/// Auto-detect store backend (`FjallPackStore` vs `LooseStore`), defaulting fresh/empty
+/// directories to `FjallPackStore` and failing closed on split-brain layouts.
 fn open_store(path: &Path) -> Result<Box<dyn StoreBackend>, GitError> {
-    if path.join("fjall").exists() || path.join("packs").exists() {
-        Ok(Box::new(FjallPackStore::open(path)?))
-    } else {
-        Ok(Box::new(LooseStore::open(path)?))
+    match detect_store_backend(path)? {
+        Some(StoreBackendKind::Loose) => Ok(Box::new(LooseStore::open(path)?)),
+        Some(StoreBackendKind::FjallPack) | None => Ok(Box::new(FjallPackStore::open(path)?)),
     }
 }
 

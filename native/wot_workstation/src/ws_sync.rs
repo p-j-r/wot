@@ -1588,6 +1588,81 @@ pub async fn open_workspace_plain(
     )
 }
 
+fn hydrate_object_cache_for_entries(
+    daemon: &WorkstationDaemon,
+    entries: &[MountEntry],
+) -> Result<()> {
+    let store = daemon.local_store().as_ref();
+    let cache = daemon.object_cache();
+    let mut seen = HashSet::new();
+    for e in entries {
+        let MountEntryKind::File { blob, .. } = &e.kind else {
+            continue;
+        };
+        if !seen.insert(*blob) || cache.is_purged(blob) {
+            continue;
+        }
+        if store.is_purged(blob)? {
+            let epoch = cache.local_purge_epoch().saturating_add(1);
+            let _ = cache.apply_epoch_tombs(
+                epoch,
+                &[wot_cache_mount::EpochTomb {
+                    epoch,
+                    blob_id: *blob,
+                    scrubbed_chunks: Vec::new(),
+                }],
+            );
+            continue;
+        }
+        if cache.contains_object(blob) {
+            continue;
+        }
+        let raw = match store.get_obj(blob) {
+            Ok(b) => b,
+            Err(StoreError::Purged(_)) => {
+                let epoch = cache.local_purge_epoch().saturating_add(1);
+                let _ = cache.apply_epoch_tombs(
+                    epoch,
+                    &[wot_cache_mount::EpochTomb {
+                        epoch,
+                        blob_id: *blob,
+                        scrubbed_chunks: Vec::new(),
+                    }],
+                );
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if let Ok(WotObject::Blob(wot_model::BlobObject::Chunked { chunks, .. })) =
+            WotObject::from_cbor_bytes(&raw)
+        {
+            for c in chunks {
+                if !cache.contains_object(&c.chunk_id) && !cache.is_purged(&c.chunk_id) {
+                    match store.get_obj(&c.chunk_id) {
+                        Ok(chunk_raw) => {
+                            cache.ingest_object(c.chunk_id, &chunk_raw)?;
+                        }
+                        Err(StoreError::Purged(_)) => {
+                            let epoch = cache.local_purge_epoch().saturating_add(1);
+                            let _ = cache.apply_epoch_tombs(
+                                epoch,
+                                &[wot_cache_mount::EpochTomb {
+                                    epoch,
+                                    blob_id: c.chunk_id,
+                                    scrubbed_chunks: Vec::new(),
+                                }],
+                            );
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            }
+        }
+        cache.ingest_object(*blob, &raw)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_open_workspace(
     daemon: &WorkstationDaemon,
@@ -1610,6 +1685,7 @@ fn finish_open_workspace(
         &mut entries,
         &mut opaque_from_missing,
     )?;
+    hydrate_object_cache_for_entries(daemon, &entries)?;
 
     let sparse_paths = match &req.mode {
         OpenWorkspaceMode::LocalFull => None,

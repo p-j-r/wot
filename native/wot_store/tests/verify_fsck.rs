@@ -15,7 +15,8 @@ use wot_proto::{ObjectId, Sha256Id};
 use wot_store::fjall_kv::{MainSeqEntry, main_seq_key, ref_heads_key, ref_logs_key, shard_for_ref};
 use wot_store::{
     CheckSeverity, FjallPackStore, KvPartition, LooseStore, PackConfig, PersistMode, StoreBackend,
-    VerifyCheckId, VerifyOptions, verify_loose_store, verify_pack_store, verify_store_path,
+    StoreBackendKind, VerifyCheckId, VerifyOptions, detect_store_backend, verify_loose_store,
+    verify_pack_store, verify_store_path,
 };
 
 fn build_sample_graph(store: &dyn StoreBackend) -> (ObjectId, ObjectId, ObjectId, ObjectId) {
@@ -537,4 +538,69 @@ fn verify_allows_identical_sibling_subtrees_without_false_cycle() {
         "identical sibling subtrees caused false verify cycle error: {:?}",
         rep.findings
     );
+}
+
+#[test]
+fn split_brain_store_detection_and_constructors_fail_closed() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Fresh non-existent directory has no layout and `verify_store_path` returns NotFound.
+    let empty_dir = td.path().join("empty");
+    assert_eq!(detect_store_backend(&empty_dir).unwrap(), None);
+    assert!(verify_store_path(&empty_dir, &VerifyOptions::default()).is_err());
+
+    // 2. Existing LooseStore refuses `FjallPackStore::open` without creating `fjall/` or `packs/`.
+    let loose_dir = td.path().join("loose_only");
+    {
+        let _loose = LooseStore::open(&loose_dir).unwrap();
+    }
+    assert_eq!(
+        detect_store_backend(&loose_dir).unwrap(),
+        Some(StoreBackendKind::Loose)
+    );
+    let pack_err = match FjallPackStore::open(&loose_dir) {
+        Ok(_) => panic!("opening FjallPackStore on existing LooseStore must fail closed"),
+        Err(e) => e,
+    };
+    assert!(pack_err.to_string().contains("split-brain"), "{pack_err}");
+    assert!(!loose_dir.join("fjall").exists());
+    assert!(!loose_dir.join("packs").exists());
+
+    // 3. Existing FjallPackStore refuses `LooseStore::open` without creating `objects/` or `kv/`.
+    let pack_dir = td.path().join("pack_only");
+    {
+        let _pack = FjallPackStore::open(&pack_dir).unwrap();
+    }
+    assert_eq!(
+        detect_store_backend(&pack_dir).unwrap(),
+        Some(StoreBackendKind::FjallPack)
+    );
+    let loose_err = match LooseStore::open(&pack_dir) {
+        Ok(_) => panic!("opening LooseStore on existing FjallPackStore must fail closed"),
+        Err(e) => e,
+    };
+    assert!(loose_err.to_string().contains("split-brain"), "{loose_err}");
+    assert!(!pack_dir.join("objects").exists());
+    assert!(!pack_dir.join("kv").exists());
+
+    // 4. Split-brain directory with both layouts fails closed everywhere.
+    for (a, b, name) in [("fjall", "objects", "sb1"), ("packs", "kv", "sb2")] {
+        let sb = td.path().join(name);
+        fs::create_dir_all(sb.join(a)).unwrap();
+        fs::create_dir_all(sb.join(b)).unwrap();
+        let det_err = detect_store_backend(&sb).unwrap_err();
+        assert!(det_err.to_string().contains("split-brain"), "{det_err}");
+        let ver_err = verify_store_path(&sb, &VerifyOptions::default()).unwrap_err();
+        assert!(ver_err.to_string().contains("split-brain"), "{ver_err}");
+        let p_err = match FjallPackStore::open(&sb) {
+            Ok(_) => panic!("split-brain FjallPackStore::open must fail"),
+            Err(e) => e,
+        };
+        assert!(p_err.to_string().contains("split-brain"), "{p_err}");
+        let l_err = match LooseStore::open(&sb) {
+            Ok(_) => panic!("split-brain LooseStore::open must fail"),
+            Err(e) => e,
+        };
+        assert!(l_err.to_string().contains("split-brain"), "{l_err}");
+    }
 }

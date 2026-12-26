@@ -1687,3 +1687,109 @@ fn wot_rev_trailer_opt_in_native_commits_preserves_imported_and_modes() {
         oid_hex(&exp_trailer2.tip_git_oid)
     );
 }
+
+#[test]
+fn cli_import_fresh_store_defaults_to_fjall_pack_and_rejects_split_brain() {
+    use std::process::Command;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_wot-git");
+    let bundle_path = fixture("basic_history.bundle");
+    let bundle_str = bundle_path.to_str().unwrap();
+
+    // 1. Brand-new non-existent `--store` directory defaults to FjallPackStore (never LooseStore).
+    let fresh_store = tmp.path().join("fresh_store");
+    let imp_out = Command::new(bin)
+        .args([
+            "import",
+            "--store",
+            fresh_store.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--source",
+            bundle_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        imp_out.status.success(),
+        "wot-git fresh import failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&imp_out.stdout),
+        String::from_utf8_lossy(&imp_out.stderr)
+    );
+    assert!(fresh_store.join("fjall").is_dir());
+    assert!(fresh_store.join("packs").is_dir());
+    assert!(!fresh_store.join("objects").exists());
+    assert!(!fresh_store.join("kv").exists());
+    let imp_json: serde_json::Value = serde_json::from_slice(&imp_out.stdout).unwrap();
+    let tip_oid = imp_json["tip_git_oid"].as_str().unwrap().to_owned();
+
+    // Opening with FjallPackStore sees all 6 imported main_seq commits directly.
+    {
+        let pack = wot_store::FjallPackStore::open(&fresh_store).unwrap();
+        assert_eq!(read_main_seq(&pack, REPO).unwrap().len(), 6);
+    }
+
+    // Subsequent map & export see the same FjallPackStore data cleanly.
+    let map_out = Command::new(bin)
+        .args(["map", "--store", fresh_store.to_str().unwrap(), "--repo", REPO, &tip_oid])
+        .output()
+        .unwrap();
+    assert!(map_out.status.success());
+    let map_json: serde_json::Value = serde_json::from_slice(&map_out.stdout).unwrap();
+    assert_eq!(map_json["found"], true);
+
+    // 2. Existing legacy LooseStore continues working cleanly.
+    let loose_store = tmp.path().join("legacy_loose");
+    {
+        let _loose = wot_store::LooseStore::open(&loose_store).unwrap();
+    }
+    let loose_imp = Command::new(bin)
+        .args([
+            "import",
+            "--store",
+            loose_store.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--source",
+            bundle_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        loose_imp.status.success(),
+        "{}",
+        String::from_utf8_lossy(&loose_imp.stderr)
+    );
+    assert!(!loose_store.join("fjall").exists());
+    assert!(!loose_store.join("packs").exists());
+    assert!(loose_store.join("objects").is_dir());
+
+    // 3. Split-brain directory (both fjall/packs and objects/kv) fails closed with diagnostic JSON.
+    let split_dir = tmp.path().join("split_brain");
+    std::fs::create_dir_all(split_dir.join("fjall")).unwrap();
+    std::fs::create_dir_all(split_dir.join("objects")).unwrap();
+    let split_out = Command::new(bin)
+        .args([
+            "import",
+            "--store",
+            split_dir.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--source",
+            bundle_str,
+        ])
+        .output()
+        .unwrap();
+    assert!(!split_out.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&split_out.stderr).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert_eq!(err_json["err"]["code"], "path_invalid");
+    assert!(
+        err_json["err"]["msg"]
+            .as_str()
+            .unwrap()
+            .contains("split-brain"),
+        "expected split-brain message, got: {err_json}"
+    );
+}

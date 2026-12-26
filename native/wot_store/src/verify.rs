@@ -344,17 +344,19 @@ impl VerifyReport {
 /// Auto-detect store kind at `path` (`LooseStore` vs [`FjallPackStore`]) and verify it.
 pub fn verify_store_path(path: &Path, opts: &VerifyOptions) -> Result<VerifyReport, StoreError> {
     opts.validate_overrides()?;
-    if path.join("objects").is_dir() && !path.join("fjall").exists() {
-        let loose = LooseStore::open(path)?;
-        verify_loose_store(&loose, opts)
-    } else if path.join("fjall").exists() || path.join("packs").exists() {
-        let pack = FjallPackStore::open(path)?;
-        verify_pack_store(&pack, opts)
-    } else {
-        Err(StoreError::Io(io::Error::new(
+    match crate::backend::detect_store_backend(path)? {
+        Some(crate::backend::StoreBackendKind::Loose) => {
+            let loose = LooseStore::open(path)?;
+            verify_loose_store(&loose, opts)
+        }
+        Some(crate::backend::StoreBackendKind::FjallPack) => {
+            let pack = FjallPackStore::open(path)?;
+            verify_pack_store(&pack, opts)
+        }
+        None => Err(StoreError::Io(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no Wot object store found at {}", path.display()),
-        )))
+        ))),
     }
 }
 

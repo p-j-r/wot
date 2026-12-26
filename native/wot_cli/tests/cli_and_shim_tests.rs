@@ -2474,3 +2474,247 @@ fn git_shim_configured_scratch_paths_passthrough_and_fail_closed_security() {
         assert!(!ws_dir.join("sneaky_dep").exists());
     }
 }
+
+#[test]
+fn plain_open_preserves_pre_imported_main_seq_materializes_files_diff_stat_and_exports_parent_commit() {
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Seed a real Git repository with two commits and an executable script in $TMPDIR.
+    let src_repo = td.path().join("src_repo");
+    let mirror_git = td.path().join("mirror.git");
+    fs::create_dir_all(&src_repo).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new(shim_bin())
+            .current_dir(cwd)
+            .args(args)
+            .env_remove("WOT_WORKSPACE")
+            .env_remove("WOT_REV")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "git {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_git(&src_repo, &["init", "-b", "main"]);
+    run_git(&src_repo, &["config", "user.name", "Migration Test"]);
+    run_git(&src_repo, &["config", "user.email", "mig@example.com"]);
+    fs::write(src_repo.join("README.md"), b"hello wot\n").unwrap();
+    run_git(&src_repo, &["add", "README.md"]);
+    run_git(&src_repo, &["commit", "-m", "initial commit"]);
+
+    fs::create_dir_all(src_repo.join("src")).unwrap();
+    fs::create_dir_all(src_repo.join("bin")).unwrap();
+    fs::write(src_repo.join("README.md"), b"hello wot v2\n").unwrap();
+    fs::write(src_repo.join("src/lib.rs"), b"pub fn v() -> u32 { 2 }\n").unwrap();
+    fs::write(src_repo.join("bin/tool.sh"), b"#!/bin/sh\necho ok\n").unwrap();
+    run_git(&src_repo, &["add", "README.md", "src/lib.rs", "bin/tool.sh"]);
+    run_git(&src_repo, &["update-index", "--chmod=+x", "bin/tool.sh"]);
+    run_git(&src_repo, &["commit", "-m", "second imported commit"]);
+
+    let orig_tip_oid = String::from_utf8_lossy(
+        &run_git(&src_repo, &["rev-parse", "HEAD"]).stdout,
+    )
+    .trim()
+    .to_owned();
+    run_git(
+        td.path(),
+        &[
+            "clone",
+            "--bare",
+            src_repo.to_str().unwrap(),
+            mirror_git.to_str().unwrap(),
+        ],
+    );
+
+    // 2. Import mirror.git into <ws>/.wot-ws/local_store (FjallPackStore) BEFORE `wot open --plain`.
+    let ws_dir = td.path().join("ws_imported");
+    let local_store_dir = ws_dir.join(".wot-ws").join("local_store");
+    let imp = {
+        let store = wot_store::FjallPackStore::open(&local_store_dir).unwrap();
+        let mut opts = wot_git::import::ImportOptions::new("demo");
+        opts.branch = Some("main".to_owned());
+        wot_git::import::import_path(&store, &mirror_git, &opts).unwrap()
+    };
+    assert_eq!(imp.imported, 2);
+    assert!(!local_store_dir.join("objects").exists());
+    assert!(!local_store_dir.join("kv").exists());
+    let imp_tip_hex = imp.tip_rev.to_hex();
+
+    // 3. `wot open --plain --json demo <ws_dir>` must preserve MainSeq(2), materialize files,
+    //    set exec bits, and write `.wot-ws/base-rev` pointing at the imported tip (not genesis).
+    let open_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "--plain", "--json", "demo", ws_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        open_out.status.code(),
+        Some(0),
+        "wot open --plain failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&open_out.stdout),
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+    let open_json: serde_json::Value = serde_json::from_slice(&open_out.stdout).unwrap();
+    assert_eq!(open_json["main_seq"], 2);
+    assert_eq!(open_json["files_written"], 3);
+    assert_eq!(open_json["mode"], "plain");
+
+    assert_eq!(fs::read_to_string(ws_dir.join("README.md")).unwrap(), "hello wot v2\n");
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("src/lib.rs")).unwrap(),
+        "pub fn v() -> u32 { 2 }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("bin/tool.sh")).unwrap(),
+        "#!/bin/sh\necho ok\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(ws_dir.join("bin/tool.sh"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "expected executable bit on bin/tool.sh");
+    }
+
+    let base_rev_raw = fs::read_to_string(ws_dir.join(".wot-ws/base-rev")).unwrap();
+    let base_rev_json: serde_json::Value = serde_json::from_str(&base_rev_raw).unwrap();
+    assert_eq!(base_rev_json["base_rev"], imp_tip_hex);
+    assert_eq!(
+        base_rev_json["parent_revs"],
+        serde_json::json!([imp_tip_hex])
+    );
+
+    let ver_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args([
+            "--json",
+            "verify",
+            "--store",
+            local_store_dir.to_str().unwrap(),
+            "--strict",
+            "--full",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ver_out.status.code(),
+        Some(0),
+        "wot verify failed: {}",
+        String::from_utf8_lossy(&ver_out.stderr)
+    );
+    let ver_json: serde_json::Value = serde_json::from_slice(&ver_out.stdout).unwrap();
+    assert_eq!(ver_json["ok"], true);
+    assert_eq!(ver_json["error_count"], 0);
+
+    // 4. Create a change directly stacked on imported `main`, modify files, and check `wot diff --stat`.
+    let start_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["start", "-r", "main", "-m", "feat: stacked change"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        start_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+
+    fs::write(
+        ws_dir.join("src/lib.rs"),
+        b"pub fn v() -> u32 {\n    3\n}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws_dir.join("docs")).unwrap();
+    fs::write(ws_dir.join("docs/note.txt"), b"added line\n").unwrap();
+
+    let stat_json_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["--json", "diff", "--stat"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        stat_json_out.status.code(),
+        Some(0),
+        "wot --json diff --stat failed: {}",
+        String::from_utf8_lossy(&stat_json_out.stderr)
+    );
+    let stat_json: serde_json::Value = serde_json::from_slice(&stat_json_out.stdout).unwrap();
+    assert_eq!(stat_json["files_changed"], 2);
+    assert_eq!(stat_json["insertions"], 4);
+    assert_eq!(stat_json["deletions"], 1);
+    let stat_files = stat_json["files"].as_array().unwrap();
+    assert!(stat_files.iter().any(|f| f["path"] == "src/lib.rs"));
+    assert!(stat_files.iter().any(|f| f["path"] == "docs/note.txt"));
+
+    let stat_text_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["diff", "--stat"])
+        .output()
+        .unwrap();
+    assert_eq!(stat_text_out.status.code(), Some(0));
+    let stat_text = String::from_utf8_lossy(&stat_text_out.stdout);
+    assert!(stat_text.contains("src/lib.rs"), "{stat_text}");
+    assert!(stat_text.contains("docs/note.txt"), "{stat_text}");
+    assert!(
+        stat_text.contains("2 files changed, 4 insertions(+), 1 deletion(-)"),
+        "{stat_text}"
+    );
+
+    // 5. Resolve stacked revision and export to mirror.git under refs/heads/pr-sim:
+    //    its parent MUST equal the original imported `main` Git commit OID (not a root commit!).
+    let res_out = isolated_wot_cmd(&state_dir, &ws_dir)
+        .args(["--json", "graph", "-r", "@"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&res_out.stderr)
+    );
+    let res_json: serde_json::Value = serde_json::from_slice(&res_out.stdout).unwrap();
+    let stacked_rev_str = res_json["entries"][0]["rev"]
+        .as_str()
+        .expect("graph entry rev");
+    let stacked_rev: wot_proto::ObjectId = stacked_rev_str.parse().unwrap();
+
+    let exp_rep = {
+        let store = wot_store::FjallPackStore::open(&local_store_dir).unwrap();
+        let mut opts = wot_git::export::ExportOptions::new("demo");
+        opts.ref_name = "refs/heads/pr-sim".to_owned();
+        opts.at = wot_git::export::ExportAt::Rev(stacked_rev);
+        opts.include_wot_rev_trailer = true;
+        wot_git::export::export(&store, &opts, &mirror_git).unwrap()
+    };
+    assert_eq!(exp_rep.synthesized, 1);
+
+    let parent_oid = String::from_utf8_lossy(
+        &run_git(
+            td.path(),
+            &["--git-dir", mirror_git.to_str().unwrap(), "rev-parse", "refs/heads/pr-sim^"],
+        )
+        .stdout,
+    )
+    .trim()
+    .to_owned();
+    assert_eq!(
+        parent_oid, orig_tip_oid,
+        "exported PR commit must stack cleanly onto original imported main commit"
+    );
+
+    let commit_msg = String::from_utf8_lossy(
+        &run_git(
+            td.path(),
+            &["--git-dir", mirror_git.to_str().unwrap(), "log", "-1", "--format=%B", "refs/heads/pr-sim"],
+        )
+        .stdout,
+    )
+    .into_owned();
+    assert!(commit_msg.contains("feat: stacked change"), "{commit_msg}");
+    assert!(commit_msg.contains("Wot-Rev: blake3:"), "{commit_msg}");
+}

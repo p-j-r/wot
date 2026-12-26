@@ -485,6 +485,45 @@ fn set_file_mode(path: &Path, _exec: bool) -> io::Result<()> {
     fs::set_permissions(path, p)
 }
 
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_if_exists(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && !meta.file_type().is_symlink()
+    {
+        let mut p = meta.permissions();
+        if p.readonly() {
+            p.set_readonly(false);
+            let _ = fs::set_permissions(path, p);
+        }
+    }
+}
+
+fn remove_existing_dest(dst: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dst) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                #[cfg(windows)]
+                if let Err(err) = fs::remove_file(dst) {
+                    if fs::remove_dir(dst).is_ok() {
+                        return Ok(());
+                    }
+                    return Err(err);
+                }
+                #[cfg(not(windows))]
+                fs::remove_file(dst)?;
+            } else if !meta.is_dir() {
+                #[cfg(windows)]
+                clear_readonly_if_exists(dst);
+                fs::remove_file(dst)?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn create_symlink(target: &str, dst: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -623,6 +662,7 @@ pub fn materialize_tree(
                 if let Some(parent) = dst.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                remove_existing_dest(&dst)?;
                 match cache.content_path(blob) {
                     Ok(src) => {
                         let m = clone_file_with(&src, &dst, opts.clone_policy)?;
@@ -647,6 +687,7 @@ pub fn materialize_tree(
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
+        remove_existing_dest(&dst)?;
         let native = opts.symlinks == SymlinkMode::Native && create_symlink(target, &dst).is_ok();
         if !native {
             fs::write(&dst, target.as_bytes())?;
