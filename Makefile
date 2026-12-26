@@ -6,6 +6,8 @@ PREFIX ?= $(HOME)/.local
 DESTDIR ?=
 
 NATIVE_DIR := native
+# Cargo runs inside $(NATIVE_DIR), so it resolves a relative CARGO_TARGET_DIR against that directory.
+TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(if $(filter /%,$(firstword $(CARGO_TARGET_DIR))),,$(NATIVE_DIR)/)$(CARGO_TARGET_DIR),$(NATIVE_DIR)/target)
 PRIV_BIN_DIR := apps/wot_core/priv/bin
 NATIVE_BINS := wot wot-engine wot-git wot-git-shim wot-node wot-sandbox-exec
 CLI_BINS := wot wot-git-shim
@@ -20,7 +22,7 @@ PERF_OUT ?= /tmp/wot-perf
 # in place (avoids ETXTBSY on Linux and Mach-O signature invalidation on macOS).
 define ATOMIC_COPY_BINS
 	for b in $(1); do \
-		src="$(NATIVE_DIR)/target/release/$$b"; \
+		src="$(TARGET_DIR)/release/$$b"; \
 		dest="$(2)/$$b"; \
 		tmp=$$(mktemp "$$dest.tmp.XXXXXX") || exit 1; \
 		if cp "$$src" "$$tmp" && chmod 0755 "$$tmp" && mv -f "$$tmp" "$$dest"; then \
@@ -50,14 +52,14 @@ install-cli: build-cli
 		shell=$${spec%%:*}; \
 		dest="$(DESTDIR)$(PREFIX)/$${spec#*:}"; \
 		tmp=$$(mktemp "$$dest.tmp.XXXXXX") || exit 1; \
-		if "$(NATIVE_DIR)/target/release/wot" completions "$$shell" > "$$tmp" && chmod 0644 "$$tmp" && mv -f "$$tmp" "$$dest"; then \
+		if "$(TARGET_DIR)/release/wot" completions "$$shell" > "$$tmp" && chmod 0644 "$$tmp" && mv -f "$$tmp" "$$dest"; then \
 			:; \
 		else \
 			rm -f "$$tmp"; \
 			exit 1; \
 		fi; \
 	done
-	"$(NATIVE_DIR)/target/release/wot" manpages --out "$(DESTDIR)$(PREFIX)/share/man/man1"
+	"$(TARGET_DIR)/release/wot" manpages --out "$(DESTDIR)$(PREFIX)/share/man/man1"
 
 release-server:
 	cd $(NATIVE_DIR) && cargo build --release -p wot_engine -p wot_git

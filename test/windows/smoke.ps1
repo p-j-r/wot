@@ -4,18 +4,24 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 
+# Cargo resolves a relative CARGO_TARGET_DIR against `native\`, where the build runs.
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
+if (-not [System.IO.Path]::IsPathRooted($TargetDir)) {
+    $TargetDir = Join-Path (Join-Path $RepoRoot "native") $TargetDir
+}
+
 function Resolve-Bin([string]$Name) {
     $candidates = @(
         (Join-Path $RepoRoot "apps\wot_core\priv\bin\$Name.exe"),
-        (Join-Path $RepoRoot "native\target\release\$Name.exe"),
-        (Join-Path $RepoRoot "native\target\debug\$Name.exe")
+        (Join-Path $TargetDir "release\$Name.exe"),
+        (Join-Path $TargetDir "debug\$Name.exe")
     )
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c -PathType Leaf) {
             return $c
         }
     }
-    throw "Required Windows binary '$Name.exe' not found in apps/wot_core/priv/bin or native/target/{release,debug}."
+    throw "Required Windows binary '$Name.exe' not found in apps/wot_core/priv/bin or $TargetDir\{release,debug}."
 }
 
 $WotBin = Resolve-Bin "wot"

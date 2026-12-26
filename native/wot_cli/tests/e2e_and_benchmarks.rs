@@ -95,7 +95,9 @@ fn locate_workspace_bin(name: &str) -> PathBuf {
     // Prefer the profile matching the running test binary (`release` vs `debug`), then fallback.
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors().skip(1).take(2) {
+        // Test executables sit in `<target>/<profile>/deps/`, or a few levels deeper under
+        // `<target>/<profile>/build/<crate>/<hash>/out/` with newer Cargo layouts.
+        for anc in exe.ancestors().skip(1).take(5) {
             candidates.push(anc.join(&bin_name));
         }
     }
@@ -108,7 +110,7 @@ fn locate_workspace_bin(name: &str) -> PathBuf {
             return cand;
         }
     }
-    panic!("required binary `{bin_name}` not found in target/ or apps/wot_core/priv/bin/");
+    panic!("required binary `{bin_name}` not found next to the test executable, in native/target/ or in apps/wot_core/priv/bin/");
 }
 
 fn find_real_git_bin() -> PathBuf {

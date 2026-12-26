@@ -25,13 +25,16 @@ export WOT_T_DIR WOT_ROOT
 REAL_GIT="${REAL_GIT:-$(command -v git || true)}"
 export REAL_GIT
 
+# Cargo resolves a relative CARGO_TARGET_DIR against `native/`, where the build runs.
+_wot_target="${CARGO_TARGET_DIR:-target}"
+case "$_wot_target" in /*) ;; *) _wot_target="$WOT_ROOT/native/$_wot_target" ;; esac
 if [ -z "${WOT_BIN_DIR:-}" ]; then
   if [ -x "$WOT_ROOT/apps/wot_core/priv/bin/wot" ]; then
     WOT_BIN_DIR="$WOT_ROOT/apps/wot_core/priv/bin"
-  elif [ -x "$WOT_ROOT/native/target/release/wot" ]; then
-    WOT_BIN_DIR="$WOT_ROOT/native/target/release"
-  elif [ -x "$WOT_ROOT/native/target/debug/wot" ]; then
-    WOT_BIN_DIR="$WOT_ROOT/native/target/debug"
+  elif [ -x "$_wot_target/release/wot" ]; then
+    WOT_BIN_DIR="$_wot_target/release"
+  elif [ -x "$_wot_target/debug/wot" ]; then
+    WOT_BIN_DIR="$_wot_target/debug"
   else
     echo "Bail out! Cannot locate compiled wot binaries; run 'cargo build --release --bins' first."
     exit 1
