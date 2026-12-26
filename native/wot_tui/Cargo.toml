@@ -8,10 +8,6 @@ authors.workspace = true
 [dependencies]
 wot_proto.workspace = true
 wot_model.workspace = true
-wot_store.workspace = true
-wot_merge.workspace = true
-wot_revset.workspace = true
-wot_vcs.workspace = true
 crossterm.workspace = true
 ratatui.workspace = true
 serde.workspace = true

@@ -35,11 +35,9 @@ wot_search = { path = "wot_search" }
 wot_revset = { path = "wot_revset" }
 wot_vcs = { path = "wot_vcs" }
 wot_derived = { path = "wot_derived" }
-wot_reapi = { path = "wot_reapi" }
 wot_cache_mount = { path = "wot_cache_mount" }
 wot_workstation = { path = "wot_workstation" }
 wot_tui = { path = "wot_tui" }
-wot_node = { path = "wot_node" }
 
 # Core hashing, serialization, and chunking
 blake3 = "1.8.9"
@@ -67,7 +65,6 @@ globset = "0.4.22"
 
 # Async, networking, TLS, HTTP, gRPC
 tokio = { version = "1.54.2", features = ["full"] }
-tokio-util = { version = "0.7.20", features = ["codec"] }
 tokio-rustls = "0.26.6"
 hyper = { version = "1.13.1", features = ["full"] }
 rustls = { version = "0.23.49", features = ["ring"] }
