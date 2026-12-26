@@ -356,6 +356,7 @@ async fn workspace_lifecycle_sleep_wake_and_sync_conflicts_with_origin_labels() 
     // disk_stat + evict_cache + ws_close.
     let stat = node.disk_stat().unwrap();
     assert!(stat.cache_bytes > 0);
+    assert_eq!(stat.sccache, Default::default(), "no compiler cache lookups yet");
     let freed = node.evict_cache(1024).unwrap();
     assert!(freed > 0);
     node.ws_close("ws-sync-1", true).unwrap();

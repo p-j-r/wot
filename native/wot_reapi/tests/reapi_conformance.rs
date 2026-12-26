@@ -1117,6 +1117,9 @@ async fn action_cache_enforces_sign_results_provenance_and_ignores_revoked_machi
         .unwrap_err();
     assert_eq!(after_revoke.code(), Code::NotFound);
 
+    let stats = srv.service.digest_store().action_cache_stats();
+    assert_eq!((stats.hits, stats.misses), (1, 2));
+
     srv.shutdown().await.unwrap();
 }
 

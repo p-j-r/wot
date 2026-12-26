@@ -46,7 +46,7 @@ cd native && cargo build --release -p wot_node
 | `[login]` | `hardware_key_for_owner_actions = false`, `hardware_login_fresh_secs = 900` | Require fresh (`<= 15 min`) FIDO2 `sk-` user presence (`UP`) for owner/admin operations |
 | `[store]` | `chunk_min_bytes = 4194304`, `fastcdc_min_bytes = 1048576`, `fastcdc_avg_bytes = 4194304`, `fastcdc_max_bytes = 8388608`, `max_blob_bytes = 268435456`, `max_tree_entries = 250000`, `pack_segment_max_bytes = 67108864`, `log_retention_days = 90`, `open_change_rev_cap = 100`, `min_gc_age_secs = 900`, `upload_lease_secs = 600` | `1/4/8 MiB` FastCDC chunking (`>= 4 MiB`), `256 MiB` blob / `250k` tree entry caps, `64 MiB` pack segments, upload lease & GC safety windows |
 | `[refs]` | `shard_count = 64`, `ref_idle_ttl_ms = 60000`, `group_commit_window_ms = 2` | Per-ref `gen_statem` idle eviction and 64-shard `2 ms` group-commit batching |
-| `[cache]` | `action_cache_max_bytes = 53687091200`, `sccache_max_bytes = 21474836480`, `derive_fence_timeout_ms = 250` | Remote ActionCache (50 GiB), sccache (20 GiB), and derived-index query fence |
+| `[cache]` | `action_cache_max_bytes = 53687091200`, `derive_fence_timeout_ms = 250` | Remote ActionCache (50 GiB) and derived-index query fence |
 | `[disk]` | `low_watermark_pct = 15`, `critical_watermark_pct = 5`, `reserve_bytes = 10737418240` | Disk pressure watermarks and 10 GiB reserve |
 | `[landing]` | `default_mode = "train"`, `train_collect_ms = 500`, `max_batch_size = 16`, `max_parallel_batches = 4`, `full_every_landings = 50`, `full_max_interval_hours = 24`, `max_consecutive_red_batches = 3`, `radar_window_secs = 3600` | Mode A (`train`) speculative batching & bisection, automatic fallback to Mode B (`post_submit`) after 3 consecutive red batches, and 1 h radar window |
 | `[git_bridge]` | `import_poll_secs = 30`, `default_push_policy = "protected_main"` | External Git polling and `protected_main` vs `allow_direct_push` policy |
@@ -153,7 +153,10 @@ Fatal integrity checks (`bad_pack_header`, `bad_pack_footer`, `bad_record_crc`, 
 
 ### Telemetry & Disk Health
 
-- Erlang emits `:telemetry` events (`[wot, port, call]` and `[wot, event]`).
+- Erlang emits `:telemetry` events (`[wot, port, call]`, `[wot, event]` and `[wot, cache, lookup]`).
+- To measure cache hit rates, count `[wot, cache, lookup]` events by their metadata: `level` is `action_cache` or `sccache`, and `result` is `hit`, `miss` or `error`. Nothing in Wot collects these events, so attach your own handler.
+- `wot-node` reports its compiler cache lookups since startup in the `sccache` field of `disk_stat` (`local_hits`, `shared_hits`, `misses`). The shared compiler cache on the brain has no writer yet, so expect only local hits.
+- A server embedding `wot_reapi` can read `GetActionResult` hits and misses from `ReapiDigestStore::action_cache_stats()`.
 - Watch `disk.low_watermark_pct` (`15%`), `disk.critical_watermark_pct` (`5%`), and `audit_dir` free space continuously—if `audit_dir` fills up, mutations stop fail-closed until space is freed.
 - Back up `data_dir`, `audit_dir`, `wotd.toml`, `acls.toml`, `sys.config`, and `brain.key` consistently; verify restored snapshots offline with `wot verify --store <data_dir> --strict --full`.
 

@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use serde::{Deserialize, Serialize};
 use wot_model::cbor::{CborValue, IntKeyMap};
 use wot_proto::{MachineCapability, ObjectId};
 
@@ -134,6 +135,37 @@ impl SharedSccache for MemorySharedSccache {
     }
 }
 
+/// Lookup totals since the process started, shared by every proxy of one node.
+#[derive(Debug, Default)]
+pub struct SccacheCounters {
+    local_hits: AtomicU64,
+    shared_hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// A reading of [`SccacheCounters`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SccacheStats {
+    /// Lookups answered from this machine's cache.
+    pub local_hits: u64,
+    /// Lookups answered from the brain's shared `main` cache.
+    pub shared_hits: u64,
+    /// Lookups that found nothing.
+    pub misses: u64,
+}
+
+impl SccacheCounters {
+    /// Read the current totals.
+    #[must_use]
+    pub fn snapshot(&self) -> SccacheStats {
+        SccacheStats {
+            local_hits: self.local_hits.load(Ordering::Relaxed),
+            shared_hits: self.shared_hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+        }
+    }
+}
+
 /// Where a `get` was served from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitSource {
@@ -170,6 +202,7 @@ pub struct SccacheProxy {
     caps: Arc<RwLock<HashSet<MachineCapability>>>,
     acl_domain_hash: Arc<RwLock<ObjectId>>,
     ctx: BuildContext,
+    counters: Arc<SccacheCounters>,
 }
 
 impl std::fmt::Debug for SccacheProxy {
@@ -292,7 +325,21 @@ impl SccacheProxy {
             caps: Arc::new(RwLock::new(caps.into_iter().collect())),
             acl_domain_hash: Arc::new(RwLock::new(acl_domain_hash)),
             ctx,
+            counters: Arc::default(),
         })
+    }
+
+    /// Count lookups in `counters`, so several proxies can report one total.
+    #[must_use]
+    pub fn with_counters(mut self, counters: Arc<SccacheCounters>) -> Self {
+        self.counters = counters;
+        self
+    }
+
+    /// Lookup totals.
+    #[must_use]
+    pub fn stats(&self) -> SccacheStats {
+        self.counters.snapshot()
     }
 
     /// Share a live capability set (e.g. `WotNode`'s dynamic capability snapshot).
@@ -357,12 +404,15 @@ impl SccacheProxy {
         }
         let acl = self.acl();
         if let Ok(b) = fs::read(self.local_path(&acl, key)) {
+            self.counters.local_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some((b, HitSource::Local)));
         }
         if let Some(b) = self.shared.get(&acl, key) {
             self.write_local(&acl, key, &b)?;
+            self.counters.shared_hits.fetch_add(1, Ordering::Relaxed);
             return Ok(Some((b, HitSource::Shared)));
         }
+        self.counters.misses.fetch_add(1, Ordering::Relaxed);
         Ok(None)
     }
 
@@ -657,6 +707,12 @@ mod tests {
         );
         // second time: served locally
         assert_eq!(in_domain.get(KEY).unwrap().unwrap().1, HitSource::Local);
+        assert!(in_domain.get("ffffffffffffffff").unwrap().is_none());
+        assert!(in_domain.get("not a key").is_err(), "a refused key is not a lookup");
+        assert_eq!(
+            in_domain.stats(),
+            SccacheStats { local_hits: 1, shared_hits: 1, misses: 1 }
+        );
         // a caller in another ACL domain never sees it
         assert!(other.get(KEY).unwrap().is_none());
         // reload of acls.toml moves the domain

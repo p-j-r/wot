@@ -33,7 +33,9 @@ use wot_cache_mount::cow::{AclMask, HostFs, MaterializeOptions, MountEntry, Moun
 use wot_cache_mount::mtime::{LedgerEvent, MtimeLedger};
 use wot_cache_mount::plain::{BaseEntry, ChangeKind, ScanOptions, scan_workspace_changes};
 use wot_cache_mount::quota::{DEFAULT_HARD_BYTES, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SOFT_BYTES, QuotaConfig, QuotaMonitor, QuotaReport};
-use wot_cache_mount::sccache_proxy::{BuildContext, MemorySharedSccache, SccacheProxy, SharedSccache};
+use wot_cache_mount::sccache_proxy::{
+    BuildContext, MemorySharedSccache, SccacheCounters, SccacheProxy, SccacheStats, SharedSccache,
+};
 use wot_cache_mount::{CacheConfig, CacheMountError, WorkspaceMode, now_ns};
 use wot_model::{
     ActionKind, ActionObject, ActionResultCore, ActionResultObject, DelegationGrant, EntryId,
@@ -1113,6 +1115,9 @@ pub struct DiskStatResult {
     pub hot_bytes: u64,
     pub cold_bytes: u64,
     pub local_purge_epoch: u64,
+    /// Compiler cache lookups since `wot-node` started.
+    #[serde(default)]
+    pub sccache: SccacheStats,
 }
 
 /// Parameters for `ws_open`.
@@ -1197,6 +1202,7 @@ pub struct WotNode {
     quota: Arc<QuotaMonitor>,
     brain: Arc<dyn BrainNodeClient>,
     shared_sccache: Arc<dyn SharedSccache>,
+    sccache_counters: Arc<SccacheCounters>,
     brain_purge_epoch: Mutex<u64>,
     workspaces: RwLock<HashMap<String, Arc<Mutex<WsRuntime>>>>,
     protected: ProtectedPathMatcher,
@@ -1264,6 +1270,7 @@ impl WotNode {
             quota,
             brain,
             shared_sccache: Arc::new(MemorySharedSccache::new()),
+            sccache_counters: Arc::default(),
             brain_purge_epoch: Mutex::new(0),
             workspaces: RwLock::new(HashMap::new()),
             protected,
@@ -1327,7 +1334,8 @@ impl WotNode {
             acl_domain_hash,
             ctx,
         )?
-        .with_live_caps(Arc::clone(&self.caps)))
+        .with_live_caps(Arc::clone(&self.caps))
+        .with_counters(Arc::clone(&self.sccache_counters)))
     }
 
     /// Perform `machine_hello` against the brain and run the `purge_epoch` scrubber across the
@@ -2187,6 +2195,7 @@ impl WotNode {
             hot_bytes: stats.hot_bytes,
             cold_bytes: stats.cold_bytes,
             local_purge_epoch: stats.local_purge_epoch,
+            sccache: self.sccache_counters.snapshot(),
         })
     }
 

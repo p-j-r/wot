@@ -12,7 +12,7 @@ use std::sync::Arc;
 use clap::Parser;
 use wot_cache_mount::WorkspaceMode;
 #[cfg(unix)]
-use wot_cache_mount::sccache_proxy::{BuildContext, MemorySharedSccache, SccacheProxy};
+use wot_cache_mount::sccache_proxy::BuildContext;
 use wot_model::DelegationGrant;
 use wot_proto::{
     Frame, FrameLimits, MachineCapability, WireErrorCode, WireOp, WireReply, WireRequest,
@@ -69,7 +69,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &cfg.machine_id,
         brain_pubkey,
     )?);
-    let node = Arc::new(WotNode::open(cfg.clone(), caps.clone(), client)?);
+    let node = Arc::new(WotNode::open(cfg.clone(), caps, client)?);
     let scrub = node.machine_hello().await?;
 
     if cli.hello_only {
@@ -95,14 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = std::fs::create_dir_all(parent);
         }
         let proxy = Arc::new(
-            SccacheProxy::new(
-                cfg.scratch_dir.join("sccache"),
-                Arc::new(MemorySharedSccache::new()),
-                caps,
-                ObjectId::ZERO,
-                BuildContext::AGENT,
-            )?
-            .with_live_caps(Arc::clone(node.capabilities())),
+            node.sccache_proxy_for_job(ObjectId::ZERO, BuildContext::AGENT)?,
         );
         wot_cache_mount::serve_unix(proxy, &cfg.sccache_sock)?
     };

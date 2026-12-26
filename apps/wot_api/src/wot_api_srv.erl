@@ -1118,11 +1118,11 @@ route_operation(_CallerCtx, <<"get_obj_end">>, Args, _Payload, _Extra) ->
     call_engine_raw(#{<<"op">> => <<"get_obj_end">>, <<"id">> => maps:get(<<"id">>, Args, <<>>)}, <<>>);
 
 route_operation(_CallerCtx, <<"action_cache_lookup">>, Args, _Payload, _Extra) ->
-    call_engine_raw(#{
+    count_cache_lookup(action_cache, call_engine_raw(#{
         <<"op">> => <<"action_cache_lookup">>,
         <<"action_id">> => maps:get(<<"action_id">>, Args, <<>>),
         <<"acl_domain_hash">> => maps:get(<<"acl_domain_hash">>, Args, <<>>)
-    }, <<>>);
+    }, <<>>));
 
 route_operation(CallerCtx, <<"action_cache_store">>, Args, _Payload, _Extra) ->
     ActionId = maps:get(<<"action_id">>, Args, <<>>),
@@ -1888,7 +1888,22 @@ handle_sccache_get(_CallerCtx, Args) ->
         PPfx when is_binary(PPfx) -> Req2#{<<"path_prefix">> => PPfx};
         _ -> Req2
     end,
-    call_engine_raw(Req, <<>>).
+    count_cache_lookup(sccache, call_engine_raw(Req, <<>>)).
+
+%% Emit `[wot, cache, lookup]` for a shared cache lookup and return its reply unchanged.
+count_cache_lookup(Level, Reply) ->
+    Result = case Reply of
+        {ok, #{<<"hit">> := true}} -> hit;
+        {ok, #{<<"hit">> := true}, _Payload} -> hit;
+        {error, _} -> error;
+        _ -> miss
+    end,
+    try
+        telemetry:execute([wot, cache, lookup], #{count => 1}, #{level => Level, result => Result})
+    catch
+        _:_ -> ok
+    end,
+    Reply.
 
 handle_sync_push(CallerCtx, Args, Payload0, ExtraInFrames) ->
     FirstRes = case Payload0 of
