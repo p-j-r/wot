@@ -291,7 +291,22 @@ wot submit --stack              # Submit `@` and its open ancestors together
 Some build tools (such as Cargo `build.rs` scripts using `vergen` or `git describe`) expect a `git` binary on `PATH`. Install or symlink `wot-git-shim` as `git` in build/sandbox environments:
 
 - Inside a Wot workspace (detected via `.wot-ws`, `WOT_WORKSPACE`, or `WOT_REV`), `wot-git-shim` answers read-only queries (`rev-parse`, `status --porcelain`, `log`, `describe --always`, `show`, `ls-files`, `diff`) using `WOT_REV`..`WOT_AUTHOR_EMAIL` or live `.wot-ws/shim-state.json` (written atomically by `wot` without taking any `fjall` lock).
-- All 26 mutating Git subcommands (plus `diff --output`) exit `1` with a plain-English `wot` instruction.
+- All 26 mutating Git subcommands (plus `diff --output`) exit `1` with a plain-English `wot` instruction. `branch --show-current` and `tag --contains HEAD` are answered because they only read.
+- The commands run by `vergen`, `shadow-rs`, `git-version` and `go build` are tested in `native/wot_cli/tests/build_script_corpus.rs`. Tools built on `libgit2`, such as `built`, never call `git`, so they find no repository in a Wot workspace. Pass them `WOT_REV` instead.
+- In a sandbox without access to `wot`, set these variables along with `WOT_SHIM_NO_SPAWN=1`:
+
+| Variable | Used for |
+|---|---|
+| `WOT_REV` | revision hash |
+| `WOT_BRANCH` | branch name |
+| `WOT_DESC` | commit message |
+| `WOT_AUTHOR_NAME`, `WOT_AUTHOR_EMAIL` | author |
+| `WOT_COMMIT_TIME` | commit date, in Unix seconds |
+| `WOT_COMMIT_COUNT` | `rev-list --count HEAD` |
+| `WOT_TAG` | `describe` and `tag --contains HEAD` |
+| `WOT_GIT_STATUS_PORCELAIN` | uncommitted changes |
+
+  If the commit time is missing, date queries fail. They no longer report 1970-01-01.
 - For temporary Git repositories strictly under `$TMPDIR` (such as Cargo dependency checkouts), `wot-git-shim` verifies every path component with `O_NOFOLLOW`, strips all `GIT_*` override variables, and invokes `real_git_bin` with hardened flags (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`).
 
 ---
