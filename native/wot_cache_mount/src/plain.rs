@@ -11,7 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::UNIX_EPOCH;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -255,36 +258,38 @@ impl IgnoreStack {
         }
     }
 
-    fn push_dir(&mut self, dir: &Path, rel_dir: &str) -> usize {
-        let mut pushed = 0usize;
+    fn push_dir(&mut self, dir: &Path, rel_dir: &str) {
+        let mut pushed = false;
         if let Some(text) = read_ignore_file_safe(&dir.join(".gitignore")) {
             let entries = compile_ignore_entries(&text, rel_dir);
             if !entries.is_empty() {
                 self.layers.push(IgnoreLayer { entries });
-                pushed += 1;
+                pushed = true;
             }
         }
         if let Some(text) = read_ignore_file_safe(&dir.join(".wotignore")) {
             let entries = compile_ignore_entries(&text, rel_dir);
             if !entries.is_empty() {
                 self.layers.push(IgnoreLayer { entries });
-                pushed += 1;
+                pushed = true;
             }
         }
-        if pushed > 0 {
+        if pushed {
             self.rebuild();
         }
-        pushed
     }
 
-    fn pop_layers(&mut self, count: usize) {
-        if count == 0 {
-            return;
+    /// These rules plus those in `dir`, sharing the current ones when `dir` adds none.
+    fn with_dir(self: &Arc<Self>, dir: &Path, rel_dir: &str) -> Arc<Self> {
+        let has_rules = [".gitignore", ".wotignore"]
+            .iter()
+            .any(|name| fs::symlink_metadata(dir.join(name)).is_ok());
+        if !has_rules {
+            return Arc::clone(self);
         }
-        for _ in 0..count {
-            self.layers.pop();
-        }
-        self.rebuild();
+        let mut stack = Self::clone(self);
+        stack.push_dir(dir, rel_dir);
+        Arc::new(stack)
     }
 
     fn is_ignored(&self, rel: &str, is_dir: bool) -> bool {
@@ -480,11 +485,29 @@ fn under(path: &str, prefix: &str) -> bool {
     !p.is_empty() && (path == p || path.starts_with(&format!("{p}/")))
 }
 
+/// A directory still to be listed.
+struct DirJob {
+    dir: PathBuf,
+    rel: String,
+    depth: usize,
+    /// Rules of all parent directories.
+    ignore: Arc<IgnoreStack>,
+}
+
+/// Entries listed on the calling thread before helper threads are started. Small workspaces finish
+/// sooner than threads would start.
+const PARALLEL_AFTER_ENTRIES: usize = 2048;
+const MAX_SCAN_THREADS: usize = 8;
+
+/// Lists directories and compares their files with the base tree. Each thread has its own.
 struct Scanner<'a> {
     base: &'a BTreeMap<String, BaseEntry>,
     opts: &'a ScanOptions,
-    ignore: IgnoreStack,
-    seen: BTreeSet<String>,
+    /// Entries visited by all threads.
+    visited: &'a AtomicUsize,
+    ignore: Arc<IgnoreStack>,
+    subdirs: Vec<DirJob>,
+    unchanged: Vec<(String, BaseEntry)>,
     report: ScanReport,
 }
 
@@ -505,17 +528,16 @@ impl Scanner<'_> {
         });
     }
 
-    fn walk(&mut self, dir: &Path, rel_dir: &str, depth: usize) -> Result<()> {
-        if depth > MAX_SCAN_DEPTH {
+    /// List one directory. Its subdirectories are added to `self.subdirs`.
+    fn scan_dir(&mut self, job: DirJob) -> Result<()> {
+        if job.depth > MAX_SCAN_DEPTH {
             return Err(CacheMountError::PathRefused {
-                path: rel_dir.to_owned(),
-                reason: format!("directory nesting depth {depth} exceeds maximum {MAX_SCAN_DEPTH}"),
+                reason: format!("directory nesting depth {} exceeds maximum {MAX_SCAN_DEPTH}", job.depth),
+                path: job.rel,
             });
         }
-        let pushed = self.ignore.push_dir(dir, rel_dir);
-        let res = self.walk_entries(dir, rel_dir, depth);
-        self.ignore.pop_layers(pushed);
-        res
+        self.ignore = job.ignore.with_dir(&job.dir, &job.rel);
+        self.walk_entries(&job.dir, &job.rel, job.depth)
     }
 
     fn walk_entries(&mut self, dir: &Path, rel_dir: &str, depth: usize) -> Result<()> {
@@ -537,8 +559,7 @@ impl Scanner<'_> {
             } else {
                 format!("{rel_dir}/{name}")
             };
-            self.report.visited += 1;
-            if self.report.visited > MAX_TREE_ENTRIES {
+            if self.visited.fetch_add(1, Ordering::Relaxed) >= MAX_TREE_ENTRIES {
                 return Err(CacheMountError::PathRefused {
                     path: rel,
                     reason: format!("more than {MAX_TREE_ENTRIES} entries"),
@@ -567,7 +588,12 @@ impl Scanner<'_> {
                 }
             }
             if is_dir {
-                self.walk(&ent.path(), &rel, depth + 1)?;
+                self.subdirs.push(DirJob {
+                    dir: ent.path(),
+                    rel,
+                    depth: depth + 1,
+                    ignore: Arc::clone(&self.ignore),
+                });
             } else if ft.is_symlink() {
                 self.visit_symlink(&ent.path(), &rel);
             } else if ft.is_file() {
@@ -588,12 +614,10 @@ impl Scanner<'_> {
             self.reject(rel, &format!("rejected symlink: {e}"));
             return;
         }
-        self.seen.insert(rel.to_owned());
         match self.base.get(rel) {
             Some(BaseEntry::Symlink { target: t }) if *t == tstr => {
-                self.report
-                    .unchanged
-                    .insert(rel.to_owned(), BaseEntry::Symlink { target: tstr });
+                self.unchanged
+                    .push((rel.to_owned(), BaseEntry::Symlink { target: tstr }));
             }
             other => {
                 let kind = if other.is_some() { ChangeKind::Modified } else { ChangeKind::Added };
@@ -611,7 +635,6 @@ impl Scanner<'_> {
     }
 
     fn visit_file(&mut self, path: &Path, rel: &str, meta: &fs::Metadata) -> Result<()> {
-        self.seen.insert(rel.to_owned());
         #[cfg(unix)]
         let exec = is_exec(meta);
         #[cfg(not(unix))]
@@ -623,7 +646,6 @@ impl Scanner<'_> {
         let mtime = mtime_ns_of(meta);
         if size > MAX_BLOB_BYTES as u64 {
             self.reject(rel, "blob over max_blob_bytes (256 MiB)");
-            self.seen.remove(rel);
             return Ok(());
         }
         if let Some(BaseEntry::File {
@@ -638,7 +660,7 @@ impl Scanner<'_> {
             && *bm == mtime
         {
             if *bexec == exec {
-                self.report.unchanged.insert(
+                self.unchanged.push((
                     rel.to_owned(),
                     BaseEntry::File {
                         id: *id,
@@ -646,7 +668,7 @@ impl Scanner<'_> {
                         exec,
                         mtime_ns: mtime,
                     },
-                );
+                ));
             } else {
                 self.report.changes.push(ScannedChange {
                     path: rel.to_owned(),
@@ -664,26 +686,22 @@ impl Scanner<'_> {
         let f = match open_nofollow(path) {
             Ok(f) => f,
             Err(e) => {
-                self.seen.remove(rel);
-                self.reject(rel, &format!("cannot open without following links: {e}"));
+                    self.reject(rel, &format!("cannot open without following links: {e}"));
                 return Ok(());
             }
         };
         let fmeta = f.metadata()?;
         if !fmeta.is_file() {
-            self.seen.remove(rel);
             self.reject(rel, "not a regular file after open");
             return Ok(());
         }
         if fmeta.len() > MAX_BLOB_BYTES as u64 {
-            self.seen.remove(rel);
             self.reject(rel, "blob over max_blob_bytes (256 MiB)");
             return Ok(());
         }
         let mut data = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
         f.take((MAX_BLOB_BYTES as u64) + 1).read_to_end(&mut data)?;
         if data.len() > MAX_BLOB_BYTES {
-            self.seen.remove(rel);
             self.reject(rel, "blob over max_blob_bytes (256 MiB)");
             return Ok(());
         }
@@ -694,7 +712,7 @@ impl Scanner<'_> {
                 if *bid == id {
                     if *bexec == exec {
                         // touched but identical: unchanged; refresh the recorded mtime.
-                        self.report.unchanged.insert(
+                        self.unchanged.push((
                             rel.to_owned(),
                             BaseEntry::File {
                                 id,
@@ -702,7 +720,7 @@ impl Scanner<'_> {
                                 exec,
                                 mtime_ns: mtime,
                             },
-                        );
+                        ));
                         return Ok(());
                     }
                     ChangeKind::ModeChanged
@@ -726,29 +744,162 @@ impl Scanner<'_> {
     }
 }
 
+/// Directories waiting to be listed, and how many threads are listing one right now.
+struct JobQueue {
+    jobs: Vec<DirJob>,
+    busy: usize,
+    /// The first failure. It stops all threads.
+    error: Option<CacheMountError>,
+}
+
+fn scan_from_queue(scanner: &mut Scanner<'_>, queue: &Mutex<JobQueue>, changed: &Condvar) {
+    let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut q = lock();
+    loop {
+        if q.error.is_some() {
+            return;
+        }
+        let Some(job) = q.jobs.pop() else {
+            if q.busy == 0 {
+                return;
+            }
+            q = changed.wait(q).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        };
+        q.busy += 1;
+        drop(q);
+        let result = std::panic::catch_unwind(AssertUnwindSafe(|| scanner.scan_dir(job)));
+        q = lock();
+        q.busy -= 1;
+        q.jobs.append(&mut scanner.subdirs);
+        let panic = match result {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => {
+                q.error.get_or_insert(e);
+                None
+            }
+            Err(panic) => {
+                // Release the waiting threads before passing the panic on.
+                q.error.get_or_insert_with(|| CacheMountError::State("scan thread panicked".to_owned()));
+                Some(panic)
+            }
+        };
+        changed.notify_all();
+        if let Some(panic) = panic {
+            drop(q);
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
 /// Scan `root` against `base` and report added / modified / deleted / mode-changed paths.
+///
+/// Every directory is listed and every file is checked. Large workspaces use several threads.
 pub fn scan_workspace_changes(
     root: &Path,
     base: &BTreeMap<String, BaseEntry>,
     opts: &ScanOptions,
 ) -> Result<ScanReport> {
-    let mut s = Scanner {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(MAX_SCAN_THREADS);
+    scan_with_threads(root, base, opts, threads, PARALLEL_AFTER_ENTRIES)
+}
+
+fn scan_with_threads(
+    root: &Path,
+    base: &BTreeMap<String, BaseEntry>,
+    opts: &ScanOptions,
+    threads: usize,
+    parallel_after: usize,
+) -> Result<ScanReport> {
+    let visited = AtomicUsize::new(0);
+    let root_rules = Arc::new(IgnoreStack::new(root));
+    let new_scanner = || Scanner {
         base,
         opts,
-        ignore: IgnoreStack::new(root),
-        seen: BTreeSet::new(),
+        visited: &visited,
+        ignore: Arc::clone(&root_rules),
+        subdirs: Vec::new(),
+        unchanged: Vec::new(),
         report: ScanReport::default(),
     };
-    s.walk(root, "", 0)?;
+
+    let mut first = new_scanner();
+    first.subdirs.push(DirJob {
+        dir: root.to_path_buf(),
+        rel: String::new(),
+        depth: 0,
+        ignore: Arc::clone(&root_rules),
+    });
+    while visited.load(Ordering::Relaxed) < parallel_after
+        && let Some(job) = first.subdirs.pop()
+    {
+        first.scan_dir(job)?;
+    }
+
+    let mut scanners = Vec::new();
+    if !first.subdirs.is_empty() {
+        let queue = Mutex::new(JobQueue {
+            jobs: std::mem::take(&mut first.subdirs),
+            busy: 0,
+            error: None,
+        });
+        let changed = Condvar::new();
+        std::thread::scope(|scope| {
+            let helpers: Vec<_> = (1..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut scanner = new_scanner();
+                        scan_from_queue(&mut scanner, &queue, &changed);
+                        scanner
+                    })
+                })
+                .collect();
+            scan_from_queue(&mut first, &queue, &changed);
+            for helper in helpers {
+                match helper.join() {
+                    Ok(scanner) => scanners.push(scanner),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+        });
+        if let Some(e) = queue.into_inner().unwrap_or_else(PoisonError::into_inner).error {
+            return Err(e);
+        }
+    }
+
+    let mut report = std::mem::take(&mut first.report);
+    let mut unchanged = std::mem::take(&mut first.unchanged);
+    for mut s in scanners {
+        report.changes.append(&mut s.report.changes);
+        report.rejected.append(&mut s.report.rejected);
+        report.hashed += s.report.hashed;
+        report.scratch_skipped += s.report.scratch_skipped;
+        report.ignored_skipped += s.report.ignored_skipped;
+        unchanged.append(&mut s.unchanged);
+    }
+    report.visited = visited.into_inner();
+    report.rejected.sort_by(|a, b| a.path.cmp(&b.path));
+    unchanged.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    // Whatever the base has beyond the files found is deleted, unless the scan never looks there.
+    let accounted: BTreeSet<&str> = report
+        .changes
+        .iter()
+        .map(|c| c.path.as_str())
+        .chain(report.rejected.iter().map(|r| r.path.as_str()))
+        .collect();
+    let mut found = unchanged.iter().map(|(path, _)| path.as_str()).peekable();
+    let mut deleted = Vec::new();
     for path in base.keys() {
-        if s.seen.contains(path)
+        while found.next_if(|f| *f < path.as_str()).is_some() {}
+        if found.peek() == Some(&path.as_str())
+            || accounted.contains(path.as_str())
             || opts.scratch_paths.iter().any(|p| under(path, p))
             || opts.unmounted_prefixes.iter().any(|p| under(path, p))
-            || s.report.rejected.iter().any(|r| r.path == *path)
         {
             continue;
         }
-        s.report.changes.push(ScannedChange {
+        deleted.push(ScannedChange {
             path: path.clone(),
             kind: ChangeKind::Deleted,
             new_id: None,
@@ -758,8 +909,10 @@ pub fn scan_workspace_changes(
             mtime_ns: None,
         });
     }
-    s.report.changes.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(s.report)
+    report.changes.append(&mut deleted);
+    report.changes.sort_by(|a, b| a.path.cmp(&b.path));
+    report.unchanged = unchanged.into_iter().collect();
+    Ok(report)
 }
 
 /// List all non-ignored, non-scratch workspace files (used by read-only tools like `wot-git-shim ls-files`).
@@ -1053,6 +1206,71 @@ mod tests {
                 !matcher.is_ignored_path("sym/lib.rs", false),
                 "symlinked .wotignore must be ignored via O_NOFOLLOW"
             );
+        }
+    }
+
+    #[test]
+    fn threads_do_not_change_the_result() {
+        let td = tempfile::tempdir().unwrap();
+        let r = td.path();
+        for d in 0..60 {
+            let dir = r.join(format!("a{}/b{}/c{d}", d % 3, d % 7));
+            fs::create_dir_all(&dir).unwrap();
+            for f in 0..12 {
+                fs::write(dir.join(format!("f{f}.{}", ["rs", "log", "tmp"][f % 3])), format!("{d}/{f}")).unwrap();
+            }
+            if d % 5 == 0 {
+                fs::write(dir.join(".gitignore"), "*.log\n!f1.log\n").unwrap();
+            }
+        }
+        fs::write(r.join(".wotignore"), "*.tmp\na2/b1/\n").unwrap();
+        fs::create_dir_all(r.join("target/deep")).unwrap();
+        fs::write(r.join("target/deep/x"), "x").unwrap();
+        let opts = ScanOptions { scratch_paths: vec!["target/".to_owned()], ..ScanOptions::default() };
+
+        // A base that is partly right: later files are new, changed, deleted, or ignored but tracked.
+        let mut base = scan_with_threads(r, &BTreeMap::new(), &opts, 1, usize::MAX)
+            .unwrap()
+            .changes
+            .into_iter()
+            .filter(|c| !c.path.ends_with("f3.rs"))
+            .map(|c| {
+                let id = if c.path.ends_with("f6.rs") { ObjectId::hash_bytes(b"other") } else { c.new_id.unwrap() };
+                let mtime_ns = if c.path.ends_with("f6.rs") { None } else { c.mtime_ns };
+                (c.path, BaseEntry::File { id, size: c.size, exec: c.exec, mtime_ns })
+            })
+            .collect::<BTreeMap<_, _>>();
+        for gone in ["a0/b0/c0/f2.tmp", "a0/gone.rs", "target/deep/old", "zz/last"] {
+            base.insert(gone.to_owned(), BaseEntry::Symlink { target: "x".to_owned() });
+        }
+
+        let one = scan_with_threads(r, &base, &opts, 1, usize::MAX).unwrap();
+        assert!(one.changes.iter().any(|c| c.kind == ChangeKind::Added));
+        assert!(one.changes.iter().any(|c| c.kind == ChangeKind::Modified));
+        let deleted: Vec<_> = one.changes.iter().filter(|c| c.kind == ChangeKind::Deleted).collect();
+        assert_eq!(deleted.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["a0/gone.rs", "zz/last"]);
+        for threads in [2, 8] {
+            for _ in 0..20 {
+                assert_eq!(scan_with_threads(r, &base, &opts, threads, 0).unwrap(), one);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failure_in_one_directory_stops_every_thread() {
+        let td = tempfile::tempdir().unwrap();
+        for d in 0..50 {
+            fs::create_dir_all(td.path().join(format!("d{d}/e"))).unwrap();
+        }
+        let mut deep = td.path().join("d7");
+        for _ in 0..=MAX_SCAN_DEPTH {
+            deep.push("n");
+        }
+        if fs::create_dir_all(&deep).is_err() {
+            return; // This system does not allow paths this long.
+        }
+        for _ in 0..20 {
+            assert!(scan_with_threads(td.path(), &BTreeMap::new(), &ScanOptions::default(), 8, 0).is_err());
         }
     }
 }
