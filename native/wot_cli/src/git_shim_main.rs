@@ -2307,7 +2307,7 @@ fn strip_prefix_ci<'a>(path: &'a Path, prefix: &Path) -> Option<Vec<Component<'a
     Some(p_comps[pre_comps.len()..].to_vec())
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(test)]
 fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
     strip_prefix_ci(path, prefix).is_some()
 }
