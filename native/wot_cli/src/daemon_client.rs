@@ -2,7 +2,9 @@
 //! plus the `wot _daemon` server entrypoint (`daemon_client.rs`, §5.1, §8.2, §21.2, §24.2).
 
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -243,40 +245,65 @@ fn spawn_background_daemon(
     idle_timeout_secs: Option<u64>,
 ) -> Result<(), CliError> {
     let exe = env::current_exe()?;
-    let mut cmd = Command::new(exe);
+    let mut args: Vec<OsString> = Vec::new();
+    let mut envs_set: Vec<(String, OsString)> = Vec::new();
+    let mut envs_remove: Vec<&str> = Vec::new();
+
     if let Some(p) = config_path {
-        cmd.arg("--config").arg(p);
+        args.push(OsString::from("--config"));
+        args.push(p.as_os_str().to_os_string());
     }
-    cmd.arg("_daemon");
+    args.push(OsString::from("_daemon"));
     if let Some(ws_root) = plain_ws {
-        cmd.arg("--plain-ws").arg(ws_root);
-        cmd.env_remove("WOT_BRAIN_ADDR");
+        args.push(OsString::from("--plain-ws"));
+        args.push(ws_root.as_os_str().to_os_string());
+        envs_remove.push("WOT_BRAIN_ADDR");
     } else if let Some(ref addr) = cfg.workstation.brain_addr {
-        cmd.env("WOT_BRAIN_ADDR", addr);
+        envs_set.push(("WOT_BRAIN_ADDR".to_owned(), OsString::from(addr)));
     }
     if let Some(secs) = idle_timeout_secs.filter(|&v| v > 0) {
-        cmd.arg("--idle-timeout-secs").arg(secs.to_string());
+        args.push(OsString::from("--idle-timeout-secs"));
+        args.push(OsString::from(secs.to_string()));
     }
-    cmd.env("WOT_STATE_DIR", cfg.state_dir())
-        .env("WOT_LOCAL_STORE_DIR", cfg.resolved_local_store_dir())
-        .env_remove("WOT_AGENT_TOKEN")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NO_WINDOW (0x0800_0000) | DETACHED_PROCESS (0x0000_0008)
-        cmd.creation_flags(0x0800_0000 | 0x0000_0008);
-    }
-    cmd.spawn().map_err(|e| {
+    envs_set.push((
+        "WOT_STATE_DIR".to_owned(),
+        cfg.state_dir().into_os_string(),
+    ));
+    envs_set.push((
+        "WOT_LOCAL_STORE_DIR".to_owned(),
+        cfg.resolved_local_store_dir().into_os_string(),
+    ));
+    envs_remove.push("WOT_AGENT_TOKEN");
+
+    let map_err = |e: std::io::Error| {
         CliError::from_wire(
             WireErrorCode::BrainUnreachable,
             format!("Failed to auto-start 'wot _daemon': {e}"),
             Vec::new(),
             "wot _daemon",
         )
-    })?;
+    };
+
+    #[cfg(windows)]
+    {
+        wot_workstation::spawn_detached_no_inherit(&exe, &args, &envs_set, &envs_remove)
+            .map_err(map_err)?;
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new(exe);
+        cmd.args(&args);
+        for (k, v) in &envs_set {
+            cmd.env(k, v);
+        }
+        for k in &envs_remove {
+            cmd.env_remove(k);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.spawn().map_err(map_err)?;
+    }
     Ok(())
 }
 

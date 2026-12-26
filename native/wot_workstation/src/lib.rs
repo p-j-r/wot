@@ -49,18 +49,20 @@ pub use checkpoints::{
     checkpoint_restore, checkpoint_show, validate_checkpoint_name,
 };
 pub use daemon::{
-    PROMPT_MAGIC, PersistedWorkspaceRuntime, PromptStatus, ShimState, ShimStatusEntry,
-    WorkspaceMarker, WorkspaceMarkerMode, WorkspaceRegistration, WorkstationDaemon,
-    check_agent_write_path, persist_workspace_runtime, protected_matcher_for_repo,
-    read_persisted_workspace_runtime, read_prompt_status, read_workspace_marker,
-    resolve_agent_session_from_store, scan_existing_base_entries, write_prompt_status,
-    write_shim_state,
+    BaseRevMarker, PROMPT_MAGIC, PersistedWorkspaceRuntime, PromptStatus, ShimState,
+    ShimStatusEntry, WorkspaceMarker, WorkspaceMarkerMode, WorkspaceRegistration,
+    WorkstationDaemon, check_agent_write_path, load_repo_scratch_paths, persist_workspace_runtime,
+    protected_matcher_for_repo, read_persisted_workspace_runtime, read_prompt_status,
+    read_workspace_marker, resolve_agent_session_from_store, scan_existing_base_entries,
+    write_base_rev_if_changed, write_prompt_status, write_shim_state,
 };
 pub use ipc::{
     ActivityGuard, ActivityTracker, IpcClient, IpcEndpoint, IpcPayloadHandler, IpcReplyFrame,
     IpcServer, IpcServerHandle, PeerIdentity, generate_and_write_cookie, is_endpoint_reachable,
     read_cookie_file,
 };
+#[cfg(windows)]
+pub use ipc::spawn_detached_no_inherit;
 pub use local_ops::{
     ChangeSnapshotState, LocalOpEntry, LocalOpRow, LocalRestoreOutcome, UndoRedoDryRunReport,
     WsStateRecord, WsStateSnapshot, apply_redo, apply_redo_with_live, apply_restore,

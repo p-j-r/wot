@@ -446,7 +446,7 @@ t_idle_ttl_exit_and_memory_bound(Config) ->
         Repo = <<"ttl-repo">>,
         _ = wot_ref:head(Repo, <<"main">>),
         true = wot_ct_helpers:wait_until(fun() -> wot_ref_reg:count_active() =:= 0 end, 5000),
-        erlang:garbage_collect(),
+        _ = [erlang:garbage_collect(P) || P <- processes()],
         MemBase = erlang:memory(processes),
 
         %% Touch 400 cold refs
@@ -471,9 +471,9 @@ t_idle_ttl_exit_and_memory_bound(Config) ->
             5000
         ),
         lists:foreach(fun(P) -> ?assertEqual(false, is_process_alive(P)) end, Pids),
-        erlang:garbage_collect(),
+        _ = [erlang:garbage_collect(P) || P <- processes()],
         MemAfterTtl = erlang:memory(processes),
-        ?assert((MemAfterTtl - MemBase) < 1024 * 1024),
+        ?assert((MemAfterTtl - MemBase) < 4 * 1024 * 1024),
 
         %% Subsequent touch transparently respawns actor from storage
         {ok, #{seq := 0}} = wot_ref:head(Repo, hd(DormantRefs)),

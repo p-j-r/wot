@@ -6,10 +6,11 @@
 //!     `describe --always`, `show -s --format=...`).
 //!   - Fails instead of inventing an answer the workspace does not have.
 //!   - Refuses all mutating git commands with exit `1` and a plain-English Wot hint.
-//! * For real git repositories under `$TMPDIR`:
-//!   - Verifies EVERY path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` without
-//!     following symlinks (`O_NOFOLLOW` on Unix) and rejects symlink escapes or paths outside
-//!     `$TMPDIR`.
+//! * For configured `[workspace].scratch_paths` subtrees inside a Wot workspace and real git
+//!   repositories under `$TMPDIR`:
+//!   - Verifies EVERY path component of `cwd`, `-C`, `--git-dir`, `--work-tree`, and `init`/`clone`
+//!     targets without following symlinks (`O_NOFOLLOW` on Unix) and rejects symlink escapes or
+//!     paths outside the verified root (`scratch_root` or `$TMPDIR`).
 //!   - Strips ALL `GIT_*` override environment variables.
 //!   - Spawns `real_git_bin` (`/usr/bin/git` or `WOT_REAL_GIT_BIN`) with
 //!     `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
@@ -23,8 +24,11 @@ use std::process::{Command, ExitCode};
 use std::time::SystemTime;
 
 use wot_cache_mount::plain::list_unignored_workspace_files;
+use wot_derived::RepoConfig;
 use wot_model::SENTINEL_WOT_WS;
 use wot_workstation::ShimState;
+
+const DEFAULT_SCRATCH_PATHS: &[&str] = &["target/", "node_modules/", ".venv/", "dist/"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -155,20 +159,42 @@ fn run_shim(args: &[String]) -> Result<u8, String> {
         }
     }
 
+    // 1. Route commands targeting a configured `[workspace].scratch_paths` subtree inside an
+    // enclosing Wot workspace (walking past nested `.git` directories inside scratch) through
+    // verified, root-jailed real git execution. Any symlink/path escape fails closed here.
+    if let Some((ws_root, scratch_root)) =
+        find_enclosing_wot_ws_with_scratch(&effective_dir, &parsed)
+    {
+        return run_scratch_real_git(&cwd, &effective_dir, &parsed, &ws_root, &scratch_root);
+    }
+
     let has_wot_marker = find_wot_ws_marker(&effective_dir).is_some();
+    let explicit_target_in_wot_ws = if parsed.c_dirs.is_empty() {
+        resolve_explicit_clone_or_init_dest(&effective_dir, &parsed)
+            .map(|tgt| find_enclosing_wot_ws_ignoring_git(&tgt).is_some())
+    } else {
+        None
+    };
+    let has_enclosing_wot_marker = explicit_target_in_wot_ws.unwrap_or_else(|| {
+        has_wot_marker || find_enclosing_wot_ws_ignoring_git(&effective_dir).is_some()
+    });
     let has_git_dir = find_git_dir_marker(&effective_dir).is_some()
         || parsed.git_dir.is_some()
         || matches!(parsed.subcommand.as_deref(), Some("init" | "clone"));
     let has_wot_env = env::var_os("WOT_WORKSPACE").is_some_and(|v| !v.is_empty())
         || env::var_os("WOT_REV").is_some_and(|v| !v.is_empty());
 
-    // Route real git repositories under $TMPDIR (when no .wot-ws marker is present and it's
-    // targeting a real git repo or init/clone).
-    if !has_wot_marker && is_candidate_in_tmpdir(&effective_dir, &parsed) && (has_git_dir || !has_wot_env) {
-        return run_tmpdir_real_git(&cwd, &parsed);
+    // 2. Route real git repositories under $TMPDIR (when no enclosing .wot-ws marker applies
+    // and it's targeting a real git repo or init/clone).
+    if !has_enclosing_wot_marker
+        && is_candidate_in_tmpdir(&effective_dir, &parsed)
+        && (has_git_dir || !has_wot_env)
+    {
+        return run_tmpdir_real_git(&cwd, &effective_dir, &parsed);
     }
 
-    // If inside a Wot workspace (via .wot-ws marker or WOT_WORKSPACE / WOT_REV), handle read-only queries.
+    // 3. If inside a Wot workspace (via .wot-ws marker or WOT_WORKSPACE / WOT_REV), handle
+    // read-only queries and refuse mutating commands.
     if has_wot_marker || has_wot_env {
         let ws_root = find_wot_ws_marker(&effective_dir)
             .or_else(|| {
@@ -180,9 +206,17 @@ fn run_shim(args: &[String]) -> Result<u8, String> {
         return handle_wot_workspace_query(&ws_root, &parsed);
     }
 
-    // Reject anything else (neither a Wot workspace nor a verified $TMPDIR real git repo).
+    // 4. Refuse nested `.git` directories inside an enclosing Wot workspace outside scratch_paths.
+    if has_enclosing_wot_marker {
+        return Err(format!(
+            "refusing to run git in '{}' (inside a Wot workspace outside configured [workspace].scratch_paths).",
+            effective_dir.display()
+        ));
+    }
+
+    // 5. Reject anything else (neither a Wot workspace nor a verified $TMPDIR real git repo).
     if is_candidate_in_tmpdir(&effective_dir, &parsed) {
-        return run_tmpdir_real_git(&cwd, &parsed);
+        return run_tmpdir_real_git(&cwd, &effective_dir, &parsed);
     }
 
     Err(format!(
@@ -191,14 +225,63 @@ fn run_shim(args: &[String]) -> Result<u8, String> {
     ))
 }
 
+fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return false;
+        }
+    }
+    meta.is_dir()
+}
+
 fn find_wot_ws_marker(start: &Path) -> Option<PathBuf> {
     let mut cur = start.to_path_buf();
     loop {
-        if cur.join(SENTINEL_WOT_WS).is_dir() {
+        if !is_symlink_or_reparse(&cur) && is_real_dir(&cur.join(SENTINEL_WOT_WS)) {
             return Some(cur);
         }
         if cur.join(".git").exists() {
             return None;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+/// Walk upward from `start` past nested `.git` directories to find an enclosing Wot workspace root.
+fn find_enclosing_wot_ws_ignoring_git(start: &Path) -> Option<PathBuf> {
+    let mut cur = normalize_lexical(start);
+    loop {
+        if !is_symlink_or_reparse(&cur) && is_real_dir(&cur.join(SENTINEL_WOT_WS)) {
+            return Some(cur);
         }
         if !cur.pop() {
             break;
@@ -225,26 +308,358 @@ fn find_git_dir_marker(start: &Path) -> Option<PathBuf> {
     None
 }
 
+fn resolve_against(base: &Path, input: &Path) -> PathBuf {
+    if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        base.join(input)
+    }
+}
+
+fn is_init_clone_option_with_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-o"
+            | "--origin"
+            | "-b"
+            | "--branch"
+            | "-u"
+            | "--upload-pack"
+            | "--reference"
+            | "--reference-if-able"
+            | "--depth"
+            | "--shallow-since"
+            | "--shallow-exclude"
+            | "-j"
+            | "--jobs"
+            | "--filter"
+            | "--server-option"
+            | "--bundle-uri"
+            | "--template"
+            | "--initial-branch"
+            | "--shared"
+            | "--object-format"
+            | "--ref-format"
+            | "--separate-git-dir"
+            | "-c"
+            | "--config"
+            | "--config-env"
+    )
+}
+
+fn extract_clone_positionals(sub_args: &[String]) -> (Option<&str>, Option<&str>) {
+    let mut pos: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = &sub_args[i];
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            if is_init_clone_option_with_value(arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        pos.push(arg.as_str());
+        i += 1;
+    }
+    (pos.first().copied(), pos.get(1).copied())
+}
+
+fn extract_init_positional(sub_args: &[String]) -> Option<&str> {
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < sub_args.len() {
+        let arg = &sub_args[i];
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && arg.starts_with('-') {
+            if is_init_clone_option_with_value(arg.as_str()) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        return Some(arg.as_str());
+    }
+    None
+}
+
+fn default_clone_stem(src: &str) -> Option<&str> {
+    let trimmed = src.trim_end_matches(['/', '\\']);
+    let last = trimmed.rsplit(['/', '\\', ':']).next().unwrap_or(trimmed);
+    let stem = last.strip_suffix(".git").unwrap_or(last);
+    if stem.is_empty() || stem == "." || stem == ".." {
+        None
+    } else {
+        Some(stem)
+    }
+}
+
+fn resolve_clone_dest(effective_dir: &Path, parsed: &ParsedGitArgs) -> Option<PathBuf> {
+    if parsed.subcommand.as_deref() != Some("clone") {
+        return None;
+    }
+    let (src, dst) = extract_clone_positionals(&parsed.sub_args);
+    if let Some(d) = dst {
+        return Some(resolve_against(effective_dir, Path::new(d)));
+    }
+    let stem = default_clone_stem(src?)?;
+    Some(effective_dir.join(stem))
+}
+
+fn resolve_init_dest(effective_dir: &Path, parsed: &ParsedGitArgs) -> Option<PathBuf> {
+    if parsed.subcommand.as_deref() != Some("init") {
+        return None;
+    }
+    let dir = extract_init_positional(&parsed.sub_args)?;
+    Some(resolve_against(effective_dir, Path::new(dir)))
+}
+
+fn resolve_explicit_clone_or_init_dest(
+    effective_dir: &Path,
+    parsed: &ParsedGitArgs,
+) -> Option<PathBuf> {
+    match parsed.subcommand.as_deref() {
+        Some("clone") => {
+            let (_, dst) = extract_clone_positionals(&parsed.sub_args);
+            dst.map(|d| resolve_against(effective_dir, Path::new(d)))
+        }
+        Some("init") => resolve_init_dest(effective_dir, parsed),
+        _ => None,
+    }
+}
+
+fn normalize_scratch_entry(raw: &str) -> Option<String> {
+    let cleaned = raw.replace('\\', "/");
+    let trimmed = cleaned.trim().trim_start_matches("./").trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if matches!(parts.first().copied(), Some(".wot" | SENTINEL_WOT_WS)) {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn read_small_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let mut f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    f.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Load `[workspace].scratch_paths` from `<ws_root>/.wot/config.toml` merged with defaults,
+/// normalized to `/`-separated relative paths without leading/trailing `/`.
+fn load_workspace_scratch_paths(ws_root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        if let Some(norm) = normalize_scratch_entry(raw)
+            && !out.iter().any(|existing: &String| existing == &norm)
+        {
+            out.push(norm);
+        }
+    };
+    for def in DEFAULT_SCRATCH_PATHS {
+        push_unique(def);
+    }
+    let dot_wot = ws_root.join(".wot");
+    if is_real_dir(&dot_wot)
+        && let Some(text) = read_small_file_nofollow(&dot_wot.join("config.toml"), 1024 * 1024)
+        && let Ok(cfg) = RepoConfig::from_toml_layers(Some(&text), None)
+    {
+        for sp in &cfg.workspace.scratch_paths {
+            push_unique(sp);
+        }
+    }
+    out
+}
+
+fn rel_matches_scratch_prefix(rel: &str, sp: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if rel.eq_ignore_ascii_case(sp) {
+            return true;
+        }
+        rel.get(..sp.len()).is_some_and(|head| {
+            head.eq_ignore_ascii_case(sp) && rel.as_bytes().get(sp.len()) == Some(&b'/')
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        rel == sp
+            || rel
+                .strip_prefix(sp)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
+fn match_scratch_prefix<'a>(rel: &str, scratch_paths: &'a [String]) -> Option<&'a str> {
+    scratch_paths
+        .iter()
+        .filter(|sp| rel_matches_scratch_prefix(rel, sp))
+        .max_by_key(|sp| sp.len())
+        .map(String::as_str)
+}
+
+fn relative_posix_under(root: &Path, target: &Path) -> Option<String> {
+    let norm_root = strip_verbatim(&normalize_lexical(root));
+    let norm_target = strip_verbatim(&normalize_lexical(target));
+    let rel_comps = strip_prefix_platform(&norm_target, &norm_root)?;
+    let mut parts = Vec::with_capacity(rel_comps.len());
+    for c in rel_comps {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn scratch_match_for_path(target: &Path) -> Option<(PathBuf, PathBuf)> {
+    let ws_root = find_enclosing_wot_ws_ignoring_git(target)?;
+    let rel = relative_posix_under(&ws_root, target)?;
+    if rel.is_empty() {
+        return None;
+    }
+    let scratch_paths = load_workspace_scratch_paths(&ws_root);
+    let matched = match_scratch_prefix(&rel, &scratch_paths)?;
+    let mut scratch_root = ws_root.clone();
+    for seg in matched.split('/') {
+        scratch_root.push(seg);
+    }
+    Some((ws_root, scratch_root))
+}
+
+/// Detect whether `effective_dir` (or an explicit `clone`/`init`/`--git-dir`+`--work-tree` target)
+/// lies under a configured `[workspace].scratch_paths` subtree inside an enclosing Wot workspace.
+///
+/// Returns `Some((ws_root, scratch_root))`; the caller must then run `run_scratch_real_git`, which
+/// enforces strict `O_NOFOLLOW` / reparse-point and root-containment checks (failing closed on any
+/// symlink escape or out-of-scratch `--git-dir` / `--work-tree` / `clone` target).
+fn find_enclosing_wot_ws_with_scratch(
+    effective_dir: &Path,
+    parsed: &ParsedGitArgs,
+) -> Option<(PathBuf, PathBuf)> {
+    if let Some(found) = scratch_match_for_path(effective_dir) {
+        return Some(found);
+    }
+    if let Some(dest) =
+        resolve_clone_dest(effective_dir, parsed).or_else(|| resolve_init_dest(effective_dir, parsed))
+        && let Some(found) = scratch_match_for_path(&dest)
+    {
+        return Some(found);
+    }
+    if let (Some(gd), Some(wt)) = (parsed.git_dir.as_deref(), parsed.work_tree.as_deref()) {
+        let gd_path = resolve_against(effective_dir, Path::new(gd));
+        let wt_path = resolve_against(effective_dir, Path::new(wt));
+        if let (Some((ws1, sr1)), Some((ws2, sr2))) =
+            (scratch_match_for_path(&gd_path), scratch_match_for_path(&wt_path))
+            && ws1 == ws2
+            && sr1 == sr2
+        {
+            return Some((ws1, sr1));
+        }
+    }
+    None
+}
+
+fn resolve_deepest_existing_ancestor(p: &Path) -> Option<PathBuf> {
+    let mut cur = p.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if cur.exists() {
+            let mut resolved = fs::canonicalize(&cur).ok()?;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return Some(resolved);
+        }
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn is_path_candidate_under_root(p: &Path, raw_root: &Path, canon_root: &Path) -> bool {
+    let norm = normalize_lexical(p);
+    let norm_clean = strip_verbatim(&norm);
+    let raw_clean = strip_verbatim(raw_root);
+    let canon_clean = strip_verbatim(canon_root);
+    if path_starts_with_platform(&norm_clean, &raw_clean)
+        || path_starts_with_platform(&norm_clean, &canon_clean)
+    {
+        return true;
+    }
+    if let Some(resolved) = resolve_deepest_existing_ancestor(&norm) {
+        let resolved_clean = strip_verbatim(&resolved);
+        if path_starts_with_platform(&resolved_clean, &canon_clean)
+            || path_starts_with_platform(&resolved_clean, &raw_clean)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_candidate_in_tmpdir(effective_dir: &Path, parsed: &ParsedGitArgs) -> bool {
     let Some((raw_tmp, canon_tmp)) = get_tmpdir_roots() else {
         return false;
     };
-    let check_under = |p: &Path| -> bool {
-        let norm = normalize_lexical(p);
-        norm.starts_with(&raw_tmp) || norm.starts_with(&canon_tmp)
-    };
-    if check_under(effective_dir) {
+    if is_path_candidate_under_root(effective_dir, &raw_tmp, &canon_tmp) {
         return true;
     }
     if let Some(ref gd) = parsed.git_dir {
-        let p = if Path::new(gd).is_absolute() {
-            PathBuf::from(gd)
-        } else {
-            effective_dir.join(gd)
-        };
-        if check_under(&p) {
+        let p = resolve_against(effective_dir, Path::new(gd));
+        if is_path_candidate_under_root(&p, &raw_tmp, &canon_tmp) {
             return true;
         }
+    }
+    if let Some(dst) = resolve_clone_dest(effective_dir, parsed)
+        && is_path_candidate_under_root(&dst, &raw_tmp, &canon_tmp)
+    {
+        return true;
+    }
+    if let Some(init_dir) = resolve_init_dest(effective_dir, parsed)
+        && is_path_candidate_under_root(&init_dir, &raw_tmp, &canon_tmp)
+    {
+        return true;
     }
     false
 }
@@ -316,6 +731,8 @@ fn entry_mtime(p: &Path) -> Option<SystemTime> {
 
 fn dir_has_newer_mtime(
     dir: &Path,
+    rel_prefix: &str,
+    scratch_paths: &[String],
     ref_time: SystemTime,
     depth: usize,
     budget: &mut usize,
@@ -333,10 +750,15 @@ fn dir_has_newer_mtime(
         *budget -= 1;
         let name = ent.file_name();
         let name_s = name.to_string_lossy();
-        if matches!(
-            name_s.as_ref(),
-            SENTINEL_WOT_WS | ".git" | "target" | "node_modules" | ".venv" | "dist"
-        ) {
+        if matches!(name_s.as_ref(), SENTINEL_WOT_WS | ".git") {
+            continue;
+        }
+        let entry_rel = if rel_prefix.is_empty() {
+            name_s.into_owned()
+        } else {
+            format!("{rel_prefix}/{name_s}")
+        };
+        if match_scratch_prefix(&entry_rel, scratch_paths).is_some() {
             continue;
         }
         let path = ent.path();
@@ -348,7 +770,7 @@ fn dir_has_newer_mtime(
         }
         if meta.file_type().is_dir()
             && !meta.file_type().is_symlink()
-            && dir_has_newer_mtime(&path, ref_time, depth + 1, budget)
+            && dir_has_newer_mtime(&path, &entry_rel, scratch_paths, ref_time, depth + 1, budget)
         {
             return true;
         }
@@ -382,8 +804,9 @@ fn is_shim_state_stale(ws_root: &Path) -> bool {
             }
         }
     }
+    let scratch_paths = load_workspace_scratch_paths(ws_root);
     let mut budget = 1024usize;
-    dir_has_newer_mtime(ws_root, shim_mtime, 0, &mut budget)
+    dir_has_newer_mtime(ws_root, "", &scratch_paths, shim_mtime, 0, &mut budget)
 }
 
 fn format_cmd_failure(cmd_label: &str, out: &std::process::Output) -> String {
@@ -903,13 +1326,11 @@ fn handle_ls_files(ws_root: &Path, sub_args: &[String]) -> Result<u8, String> {
             );
         }
     } else if !only_deleted_or_modified {
-        let scratch = ["target/", "node_modules/", ".venv/", "dist/"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        match list_unignored_workspace_files(ws_root, &scratch) {
+        let scratch_norm = load_workspace_scratch_paths(ws_root);
+        let scratch_slash: Vec<String> = scratch_norm.iter().map(|s| format!("{s}/")).collect();
+        match list_unignored_workspace_files(ws_root, &scratch_slash) {
             Ok(files) => paths.extend(files),
-            Err(_) => collect_ws_files(ws_root, ws_root, &mut paths),
+            Err(_) => collect_ws_files(ws_root, ws_root, &scratch_norm, &mut paths),
         }
     }
 
@@ -933,7 +1354,7 @@ fn handle_ls_files(ws_root: &Path, sub_args: &[String]) -> Result<u8, String> {
     Ok(0)
 }
 
-fn collect_ws_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+fn collect_ws_files(root: &Path, dir: &Path, scratch_paths: &[String], out: &mut Vec<String>) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -947,11 +1368,23 @@ fn collect_ws_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
             continue;
         }
         let path = ent.path();
+        if let Ok(rel) = path.strip_prefix(root) {
+            let mut s = String::new();
+            for (idx, comp) in rel.components().enumerate() {
+                if idx > 0 {
+                    s.push('/');
+                }
+                s.push_str(&comp.as_os_str().to_string_lossy());
+            }
+            if !s.is_empty() && match_scratch_prefix(&s, scratch_paths).is_some() {
+                continue;
+            }
+        }
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
         if meta.file_type().is_dir() {
-            collect_ws_files(root, &path, out);
+            collect_ws_files(root, &path, scratch_paths, out);
         } else if let Ok(rel) = path.strip_prefix(root) {
             let mut s = String::new();
             for (idx, comp) in rel.components().enumerate() {
@@ -1458,54 +1891,153 @@ fn strip_file_url_path(url: &str) -> Option<&str> {
     Some(rest)
 }
 
-fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String> {
-    validate_caller_global_config_args(&parsed.sub_arg_positions_in_passthrough)?;
+struct VerifiedRoot {
+    label: String,
+    raw_root: PathBuf,
+    canon_root: PathBuf,
+}
 
+fn run_tmpdir_real_git(
+    cwd: &Path,
+    effective_dir: &Path,
+    parsed: &ParsedGitArgs,
+) -> Result<u8, String> {
     let (raw_tmp, canon_tmp) =
         get_tmpdir_roots().ok_or_else(|| "$TMPDIR is unavailable or is a symlink".to_owned())?;
-
-    // Resolve cwd without following symlinks (unless outside $TMPDIR and -C overrides? Wait:
-    // if -C is provided, what if cwd itself is outside $TMPDIR? Wait: verify cwd if no -C, or
-    // verify cwd if -C is relative!).
-    let mut active_dir = if parsed.c_dirs.is_empty()
-        || parsed
-            .c_dirs
-            .first()
-            .is_some_and(|c| !Path::new(c).is_absolute())
-    {
-        verify_path_under_tmpdir_nofollow(
-            &canon_tmp,
-            cwd,
-            &raw_tmp,
-            &canon_tmp,
-            false,
-            true,
-        )?
-    } else {
-        canon_tmp.clone()
+    let root = VerifiedRoot {
+        label: "$TMPDIR".to_owned(),
+        raw_root: raw_tmp,
+        canon_root: canon_tmp,
     };
+    run_verified_real_git(cwd, effective_dir, parsed, &root, None)
+}
 
-    let mut verified_c_dirs = Vec::new();
-    for c in &parsed.c_dirs {
-        let verified = verify_path_under_tmpdir_nofollow(
-            &active_dir,
-            Path::new(c),
-            &raw_tmp,
-            &canon_tmp,
-            false,
-            true,
-        )?;
-        active_dir = verified.clone();
-        verified_c_dirs.push(verified);
+fn run_scratch_real_git(
+    cwd: &Path,
+    effective_dir: &Path,
+    parsed: &ParsedGitArgs,
+    ws_root: &Path,
+    scratch_root: &Path,
+) -> Result<u8, String> {
+    if is_symlink_or_reparse(ws_root) || !is_real_dir(&ws_root.join(SENTINEL_WOT_WS)) {
+        return Err(format!(
+            "refusing scratch git execution for invalid workspace root '{}'",
+            ws_root.display()
+        ));
     }
+    let canon_ws = fs::canonicalize(ws_root)
+        .map_err(|e| format!("cannot canonicalize workspace root '{}': {e}", ws_root.display()))?;
+    let ws_verified_root = VerifiedRoot {
+        label: format!("workspace '{}'", ws_root.display()),
+        raw_root: strip_trailing_sep(ws_root),
+        canon_root: canon_ws,
+    };
+    let is_init_or_clone = matches!(parsed.subcommand.as_deref(), Some("init" | "clone"));
+    // Verify EVERY component from `ws_root` to `scratch_root` without following symlinks so a
+    // symlink at `formal/math/.lake` (or any intermediate directory) can never escape `ws_root`.
+    let canon_scratch = verify_path_under_root_nofollow(
+        &ws_verified_root.canon_root,
+        scratch_root,
+        &ws_verified_root,
+        is_init_or_clone,
+        true,
+    )?;
+    let scratch_verified = VerifiedRoot {
+        label: format!("scratch root '{}'", scratch_root.display()),
+        raw_root: strip_trailing_sep(scratch_root),
+        canon_root: canon_scratch,
+    };
+    let tmpdir_extra = get_tmpdir_roots().map(|(raw_tmp, canon_tmp)| VerifiedRoot {
+        label: "$TMPDIR".to_owned(),
+        raw_root: raw_tmp,
+        canon_root: canon_tmp,
+    });
+    run_verified_real_git(
+        cwd,
+        effective_dir,
+        parsed,
+        &scratch_verified,
+        tmpdir_extra.as_ref(),
+    )
+}
+
+fn deepest_existing_dir(p: &Path) -> Option<PathBuf> {
+    let mut cur = p.to_path_buf();
+    loop {
+        if cur.is_dir() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
+    }
+}
+
+fn run_verified_real_git(
+    cwd: &Path,
+    effective_dir: &Path,
+    parsed: &ParsedGitArgs,
+    root: &VerifiedRoot,
+    extra_clone_src_root: Option<&VerifiedRoot>,
+) -> Result<u8, String> {
+    validate_caller_global_config_args(&parsed.sub_arg_positions_in_passthrough)?;
 
     let is_init_or_clone = matches!(parsed.subcommand.as_deref(), Some("init" | "clone"));
+    let has_explicit_init_or_clone_dest =
+        resolve_explicit_clone_or_init_dest(effective_dir, parsed).is_some();
+    let has_both_git_dir_and_work_tree = parsed.git_dir.is_some() && parsed.work_tree.is_some();
+
+    let mut verified_c_dirs = Vec::new();
+    let mut cwd_inside_root = true;
+    let mut active_dir = if !parsed.c_dirs.is_empty() {
+        let first_c = Path::new(&parsed.c_dirs[0]);
+        let mut cur = if first_c.is_absolute() {
+            verify_path_under_root_nofollow(&root.canon_root, first_c, root, false, true)?
+        } else {
+            let first_base =
+                match verify_path_under_root_nofollow(&root.canon_root, cwd, root, false, true) {
+                    Ok(verified_cwd) => verified_cwd,
+                    Err(_) => {
+                        cwd_inside_root = false;
+                        cwd.to_path_buf()
+                    }
+                };
+            verify_path_under_root_nofollow(&first_base, first_c, root, false, true)?
+        };
+        verified_c_dirs.push(cur.clone());
+        for c in &parsed.c_dirs[1..] {
+            let verified =
+                verify_path_under_root_nofollow(&cur, Path::new(c), root, false, true)?;
+            cur = verified.clone();
+            verified_c_dirs.push(verified);
+        }
+        cur
+    } else {
+        match verify_path_under_root_nofollow(&root.canon_root, cwd, root, false, true) {
+            Ok(verified_cwd) => verified_cwd,
+            Err(err) => {
+                if has_explicit_init_or_clone_dest || has_both_git_dir_and_work_tree {
+                    cwd_inside_root = false;
+                    deepest_existing_dir(&root.canon_root).unwrap_or_else(env::temp_dir)
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let resolve_base: PathBuf = if cwd_inside_root || !verified_c_dirs.is_empty() {
+        active_dir.clone()
+    } else {
+        effective_dir.to_path_buf()
+    };
+    let resolve_base = resolve_base.as_path();
+
     let verified_git_dir = match parsed.git_dir.as_deref() {
-        Some(gd) => Some(verify_path_under_tmpdir_nofollow(
-            &active_dir,
+        Some(gd) => Some(verify_path_under_root_nofollow(
+            resolve_base,
             Path::new(gd),
-            &raw_tmp,
-            &canon_tmp,
+            root,
             is_init_or_clone,
             true,
         )?),
@@ -1513,22 +2045,33 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
     };
 
     let verified_work_tree = match parsed.work_tree.as_deref() {
-        Some(wt) => Some(verify_path_under_tmpdir_nofollow(
-            &active_dir,
+        Some(wt) => Some(verify_path_under_root_nofollow(
+            resolve_base,
             Path::new(wt),
-            &raw_tmp,
-            &canon_tmp,
+            root,
             is_init_or_clone,
             true,
         )?),
         None => None,
     };
 
-    // For `git init` and `git clone`, enforce `$TMPDIR` + O_NOFOLLOW boundaries on
+    if !cwd_inside_root
+        && verified_c_dirs.is_empty()
+        && has_both_git_dir_and_work_tree
+        && let Some(ref wt) = verified_work_tree
+        && wt.is_dir()
+    {
+        active_dir = wt.clone();
+    }
+
+    let mut final_sub_args = parsed.sub_args.clone();
+    let rewrite_paths = !cwd_inside_root && verified_c_dirs.is_empty();
+
+    // For `git init` and `git clone`, enforce root + O_NOFOLLOW boundaries on
     // `--separate-git-dir`, `-c` overrides, and positional source/destination paths.
     if is_init_or_clone {
         let is_clone = parsed.subcommand.as_deref() == Some("clone");
-        let mut clone_positionals: Vec<&str> = Vec::new();
+        let mut clone_positional_indices: Vec<usize> = Vec::new();
         let mut after_double_dash = false;
         let mut i = 0;
         while i < parsed.sub_args.len() {
@@ -1544,26 +2087,30 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
                         .sub_args
                         .get(i + 1)
                         .ok_or_else(|| "missing value for --separate-git-dir".to_owned())?;
-                    let _ = verify_path_under_tmpdir_nofollow(
-                        &active_dir,
+                    let verified = verify_path_under_root_nofollow(
+                        resolve_base,
                         Path::new(next),
-                        &raw_tmp,
-                        &canon_tmp,
+                        root,
                         true,
                         true,
                     )?;
+                    if rewrite_paths {
+                        final_sub_args[i + 1] = verified.to_string_lossy().into_owned();
+                    }
                     i += 2;
                     continue;
                 }
                 if let Some(sep) = arg.strip_prefix("--separate-git-dir=") {
-                    let _ = verify_path_under_tmpdir_nofollow(
-                        &active_dir,
+                    let verified = verify_path_under_root_nofollow(
+                        resolve_base,
                         Path::new(sep),
-                        &raw_tmp,
-                        &canon_tmp,
+                        root,
                         true,
                         true,
                     )?;
+                    if rewrite_paths {
+                        final_sub_args[i] = format!("--separate-git-dir={}", verified.display());
+                    }
                     i += 1;
                     continue;
                 }
@@ -1587,30 +2134,7 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
                 {
                     return Err(format!("refusing dangerous git config override '{arg}'"));
                 }
-                if matches!(
-                    arg.as_str(),
-                    "-o"
-                        | "--origin"
-                        | "-b"
-                        | "--branch"
-                        | "-u"
-                        | "--upload-pack"
-                        | "--reference"
-                        | "--reference-if-able"
-                        | "--depth"
-                        | "--shallow-since"
-                        | "--shallow-exclude"
-                        | "-j"
-                        | "--jobs"
-                        | "--filter"
-                        | "--server-option"
-                        | "--bundle-uri"
-                        | "--template"
-                        | "--initial-branch"
-                        | "--shared"
-                        | "--object-format"
-                        | "--ref-format"
-                ) {
+                if is_init_clone_option_with_value(arg.as_str()) {
                     i += 2;
                     continue;
                 }
@@ -1618,47 +2142,62 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
                 continue;
             }
             if is_clone {
-                clone_positionals.push(arg.as_str());
+                clone_positional_indices.push(i);
             } else {
-                let _ = verify_path_under_tmpdir_nofollow(
-                    &active_dir,
+                let verified = verify_path_under_root_nofollow(
+                    resolve_base,
                     Path::new(arg),
-                    &raw_tmp,
-                    &canon_tmp,
+                    root,
                     true,
                     true,
                 )?;
+                if rewrite_paths {
+                    final_sub_args[i] = verified.to_string_lossy().into_owned();
+                }
             }
             i += 1;
         }
         if is_clone {
-            if let Some(&src) = clone_positionals.first() {
+            if let Some(&src_idx) = clone_positional_indices.first() {
+                let src = parsed.sub_args[src_idx].as_str();
                 if let Some(file_path) = strip_file_url_path(src) {
-                    let _ = verify_path_under_tmpdir_nofollow(
-                        &active_dir,
+                    verify_clone_source_path(
+                        resolve_base,
                         Path::new(file_path),
-                        &raw_tmp,
-                        &canon_tmp,
-                        false,
-                        false,
+                        root,
+                        extra_clone_src_root,
                     )?;
                 } else if is_local_clone_source(src) {
-                    let _ = verify_path_under_tmpdir_nofollow(
-                        &active_dir,
+                    let verified_src = verify_clone_source_path(
+                        resolve_base,
                         Path::new(src),
-                        &raw_tmp,
-                        &canon_tmp,
-                        false,
-                        false,
+                        root,
+                        extra_clone_src_root,
                     )?;
+                    if rewrite_paths {
+                        final_sub_args[src_idx] = verified_src.to_string_lossy().into_owned();
+                    }
                 }
             }
-            if let Some(&dst) = clone_positionals.get(1) {
-                let _ = verify_path_under_tmpdir_nofollow(
-                    &active_dir,
+            if let Some(&dst_idx) = clone_positional_indices.get(1) {
+                let dst = parsed.sub_args[dst_idx].as_str();
+                let verified_dst = verify_path_under_root_nofollow(
+                    resolve_base,
                     Path::new(dst),
-                    &raw_tmp,
-                    &canon_tmp,
+                    root,
+                    true,
+                    true,
+                )?;
+                if rewrite_paths {
+                    final_sub_args[dst_idx] = verified_dst.to_string_lossy().into_owned();
+                }
+            } else if let Some(&src_idx) = clone_positional_indices.first()
+                && let Some(stem) = default_clone_stem(parsed.sub_args[src_idx].as_str())
+            {
+                let _ = verify_path_under_root_nofollow(
+                    resolve_base,
+                    Path::new(stem),
+                    root,
                     true,
                     true,
                 )?;
@@ -1709,7 +2248,7 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
     if let Some(ref sub) = parsed.subcommand {
         cmd.arg(sub);
     }
-    for a in &parsed.sub_args {
+    for a in &final_sub_args {
         cmd.arg(a);
     }
 
@@ -1719,7 +2258,25 @@ fn run_tmpdir_real_git(cwd: &Path, parsed: &ParsedGitArgs) -> Result<u8, String>
     Ok(u8::try_from(status.code().unwrap_or(1)).unwrap_or(1))
 }
 
-#[cfg(windows)]
+fn verify_clone_source_path(
+    base_dir: &Path,
+    input: &Path,
+    primary_root: &VerifiedRoot,
+    extra_root: Option<&VerifiedRoot>,
+) -> Result<PathBuf, String> {
+    match verify_path_under_root_nofollow(base_dir, input, primary_root, false, false) {
+        Ok(p) => Ok(p),
+        Err(primary_err) => {
+            if let Some(extra) = extra_root
+                && let Ok(p) = verify_path_under_root_nofollow(base_dir, input, extra, false, false)
+            {
+                return Ok(p);
+            }
+            Err(primary_err)
+        }
+    }
+}
+
 fn strip_verbatim(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
@@ -1731,7 +2288,7 @@ fn strip_verbatim(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 fn strip_prefix_ci<'a>(path: &'a Path, prefix: &Path) -> Option<Vec<Component<'a>>> {
     let p_comps: Vec<Component<'a>> = path.components().collect();
     let pre_comps: Vec<Component<'_>> = prefix.components().collect();
@@ -1750,66 +2307,151 @@ fn strip_prefix_ci<'a>(path: &'a Path, prefix: &Path) -> Option<Vec<Component<'a
     Some(p_comps[pre_comps.len()..].to_vec())
 }
 
-/// Verify every component of `input` (relative to `base_dir`) lies strictly under `$TMPDIR`
-/// without following ANY symlinks (`O_NOFOLLOW` on Unix).
-fn verify_path_under_tmpdir_nofollow(
+#[cfg_attr(not(windows), allow(dead_code))]
+fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    strip_prefix_ci(path, prefix).is_some()
+}
+
+fn strip_prefix_platform<'a>(path: &'a Path, prefix: &Path) -> Option<Vec<Component<'a>>> {
+    #[cfg(windows)]
+    {
+        strip_prefix_ci(path, prefix)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(prefix)
+            .ok()
+            .map(|rel| rel.components().collect())
+    }
+}
+
+fn path_starts_with_platform(path: &Path, prefix: &Path) -> bool {
+    strip_prefix_platform(path, prefix).is_some()
+}
+
+/// On Windows, match an 8.3 short-path prefix of `joined` (same component count as `canon_clean`)
+/// against `canon_clean` while ensuring the prefix itself is not a symlink/reparse point.
+#[cfg(windows)]
+fn strip_prefix_windows_short_alias<'a>(
+    joined: &'a Path,
+    canon_clean: &Path,
+) -> Option<Vec<Component<'a>>> {
+    let j_comps: Vec<Component<'a>> = joined.components().collect();
+    let c_len = canon_clean.components().count();
+    if j_comps.len() < c_len || c_len == 0 {
+        return None;
+    }
+    let mut prefix_path = PathBuf::new();
+    for c in &j_comps[..c_len] {
+        prefix_path.push(c.as_os_str());
+    }
+    if is_symlink_or_reparse(&prefix_path) {
+        return None;
+    }
+    let prefix_canon = strip_verbatim(&fs::canonicalize(&prefix_path).ok()?);
+    if strip_prefix_ci(&prefix_canon, canon_clean)
+        .is_some_and(|rest| rest.is_empty())
+    {
+        Some(j_comps[c_len..].to_vec())
+    } else {
+        None
+    }
+}
+
+/// Verify every component of `input` (relative to `base_dir`) lies strictly under `root`
+/// without following ANY symlinks (`O_NOFOLLOW` on Unix, reparse-point checks on Windows).
+fn verify_path_under_root_nofollow(
     base_dir: &Path,
     input: &Path,
-    raw_tmp: &Path,
-    canon_tmp: &Path,
-    allow_missing_leaf: bool,
+    root: &VerifiedRoot,
+    allow_missing_tail: bool,
     require_dir: bool,
 ) -> Result<PathBuf, String> {
-    let joined = if input.is_absolute() {
-        input.to_path_buf()
-    } else {
-        base_dir.join(input)
-    };
+    let joined = resolve_against(base_dir, input);
+    let raw_root = &root.raw_root;
+    let canon_root = &root.canon_root;
+    let root_label = &root.label;
 
-    // Match initial prefix against `canon_tmp` or `raw_tmp` (allowing macOS `/var -> /private/var`
-    // and Windows verbatim `\\?\` / 8.3 short paths for $TMPDIR itself, while verifying every
-    // component INSIDE $TMPDIR with O_NOFOLLOW / reparse-point checks).
+    // Match initial prefix against `canon_root` or `raw_root` (allowing macOS `/var -> /private/var`
+    // and Windows verbatim `\\?\` / 8.3 short paths for the root itself, while verifying every
+    // component INSIDE `root` with O_NOFOLLOW / reparse-point checks).
     #[cfg(unix)]
-    let rel_after_tmp: Vec<Component<'_>> = if let Ok(rel) = joined.strip_prefix(canon_tmp) {
+    let rel_after_root: Vec<Component<'_>> = if let Ok(rel) = joined.strip_prefix(canon_root) {
         rel.components().collect()
-    } else if let Ok(rel) = joined.strip_prefix(raw_tmp) {
+    } else if let Ok(rel) = joined.strip_prefix(raw_root) {
         rel.components().collect()
     } else {
         return Err(format!(
-            "refusing git path '{}' outside $TMPDIR ('{}')",
+            "refusing git path '{}' outside {} ('{}')",
             joined.display(),
-            canon_tmp.display()
+            root_label,
+            canon_root.display()
         ));
     };
 
     #[cfg(windows)]
     let joined_clean = strip_verbatim(&joined);
     #[cfg(windows)]
-    let canon_clean = strip_verbatim(canon_tmp);
+    let canon_clean = strip_verbatim(canon_root);
     #[cfg(windows)]
-    let raw_clean = strip_verbatim(raw_tmp);
+    let raw_clean = strip_verbatim(raw_root);
     #[cfg(windows)]
-    let rel_after_tmp: Vec<Component<'_>> = strip_prefix_ci(&joined_clean, &canon_clean)
+    let rel_after_root: Vec<Component<'_>> = strip_prefix_ci(&joined_clean, &canon_clean)
         .or_else(|| strip_prefix_ci(&joined_clean, &raw_clean))
+        .or_else(|| strip_prefix_windows_short_alias(&joined_clean, &canon_clean))
         .ok_or_else(|| {
             format!(
-                "refusing git path '{}' outside $TMPDIR ('{}')",
+                "refusing git path '{}' outside {} ('{}')",
                 joined.display(),
+                root_label,
                 canon_clean.display()
             )
         })?;
     #[cfg(not(any(unix, windows)))]
-    let rel_after_tmp: Vec<Component<'_>> = if let Ok(rel) = joined.strip_prefix(canon_tmp) {
+    let rel_after_root: Vec<Component<'_>> = if let Ok(rel) = joined.strip_prefix(canon_root) {
         rel.components().collect()
-    } else if let Ok(rel) = joined.strip_prefix(raw_tmp) {
+    } else if let Ok(rel) = joined.strip_prefix(raw_root) {
         rel.components().collect()
     } else {
         return Err(format!(
-            "refusing git path '{}' outside $TMPDIR ('{}')",
+            "refusing git path '{}' outside {} ('{}')",
             joined.display(),
-            canon_tmp.display()
+            root_label,
+            canon_root.display()
         ));
     };
+
+    // If `canon_root` does not exist yet (only permitted for non-existent scratch root during
+    // `clone`/`init` after verifying every ancestor from `ws_root`), ensure `canon_root` is not a
+    // dangling symlink and that every remaining component is strictly `Normal` / `CurDir`.
+    if allow_missing_tail && !canon_root.exists() {
+        if is_symlink_or_reparse(canon_root) {
+            return Err(format!(
+                "refusing symlink root '{}'",
+                canon_root.display()
+            ));
+        }
+        #[cfg(windows)]
+        let mut cur_path = canon_clean.clone();
+        #[cfg(not(windows))]
+        let mut cur_path = canon_root.to_path_buf();
+        for comp in rel_after_root {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(name) => cur_path.push(name),
+                Component::ParentDir => {
+                    return Err(format!(
+                        "refusing '..' after missing root component in '{}'",
+                        joined.display()
+                    ));
+                }
+                Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!("invalid path component in '{}'", joined.display()));
+                }
+            }
+        }
+        return Ok(cur_path);
+    }
 
     #[cfg(unix)]
     {
@@ -1818,24 +2460,38 @@ fn verify_path_under_tmpdir_nofollow(
         use nix::sys::stat::{Mode, fstat};
         use std::os::fd::OwnedFd;
 
-        let mut cur_path = canon_tmp.to_path_buf();
+        let mut cur_path = canon_root.to_path_buf();
         let mut cur_fd: OwnedFd = open(
-            canon_tmp,
+            canon_root,
             OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| format!("cannot open $TMPDIR '{}' with O_NOFOLLOW: {e}", canon_tmp.display()))?;
+        .map_err(|e| {
+            format!(
+                "cannot open {} '{}' with O_NOFOLLOW: {e}",
+                root_label,
+                canon_root.display()
+            )
+        })?;
 
-        let total = rel_after_tmp.len();
-        for (idx, comp) in rel_after_tmp.into_iter().enumerate() {
+        let total = rel_after_root.len();
+        let mut missing_tail = false;
+        for (idx, comp) in rel_after_root.into_iter().enumerate() {
             let is_last = idx + 1 == total;
             match comp {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if cur_path == canon_tmp {
+                    if missing_tail {
                         return Err(format!(
-                            "refusing path '{}' that escapes $TMPDIR via '..'",
+                            "refusing '..' after missing path component in '{}'",
                             joined.display()
+                        ));
+                    }
+                    if cur_path == *canon_root {
+                        return Err(format!(
+                            "refusing path '{}' that escapes {} via '..'",
+                            joined.display(),
+                            root_label
                         ));
                     }
                     cur_path.pop();
@@ -1852,13 +2508,18 @@ fn verify_path_under_tmpdir_nofollow(
                     })?;
                 }
                 Component::Normal(name) => {
+                    if missing_tail {
+                        cur_path.push(name);
+                        continue;
+                    }
                     // Do not pass O_DIRECTORY to openat(..., O_NOFOLLOW) so macOS/BSD returns
                     // ELOOP on symlinks to directories rather than masking them as ENOTDIR.
                     let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
                     match openat(&cur_fd, name, flags, Mode::empty()) {
                         Ok(child_fd) => {
-                            let st = fstat(&child_fd)
-                                .map_err(|e| format!("fstat failed for '{}': {e}", name.to_string_lossy()))?;
+                            let st = fstat(&child_fd).map_err(|e| {
+                                format!("fstat failed for '{}': {e}", name.to_string_lossy())
+                            })?;
                             let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
                             if (!is_last || require_dir) && !is_dir {
                                 return Err(format!(
@@ -1877,7 +2538,8 @@ fn verify_path_under_tmpdir_nofollow(
                                 joined.display()
                             ));
                         }
-                        Err(Errno::ENOENT) if allow_missing_leaf && is_last => {
+                        Err(Errno::ENOENT) if allow_missing_tail => {
+                            missing_tail = true;
                             cur_path.push(name);
                         }
                         Err(Errno::ENOTDIR) => {
@@ -1889,8 +2551,9 @@ fn verify_path_under_tmpdir_nofollow(
                         }
                         Err(e) => {
                             return Err(format!(
-                                "cannot access '{}' under $TMPDIR (O_NOFOLLOW): {e}",
-                                joined.display()
+                                "cannot access '{}' under {} (O_NOFOLLOW): {e}",
+                                joined.display(),
+                                root_label
                             ));
                         }
                     }
@@ -1908,22 +2571,32 @@ fn verify_path_under_tmpdir_nofollow(
         #[cfg(windows)]
         let root_base = canon_clean.clone();
         #[cfg(not(windows))]
-        let root_base = canon_tmp.to_path_buf();
+        let root_base = canon_root.to_path_buf();
 
         let mut cur_path = root_base.clone();
-        let total = rel_after_tmp.len();
-        for (idx, comp) in rel_after_tmp.into_iter().enumerate() {
+        let total = rel_after_root.len();
+        let mut missing_tail = false;
+        for (idx, comp) in rel_after_root.into_iter().enumerate() {
             let is_last = idx + 1 == total;
             match comp {
                 Component::CurDir => {}
                 Component::ParentDir => {
+                    if missing_tail {
+                        return Err(format!(
+                            "refusing '..' after missing path component in '{}'",
+                            joined.display()
+                        ));
+                    }
                     if cur_path == root_base {
-                        return Err("path escapes $TMPDIR".to_owned());
+                        return Err(format!("path escapes {root_label}"));
                     }
                     cur_path.pop();
                 }
                 Component::Normal(name) => {
                     cur_path.push(name);
+                    if missing_tail {
+                        continue;
+                    }
                     match fs::symlink_metadata(&cur_path) {
                         Ok(meta) => {
                             if meta.file_type().is_symlink() {
@@ -1950,7 +2623,9 @@ fn verify_path_under_tmpdir_nofollow(
                                 ));
                             }
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing_leaf && is_last => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound && allow_missing_tail => {
+                            missing_tail = true;
+                        }
                         Err(e) => return Err(format!("cannot access '{}': {e}", cur_path.display())),
                     }
                 }
@@ -1960,5 +2635,182 @@ fn verify_path_under_tmpdir_nofollow(
             }
         }
         Ok(cur_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_verbatim_removes_windows_extended_prefixes() {
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\C:\Users\Admin\AppData\Local\Temp")),
+            PathBuf::from(r"C:\Users\Admin\AppData\Local\Temp")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new(r"\\?\UNC\server\share\dir")),
+            PathBuf::from(r"\\server\share\dir")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new("/tmp/wot-test")),
+            PathBuf::from("/tmp/wot-test")
+        );
+    }
+
+    #[test]
+    fn strip_prefix_ci_matches_mixed_case_and_enforces_component_boundaries() {
+        assert!(path_starts_with_ci(
+            Path::new("/Tmp/Wot/Sub/Repo"),
+            Path::new("/tmp/wot")
+        ));
+        let rem = strip_prefix_ci(Path::new("/TMP/WOT/Sub/Repo"), Path::new("/tmp/wot")).unwrap();
+        let names: Vec<String> = rem
+            .into_iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["Sub", "Repo"]);
+
+        // Component boundary check: `/tmp/wot-other` is NOT under `/tmp/wot`.
+        assert!(!path_starts_with_ci(
+            Path::new("/tmp/wot-other"),
+            Path::new("/tmp/wot")
+        ));
+    }
+
+    #[test]
+    fn is_path_candidate_under_root_handles_nonexistent_leaf_and_verbatim_prefix() {
+        let td = tempfile::tempdir().unwrap();
+        let raw_root = td.path().to_path_buf();
+        let canon_root = fs::canonicalize(&raw_root).unwrap();
+
+        let existing = raw_root.join("existing");
+        fs::create_dir_all(&existing).unwrap();
+        assert!(is_path_candidate_under_root(
+            &existing,
+            &raw_root,
+            &canon_root
+        ));
+
+        // Non-existent nested clone destination under root must match via deepest existing ancestor.
+        let future_clone = raw_root.join("new_dir").join("sub_repo");
+        assert!(is_path_candidate_under_root(
+            &future_clone,
+            &raw_root,
+            &canon_root
+        ));
+
+        // Escaping via `..` must NOT match.
+        let escaped = raw_root.join("..").join("outside_sibling");
+        assert!(!is_path_candidate_under_root(
+            &escaped,
+            &raw_root,
+            &canon_root
+        ));
+
+        // Simulated `\\?\`-prefixed root vs plain path (matches after `strip_verbatim`).
+        let fake_verbatim = PathBuf::from(format!(r"\\?\{}", canon_root.display()));
+        assert!(is_path_candidate_under_root(
+            &future_clone,
+            &raw_root,
+            &fake_verbatim
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_mixed_case_and_verbatim_candidate_check() {
+        let td = tempfile::tempdir().unwrap();
+        let raw_root = td.path().to_path_buf();
+        let canon_root = fs::canonicalize(&raw_root).unwrap();
+        let lower_target = PathBuf::from(raw_root.to_string_lossy().to_ascii_lowercase())
+            .join("NewClone")
+            .join("Repo");
+        assert!(is_path_candidate_under_root(
+            &lower_target,
+            &raw_root,
+            &canon_root
+        ));
+    }
+
+    #[test]
+    fn clone_dest_and_scratch_normalization_helpers_work() {
+        let parsed = parse_git_args(&[
+            "clone".into(),
+            "--depth".into(),
+            "1".into(),
+            "-b".into(),
+            "main".into(),
+            "https://example.com/leanprover-community/mathlib4.git".into(),
+        ]);
+        assert_eq!(
+            resolve_clone_dest(Path::new("/ws/formal/math/.lake/packages"), &parsed),
+            Some(PathBuf::from("/ws/formal/math/.lake/packages/mathlib4"))
+        );
+
+        let parsed_explicit = parse_git_args(&[
+            "clone".into(),
+            "--".into(),
+            "/tmp/bare.git".into(),
+            "formal/math/.lake/packages/dep".into(),
+        ]);
+        assert_eq!(
+            resolve_clone_dest(Path::new("/ws"), &parsed_explicit),
+            Some(PathBuf::from("/ws/formal/math/.lake/packages/dep"))
+        );
+
+        assert_eq!(
+            normalize_scratch_entry(r"formal\math\.lake\"),
+            Some("formal/math/.lake".to_owned())
+        );
+        assert_eq!(normalize_scratch_entry(".wot/"), None);
+        assert_eq!(normalize_scratch_entry(".wot-ws/"), None);
+        assert_eq!(normalize_scratch_entry("../escape"), None);
+        assert_eq!(normalize_scratch_entry("/"), None);
+    }
+
+    #[test]
+    fn find_enclosing_wot_ws_with_scratch_walks_past_nested_git_dir() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path().join("ws");
+        fs::create_dir_all(ws.join(".wot-ws")).unwrap();
+        fs::create_dir_all(ws.join(".wot")).unwrap();
+        fs::write(
+            ws.join(".wot/config.toml"),
+            "[workspace]\nscratch_paths = [\"formal/math/.lake/\"]\n",
+        )
+        .unwrap();
+        let dep = ws.join("formal/math/.lake/packages/dep");
+        fs::create_dir_all(dep.join(".git")).unwrap();
+        let src = ws.join("formal/math/src");
+        fs::create_dir_all(&src).unwrap();
+
+        let status_args = parse_git_args(&["status".into()]);
+        let found = find_enclosing_wot_ws_with_scratch(&dep, &status_args);
+        assert_eq!(
+            found,
+            Some((ws.clone(), ws.join("formal").join("math").join(".lake")))
+        );
+
+        // Non-scratch path inside the same workspace must NOT match.
+        assert_eq!(find_enclosing_wot_ws_with_scratch(&src, &status_args), None);
+        assert_eq!(find_enclosing_wot_ws_with_scratch(&ws, &status_args), None);
+
+        // `clone` from workspace root into scratch matches; into `src` does NOT.
+        let clone_scratch = parse_git_args(&[
+            "clone".into(),
+            "/tmp/bare.git".into(),
+            "formal/math/.lake/packages/new_dep".into(),
+        ]);
+        assert_eq!(
+            find_enclosing_wot_ws_with_scratch(&ws, &clone_scratch),
+            Some((ws.clone(), ws.join("formal").join("math").join(".lake")))
+        );
+        let clone_src = parse_git_args(&[
+            "clone".into(),
+            "/tmp/bare.git".into(),
+            "formal/math/src/new_dep".into(),
+        ]);
+        assert_eq!(find_enclosing_wot_ws_with_scratch(&ws, &clone_src), None);
     }
 }

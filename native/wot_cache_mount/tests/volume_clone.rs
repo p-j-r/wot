@@ -17,6 +17,7 @@ fn volumes() -> Vec<(Option<bool>, PathBuf)> {
     match std::env::var("WOT_TEST_VOLUMES") {
         Ok(list) => list
             .split(';')
+            .filter(|s| !s.is_empty())
             .map(|entry| {
                 let (method, dir) = entry.split_once('=').expect("`method=directory`");
                 let expect_clone = match method {

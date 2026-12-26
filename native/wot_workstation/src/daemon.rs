@@ -91,6 +91,95 @@ pub fn write_shim_state(ws_root: &Path, state: &ShimState) -> Result<()> {
     Ok(())
 }
 
+/// Static workspace base-revision marker written to `<ws_root>/.wot-ws/base-rev` only when its
+/// bytes change, so build systems can watch it without rebuilding on dirty working-copy edits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseRevMarker {
+    pub v: u8,
+    pub base_rev: String,
+    pub short_base_rev: String,
+    pub change_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_revs: Vec<String>,
+}
+
+/// Write `<ws_root>/.wot-ws/base-rev` atomically ONLY when the serialized bytes differ from the
+/// existing file, preserving exact mtime across dirty edits of the current `@`.
+pub fn write_base_rev_if_changed(
+    ws_root: &Path,
+    base_rev_hex: &str,
+    change_id: &str,
+    parent_revs: &[String],
+) -> Result<()> {
+    let sentinel = ws_root.join(wot_model::SENTINEL_WOT_WS);
+    if !sentinel.is_dir() {
+        return Ok(());
+    }
+    let short_len = base_rev_hex.len().min(12);
+    let marker = BaseRevMarker {
+        v: 1,
+        base_rev: base_rev_hex.to_owned(),
+        short_base_rev: base_rev_hex[..short_len].to_owned(),
+        change_id: change_id.to_owned(),
+        parent_revs: parent_revs.to_vec(),
+    };
+    let mut encoded = serde_json::to_vec(&marker)?;
+    encoded.push(b'\n');
+    let dst = sentinel.join("base-rev");
+    if let Ok(existing) = fs::read(&dst)
+        && existing == encoded
+    {
+        return Ok(());
+    }
+    let tmp = sentinel.join(format!("base-rev.tmp.{}", std::process::id()));
+    fs::write(&tmp, &encoded)?;
+    fs::rename(&tmp, &dst)?;
+    Ok(())
+}
+
+/// Merge `DEFAULT_SCRATCH_PATHS` with any `[workspace].scratch_paths` declared in
+/// `<ws_root>/.wot/config.toml` (deduplicated, preserving order).
+#[must_use]
+pub fn load_repo_scratch_paths(ws_root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = DEFAULT_SCRATCH_PATHS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    let wot_dir = ws_root.join(".wot");
+    if let Ok(meta) = fs::symlink_metadata(&wot_dir)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+    {
+        let cfg_path = wot_dir.join("config.toml");
+        if let Ok(raw) = read_file_nofollow(&cfg_path)
+            && let Ok(text) = std::str::from_utf8(&raw)
+            && let Ok(repo_cfg) = wot_derived::owners::RepoConfig::from_toml_layers(Some(text), None)
+        {
+            for p in repo_cfg.workspace.scratch_paths {
+                let trimmed = p.trim();
+                if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn merge_scratch_paths(
+    first: impl IntoIterator<Item = String>,
+    second: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for p in first.into_iter().chain(second) {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
 /// Magic prefix of `prompts/<ws_id>.bin` (`WOTP` + version 1).
 pub const PROMPT_MAGIC: &[u8; 4] = b"WOTP";
 const PROMPT_VERSION: u8 = 1;
@@ -576,10 +665,11 @@ impl WorkstationDaemon {
             reg.base_entries = hydrated;
         }
 
+        let repo_scratch = load_repo_scratch_paths(&reg.ws_root);
         let scratch = if reg.scratch_paths.is_empty() {
-            DEFAULT_SCRATCH_PATHS.iter().map(|s| (*s).to_owned()).collect()
+            repo_scratch
         } else {
-            reg.scratch_paths
+            merge_scratch_paths(reg.scratch_paths, repo_scratch)
         };
 
         let manifest = file_manifest(&reg.base_entries);
@@ -774,6 +864,8 @@ impl WorkstationDaemon {
             author_email,
             commit_ns,
             porcelain,
+            effective_base_rev,
+            parent_revs,
         ) = if let Some(ref m) = meta
             && let Some(tip) = m.tip()
         {
@@ -798,6 +890,7 @@ impl WorkstationDaemon {
                     is_conflict: c.new_kind == Some(EntryKind::Conflict),
                 })
                 .collect();
+            let base_rev = rev.parents.first().copied().unwrap_or(ObjectId::ZERO);
             (
                 m.description.clone(),
                 conflicts,
@@ -807,6 +900,8 @@ impl WorkstationDaemon {
                 rev.by.email,
                 rev.timestamps.commit_ns,
                 por,
+                base_rev,
+                rev.parents,
             )
         } else {
             (
@@ -817,6 +912,8 @@ impl WorkstationDaemon {
                 self.config.user.name.clone(),
                 self.config.user.email.clone(),
                 0,
+                Vec::new(),
+                ws_rec.1,
                 Vec::new(),
             )
         };
@@ -834,11 +931,12 @@ impl WorkstationDaemon {
             updated_ns: now_ns(),
         };
         write_prompt_status(&self.prompts_dir, &status)?;
+        let cid_str = cid.to_string();
         let shim_state = ShimState {
             v: 1,
             short_rev: rev_id_40[..12].to_owned(),
             rev_id_40,
-            change_id: cid.to_string(),
+            change_id: cid_str.clone(),
             change_prefix: prefix,
             description,
             author_name,
@@ -847,6 +945,14 @@ impl WorkstationDaemon {
             porcelain,
         };
         let _ = write_shim_state(&info.ws_root, &shim_state);
+        let base_rev_hex = effective_base_rev.to_hex();
+        let parent_rev_hexes: Vec<String> = parent_revs.iter().map(ObjectId::to_hex).collect();
+        let _ = write_base_rev_if_changed(
+            &info.ws_root,
+            &base_rev_hex,
+            &cid_str,
+            &parent_rev_hexes,
+        );
         Ok(status)
     }
 
@@ -1256,9 +1362,15 @@ impl WorkstationDaemon {
         // A snapshot only writes files and symlinks, so it can resolve conflicts but not add any.
         if conflicts_complete {
             let mut left = Arc::unwrap_or_clone(existing_conflicts);
-            // An edit of a parent path means that a file replaced the directory.
+            // Drop conflicts at an edited path, under a directory replaced by a file, or replaced
+            // by a directory containing an edited path.
             let edited: Vec<String> = edits.keys().cloned().collect();
-            left.retain(|path| !is_under_any(path, &edited));
+            left.retain(|path| {
+                !is_under_any(path, &edited)
+                    && !edited
+                        .iter()
+                        .any(|e| is_under_any(e, std::slice::from_ref(path)))
+            });
             self.remember_conflicts(ws_id, new_tree, Arc::new(left));
         }
         let _ = self.object_cache.update_manifest(ws_id, manifest);
@@ -1317,11 +1429,13 @@ impl WorkstationDaemon {
         } else {
             saved.as_ref().and_then(|r| r.sparse_paths.clone())
         };
-        let scratch_paths = saved
-            .as_ref()
-            .map(|r| r.scratch_paths.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_SCRATCH_PATHS.iter().map(|s| (*s).to_owned()).collect());
+        let scratch_paths = merge_scratch_paths(
+            saved
+                .as_ref()
+                .map(|r| r.scratch_paths.clone())
+                .unwrap_or_default(),
+            load_repo_scratch_paths(ws_root),
+        );
         self.register_workspace(WorkspaceRegistration {
             ws_id: marker.ws_id.clone(),
             repo_id: marker.repo_id.clone(),
@@ -2875,7 +2989,7 @@ mod tests {
             };
             (path.to_owned(), Some(entry))
         };
-        let paths = ["dir/one", "dir2/two", "three"];
+        let paths = ["dir/one", "dir2/two", "three", "conflict_file"];
         rev.tree = apply_tree_edits(store, &rev.tree, &paths.map(conflict).into()).unwrap();
         let rev_id = store.put_model_object(&WotObject::Revision(rev)).unwrap();
         meta.revisions = vec![rev_id];
@@ -2884,16 +2998,147 @@ mod tests {
         stage_change_meta(&mut txn.batch, "repo", &cid, &meta).unwrap();
         store.kv_write_batch(txn.batch).unwrap();
 
-        // `dir` becomes a file, `three` is resolved, and `dir2/two` is not touched.
+        // `dir` becomes a file, `three` is resolved, `conflict_file` becomes a directory, and
+        // `dir2/two` is not touched.
         fs::write(ws.join("dir"), "now a file").unwrap();
         fs::write(ws.join("three"), "resolved").unwrap();
+        fs::create_dir_all(ws.join("conflict_file")).unwrap();
+        fs::write(ws.join("conflict_file/child.txt"), "child under dir").unwrap();
         let snap = daemon.snapshot_working_copy("ws", &test_user()).unwrap();
         assert!(snap.amended);
+        assert!(
+            !snap.open_conflicts.iter().any(|p| p == "conflict_file"),
+            "open_conflicts must drop conflict_file replaced by a directory: {:?}",
+            snap.open_conflicts
+        );
 
         let mut in_tree = BTreeSet::new();
         assert!(collect_conflict_entries(store, &snap.tree_id, "", &mut in_tree).unwrap());
         assert_eq!(in_tree, BTreeSet::from(["dir2/two".to_owned()]));
         let (tree, remembered) = daemon.conflicts.lock().unwrap()["ws"].clone();
         assert_eq!((tree, &*remembered), (snap.tree_id, &in_tree));
+    }
+
+    #[tokio::test]
+    async fn base_rev_marker_preserves_mtime_across_dirty_edits_and_updates_on_start_and_switch() {
+        let td = tempfile::tempdir().unwrap();
+        let daemon = WorkstationDaemon::open(test_config(td.path())).unwrap();
+        let ws = td.path().join("ws");
+        fs::create_dir_all(ws.join(SENTINEL_WOT_WS)).unwrap();
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        open_plain(&daemon, &ws).await;
+
+        let marker_path = ws.join(SENTINEL_WOT_WS).join("base-rev");
+        let initial_bytes = fs::read(&marker_path).expect("base-rev written on open");
+        let initial_marker: BaseRevMarker = serde_json::from_slice(&initial_bytes).unwrap();
+        assert_eq!(initial_marker.v, 1);
+        assert_eq!(initial_marker.short_base_rev.len(), 12);
+
+        // Set mtime 60s in the past so any rewrite is unambiguously detectable.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let pinned_mtime = fs::metadata(&marker_path).unwrap().modified().unwrap();
+
+        // Dirty edits + snapshots must NOT rewrite `.wot-ws/base-rev` (bytes and mtime identical).
+        for i in 0..3 {
+            fs::write(ws.join("a.txt"), format!("dirty edit {i}\n")).unwrap();
+            let snap = daemon.snapshot_working_copy("ws", &test_user()).unwrap();
+            assert!(snap.amended);
+            assert_eq!(fs::read(&marker_path).unwrap(), initial_bytes);
+            assert_eq!(
+                fs::metadata(&marker_path).unwrap().modified().unwrap(),
+                pinned_mtime,
+                "dirty edit must preserve .wot-ws/base-rev mtime"
+            );
+        }
+
+        // `start_change` advances `@` and its parent base revision -> `.wot-ws/base-rev` updates.
+        let first_cid = initial_marker.change_id.clone();
+        let second_cid =
+            crate::ws_sync::start_change(&daemon, &test_user(), "ws", None, "stacked").unwrap();
+        let after_start_bytes = fs::read(&marker_path).unwrap();
+        assert_ne!(after_start_bytes, initial_bytes);
+        let after_start: BaseRevMarker = serde_json::from_slice(&after_start_bytes).unwrap();
+        assert_eq!(after_start.change_id, second_cid.to_string());
+        assert_ne!(after_start.base_rev, initial_marker.base_rev);
+        assert_eq!(after_start.parent_revs.len(), 1);
+        assert_eq!(after_start.parent_revs[0], after_start.base_rev);
+
+        // Dirty edits on the stacked change again leave `.wot-ws/base-rev` bytes + mtime unchanged.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&marker_path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        let pinned_mtime2 = fs::metadata(&marker_path).unwrap().modified().unwrap();
+        fs::write(ws.join("b.txt"), "stacked edit\n").unwrap();
+        assert!(daemon.snapshot_working_copy("ws", &test_user()).unwrap().amended);
+        assert_eq!(fs::read(&marker_path).unwrap(), after_start_bytes);
+        assert_eq!(
+            fs::metadata(&marker_path).unwrap().modified().unwrap(),
+            pinned_mtime2
+        );
+
+        // `switch_change` back to first change updates `.wot-ws/base-rev` back to original marker.
+        crate::ws_sync::switch_change(&daemon, &test_user(), "ws", &first_cid).unwrap();
+        let after_switch_bytes = fs::read(&marker_path).unwrap();
+        assert_eq!(after_switch_bytes, initial_bytes);
+    }
+
+    #[tokio::test]
+    async fn repo_config_scratch_paths_are_merged_and_honored_during_snapshot_and_status() {
+        let td = tempfile::tempdir().unwrap();
+        let daemon = WorkstationDaemon::open(test_config(td.path())).unwrap();
+        let ws = td.path().join("ws");
+        fs::create_dir_all(ws.join(".wot")).unwrap();
+        fs::write(
+            ws.join(".wot/config.toml"),
+            "[workspace]\nscratch_paths = [\"formal/math/.lake/\", \"target/\"]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(ws.join("formal/math/.lake/build")).unwrap();
+        fs::write(ws.join("formal/math/.lake/build/out.olean"), b"scratch artifact").unwrap();
+        fs::write(ws.join("src_ok.txt"), b"tracked content\n").unwrap();
+
+        let loaded = load_repo_scratch_paths(&ws);
+        assert!(loaded.contains(&"formal/math/.lake/".to_owned()));
+        assert_eq!(
+            loaded.iter().filter(|p| p.as_str() == "target/").count(),
+            1,
+            "duplicate scratch_paths must be deduplicated"
+        );
+
+        open_plain(&daemon, &ws).await;
+        let info = daemon.workspace_info("ws").unwrap();
+        assert!(info.scratch_paths.contains(&"formal/math/.lake/".to_owned()));
+
+        let snap = daemon.snapshot_working_copy("ws", &test_user()).unwrap();
+        assert!(snap.changed_files.contains(&"src_ok.txt".to_owned()));
+        assert!(
+            !snap
+                .changed_files
+                .iter()
+                .any(|p| p.starts_with("formal/math/.lake")),
+            "custom scratch_paths must be excluded from snapshots: {:?}",
+            snap.changed_files
+        );
+
+        let st = crate::ws_sync::status_report(&daemon, &test_user(), None, None, "ws")
+            .await
+            .unwrap();
+        assert!(st.files.iter().any(|f| f.path == "src_ok.txt"));
+        assert!(
+            !st.files
+                .iter()
+                .any(|f| f.path.starts_with("formal/math/.lake")),
+            "custom scratch_paths must be excluded from status_report: {:?}",
+            st.files
+        );
     }
 }

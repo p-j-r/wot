@@ -302,14 +302,21 @@ t_cache_lookup_telemetry(_Config) ->
             Lookup(<<"sccache_get">>, #{<<"key_hex">> => <<"deadbeef">>})),
         ?assertMatch({#{level := sccache, result := error}, {error, _}},
             Lookup(<<"sccache_get">>, #{<<"key_hex">> => <<"not hex">>})),
-        %% Only `sign_results` machines can store a result, so the engine's hit reply is simulated.
+        %% Only `sign_results` machines can store a result, so the engine's hit replies are simulated.
         ok = meck:new(wot_port, [passthrough, no_link]),
-        ok = meck:expect(wot_port, call, fun(_, _, _, _) ->
-            {ok, #{<<"ok">> => true, <<"data">> => #{<<"hit">> => true}}, <<>>, []}
+        ok = meck:expect(wot_port, call, fun
+            (_, #{<<"op">> := <<"sccache_get">>}, _, _) ->
+                {ok, #{<<"ok">> => true, <<"data">> => #{<<"hit">> => true}}, <<"cached-obj">>, []};
+            (_, _, _, _) ->
+                {ok, #{<<"ok">> => true, <<"data">> => #{<<"hit">> => true}}, <<>>, []}
         end),
         try
             ?assertMatch({#{level := action_cache, result := hit}, {ok, #{<<"hit">> := true}}},
-                Lookup(<<"action_cache_lookup">>, ActionArgs))
+                Lookup(<<"action_cache_lookup">>, ActionArgs)),
+            ?assertMatch(
+                {#{level := sccache, result := hit}, {ok, #{<<"hit">> := true}, <<"cached-obj">>}},
+                Lookup(<<"sccache_get">>, #{<<"key_hex">> => <<"deadbeef">>})
+            )
         after
             meck:unload(wot_port)
         end,

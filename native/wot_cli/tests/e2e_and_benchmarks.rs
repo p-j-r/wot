@@ -3306,3 +3306,67 @@ fn baselines_a_b_c_vs_wot_10_concurrent_workspaces_500_files_10mib_macos_apfs() 
         physical_cow_a_bytes
     );
 }
+
+#[test]
+fn plain_cli_st_returns_quickly_without_hanging_on_daemon_handles() {
+    let td = TempDir::new().expect("tempdir");
+    let state_dir = td.path().join("state");
+    let ws_dir = td.path().join("plain_ws");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // Open a standalone `--plain` workspace (explicitly keeping default 30s daemon idle timeout).
+    let open_out = Command::new(wot_bin())
+        .current_dir(td.path())
+        .args(["open", "--plain", ws_dir.to_str().unwrap()])
+        .env("WOT_STATE_DIR", &state_dir)
+        .env("WOT_USER_ID", "plain-hang-test")
+        .env("WOT_USER_NAME", "Plain Hang Test")
+        .env("WOT_USER_EMAIL", "plain-hang-test@example.com")
+        .env_remove("WOT_PLAIN_DAEMON_IDLE_SECS")
+        .env_remove("WOT_NO_AUTO_DAEMON")
+        .env_remove("WOT_AGENT_TOKEN")
+        .output()
+        .expect("execute wot open --plain");
+    assert!(
+        open_out.status.success(),
+        "wot open --plain failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&open_out.stdout),
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+
+    fs::write(ws_dir.join("hello.txt"), b"hello plain world\n").unwrap();
+
+    // Run `wot st` with captured stdout/stderr pipes (`Command::output()`) and default 30s idle
+    // timeout: if the auto-spawned `wot _daemon` inherits stdout/stderr handles on Windows,
+    // `output()` will hang for 30s until the idle daemon exits!
+    let t0 = Instant::now();
+    let st_out = Command::new(wot_bin())
+        .current_dir(&ws_dir)
+        .args(["st"])
+        .env("WOT_STATE_DIR", &state_dir)
+        .env("WOT_USER_ID", "plain-hang-test")
+        .env("WOT_USER_NAME", "Plain Hang Test")
+        .env("WOT_USER_EMAIL", "plain-hang-test@example.com")
+        .env_remove("WOT_PLAIN_DAEMON_IDLE_SECS")
+        .env_remove("WOT_NO_AUTO_DAEMON")
+        .env_remove("WOT_AGENT_TOKEN")
+        .output()
+        .expect("execute wot st");
+    let elapsed = t0.elapsed();
+
+    let stdout = String::from_utf8_lossy(&st_out.stdout);
+    let stderr = String::from_utf8_lossy(&st_out.stderr);
+    assert!(
+        st_out.status.success(),
+        "wot st failed (elapsed={elapsed:?}):\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("hello.txt"),
+        "expected hello.txt in `wot st` output:\n{stdout}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "wot st took {elapsed:?} (>= 10s), indicating background daemon inherited stdout/stderr handles"
+    );
+}

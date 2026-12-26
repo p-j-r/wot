@@ -10,7 +10,7 @@
 //! | op | request fields | reply `data` |
 //! |---|---|---|
 //! | `git_import` | `repo`, `url` (local path / bundle), `branch?`, `incremental`, extras `until?`, `owner_user_id?`, `owner_name?`, `owner_email?` | [`ImportReport`](crate::import::ImportReport) JSON |
-//! | `git_export` | `repo`, `target` (git dir), `force_with_lease`, extras `ref?`, `expected_old?`, `at?` (`main@N` / `rev:blake3:..`) | [`ExportReport`](crate::export::ExportReport) JSON |
+//! | `git_export` | `repo`, `target` (git dir), `force_with_lease`, extras `ref?`, `expected_old?`, `at?` (`main@N` / `rev:blake3:..`), `wot_rev_trailer?` | [`ExportReport`](crate::export::ExportReport) JSON |
 //! | `git_read_map` | `repo`, `git_oid` | `{found, wot_id?, map_cbor_b64?}` |
 //! | `git_write_map` | `repo`, `git_oid`, `map_cbor_b64` | `{written: true}` |
 //! | `git_obj_stream` | `repo`, `direction` = `from_git` (`git_dir`, `oid`) or `to_git` (`git_dir`, `kind`, `size`, `chunks`) | `{kind,size,chunks,oid?}`; payload travels in `git_obj_chunk` frames (≤ 1 MiB) |
@@ -137,6 +137,9 @@ fn export_options(h: &Value) -> Result<ExportOptions> {
     }
     if let Some(fmt) = opt_str(h, "object_format") {
         o.object_format = Some(GitHashKind::parse(fmt)?);
+    }
+    if let Some(include) = h.get("wot_rev_trailer").and_then(Value::as_bool) {
+        o.include_wot_rev_trailer = include;
     }
     Ok(o)
 }

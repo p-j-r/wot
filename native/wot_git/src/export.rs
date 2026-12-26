@@ -5,7 +5,7 @@
 //!   The rebuilt commit's hash and its `git_meta_hash` are both verified.
 //! * **Native** revisions get a deterministic commit: `by.name/email` as author and committer,
 //!   the recorded timestamps, and `Co-authored-by:` (one per `co_authors` entry) plus
-//!   `Wot-Session:` trailers appended to the description.
+//!   `Wot-Session:` (and opt-in `Wot-Rev:`) trailers appended to the description.
 //! * Refs are only ever moved with a compare-and-swap (`--force-with-lease` semantics).
 //! * [`reconcile_direct_push`] implements the `allow_direct_push` forward merge.
 
@@ -107,6 +107,9 @@ pub struct ExportOptions {
     /// Target git object format when initializing or validating a target repository.
     /// `None` auto-detects from `git_map` (defaulting to SHA-1 for native history).
     pub object_format: Option<GitHashKind>,
+    /// Append a `Wot-Rev: blake3:<hex>` trailer to synthesized native commits (default `false`).
+    /// Imported commits rebuilt from `git_map` are never modified.
+    pub include_wot_rev_trailer: bool,
 }
 
 impl ExportOptions {
@@ -119,6 +122,7 @@ impl ExportOptions {
             at: ExportAt::Tip,
             lease: Some(RefLease::FastForward),
             object_format: None,
+            include_wot_rev_trailer: false,
         }
     }
 }
@@ -204,6 +208,7 @@ pub struct Exporter<'a> {
     sink: Option<&'a GitSink>,
     resolver: &'a dyn IdentityResolver,
     hash_kind: GitHashKind,
+    include_wot_rev_trailer: bool,
     commits: HashMap<ObjectId, GitOid>,
     blobs: HashMap<ObjectId, GitOid>,
     trees: HashMap<ObjectId, GitOid>,
@@ -232,6 +237,7 @@ impl<'a> Exporter<'a> {
             sink,
             resolver,
             hash_kind,
+            include_wot_rev_trailer: false,
             commits: HashMap::new(),
             blobs: HashMap::new(),
             trees: HashMap::new(),
@@ -264,6 +270,7 @@ impl<'a> Exporter<'a> {
             sink,
             resolver,
             hash_kind,
+            include_wot_rev_trailer: false,
             commits: HashMap::new(),
             blobs: HashMap::new(),
             trees: HashMap::new(),
@@ -271,6 +278,15 @@ impl<'a> Exporter<'a> {
             synthesized: 0,
             skipped_existing: 0,
         })
+    }
+
+    /// Include a `Wot-Rev: blake3:<hex>` trailer on synthesized native commits.
+    ///
+    /// Imported commits rebuilt from `git_map` are never modified.
+    #[must_use]
+    pub const fn with_wot_rev_trailer(mut self, include: bool) -> Self {
+        self.include_wot_rev_trailer = include;
+        self
     }
 
     /// An imported commit the target repository already holds is reused as is (git writes a
@@ -503,7 +519,7 @@ impl<'a> Exporter<'a> {
 
         // Native revision.
         let tree_oid = self.tree_oid(&rev.tree, b"", &BTreeMap::new())?;
-        let bytes = self.synthesize_commit(&tree_oid, &parent_oids, rev);
+        let bytes = self.synthesize_commit(id, &tree_oid, &parent_oids, rev);
         let oid = self.emit(ObjKind::Commit, &bytes)?;
         self.synthesized += 1;
         Ok(oid)
@@ -512,6 +528,7 @@ impl<'a> Exporter<'a> {
     /// Deterministic commit bytes for a native revision.
     fn synthesize_commit(
         &self,
+        id: &ObjectId,
         tree: &GitOid,
         parents: &[GitOid],
         rev: &RevisionObject,
@@ -539,6 +556,9 @@ impl<'a> Exporter<'a> {
         });
         if let Some(s) = session {
             trailers.push(("Wot-Session".into(), s));
+        }
+        if self.include_wot_rev_trailer {
+            trailers.push(("Wot-Rev".into(), id.to_prefixed_string()));
         }
         let message = format_message_with_trailers(&rev.description, &trailers);
         encode_commit(tree, parents, headers.as_bytes(), message.as_bytes())
@@ -630,6 +650,24 @@ pub fn compute_git_oid_with_hash(
     Exporter::with_hash_kind(store, repo, None, &resolver, hash_kind)?.export_revision(rev)
 }
 
+/// The git OID `rev` would export to under `opts` (respecting `object_format` and
+/// `include_wot_rev_trailer`), without writing anything.
+pub fn compute_git_oid_for_options(
+    store: &dyn StoreBackend,
+    opts: &ExportOptions,
+    rev: &ObjectId,
+) -> Result<GitOid> {
+    validate_repo_id(&opts.repo_id).map_err(|e| GitError::Invalid(e.to_string()))?;
+    let hash_kind = match opts.object_format {
+        Some(k) => k,
+        None => detect_repo_hash_kind(store, &opts.repo_id, rev)?,
+    };
+    let resolver = StoreIdentityResolver(store);
+    Exporter::with_hash_kind(store, &opts.repo_id, None, &resolver, hash_kind)?
+        .with_wot_rev_trailer(opts.include_wot_rev_trailer)
+        .export_revision(rev)
+}
+
 /// Is `anc` reachable from `desc` through commit parents?
 pub fn is_git_ancestor(src: &dyn ObjectSource, anc: &GitOid, desc: &GitOid) -> Result<bool> {
     let mut seen = HashSet::new();
@@ -684,7 +722,8 @@ pub fn export(
         )));
     }
     let resolver = StoreIdentityResolver(store);
-    let mut ex = Exporter::new(store, &opts.repo_id, Some(&sink), &resolver);
+    let mut ex = Exporter::new(store, &opts.repo_id, Some(&sink), &resolver)
+        .with_wot_rev_trailer(opts.include_wot_rev_trailer);
     let tip_git_oid = ex.export_revision(&tip_rev)?;
     let (reused_imported, synthesized, skipped_existing) =
         (ex.reused_imported, ex.synthesized, ex.skipped_existing);

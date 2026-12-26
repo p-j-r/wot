@@ -123,7 +123,7 @@ wot --json bundle import feature.wotbundle --allow-unrelated
 - **`recover <rev> --dry-run` (`RecoverApplyReport`):**
   `dry_run`, `would_mutate`, `recovered_rev`, `change_id`, `change_prefix`, `description`, `applied_files`, `conflicts`, `summary`.
 - **`wot --json verify` (`VerifyReport`):**
-  `ok`, `store_kind`, `objects_scanned`, `segments_checked`, `bao_checked`, `refs_checked`, `ref_log_entries_checked`, `purged_tombstones`, `reachable_objects`, `unreachable_objects`, `warning_count`, `error_count`, `findings`.
+  `ok`, `store_kind`, `objects_scanned`, `segments_checked`, `bao_checked`, `refs_checked`, `ref_log_entries_checked`, `purged_tombstones`, `reachable_objects`, `unreachable_objects`, `warning_count`, `error_count`, `findings`. Note that `--unreachable` flags superseded pre-amend and `wot recover` revisions in active `--plain` workspaces as `unreachable_object` errors; use a clean post-import store for strict zero-unreachable verification, or pass `--check unreachable_object=warn` in active workspaces.
 
 ---
 
@@ -156,7 +156,9 @@ When `wot-git-shim` is installed as `git` in an agent sandbox:
 - **Mutating Git commands fail (`exit 1`):** `commit`, `push`, `pull`, `fetch`, `merge`, `rebase`, `checkout`, `switch`, `reset`, `revert`, `cherry-pick`, `add`, `rm`, `mv`, `stash`, `tag`, `init`, `clone`, `am`, `apply`, `clean`, `gc`, `prune`, `remote`, `config`, `branch`, and `diff --output` are refused inside Wot workspaces with a plain-English `wot` hint. The read-only forms of `tag` and `branch` listed below are the only exceptions.
 - **Read-only metadata queries succeed (`exit 0`):** `rev-parse` (`HEAD`, `@`, `--show-toplevel`, `--is-inside-work-tree`, `--is-bare-repository`, `--git-dir`, `--absolute-git-dir`, `--short`, `--abbrev-ref`, `--symbolic-full-name`), `symbolic-ref [--short] HEAD`, `branch --show-current`, `tag [-l] --contains HEAD`, `tag [-l] --points-at HEAD`, `rev-list --count HEAD`, `status` (`--porcelain`), `log`, `describe`, `show`, `ls-files` (`-z`), and `diff` (`--name-only`, `--stat`, `--quiet`), backed by `WOT_REV`..`WOT_AUTHOR_EMAIL` or live `.wot-ws/shim-state.json`.
 - **Unknown answers fail (`exit 1`):** A query the workspace cannot answer prints nothing to standard output, so build tools use their own fallback. Examples are a commit date without a known commit time, `describe` without `--always` or a tag, and format placeholders such as `%P`.
-- **`$TMPDIR` real-git passthrough:** Invocations targeting genuine Git repositories strictly inside `$TMPDIR` verify every path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` with `O_NOFOLLOW` (no symlinks), strip all `GIT_*` override variables, and execute `real_git_bin` with `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
+- **Static base marker (`.wot-ws/base-rev`):** Build scripts (e.g., Cargo `build.rs` using `cargo:rerun-if-changed`) should watch `.wot-ws/base-rev` rather than `.wot-ws/shim-state.json`; `.wot-ws/base-rev` records only the non-dirty base revision and avoids rebuild loops on working-tree snapshots.
+- **`$TMPDIR` / `%TEMP%` & `[workspace].scratch_paths` real-git passthrough:** Invocations targeting genuine Git repositories strictly inside `$TMPDIR` / `%TEMP%` or a configured `[workspace].scratch_paths` directory (such as Lean `.lake/` vendored package checkouts) verify every path component of `cwd`, `-C`, `--git-dir`, and `--work-tree` with `O_NOFOLLOW` (no symlinks/junctions), strip all `GIT_*` override variables, and execute `real_git_bin` with `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
+- **Git export revision trailers:** `wot-git export --wot-rev-trailer` appends a `Wot-Rev: <rev_id>` trailer to exported Git commits when downstream tooling requires traceability back to Wot revisions.
 
 ### `WOT_AGENT_TOKEN` & Owner-Action Boundaries
 

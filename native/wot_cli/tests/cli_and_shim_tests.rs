@@ -2225,3 +2225,252 @@ fn kek_cli_init_rotate_and_help_schema_parity() {
             .any(|c| c["name"] == "kek" && c["safe_for_agents"] == false)
     );
 }
+
+#[test]
+fn git_shim_configured_scratch_paths_passthrough_and_fail_closed_security() {
+    let td = tempfile::tempdir().unwrap();
+
+    // 1. Seed a real bare git repo in $TMPDIR using wot-git-shim's $TMPDIR passthrough.
+    let src_repo = td.path().join("dep_src");
+    let bare_repo = td.path().join("dep.git");
+    fs::create_dir_all(&src_repo).unwrap();
+    let run_tmp_git = |cwd: &Path, args: &[&str]| {
+        let out = Command::new(shim_bin())
+            .current_dir(cwd)
+            .args(args)
+            .env_remove("WOT_WORKSPACE")
+            .env_remove("WOT_REV")
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "tmpdir git {:?} failed: stdout={} stderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run_tmp_git(&src_repo, &["init"]);
+    run_tmp_git(&src_repo, &["config", "user.name", "Scratch Test"]);
+    run_tmp_git(&src_repo, &["config", "user.email", "scratch@example.com"]);
+    fs::write(src_repo.join("Lakefile.lean"), "-- dep lakefile\n").unwrap();
+    run_tmp_git(&src_repo, &["add", "Lakefile.lean"]);
+    run_tmp_git(&src_repo, &["commit", "-m", "initial dep commit"]);
+    let expected_head = String::from_utf8_lossy(
+        &run_tmp_git(&src_repo, &["rev-parse", "HEAD"]).stdout,
+    )
+    .trim()
+    .to_owned();
+    run_tmp_git(
+        td.path(),
+        &[
+            "clone",
+            "--bare",
+            src_repo.to_str().unwrap(),
+            bare_repo.to_str().unwrap(),
+        ],
+    );
+
+    // 2. Create a Wot workspace configuring `[workspace].scratch_paths = ["formal/math/.lake/"]`.
+    let ws_dir = td.path().join("lean_ws");
+    fs::create_dir_all(ws_dir.join(".wot-ws")).unwrap();
+    fs::create_dir_all(ws_dir.join(".wot")).unwrap();
+    fs::create_dir_all(ws_dir.join("formal/math/src")).unwrap();
+    fs::write(ws_dir.join("formal/math/src/Main.lean"), "def main := ()\n").unwrap();
+    fs::write(
+        ws_dir.join(".wot/config.toml"),
+        "[workspace]\nscratch_paths = [\"formal/math/.lake/\"]\n",
+    )
+    .unwrap();
+    let fake_ws_rev = "1111111111111111111111111111111111111111";
+
+    // 3. Cloning from $TMPDIR bare repo into `formal/math/.lake/packages/dep` MUST succeed
+    // (even when `formal/math/.lake/` does not exist yet and WOT_WORKSPACE/WOT_REV are set).
+    let clone_ok = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args([
+            "clone",
+            bare_repo.to_str().unwrap(),
+            "formal/math/.lake/packages/dep",
+        ])
+        .env("WOT_WORKSPACE", &ws_dir)
+        .env("WOT_REV", fake_ws_rev)
+        .output()
+        .unwrap();
+    assert_eq!(
+        clone_ok.status.code(),
+        Some(0),
+        "scratch clone failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&clone_ok.stdout),
+        String::from_utf8_lossy(&clone_ok.stderr)
+    );
+    let dep_dir = ws_dir.join("formal/math/.lake/packages/dep");
+    assert!(dep_dir.join(".git").is_dir());
+    assert!(dep_dir.join("Lakefile.lean").is_file());
+
+    // 4. `wot-git-shim -C formal/math/.lake/packages/dep status` & `rev-parse HEAD` MUST succeed
+    // and return the REAL dep commit (not fake_ws_rev), even with nested `.git`!
+    for (cwd, args) in [
+        (
+            ws_dir.as_path(),
+            vec!["-C", "formal/math/.lake/packages/dep", "status", "--porcelain"],
+        ),
+        (dep_dir.as_path(), vec!["status", "--porcelain"]),
+    ] {
+        let st = Command::new(shim_bin())
+            .current_dir(cwd)
+            .args(&args)
+            .env("WOT_WORKSPACE", &ws_dir)
+            .env("WOT_REV", fake_ws_rev)
+            .output()
+            .unwrap();
+        assert_eq!(
+            st.status.code(),
+            Some(0),
+            "scratch status {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&st.stderr)
+        );
+    }
+    let dep_head = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["-C", "formal/math/.lake/packages/dep", "rev-parse", "HEAD"])
+        .env("WOT_WORKSPACE", &ws_dir)
+        .env("WOT_REV", fake_ws_rev)
+        .output()
+        .unwrap();
+    assert_eq!(
+        dep_head.status.code(),
+        Some(0),
+        "scratch rev-parse HEAD failed: {}",
+        String::from_utf8_lossy(&dep_head.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&dep_head.stdout).trim(),
+        expected_head
+    );
+
+    // 5. `ls-files` at workspace root must exclude configured `formal/math/.lake/` scratch files.
+    let ls = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args(["ls-files"])
+        .env("WOT_WORKSPACE", &ws_dir)
+        .env("WOT_REV", fake_ws_rev)
+        .output()
+        .unwrap();
+    assert_eq!(ls.status.code(), Some(0));
+    let ls_out = String::from_utf8_lossy(&ls.stdout);
+    assert!(ls_out.contains("formal/math/src/Main.lean"), "{ls_out}");
+    assert!(!ls_out.contains("Lakefile.lean"), "scratch files leaked into ls-files:\n{ls_out}");
+
+    // 6. Non-scratch paths and workspace root MUST STILL FAIL CLOSED (exit 1) for mutating verbs.
+    let clone_non_scratch = Command::new(shim_bin())
+        .current_dir(&ws_dir)
+        .args([
+            "clone",
+            bare_repo.to_str().unwrap(),
+            "formal/math/src/dep",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        clone_non_scratch.status.code(),
+        Some(1),
+        "clone into non-scratch subdir must fail closed"
+    );
+    assert!(!ws_dir.join("formal/math/src/dep").exists());
+
+    for bad_cwd in [ws_dir.as_path(), ws_dir.join("formal/math/src").as_path()] {
+        let commit_bad = Command::new(shim_bin())
+            .current_dir(bad_cwd)
+            .args(["commit", "-m", "nope"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            commit_bad.status.code(),
+            Some(1),
+            "mutating commit in non-scratch dir {} must fail closed",
+            bad_cwd.display()
+        );
+    }
+
+    // 7. Escaping scratch root via `--git-dir`, `--work-tree`, or `..` in `clone` MUST FAIL CLOSED.
+    for escape_args in [
+        vec![
+            "-C",
+            "formal/math/.lake/packages/dep",
+            "--git-dir",
+            "../../../../.wot-ws",
+            "status",
+        ],
+        vec![
+            "-C",
+            "formal/math/.lake/packages/dep",
+            "--work-tree",
+            "../../../..",
+            "status",
+        ],
+        vec![
+            "-C",
+            "formal/math/.lake/packages/dep",
+            "clone",
+            bare_repo.to_str().unwrap(),
+            "../../../src/escaped_dep",
+        ],
+    ] {
+        let esc = Command::new(shim_bin())
+            .current_dir(&ws_dir)
+            .args(&escape_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            esc.status.code(),
+            Some(1),
+            "escape args {:?} must fail closed, got stdout={} stderr={}",
+            escape_args,
+            String::from_utf8_lossy(&esc.stdout),
+            String::from_utf8_lossy(&esc.stderr)
+        );
+    }
+    assert!(!ws_dir.join("formal/math/src/escaped_dep").exists());
+
+    // 8. Symlink escape (`formal/math/.lake/escape -> ws_root`) MUST FAIL CLOSED (exit 1).
+    #[cfg(unix)]
+    {
+        let escape_link = ws_dir.join("formal/math/.lake/escape");
+        std::os::unix::fs::symlink(&ws_dir, &escape_link).unwrap();
+
+        for sym_args in [
+            vec!["-C", "formal/math/.lake/escape", "status"],
+            vec!["-C", "formal/math/.lake/escape", "commit", "-m", "nope"],
+            vec![
+                "clone",
+                bare_repo.to_str().unwrap(),
+                "formal/math/.lake/escape/sneaky_dep",
+            ],
+        ] {
+            let res = Command::new(shim_bin())
+                .current_dir(&ws_dir)
+                .args(&sym_args)
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "symlink escape {:?} must fail closed, got stdout={} stderr={}",
+                sym_args,
+                String::from_utf8_lossy(&res.stdout),
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("symlink"),
+                "expected symlink rejection message for {:?}, got: {stderr}",
+                sym_args
+            );
+        }
+        assert!(!ws_dir.join("sneaky_dep").exists());
+    }
+}

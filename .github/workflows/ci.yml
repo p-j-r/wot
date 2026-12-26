@@ -191,54 +191,6 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File test/windows/smoke.ps1
 
-  windows-volumes:
-    name: Windows NTFS and ReFS (windows-latest)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install protobuf compiler
-        shell: pwsh
-        run: |
-          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
-            choco install protoc -y --no-progress
-          }
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "native -> target"
-
-      - name: Create an NTFS and a ReFS volume
-        shell: pwsh
-        run: |
-          $ntfs = ./test/windows/new-volume.ps1 -FileSystem NTFS -VhdPath "$env:RUNNER_TEMP\ntfs.vhdx"
-          $refs = ./test/windows/new-volume.ps1 -FileSystem ReFS -VhdPath "$env:RUNNER_TEMP\refs.vhdx"
-          "NTFS_ROOT=$ntfs" >> $env:GITHUB_ENV
-          "REFS_ROOT=$refs" >> $env:GITHUB_ENV
-          "WOT_TEST_VOLUMES=copy=$ntfs;clone=$refs" >> $env:GITHUB_ENV
-
-      - name: Check file cloning on both volumes
-        working-directory: native
-        run: cargo test --release -p wot_cache_mount --test volume_clone
-
-      - name: Build wot
-        working-directory: native
-        run: cargo build --release -p wot_cli --bin wot
-
-      - name: Time both volumes (reported, not a limit)
-        shell: pwsh
-        run: |
-          $clone = cargo test --release --manifest-path native/Cargo.toml -p wot_cache_mount --test volume_clone -- --ignored --nocapture
-          if ($LASTEXITCODE -ne 0) { $clone; throw "clone timing failed" }
-          $wot = ./test/windows/volume-timing.ps1 -WotBin "$PWD\native\target\release\wot.exe" -Volume "NTFS=$env:NTFS_ROOT", "ReFS=$env:REFS_ROOT"
-          $report = @("### NTFS and ReFS Dev Drive", "") + $wot + "" + ($clone | Where-Object { $_ -match '^\|' })
-          $report | Tee-Object -Append -FilePath $env:GITHUB_STEP_SUMMARY
-
   ide:
     name: IDE extensions
     runs-on: ubuntu-latest

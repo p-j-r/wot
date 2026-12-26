@@ -67,9 +67,10 @@ use crate::bundle::{
 };
 use crate::daemon::{
     WorkspaceRegistration, WorkstationDaemon, build_tree_from_flat, check_agent_write_path,
-    flatten_tree_entries, is_conflict_sidecar_path, protected_matcher_for_repo, read_change_tip,
-    read_file_nofollow, read_persisted_workspace_runtime, scan_existing_base_entries,
-    short_k_to_z_prefix, sidecar_rel_path,
+    flatten_tree_entries, is_conflict_sidecar_path, load_repo_scratch_paths, merge_scratch_paths,
+    protected_matcher_for_repo, read_change_tip, read_file_nofollow,
+    read_persisted_workspace_runtime, scan_existing_base_entries, short_k_to_z_prefix,
+    sidecar_rel_path,
 };
 use crate::local_ops::{
     ChangeSnapshotState, LocalRestoreOutcome, UndoRedoDryRunReport, WsStateRecord, WsStateSnapshot,
@@ -1501,11 +1502,12 @@ pub async fn open_workspace_plain(
         } else {
             req.acl_deny_prefixes.clone()
         };
-        let scratch_paths = if req.scratch_paths.is_empty() {
+        let base_scratch = if req.scratch_paths.is_empty() {
             saved.scratch_paths.clone()
         } else {
             req.scratch_paths.clone()
         };
+        let scratch_paths = merge_scratch_paths(base_scratch, load_repo_scratch_paths(&req.dir));
         let unmounted_prefixes = saved.unmounted_prefixes.clone();
         let main_seq = if saved.main_seq > 0 {
             saved.main_seq
@@ -1706,6 +1708,7 @@ fn finish_open_workspace(
     };
     write_ws_state(daemon.local_store().as_ref(), &req.ws_id, &ws_state)?;
 
+    let scratch_paths = merge_scratch_paths(req.scratch_paths, load_repo_scratch_paths(&req.dir));
     daemon.register_workspace(WorkspaceRegistration {
         ws_id: req.ws_id.clone(),
         repo_id: req.repo.clone(),
@@ -1713,7 +1716,7 @@ fn finish_open_workspace(
         sparse_paths,
         unmounted_prefixes: unmounted.iter().cloned().collect(),
         acl_deny_prefixes: req.acl_deny_prefixes,
-        scratch_paths: req.scratch_paths,
+        scratch_paths,
         base_entries,
         symlink_fallbacks: report.symlink_fallbacks.clone(),
         main_seq: main_tip_seq,
@@ -2017,7 +2020,7 @@ pub fn switch_change(
         daemon.local_store().as_ref(),
         ws_id,
         target_cid,
-        rev.parents.first().copied(),
+        Some(rev.parents.first().copied().unwrap_or(ObjectId::ZERO)),
     )?;
     sync_working_copy_to_tree(daemon, ws_id, &info.repo_id, target_cid, &rev.tree)?;
     let next = capture_ws_snapshot(daemon, ws_id)?;

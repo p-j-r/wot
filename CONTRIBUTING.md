@@ -8,7 +8,7 @@ If you are looking to **use** `wot` rather than modify Wot itself, start with [`
 
 ## 1. Repository Architecture
 
-Project Wot combines an Erlang/OTP control plane (`wotd`), a 16-crate Rust 2024 native workspace (`native/`), IDE integrations (`ide/`), sample configurations (`config/`), and multi-layer test suites (`test/`).
+Project Wot combines an Erlang/OTP control plane (`wotd`), a 17-crate Rust 2024 native workspace (`native/`), IDE integrations (`ide/`), sample configurations (`config/`), and multi-layer test suites (`test/`).
 
 ### Erlang/OTP Applications (`apps/`)
 
@@ -42,9 +42,10 @@ Defined in [`native/Cargo.toml`](native/Cargo.toml) (`edition = "2024"`, `resolv
 | `wot_tui` | 4 `ratatui` screens (overview, `split`, `resolve`, `review`) |
 | `wot_reapi` | REAPI v2 (`Capabilities`, `ContentAddressableStorage`, `ActionCache`) and `ByteStream` gRPC server (`tonic`) |
 | `wot_cli` | End-user `wot` CLI + TUI + `--plain` mode + `wot-git-shim` |
+| `wot_web` | Isolated HTTP/2 + TLS 1.3 web forge gateway (`wot-web`), SSE live events, WebAuthn FIDO2 passkeys, and optional S3/R2 STREAM AES-256-GCM media |
 
-The 6 compiled binaries staged into `apps/wot_core/priv/bin/` are:
-`wot`, `wot-git-shim`, `wot-engine`, `wot-git`, `wot-node`, and `wot-sandbox-exec`.
+The 6 core binaries staged into `apps/wot_core/priv/bin/` are:
+`wot`, `wot-git-shim`, `wot-engine`, `wot-git`, `wot-node`, and `wot-sandbox-exec` (`wot-web` is built separately via `make build-web`).
 
 ### IDE Extensions, Config & Tests
 
@@ -79,7 +80,7 @@ All primary workflows are defined in the top-level [`Makefile`](Makefile):
 | `make install-cli` | `build-cli` + install to `$(DESTDIR)$(PREFIX)` | Installs `wot`, `wot-git-shim`, bash/zsh/fish completions, and manpages (default `PREFIX=~/.local`) |
 | `make release-server` | `wot_engine` + `wot_git` + `rebar3 as prod release` | Builds server native binaries, stages them into `apps/wot_core/priv/bin/`, and assembles a portable self-contained ERTS `wotd` release |
 | `make lint` | `cargo clippy --all-targets -- -D warnings` + `rebar3 dialyzer` | Strict Rust lints (warnings as errors) and Erlang static analysis |
-| `make test-rust` | `cd native && cargo test --workspace --release` | All unit and integration tests across the 16 Rust crates |
+| `make test-rust` | `cd native && cargo test --workspace --release` | All unit and integration tests across the 17 Rust crates |
 | `make test-erlang` | `rebar3 compile && rebar3 ct --verbose` | All Erlang/OTP Common Test suites under `test/ct/` |
 | `make test-t` | `prove -j4 test/t/t[0-9]*.sh` | Black-box TAP shell suites (`test/t/`) |
 | `make test-git-compat` | `./test/git-compat/run-upstream-corpus.sh --smoke` | Hermetic Git import -> `wot verify --strict --full` -> export -> `git fsck` -> `wot-git-shim` corpus |

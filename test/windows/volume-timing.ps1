@@ -38,36 +38,46 @@ $labels = @()
 foreach ($entry in $Volume) {
     $label, $root = $entry -split "=", 2
     $labels += $label
-    $base = Join-Path $root "wot-timing"
+    $runId = [System.Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $base = Join-Path $root "wot-timing-$runId"
     New-Item -ItemType Directory -Path $base | Out-Null
-    $env:WOT_STATE_DIR = Join-Path $base "state"
-    $ws = Join-Path $base "ws"
-    & $WotBin open --plain $ws | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "wot open failed on $label" }
-    foreach ($d in 0..([int][Math]::Ceiling($Files / 100) - 1)) {
-        $dir = Join-Path $ws "dir$d"
-        New-Item -ItemType Directory -Path $dir | Out-Null
-        foreach ($f in 0..99) {
-            [System.IO.File]::WriteAllText((Join-Path $dir "f$f.txt"), "file $d/$f`n" * 40)
-        }
-    }
-    Push-Location $ws
     try {
-        $edit = { param($i) [System.IO.File]::WriteAllText((Join-Path $ws "dir0\f0.txt"), "edit $i`n") }
-        $none = { }
-        $results = [ordered]@{
-            "First ``wot st`` ($Files new files)" = Measure-Runs 1 $none { & $WotBin st }
-            "``wot st``, nothing changed"         = Measure-Runs $Runs $none { & $WotBin st }
-            "``wot st``, one file edited"         = Measure-Runs $Runs $edit { & $WotBin st }
-            "``wot diff``, one file edited"       = Measure-Runs $Runs $edit { & $WotBin diff }
-            "``wot graph``"                       = Measure-Runs $Runs $none { & $WotBin graph }
+        $env:WOT_STATE_DIR = Join-Path $base "state"
+        $ws = Join-Path $base "ws"
+        & $WotBin open --plain $ws | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "wot open failed on $label" }
+        $created = 0
+        $d = 0
+        while ($created -lt $Files) {
+            $dir = Join-Path $ws "dir$d"
+            New-Item -ItemType Directory -Path $dir | Out-Null
+            $batch = [Math]::Min(100, $Files - $created)
+            for ($f = 0; $f -lt $batch; $f++) {
+                [System.IO.File]::WriteAllText((Join-Path $dir "f$f.txt"), "file $d/$f`n" * 40)
+                $created++
+            }
+            $d++
+        }
+        Push-Location $ws
+        try {
+            $edit = { param($i) [System.IO.File]::WriteAllText((Join-Path $ws "dir0\f0.txt"), "edit $i`n") }
+            $none = { }
+            $results = [ordered]@{
+                "First ``wot st`` ($Files new files)" = Measure-Runs 1 $none { & $WotBin st }
+                "``wot st``, nothing changed"         = Measure-Runs $Runs $none { & $WotBin st }
+                "``wot st``, one file edited"         = Measure-Runs $Runs $edit { & $WotBin st }
+                "``wot diff``, one file edited"       = Measure-Runs $Runs $edit { & $WotBin diff }
+                "``wot graph``"                       = Measure-Runs $Runs $none { & $WotBin graph }
+            }
+        } finally {
+            Pop-Location
+        }
+        foreach ($name in $results.Keys) {
+            if (-not $rows.Contains($name)) { $rows[$name] = @() }
+            $rows[$name] += Format-Times $results[$name]
         }
     } finally {
-        Pop-Location
-    }
-    foreach ($name in $results.Keys) {
-        if (-not $rows.Contains($name)) { $rows[$name] = @() }
-        $rows[$name] += Format-Times $results[$name]
+        Remove-Item -LiteralPath $base -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 

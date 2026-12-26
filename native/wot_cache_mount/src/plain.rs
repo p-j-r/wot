@@ -686,7 +686,7 @@ impl Scanner<'_> {
         let f = match open_nofollow(path) {
             Ok(f) => f,
             Err(e) => {
-                    self.reject(rel, &format!("cannot open without following links: {e}"));
+                self.reject(rel, &format!("cannot open without following links: {e}"));
                 return Ok(());
             }
         };

@@ -307,7 +307,9 @@ Some build tools (such as Cargo `build.rs` scripts using `vergen` or `git descri
 | `WOT_GIT_STATUS_PORCELAIN` | uncommitted changes |
 
   If the commit time is missing, date queries fail. They no longer report 1970-01-01.
-- For temporary Git repositories strictly under `$TMPDIR` (such as Cargo dependency checkouts), `wot-git-shim` verifies every path component with `O_NOFOLLOW`, strips all `GIT_*` override variables, and invokes `real_git_bin` with hardened flags (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`).
+- For Cargo `build.rs` or incremental build triggers, point `cargo:rerun-if-changed=.wot-ws/base-rev` at `.wot-ws/base-rev` instead of `.wot-ws/shim-state.json`. `.wot-ws/base-rev` is a static, non-dirty base marker that updates only when the workspace base revision changes, avoiding rebuilds on ordinary working-tree dirty snapshots.
+- For temporary or vendored Git repositories strictly under `$TMPDIR` / `%TEMP%` or a configured `[workspace].scratch_paths` directory (such as Cargo dependency checkouts or Lean `.lake/` package checkouts), `wot-git-shim` verifies every path component with `O_NOFOLLOW` (rejecting symlinks and junctions), strips all `GIT_*` override variables, and invokes `real_git_bin` with hardened flags (`core.fsmonitor=false`, `core.hooksPath=/dev/null`, `protocol.ext.allow=never`).
+- When exporting Wot history to Git for downstream traceability, pass `--wot-rev-trailer` to `wot-git export` to append a `Wot-Rev: <rev_id>` trailer to exported Git commit messages.
 
 ---
 
@@ -346,6 +348,8 @@ wot verify --store ~/.local/state/wot/local_store --json
 ```
 
 You can persist check severity overrides (`ignore`, `warn`, or `error`) under `[verify]` in `.wot/config.toml`. Fatal corruption checks (`bad_pack_header`, `bad_record_crc`, `bad_compression`, `bad_blake3`, `bad_bao`, `missing_object`, `broken_ref_log_chain`, `index_mismatch`, `invalid_cbor`, `invalid_object_tag`) cannot be downgraded.
+
+Note on `--unreachable`: in active `--plain` workspaces, superseded pre-amend and `wot recover` revisions remain in the local store and are reported as `unreachable_object` errors by `wot verify --local --unreachable`. Run `--unreachable` against a clean post-import store for zero-unreachable checks, or downgrade it in active workspaces with `--check unreachable_object=warn` (or under `[verify]` in `.wot/config.toml`).
 
 ---
 

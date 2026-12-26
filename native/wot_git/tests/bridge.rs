@@ -1301,3 +1301,389 @@ fn import_rejects_unexpected_rewind_and_divergence_on_known_main_tip() {
     let rep_allow = import_path(&store, &repo_dir, &safe_allow).unwrap();
     assert!(rep_allow.diverged.is_some());
 }
+
+#[test]
+fn fjall_pack_store_cli_import_map_export_and_serve() {
+    use std::io::{Cursor, Write};
+    use std::process::{Command, Stdio};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store_dir = tmp.path().join("pack_store");
+    {
+        let pack = wot_store::FjallPackStore::open(&store_dir).unwrap();
+        drop(pack);
+    }
+    assert!(store_dir.join("fjall").exists());
+    assert!(store_dir.join("packs").exists());
+
+    let bin = env!("CARGO_BIN_EXE_wot-git");
+    let run_cli = |args: &[&str]| -> serde_json::Value {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "wot-git {args:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let store_str = store_dir.to_str().unwrap();
+    let bundle_path = fixture("basic_history.bundle");
+    let bundle_str = bundle_path.to_str().unwrap();
+
+    // 1. CLI import auto-detects FjallPackStore.
+    let imp = run_cli(&[
+        "import", "--store", store_str, "--repo", REPO, "--source", bundle_str,
+    ]);
+    assert_eq!(imp["imported"], 8);
+    let tip_git_oid = imp["tip_git_oid"].as_str().unwrap().to_owned();
+    let tip_rev = imp["tip_rev"].as_str().unwrap().to_owned();
+
+    // 2. CLI map auto-detects FjallPackStore.
+    let map = run_cli(&["map", "--store", store_str, "--repo", REPO, &tip_git_oid]);
+    assert_eq!(map["found"], true);
+    assert_eq!(map["wot_id"], tip_rev);
+
+    // 3. CLI export auto-detects FjallPackStore and produces byte-identical history.
+    let target = tmp.path().join("exported_pack.git");
+    let exp = run_cli(&[
+        "export",
+        "--store",
+        store_str,
+        "--repo",
+        REPO,
+        "--target",
+        target.to_str().unwrap(),
+    ]);
+    assert_eq!(exp["tip_git_oid"], tip_git_oid);
+    let original = GitSource::open(&bundle_path).unwrap();
+    let exported = GitSource::open(&target).unwrap();
+    let tip_oid = parse_oid(&tip_git_oid).unwrap();
+    assert_eq!(
+        original.read(&tip_oid).unwrap(),
+        exported.read(&tip_oid).unwrap()
+    );
+    assert_eq!(
+        assert_reachable(&original, &tip_oid),
+        assert_reachable(&exported, &tip_oid)
+    );
+
+    // 4. `wot-git serve` auto-detects FjallPackStore over framed stdin/stdout.
+    let limits = wot_proto::FrameLimits::default();
+    let frame_bytes = wot_proto::Frame::from_header(
+        &serde_json::json!({
+            "v": 1,
+            "req_id": "pack-map",
+            "op": "git_read_map",
+            "repo": REPO,
+            "git_oid": tip_git_oid,
+        }),
+        Vec::new(),
+        limits,
+    )
+    .unwrap()
+    .encode(limits)
+    .unwrap();
+    let mut child = Command::new(bin)
+        .args(["serve", "--store", store_str])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&frame_bytes).unwrap();
+    drop(child.stdin.take());
+    let serve_out = child.wait_with_output().unwrap();
+    assert!(
+        serve_out.status.success(),
+        "wot-git serve failed: {}",
+        String::from_utf8_lossy(&serve_out.stderr)
+    );
+    let mut cur = Cursor::new(&serve_out.stdout);
+    let reply = wot_proto::read_frame(&mut cur, limits).unwrap().unwrap();
+    let hdr = reply.header_value().unwrap();
+    assert_eq!(hdr["ok"], true);
+    assert_eq!(hdr["data"]["found"], true);
+    assert_eq!(hdr["data"]["wot_id"], tip_rev);
+
+    // 5. While another writer holds the FjallPackStore lock, `wot-git` fails cleanly without panic.
+    let held = wot_store::FjallPackStore::open(&store_dir).unwrap();
+    let locked = Command::new(bin)
+        .args(["map", "--store", store_str, "--repo", REPO, &tip_git_oid])
+        .output()
+        .unwrap();
+    assert!(!locked.status.success());
+    let err_json: serde_json::Value = serde_json::from_slice(&locked.stderr).unwrap();
+    assert_eq!(err_json["ok"], false);
+    assert!(err_json["err"]["msg"].as_str().is_some());
+
+    // Data really lives in FjallPackStore (not LooseStore).
+    assert_eq!(read_main_seq(&held, REPO).unwrap().len(), 6);
+    assert!(!store_dir.join("objects").exists());
+}
+
+#[test]
+fn wot_rev_trailer_opt_in_native_commits_preserves_imported_and_modes() {
+    use std::process::Command;
+
+    let (dir, store) = new_store();
+    let rep = import_bundle(&store, "basic_history.bundle");
+    let original = GitSource::open(&fixture("basic_history.bundle")).unwrap();
+
+    // Build a native revision with both 100644 (File) and 100755 (Exec) entries.
+    let plain_blob = store
+        .put_model_object(&WotObject::Blob(wot_model::BlobObject::Inline(
+            b"plain content\n".to_vec(),
+        )))
+        .unwrap();
+    let exec_blob = store
+        .put_model_object(&WotObject::Blob(wot_model::BlobObject::Inline(
+            b"#!/bin/sh\necho hi\n".to_vec(),
+        )))
+        .unwrap();
+    let native_tree = store
+        .put_model_object(&WotObject::Tree(
+            TreeObject::new(
+                vec![
+                    TreeEntry {
+                        name: b"plain.txt".to_vec(),
+                        kind: EntryKind::File,
+                        id: EntryId::Wot(plain_blob),
+                        size: 14,
+                    },
+                    TreeEntry {
+                        name: b"script.sh".to_vec(),
+                        kind: EntryKind::Exec,
+                        id: EntryId::Wot(exec_blob),
+                        size: 18,
+                    },
+                ],
+                None,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+
+    let make_native = |parent, desc: &str, seed: &[u8], ts: i64| RevisionObject {
+        tree: native_tree,
+        parents: vec![parent],
+        changed: vec![],
+        change_id: wot_git::meta::derive_change_id_from(seed),
+        description: desc.into(),
+        by: ByChain::user("alice", "Alice Native", "alice@wot.local"),
+        provenance: Provenance {
+            goal_id: None,
+            session_id: Some("sess-7".into()),
+            turn: Some(1),
+        },
+        timestamps: Timestamps {
+            author_ns: ts,
+            author_tz_min: 0,
+            commit_ns: ts,
+            commit_tz_min: 0,
+        },
+        git_meta_hash: None,
+        co_authors: vec![],
+        predecessors: vec![],
+        git_author: None,
+    };
+
+    let native1_id = store
+        .put_model_object(&WotObject::Revision(make_native(
+            rep.tip_rev,
+            "Native commit one\n",
+            b"wot-rev-trailer-1",
+            1_800_001_000_000_000_000,
+        )))
+        .unwrap();
+    let mut batch = wot_store::WriteBatch::new();
+    batch.put(
+        KvPartition::MainSeq,
+        wot_git::meta::main_seq_key(REPO, 7).unwrap(),
+        wot_git::meta::main_seq_value(&native1_id, &native_tree, 0),
+    );
+    store.kv_write_batch(batch).unwrap();
+
+    // 1. Default ExportOptions leaves `include_wot_rev_trailer = false` and `RefLease::FastForward`.
+    let default_opts = ExportOptions::new(REPO);
+    assert!(!default_opts.include_wot_rev_trailer);
+    assert_eq!(default_opts.lease, Some(RefLease::FastForward));
+    let target_default = dir.path().join("default.git");
+    let exp_default = export(&store, &default_opts, &target_default).unwrap();
+    let src_default = GitSource::open(&target_default).unwrap();
+    let (_, default_commit_bytes) = src_default.read(&exp_default.tip_git_oid).unwrap();
+    let default_commit_text = String::from_utf8(default_commit_bytes).unwrap();
+    assert!(default_commit_text.contains("Wot-Session: sess-7\n"));
+    assert!(!default_commit_text.contains("Wot-Rev:"));
+    let default_entries = tree_entries(&src_default, &exp_default.tip_git_oid);
+    assert_eq!(
+        default_entries
+            .iter()
+            .find(|e| e.name == b"plain.txt")
+            .unwrap()
+            .mode,
+        0o100_644
+    );
+    assert_eq!(
+        default_entries
+            .iter()
+            .find(|e| e.name == b"script.sh")
+            .unwrap()
+            .mode,
+        0o100_755
+    );
+
+    // 2. Opt-in `include_wot_rev_trailer = true` emits `Wot-Rev: blake3:<hex>` on native commits,
+    //    preserves 100644/100755 modes, and leaves every imported commit bit-identical.
+    let mut trailer_opts = ExportOptions::new(REPO);
+    trailer_opts.include_wot_rev_trailer = true;
+    assert_eq!(trailer_opts.lease, Some(RefLease::FastForward));
+    let target_trailer = dir.path().join("trailer.git");
+    let exp_trailer = export(&store, &trailer_opts, &target_trailer).unwrap();
+    assert_eq!(exp_trailer.reused_imported, 8);
+    assert_eq!(exp_trailer.synthesized, 1);
+    assert_ne!(exp_trailer.tip_git_oid, exp_default.tip_git_oid);
+    assert_eq!(
+        wot_git::export::compute_git_oid_for_options(&store, &trailer_opts, &native1_id).unwrap(),
+        exp_trailer.tip_git_oid
+    );
+
+    let src_trailer = GitSource::open(&target_trailer).unwrap();
+    for (git_oid, _) in &rep.commits {
+        assert_eq!(
+            original.read(git_oid).unwrap(),
+            src_trailer.read(git_oid).unwrap(),
+            "imported commit {} must remain bit-identical with include_wot_rev_trailer=true",
+            oid_hex(git_oid)
+        );
+    }
+    let (_, trailer_commit_bytes) = src_trailer.read(&exp_trailer.tip_git_oid).unwrap();
+    let trailer_commit_text = String::from_utf8(trailer_commit_bytes).unwrap();
+    let expected_trailer = format!("Wot-Rev: {}\n", native1_id.to_prefixed_string());
+    assert!(
+        trailer_commit_text.contains(&format!("Wot-Session: sess-7\n{expected_trailer}")),
+        "{trailer_commit_text}"
+    );
+    let trailer_entries = tree_entries(&src_trailer, &exp_trailer.tip_git_oid);
+    assert_eq!(
+        trailer_entries
+            .iter()
+            .find(|e| e.name == b"plain.txt")
+            .unwrap()
+            .mode,
+        0o100_644
+    );
+    assert_eq!(
+        trailer_entries
+            .iter()
+            .find(|e| e.name == b"script.sh")
+            .unwrap()
+            .mode,
+        0o100_755
+    );
+
+    // 3. Fast-forward lease works with a second native commit, and rejects non-FF mismatches.
+    let native2_id = store
+        .put_model_object(&WotObject::Revision(make_native(
+            native1_id,
+            "Native commit two\n",
+            b"wot-rev-trailer-2",
+            1_800_002_000_000_000_000,
+        )))
+        .unwrap();
+    let mut batch2 = wot_store::WriteBatch::new();
+    batch2.put(
+        KvPartition::MainSeq,
+        wot_git::meta::main_seq_key(REPO, 8).unwrap(),
+        wot_git::meta::main_seq_value(&native2_id, &native_tree, 0),
+    );
+    store.kv_write_batch(batch2).unwrap();
+
+    // Fast-forward on `target_trailer` with `include_wot_rev_trailer = true` succeeds.
+    let exp_trailer2 = export(&store, &trailer_opts, &target_trailer).unwrap();
+    let src_trailer2 = GitSource::open(&target_trailer).unwrap();
+    let (_, c2_bytes) = src_trailer2.read(&exp_trailer2.tip_git_oid).unwrap();
+    let c2_parsed = parse_commit(&c2_bytes).unwrap();
+    assert_eq!(c2_parsed.parents, vec![exp_trailer.tip_git_oid]);
+    let c2_text = String::from_utf8(c2_bytes).unwrap();
+    assert!(
+        c2_text.contains(&format!("Wot-Rev: {}\n", native2_id.to_prefixed_string())),
+        "{c2_text}"
+    );
+    // Non-FF default export onto `target_trailer` is rejected by RefLease::FastForward.
+    assert!(matches!(
+        export(&store, &ExportOptions::new(REPO), &target_trailer),
+        Err(GitError::LeaseRejected(_))
+    ));
+
+    // 4. Worker `git_export` honors `"wot_rev_trailer": true` and defaults to `false`.
+    let target_worker = dir.path().join("worker_trailer.git");
+    let worker_res = wot_git::dispatch_git_op(
+        &store,
+        &serde_json::json!({
+            "op": "git_export",
+            "repo": REPO,
+            "target": target_worker,
+            "wot_rev_trailer": true,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        worker_res["tip_git_oid"].as_str().unwrap(),
+        oid_hex(&exp_trailer2.tip_git_oid)
+    );
+
+    // 5. CLI `--wot-rev-trailer` (both `--dry-run` and real export) matches the library result.
+    let bin = env!("CARGO_BIN_EXE_wot-git");
+    let store_path = dir.path().join("store");
+    let dry_out = Command::new(bin)
+        .args([
+            "export",
+            "--store",
+            store_path.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--target",
+            dir.path().join("unused.git").to_str().unwrap(),
+            "--dry-run",
+            "--wot-rev-trailer",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(
+        dry_json["tip_git_oid"].as_str().unwrap(),
+        oid_hex(&exp_trailer2.tip_git_oid)
+    );
+
+    let target_cli = dir.path().join("cli_trailer.git");
+    let cli_out = Command::new(bin)
+        .args([
+            "export",
+            "--store",
+            store_path.to_str().unwrap(),
+            "--repo",
+            REPO,
+            "--target",
+            target_cli.to_str().unwrap(),
+            "--wot-rev-trailer",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json: serde_json::Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+    assert_eq!(
+        cli_json["tip_git_oid"].as_str().unwrap(),
+        oid_hex(&exp_trailer2.tip_git_oid)
+    );
+}

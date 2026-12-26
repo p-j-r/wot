@@ -2,21 +2,29 @@
 //! inspection / test CLI subcommands.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
-use wot_git::export::{
-    ExportOptions, RefLease, compute_git_oid, compute_git_oid_with_hash, export,
-};
+use wot_git::export::{ExportOptions, RefLease, compute_git_oid_for_options, export};
 use wot_git::import::{ImportOptions, import_path, read_map_entry};
 use wot_git::meta::ImportIdentity;
 use wot_git::sanitize::{QuarantineContext, check_direct_push};
 use wot_git::source::GitSource;
 use wot_git::worker::{inspect_source, parse_at, serve};
 use wot_git::{GitError, GitHashKind, GitOid, parse_oid};
-use wot_store::{LooseStore, StoreBackend};
+use wot_store::{FjallPackStore, LooseStore, StoreBackend};
+
+/// Auto-detect store backend (`FjallPackStore` vs `LooseStore`) matching
+/// `wot_store::verify::verify_store_path`.
+fn open_store(path: &Path) -> Result<Box<dyn StoreBackend>, GitError> {
+    if path.join("fjall").exists() || path.join("packs").exists() {
+        Ok(Box::new(FjallPackStore::open(path)?))
+    } else {
+        Ok(Box::new(LooseStore::open(path)?))
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -33,7 +41,7 @@ struct Cli {
 enum Cmd {
     /// Run as a §2.2 framed worker on stdin/stdout.
     Serve {
-        /// Wot object store (`LooseStore`) directory.
+        /// Wot object store (`LooseStore` or `FjallPackStore`) directory.
         #[arg(long)]
         store: PathBuf,
     },
@@ -85,6 +93,9 @@ enum Cmd {
         /// Print the git OID without writing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Append a `Wot-Rev: blake3:<hex>` trailer to synthesized native commits.
+        #[arg(long)]
+        wot_rev_trailer: bool,
     },
     /// Scan a repository/bundle against §4.3 without importing.
     Inspect {
@@ -131,7 +142,7 @@ fn run(cli: Cli) -> Result<Value, GitError> {
             owner_name,
             owner_email,
         } => {
-            let store = LooseStore::open(store)?;
+            let store = open_store(&store)?;
             let mut o = ImportOptions::new(repo);
             o.branch = branch;
             o.incremental = !full;
@@ -142,7 +153,7 @@ fn run(cli: Cli) -> Result<Value, GitError> {
                 owner_email,
                 ..ImportIdentity::default()
             };
-            Ok(import_path(&store, &source, &o)?.to_json())
+            Ok(import_path(store.as_ref(), &source, &o)?.to_json())
         }
         Cmd::Export {
             store,
@@ -154,10 +165,12 @@ fn run(cli: Cli) -> Result<Value, GitError> {
             objects_only,
             object_format,
             dry_run,
+            wot_rev_trailer,
         } => {
-            let store = LooseStore::open(store)?;
+            let store = open_store(&store)?;
             let mut o = ExportOptions::new(repo.clone());
             o.ref_name = ref_name;
+            o.include_wot_rev_trailer = wot_rev_trailer;
             if let Some(a) = at {
                 o.at = parse_at(&a)?;
             }
@@ -165,11 +178,8 @@ fn run(cli: Cli) -> Result<Value, GitError> {
                 o.object_format = Some(GitHashKind::parse(&fmt)?);
             }
             if dry_run {
-                let (rev, _) = wot_git::export::resolve_at(&store, &repo, &o.at)?;
-                let oid = match o.object_format {
-                    Some(k) => compute_git_oid_with_hash(&store, &repo, &rev, k)?,
-                    None => compute_git_oid(&store, &repo, &rev)?,
-                };
+                let (rev, _) = wot_git::export::resolve_at(store.as_ref(), &repo, &o.at)?;
+                let oid = compute_git_oid_for_options(store.as_ref(), &o, &rev)?;
                 return Ok(
                     json!({"tip_rev": rev.to_prefixed_string(), "tip_git_oid": wot_git::oid_hex(&oid)}),
                 );
@@ -182,7 +192,7 @@ fn run(cli: Cli) -> Result<Value, GitError> {
                     None => RefLease::FastForward,
                 })
             };
-            Ok(export(&store, &o, &target)?.to_json())
+            Ok(export(store.as_ref(), &o, &target)?.to_json())
         }
         Cmd::Inspect { path, branch } => inspect_source(&path, branch.as_deref()),
         Cmd::CheckPush {
@@ -200,10 +210,10 @@ fn run(cli: Cli) -> Result<Value, GitError> {
             } else {
                 "refs/heads/main".into()
             };
-            let store = store.map(LooseStore::open).transpose()?;
+            let store = store.as_deref().map(open_store).transpose()?;
             let known = |o: &GitOid| {
                 store.as_ref().is_some_and(|s| {
-                    read_map_entry(s as &dyn StoreBackend, &repo, o)
+                    read_map_entry(s.as_ref(), &repo, o)
                         .ok()
                         .flatten()
                         .is_some()
@@ -221,9 +231,9 @@ fn run(cli: Cli) -> Result<Value, GitError> {
             repo,
             git_oid,
         } => {
-            let store = LooseStore::open(store)?;
+            let store = open_store(&store)?;
             let oid = parse_oid(&git_oid)?;
-            Ok(match read_map_entry(&store, &repo, &oid)? {
+            Ok(match read_map_entry(store.as_ref(), &repo, &oid)? {
                 Some(e) => json!({
                     "found": true,
                     "wot_id": e.wot_id.to_prefixed_string(),
@@ -242,7 +252,7 @@ fn run(cli: Cli) -> Result<Value, GitError> {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Cmd::Serve { store } = &cli.cmd {
-        let store = match LooseStore::open(store) {
+        let store = match open_store(store) {
             Ok(s) => s,
             Err(e) => {
                 eprintln!("wot-git: cannot open store: {e}");
@@ -253,7 +263,7 @@ fn main() -> ExitCode {
         let stdout = io::stdout();
         let mut r = stdin.lock();
         let mut w = stdout.lock();
-        return match serve(&store, &mut r, &mut w) {
+        return match serve(store.as_ref(), &mut r, &mut w) {
             Ok(_) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("wot-git: protocol error: {e}");

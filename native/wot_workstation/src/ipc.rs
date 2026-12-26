@@ -1821,6 +1821,213 @@ fn verify_windows_pipe_peer(
     }
 }
 
+#[cfg(any(windows, test))]
+pub(crate) fn append_windows_arg_wide(arg: &[u16], out: &mut Vec<u16>) -> std::io::Result<()> {
+    if arg.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows command-line argument contains interior NUL",
+        ));
+    }
+    const SPACE: u16 = b' ' as u16;
+    const TAB: u16 = b'\t' as u16;
+    const NEWLINE: u16 = b'\n' as u16;
+    const VTAB: u16 = 0x0b;
+    const QUOTE: u16 = b'"' as u16;
+    const BACKSLASH: u16 = b'\\' as u16;
+
+    let needs_quotes = arg.is_empty()
+        || arg
+            .iter()
+            .any(|&c| matches!(c, SPACE | TAB | NEWLINE | VTAB | QUOTE));
+    if !needs_quotes {
+        out.extend_from_slice(arg);
+        return Ok(());
+    }
+
+    out.push(QUOTE);
+    let mut backslashes = 0usize;
+    for &c in arg {
+        if c == BACKSLASH {
+            backslashes += 1;
+        } else if c == QUOTE {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push(BACKSLASH);
+            }
+            out.push(QUOTE);
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push(BACKSLASH);
+            }
+            out.push(c);
+            backslashes = 0;
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push(BACKSLASH);
+    }
+    out.push(QUOTE);
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_cmdline_wide(
+    exe: &[u16],
+    args: &[Vec<u16>],
+) -> std::io::Result<Vec<u16>> {
+    let mut out = Vec::new();
+    append_windows_arg_wide(exe, &mut out)?;
+    for arg in args {
+        out.push(b' ' as u16);
+        append_windows_arg_wide(arg, &mut out)?;
+    }
+    out.push(0);
+    Ok(out)
+}
+
+#[cfg(any(windows, test))]
+fn windows_env_sort_key(wide: &[u16]) -> Vec<u16> {
+    String::from_utf16_lossy(wide)
+        .to_uppercase()
+        .encode_utf16()
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_windows_env_block_wide(
+    base_env: &[(Vec<u16>, Vec<u16>)],
+    envs_set: &[(String, Vec<u16>)],
+    envs_remove: &[&str],
+) -> std::io::Result<Vec<u16>> {
+    let remove_keys: Vec<Vec<u16>> = envs_remove
+        .iter()
+        .map(|k| k.to_uppercase().encode_utf16().collect())
+        .collect();
+
+    let mut merged: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = Vec::with_capacity(base_env.len() + envs_set.len());
+    for (k, v) in base_env {
+        if k.is_empty() || k.contains(&0) || v.contains(&0) {
+            continue;
+        }
+        let sort_key = windows_env_sort_key(k);
+        if remove_keys.iter().any(|rk| rk == &sort_key) {
+            continue;
+        }
+        merged.retain(|(existing_sk, _, _)| existing_sk != &sort_key);
+        merged.push((sort_key, k.clone(), v.clone()));
+    }
+
+    for (k, v) in envs_set {
+        let k_wide: Vec<u16> = k.encode_utf16().collect();
+        if k_wide.is_empty()
+            || k_wide.contains(&0)
+            || k_wide.contains(&(b'=' as u16))
+            || v.contains(&0)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid Windows environment variable key or value for `{k}`"),
+            ));
+        }
+        let sort_key = windows_env_sort_key(&k_wide);
+        merged.retain(|(existing_sk, _, _)| existing_sk != &sort_key);
+        merged.push((sort_key, k_wide, v.clone()));
+    }
+
+    merged.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut block = Vec::new();
+    for (_, k, v) in merged {
+        block.extend_from_slice(&k);
+        block.push(b'=' as u16);
+        block.extend_from_slice(&v);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    Ok(block)
+}
+
+/// Spawn a detached background process on Windows with `bInheritHandles = FALSE` so the child
+/// never inherits parent stdout/stderr pipes (preventing callers such as PowerShell, Python, or
+/// `std::process::Command::output` from hanging until the background daemon exits).
+#[cfg(windows)]
+pub fn spawn_detached_no_inherit(
+    exe: &Path,
+    args: &[std::ffi::OsString],
+    envs_set: &[(String, std::ffi::OsString)],
+    envs_remove: &[&str],
+) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+        DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW,
+    };
+
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().collect();
+    if exe_wide.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Windows executable path contains interior NUL",
+        ));
+    }
+    let mut app_name_wide = exe_wide.clone();
+    app_name_wide.push(0);
+
+    let args_wide: Vec<Vec<u16>> = args
+        .iter()
+        .map(|a| a.encode_wide().collect())
+        .collect();
+    let mut cmdline = build_windows_cmdline_wide(&exe_wide, &args_wide)?;
+
+    let base_env: Vec<(Vec<u16>, Vec<u16>)> = std::env::vars_os()
+        .map(|(k, v)| (k.encode_wide().collect(), v.encode_wide().collect()))
+        .collect();
+    let set_wide: Vec<(String, Vec<u16>)> = envs_set
+        .iter()
+        .map(|(k, v)| (k.clone(), v.encode_wide().collect()))
+        .collect();
+    let env_block = build_windows_env_block_wide(&base_env, &set_wide, envs_remove)?;
+
+    let flags =
+        CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT;
+
+    // SAFETY: `app_name_wide` and `cmdline` are NUL-terminated UTF-16 (`cmdline` is mutable as
+    // required by `CreateProcessW`), `env_block` is double-NUL-terminated UTF-16, and `si`/`pi`
+    // are properly zero-initialized with `si.cb` set.
+    unsafe {
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            app_name_wide.as_ptr(),
+            cmdline.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0, // FALSE: do NOT inherit any parent handles (pipes, sockets, files)
+            flags,
+            env_block.as_ptr().cast(),
+            std::ptr::null(),
+            &si,
+            &mut pi,
+        );
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if !pi.hThread.is_null() {
+            let _ = CloseHandle(pi.hThread);
+        }
+        if !pi.hProcess.is_null() {
+            let _ = CloseHandle(pi.hProcess);
+        }
+    }
+    Ok(())
+}
+
 /// Silence unused `WireError` import warning when only `WireErrorCode` is used directly.
 #[allow(dead_code)]
 fn _wire_err_ref(_: &WireError) {}
@@ -2064,5 +2271,80 @@ mod tests {
         assert!(activity.idle_duration() < Duration::from_secs(5));
 
         srv.shutdown().await;
+    }
+
+    #[test]
+    fn windows_cmdline_quoting_handles_spaces_quotes_and_trailing_backslashes() {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        let decode = |w: &[u16]| -> String {
+            assert_eq!(w.last(), Some(&0), "must be NUL-terminated");
+            String::from_utf16(&w[..w.len() - 1]).unwrap()
+        };
+
+        let cmd = build_windows_cmdline_wide(
+            &wide(r"C:\Program Files\Wot\wot.exe"),
+            &[
+                wide("_daemon"),
+                wide("--plain-ws"),
+                wide(r"C:\Users\Alice Smith\my repo\"),
+                wide(r#"msg "quoted" \"edge\"\\"#),
+                wide(""),
+                wide(r"plain\path\no_spaces"),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            decode(&cmd),
+            concat!(
+                r#""C:\Program Files\Wot\wot.exe" "#,
+                r#"_daemon "#,
+                r#"--plain-ws "#,
+                r#""C:\Users\Alice Smith\my repo\\" "#,
+                r#""msg \"quoted\" \\\"edge\\\"\\\\" "#,
+                r#""" "#,
+                r#"plain\path\no_spaces"#,
+            )
+        );
+
+        let bad = build_windows_cmdline_wide(&wide("wot.exe"), &[vec![b'a' as u16, 0, b'b' as u16]]);
+        assert!(bad.is_err(), "interior NUL must be rejected");
+    }
+
+    #[test]
+    fn windows_env_block_merges_case_insensitively_and_sorts() {
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        let base = vec![
+            (wide("Path"), wide(r"C:\Windows\System32")),
+            (wide("WOT_AGENT_TOKEN"), wide("secret")),
+            (wide("wot_state_dir"), wide(r"C:\old")),
+            (wide("WOT_BRAIN_ADDR"), wide("127.0.0.1:9443")),
+            (wide("ALPHA"), wide("1")),
+        ];
+        let set = vec![
+            ("WOT_STATE_DIR".to_owned(), wide(r"C:\new\state")),
+            ("WOT_LOCAL_STORE_DIR".to_owned(), wide(r"C:\new\store")),
+        ];
+        let remove = ["wot_agent_token", "WOT_BRAIN_ADDR"];
+
+        let block = build_windows_env_block_wide(&base, &set, &remove).unwrap();
+        assert!(block.ends_with(&[0, 0]), "must end with double NUL");
+        let entries: Vec<String> = block[..block.len() - 2]
+            .split(|&c| c == 0)
+            .map(|slice| String::from_utf16(slice).unwrap())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                "ALPHA=1".to_owned(),
+                r"Path=C:\Windows\System32".to_owned(),
+                r"WOT_LOCAL_STORE_DIR=C:\new\store".to_owned(),
+                r"WOT_STATE_DIR=C:\new\state".to_owned(),
+            ]
+        );
+
+        // Empty env block is still double-NUL terminated.
+        let empty = build_windows_env_block_wide(&[], &[], &[]).unwrap();
+        assert_eq!(empty, vec![0, 0]);
     }
 }

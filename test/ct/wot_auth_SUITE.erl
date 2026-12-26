@@ -915,46 +915,67 @@ t_day1_web_auth_and_events_bridge(Config) ->
 
     %% Direct TLS :9443 MUST reject `WebTok` even if `"channel": "web"` is sent in header!
     {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
-    {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
     try
         [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
             wot_ct_helpers:wire_call(TlsSock, #{
                 <<"v">> => 1, <<"req_id">> => <<"tls-web-reject">>,
                 <<"op">> => <<"auth_me">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
-            }, <<>>),
-
-        %% Local Unix socket with `"channel": "web"` (used by `wot-web`) validates cleanly!
-        [{#{<<"ok">> := true, <<"data">> := MeData}, <<>>}] =
-            wot_ct_helpers:wire_call(UnixSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"unix-web-me">>,
-                <<"op">> => <<"auth_me">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
-            }, <<>>),
-        ?assertEqual(Csrf1, maps:get(<<"csrf_token">>, MeData)),
-        ?assertEqual(1, maps:get(<<"channel_u8">>, MeData)),
-
-        %% `events_since` returns filtered events cleanly.
-        ok = wot_events:clear_events(),
-        ok = wot_events:emit(change_landed, #{<<"repo">> => <<"r1">>, <<"change_id">> => <<"c1">>, <<"affected_paths">> => [<<"a.txt">>]}),
-        [{#{<<"ok">> := true, <<"data">> := #{<<"events">> := Evs, <<"head_seq">> := 1}}, <<>>}] =
-            wot_ct_helpers:wire_call(UnixSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"ev1">>,
-                <<"op">> => <<"events_since">>, <<"token">> => WebTok, <<"channel">> => <<"web">>,
-                <<"args">> => #{<<"after_seq">> => 0, <<"repo">> => <<"r1">>}
-            }, <<>>),
-        ?assertEqual(1, length(Evs)),
-
-        %% `web_logout_all` revokes ALL sessions (both CLI & web) for Alice.
-        [{#{<<"ok">> := true}, <<>>}] =
-            wot_ct_helpers:wire_call(UnixSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"lo-all">>,
-                <<"op">> => <<"web_logout_all">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
-            }, <<>>),
-        ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WebTok, web)),
-        ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(AliceTok, cli))
+            }, <<>>)
     after
-        wot_ct_helpers:transport_close(TlsSock),
-        wot_ct_helpers:transport_close(UnixSock)
+        wot_ct_helpers:transport_close(TlsSock)
     end,
+
+    case os:type() of
+        {win32, nt} ->
+            %% Windows disables Unix domain sockets by default (`wot_api_sup:init/1`);
+            %% verify the web-channel `auth_me`, `events_since`, and `web_logout_all` paths directly.
+            {ok, WebCtx} = wot_auth:authenticate_token(WebTok, web),
+            {ok, MeData} = wot_api_srv:dispatch(WebCtx, <<"auth_me">>, #{}, <<>>),
+            ?assertEqual(Csrf1, maps:get(<<"csrf_token">>, MeData)),
+            ?assertEqual(1, maps:get(<<"channel_u8">>, MeData)),
+
+            ok = wot_events:clear_events(),
+            ok = wot_events:emit(change_landed, #{<<"repo">> => <<"r1">>, <<"change_id">> => <<"c1">>, <<"affected_paths">> => [<<"a.txt">>]}),
+            {ok, #{<<"events">> := Evs, <<"head_seq">> := 1}} =
+                wot_api_srv:dispatch(WebCtx, <<"events_since">>, #{<<"after_seq">> => 0, <<"repo">> => <<"r1">>}, <<>>),
+            ?assertEqual(1, length(Evs)),
+
+            {ok, #{<<"ok">> := true}} = wot_api_srv:dispatch(WebCtx, <<"web_logout_all">>, #{}, <<>>);
+        _ ->
+            {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
+            try
+                %% Local Unix socket with `"channel": "web"` (used by `wot-web`) validates cleanly!
+                [{#{<<"ok">> := true, <<"data">> := MeData}, <<>>}] =
+                    wot_ct_helpers:wire_call(UnixSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"unix-web-me">>,
+                        <<"op">> => <<"auth_me">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
+                    }, <<>>),
+                ?assertEqual(Csrf1, maps:get(<<"csrf_token">>, MeData)),
+                ?assertEqual(1, maps:get(<<"channel_u8">>, MeData)),
+
+                %% `events_since` returns filtered events cleanly.
+                ok = wot_events:clear_events(),
+                ok = wot_events:emit(change_landed, #{<<"repo">> => <<"r1">>, <<"change_id">> => <<"c1">>, <<"affected_paths">> => [<<"a.txt">>]}),
+                [{#{<<"ok">> := true, <<"data">> := #{<<"events">> := Evs, <<"head_seq">> := 1}}, <<>>}] =
+                    wot_ct_helpers:wire_call(UnixSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"ev1">>,
+                        <<"op">> => <<"events_since">>, <<"token">> => WebTok, <<"channel">> => <<"web">>,
+                        <<"args">> => #{<<"after_seq">> => 0, <<"repo">> => <<"r1">>}
+                    }, <<>>),
+                ?assertEqual(1, length(Evs)),
+
+                %% `web_logout_all` revokes ALL sessions (both CLI & web) for Alice.
+                [{#{<<"ok">> := true}, <<>>}] =
+                    wot_ct_helpers:wire_call(UnixSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"lo-all">>,
+                        <<"op">> => <<"web_logout_all">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
+                    }, <<>>)
+            after
+                wot_ct_helpers:transport_close(UnixSock)
+            end
+    end,
+    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WebTok, web)),
+    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(AliceTok, cli)),
     ok.
 
 t_forge_agent_grants_and_escalation_guards(_Config) ->
@@ -1047,95 +1068,149 @@ t_webauthn_gateway_passkey_stepup_and_revocation(Config) ->
     {ok, AgentCtx} = wot_auth:authenticate_token(AgentTok),
     ?assertEqual({error, user_session_required}, wot_auth:webauthn_cred_list(AgentCtx)),
 
-    %% Register a passkey over local Unix gateway socket using `CliWebTok`.
+    %% Register a passkey over local Unix gateway socket (or direct gateway dispatch on Windows) using `CliWebTok`.
     CredId = <<"demo-passkey-id-01">>,
     CredSha = crypto:hash(sha256, CredId),
     CredShaHex = string:lowercase(binary:encode_hex(CredSha)),
     FakeCose = <<16#A4, 1, 1, 3, 39>>,
+    PutArgs = #{
+        <<"cred_id_sha256">> => CredShaHex,
+        <<"cred_id_b64">> => base64:encode(CredId),
+        <<"cose_pubkey_b64">> => base64:encode(FakeCose),
+        <<"backup_eligible">> => false,
+        <<"label">> => <<"YubiKey 5">>
+    },
     {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
-    {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
     try
-        [{#{<<"ok">> := true, <<"data">> := PutData}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
-            <<"v">> => 1, <<"req_id">> => <<"wa-put">>,
-            <<"op">> => <<"webauthn_cred_put">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
-            <<"args">> => #{
-                <<"cred_id_sha256">> => CredShaHex,
-                <<"cred_id_b64">> => base64:encode(CredId),
-                <<"cose_pubkey_b64">> => base64:encode(FakeCose),
-                <<"backup_eligible">> => false,
-                <<"label">> => <<"YubiKey 5">>
-            }
-        }, <<>>),
-        ?assertEqual(CredShaHex, maps:get(<<"cred_id_sha256">>, PutData)),
+        case os:type() of
+            {win32, nt} ->
+                {ok, WebCtxPut} = wot_auth:authenticate_token(CliWebTok, web),
+                {ok, PutData} = wot_api_srv:dispatch(WebCtxPut, <<"webauthn_cred_put">>, PutArgs, <<>>),
+                ?assertEqual(CredShaHex, maps:get(<<"cred_id_sha256">>, PutData)),
 
-        %% TLS :9443 MUST reject pre-auth WebAuthn cred_get & session_mint!
-        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
-            wot_ct_helpers:wire_call(TlsSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"tls-wa-get">>,
-                <<"op">> => <<"webauthn_cred_get">>,
-                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
-            }, <<>>),
-        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
-            wot_ct_helpers:wire_call(TlsSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"tls-wa-mint">>,
-                <<"op">> => <<"webauthn_session_mint">>,
-                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5}
-            }, <<>>),
+                %% TLS :9443 MUST reject pre-auth WebAuthn cred_get & session_mint!
+                assert_tls_rejects_webauthn_gateway(TlsSock, CredShaHex),
 
-        %% Unix gateway can lookup credential and mint an auth_method_u8=1 web session.
-        [{#{<<"ok">> := true, <<"data">> := #{<<"user_id">> := <<"alice">>, <<"sign_count">> := 0}}, <<>>}] =
-            wot_ct_helpers:wire_call(UnixSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"ux-wa-get">>,
-                <<"op">> => <<"webauthn_cred_get">>,
-                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
-            }, <<>>),
-        [{#{<<"ok">> := true}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
-            <<"v">> => 1, <<"req_id">> => <<"ux-wa-cnt">>,
-            <<"op">> => <<"webauthn_cred_update_sign_count">>,
-            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
-        }, <<>>),
-        %% Monotonic rollback fails.
-        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
-            wot_ct_helpers:wire_call(UnixSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"ux-wa-rb">>,
-                <<"op">> => <<"webauthn_cred_update_sign_count">>,
-                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
-            }, <<>>),
+                %% Gateway dispatch can lookup credential and mint an auth_method_u8=1 web session.
+                GatewayCtx = #{principal_kind => web_gateway},
+                {ok, #{<<"user_id">> := <<"alice">>, <<"sign_count">> := 0}} =
+                    wot_api_srv:dispatch(GatewayCtx, <<"webauthn_cred_get">>, #{
+                        <<"cred_id_sha256">> => CredShaHex
+                    }, <<>>),
+                {ok, _} = wot_api_srv:dispatch(GatewayCtx, <<"webauthn_cred_update_sign_count">>, #{
+                    <<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false
+                }, <<>>),
+                %% Monotonic rollback fails.
+                ?assertEqual(
+                    {error, unauthenticated},
+                    wot_api_srv:dispatch(GatewayCtx, <<"webauthn_cred_update_sign_count">>, #{
+                        <<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false
+                    }, <<>>)
+                ),
 
-        [{#{<<"ok">> := true, <<"data">> := MintData}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
-            <<"v">> => 1, <<"req_id">> => <<"ux-wa-mint">>,
-            <<"op">> => <<"webauthn_session_mint">>,
-            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5, <<"action_note">> => <<"passkey">>}
-        }, <<>>),
-        WaTok = maps:get(<<"session_token">>, MintData),
-        ?assertMatch(<<"wot_web_", _/binary>>, WaTok),
+                {ok, MintData} = wot_api_srv:dispatch(GatewayCtx, <<"webauthn_session_mint">>, #{
+                    <<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5, <<"action_note">> => <<"passkey">>
+                }, <<>>),
+                WaTok = maps:get(<<"session_token">>, MintData),
+                ?assertMatch(<<"wot_web_", _/binary>>, WaTok),
 
-        %% JIT step-up upgrades `CliWebTok` so `check_owner_action` now passes!
-        [{#{<<"ok">> := true}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
-            <<"v">> => 1, <<"req_id">> => <<"ux-wa-step">>,
-            <<"op">> => <<"webauthn_stepup_record">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
-            <<"args">> => #{<<"hw_flags">> => 5, <<"action_digest">> => <<"sha256:test">>}
-        }, <<>>),
-        {ok, WebCtx2} = wot_auth:authenticate_token(CliWebTok, web),
-        ?assertEqual(ok, wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)),
+                %% JIT step-up upgrades `CliWebTok` so `check_owner_action` now passes!
+                {ok, _} = wot_api_srv:dispatch(WebCtxPut, <<"webauthn_stepup_record">>, #{
+                    <<"hw_flags">> => 5, <<"action_digest">> => <<"sha256:test">>
+                }, <<>>),
+                {ok, WebCtx2} = wot_auth:authenticate_token(CliWebTok, web),
+                ?assertEqual(ok, wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)),
 
-        %% Revoking the passkey immediately invalidates `WaTok` via `webauthn_cred_active`!
-        [{#{<<"ok">> := true, <<"data">> := #{<<"revoked">> := true}}, <<>>}] =
-            wot_ct_helpers:wire_call(UnixSock, #{
-                <<"v">> => 1, <<"req_id">> => <<"ux-wa-rev">>,
-                <<"op">> => <<"webauthn_cred_revoke">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
-                <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
-            }, <<>>),
-        ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WaTok, web))
+                %% Revoking the passkey immediately invalidates `WaTok` via `webauthn_cred_active`!
+                {ok, #{<<"revoked">> := true}} = wot_api_srv:dispatch(WebCtx2, <<"webauthn_cred_revoke">>, #{
+                    <<"cred_id_sha256">> => CredShaHex
+                }, <<>>),
+                ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WaTok, web));
+            _ ->
+                {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
+                try
+                    [{#{<<"ok">> := true, <<"data">> := PutData}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"wa-put">>,
+                        <<"op">> => <<"webauthn_cred_put">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+                        <<"args">> => PutArgs
+                    }, <<>>),
+                    ?assertEqual(CredShaHex, maps:get(<<"cred_id_sha256">>, PutData)),
+
+                    %% TLS :9443 MUST reject pre-auth WebAuthn cred_get & session_mint!
+                    assert_tls_rejects_webauthn_gateway(TlsSock, CredShaHex),
+
+                    %% Unix gateway can lookup credential and mint an auth_method_u8=1 web session.
+                    [{#{<<"ok">> := true, <<"data">> := #{<<"user_id">> := <<"alice">>, <<"sign_count">> := 0}}, <<>>}] =
+                        wot_ct_helpers:wire_call(UnixSock, #{
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-get">>,
+                            <<"op">> => <<"webauthn_cred_get">>,
+                            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
+                        }, <<>>),
+                    [{#{<<"ok">> := true}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"ux-wa-cnt">>,
+                        <<"op">> => <<"webauthn_cred_update_sign_count">>,
+                        <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
+                    }, <<>>),
+                    %% Monotonic rollback fails.
+                    [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+                        wot_ct_helpers:wire_call(UnixSock, #{
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-rb">>,
+                            <<"op">> => <<"webauthn_cred_update_sign_count">>,
+                            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
+                        }, <<>>),
+
+                    [{#{<<"ok">> := true, <<"data">> := MintData}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"ux-wa-mint">>,
+                        <<"op">> => <<"webauthn_session_mint">>,
+                        <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5, <<"action_note">> => <<"passkey">>}
+                    }, <<>>),
+                    WaTok = maps:get(<<"session_token">>, MintData),
+                    ?assertMatch(<<"wot_web_", _/binary>>, WaTok),
+
+                    %% JIT step-up upgrades `CliWebTok` so `check_owner_action` now passes!
+                    [{#{<<"ok">> := true}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"ux-wa-step">>,
+                        <<"op">> => <<"webauthn_stepup_record">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+                        <<"args">> => #{<<"hw_flags">> => 5, <<"action_digest">> => <<"sha256:test">>}
+                    }, <<>>),
+                    {ok, WebCtx2} = wot_auth:authenticate_token(CliWebTok, web),
+                    ?assertEqual(ok, wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)),
+
+                    %% Revoking the passkey immediately invalidates `WaTok` via `webauthn_cred_active`!
+                    [{#{<<"ok">> := true, <<"data">> := #{<<"revoked">> := true}}, <<>>}] =
+                        wot_ct_helpers:wire_call(UnixSock, #{
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-rev">>,
+                            <<"op">> => <<"webauthn_cred_revoke">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+                            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
+                        }, <<>>),
+                    ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WaTok, web))
+                after
+                    wot_ct_helpers:transport_close(UnixSock)
+                end
+        end
     after
-        wot_ct_helpers:transport_close(TlsSock),
-        wot_ct_helpers:transport_close(UnixSock)
+        wot_ct_helpers:transport_close(TlsSock)
     end,
     ok.
 
 %%--------------------------------------------------------------------
 %% Helpers
 %%--------------------------------------------------------------------
+
+assert_tls_rejects_webauthn_gateway(TlsSock, CredShaHex) ->
+    [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+        wot_ct_helpers:wire_call(TlsSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"tls-wa-get">>,
+            <<"op">> => <<"webauthn_cred_get">>,
+            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
+        }, <<>>),
+    [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+        wot_ct_helpers:wire_call(TlsSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"tls-wa-mint">>,
+            <<"op">> => <<"webauthn_session_mint">>,
+            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5}
+        }, <<>>),
+    ok.
 
 encode_wotsync_pack(Objects) ->
     Items = iolist_to_binary([<<(byte_size(O)):32/big, O/binary>> || O <- Objects]),

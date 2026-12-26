@@ -2263,6 +2263,9 @@ impl WotNode {
         };
         spec.timeout_ms = timeout_s.saturating_mul(1000).max(1000);
         spec.require_enforcement = require_enforcement;
+        if !self.cfg.real_git_bin.as_os_str().is_empty() {
+            spec.real_git_bin = Some(self.cfg.real_git_bin.clone());
+        }
 
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))

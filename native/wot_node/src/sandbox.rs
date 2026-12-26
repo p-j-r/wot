@@ -174,6 +174,9 @@ pub struct SandboxSpec {
     pub audit_watch: Vec<PathBuf>,
     /// Force a specific backend (default: [`SandboxBackend::detect`]).
     pub backend: Option<SandboxBackend>,
+    /// Real `git` binary path propagated to `wot-git-shim` via `WOT_REAL_GIT_BIN`.
+    #[serde(default)]
+    pub real_git_bin: Option<PathBuf>,
 }
 
 impl SandboxSpec {
@@ -197,6 +200,7 @@ impl SandboxSpec {
             require_enforcement: true,
             audit_watch: Vec::new(),
             backend: None,
+            real_git_bin: None,
         }
     }
 }
@@ -1236,6 +1240,15 @@ pub fn target_env(spec: &SandboxSpec) -> Vec<(String, String)> {
         env.retain(|(k, _)| k != "npm_config_ignore_scripts");
         env.push(("npm_config_ignore_scripts".into(), "true".into()));
     }
+    if let Some(ref real_git_bin) = spec.real_git_bin
+        && !real_git_bin.as_os_str().is_empty()
+    {
+        set(
+            &mut env,
+            "WOT_REAL_GIT_BIN",
+            real_git_bin.to_string_lossy().into_owned(),
+        );
+    }
     env
 }
 
@@ -1714,5 +1727,32 @@ mod tests {
         spec.cwd = spec.root.clone();
         spec.fs_deny = vec![DenyRule::Subpath(td.path().to_path_buf())];
         assert!(matches!(SingleUseSandbox::new(spec), Err(SandboxError::Spec(_))));
+    }
+
+    #[test]
+    fn target_env_propagates_real_git_bin_when_configured() {
+        let td = tempfile::tempdir().unwrap();
+        let mut spec = SandboxSpec::new(
+            "r4",
+            &td.path().join("root"),
+            &td.path().join("ctl"),
+            vec!["/bin/true".into()],
+        );
+        let env_none = target_env(&spec);
+        assert!(
+            !env_none.iter().any(|(k, _)| k.eq_ignore_ascii_case("WOT_REAL_GIT_BIN")),
+            "WOT_REAL_GIT_BIN should be omitted when real_git_bin is None"
+        );
+
+        spec.env
+            .push(("WOT_REAL_GIT_BIN".to_owned(), "/evil/spoofed-git".to_owned()));
+        spec.real_git_bin = Some(PathBuf::from("/opt/git/bin/git"));
+        let env_some = target_env(&spec);
+        let vals: Vec<&str> = env_some
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("WOT_REAL_GIT_BIN"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(vals, vec!["/opt/git/bin/git"]);
     }
 }
