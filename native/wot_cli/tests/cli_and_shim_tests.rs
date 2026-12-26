@@ -1541,10 +1541,13 @@ fn stale_unix_socket_recovery_unlinks_and_rebinds() {
     let stale_listener = std::os::unix::net::UnixListener::bind(sock_path).unwrap();
     drop(stale_listener);
     assert!(sock_path.exists());
-    assert!(
-        !wot_workstation::is_endpoint_reachable(&ep),
-        "stale socket must report unreachable"
-    );
+    // Other tests start processes in parallel. A child holds a copy of the listener between fork
+    // and exec, so the socket can stay reachable for a few milliseconds after the drop.
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while wot_workstation::is_endpoint_reachable(&ep) {
+        assert!(Instant::now() < deadline, "stale socket must report unreachable");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 
     let daemon = std::sync::Arc::new(WorkstationDaemon::open(cfg.clone()).unwrap());
     let caller = wot_cli::build_caller_session(&cfg, None);

@@ -22,7 +22,9 @@ use crate::dispatch::{EngineDispatcher, run_frame_loop_with};
 
 /// Guard handle for the active `--read-sock` listener thread.
 pub struct ReadPlaneHandle {
-    sock_path: Option<PathBuf>,
+    /// Socket file to unlink on drop. Windows named pipes have no file to clean up.
+    #[cfg(unix)]
+    sock_path: PathBuf,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -30,9 +32,7 @@ impl Drop for ReadPlaneHandle {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
         #[cfg(unix)]
-        if let Some(ref p) = self.sock_path {
-            let _ = std::fs::remove_file(p);
-        }
+        let _ = std::fs::remove_file(&self.sock_path);
     }
 }
 
@@ -68,6 +68,7 @@ pub fn spawn_read_plane(
     let listener = bind_listener(&sock_path)?;
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_loop = Arc::clone(&shutdown);
+    #[cfg(unix)]
     let cleanup_path = sock_path.clone();
 
     thread::Builder::new()
@@ -100,12 +101,11 @@ pub fn spawn_read_plane(
             }
             #[cfg(unix)]
             let _ = std::fs::remove_file(&cleanup_path);
-            #[cfg(not(unix))]
-            let _ = cleanup_path;
         })?;
 
     Ok(ReadPlaneHandle {
-        sock_path: Some(sock_path),
+        #[cfg(unix)]
+        sock_path,
         shutdown,
     })
 }
