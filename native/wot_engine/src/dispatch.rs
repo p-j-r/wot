@@ -50,6 +50,10 @@ use wot_vcs::{
 
 /// Largest object / file content accepted by `put_obj_start` (`256 MiB`, §4.2).
 pub const MAX_UPLOAD_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum follow-up chunk frames on an inbound streamed request (`256` chunks / <=256 MiB).
+const MAX_INBOUND_STREAM_CHUNKS: u64 = 256;
+/// Maximum assembled bytes across a multi-frame inbound request (`256 MiB`).
+const MAX_INBOUND_STREAM_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum simultaneous open `put_obj_*` uploads held in engine memory.
 const MAX_CONCURRENT_UPLOADS: usize = 64;
 /// Maximum total announced bytes held across simultaneous `put_obj_*` uploads (`1 GiB`).
@@ -666,15 +670,21 @@ impl EngineDispatcher {
 
     /// Handle one request frame on the concurrent `--read-sock` plane, rejecting all mutations.
     pub fn handle_read_only_frame(&self, frame: &Frame) -> Vec<Frame> {
-        self.handle_frame_inner(frame, true)
+        self.handle_frame_inner(frame, &frame.raw_payload, true)
     }
 
     /// Handle one request frame and return its reply frames (never empty).
+    #[allow(dead_code)]
     pub fn handle_frame(&self, frame: &Frame) -> Vec<Frame> {
-        self.handle_frame_inner(frame, false)
+        self.handle_frame_with_payload(frame, &frame.raw_payload)
     }
 
-    fn handle_frame_inner(&self, frame: &Frame, read_only: bool) -> Vec<Frame> {
+    /// Handle one request frame with an externally reassembled multi-frame payload.
+    pub fn handle_frame_with_payload(&self, frame: &Frame, payload: &[u8]) -> Vec<Frame> {
+        self.handle_frame_inner(frame, payload, false)
+    }
+
+    fn handle_frame_inner(&self, frame: &Frame, payload: &[u8], read_only: bool) -> Vec<Frame> {
         let header = match frame.header_value() {
             Ok(v) if v.is_object() => v,
             Ok(_) => {
@@ -742,7 +752,7 @@ impl EngineDispatcher {
             if read_only {
                 self.dispatch_read_only(&req, &header)
             } else {
-                self.dispatch(&req, &header, frame)
+                self.dispatch(&req, &header, payload)
             }
         }));
         match result {
@@ -768,7 +778,7 @@ impl EngineDispatcher {
         )]
     }
 
-    fn dispatch(&self, req: &WireRequest, header: &Value, frame: &Frame) -> OpResult<Vec<Frame>> {
+    fn dispatch(&self, req: &WireRequest, header: &Value, payload: &[u8]) -> OpResult<Vec<Frame>> {
         let rid = req.req_id.as_str();
         let agent_tok = Self::effective_agent_token(req);
         let one = |v: OpResult<Value>| v.and_then(|d| try_ok_frame(rid, d).map(|f| vec![f]));
@@ -789,7 +799,7 @@ impl EngineDispatcher {
                     Some(tok) => Some(Some(format!("token:{tok}"))),
                     None => optional_caller_principal(header)?,
                 };
-                one(self.put_obj_chunk(*id, *chunk_idx, caller, &frame.raw_payload))
+                one(self.put_obj_chunk(*id, *chunk_idx, caller, payload))
             }
             WireOp::PutObjEnd { id } => {
                 let caller = match agent_tok {
@@ -827,7 +837,7 @@ impl EngineDispatcher {
                     method,
                     effective_principal,
                     args.clone(),
-                    &frame.raw_payload,
+                    payload,
                     false,
                 )
             }
@@ -944,7 +954,7 @@ impl EngineDispatcher {
             | WireOp::Symbols { .. }
             | WireOp::SymbolsIngest { .. }
             | WireOp::Map { .. }
-            | WireOp::Impact { .. } => self.dispatch_code_query_op(req, header, &frame.raw_payload, false),
+            | WireOp::Impact { .. } => self.dispatch_code_query_op(req, header, payload, false),
             other => {
                 let name = serde_json::to_value(other)
                     .ok()
@@ -3060,17 +3070,20 @@ pub fn run_frame_loop<R: Read, W: Write>(
     r: &mut R,
     w: &mut W,
 ) -> Result<(), FrameError> {
-    run_frame_loop_with(r, w, |f| disp.handle_frame(f))
+    run_frame_loop_with(r, w, true, |f, payload| {
+        disp.handle_frame_with_payload(f, payload)
+    })
 }
 
 /// Shared frame loop driving either the main write-enabled dispatcher or the `--read-sock` plane.
 pub(crate) fn run_frame_loop_with<R: Read, W: Write, F>(
     r: &mut R,
     w: &mut W,
+    allow_inbound_streams: bool,
     handle: F,
 ) -> Result<(), FrameError>
 where
-    F: Fn(&Frame) -> Vec<Frame>,
+    F: Fn(&Frame, &[u8]) -> Vec<Frame>,
 {
     let limits = FrameLimits::default();
     loop {
@@ -3080,10 +3093,127 @@ where
                 return Ok(());
             }
             Ok(Some(Incoming::Frame(f))) => {
-                for reply in handle(&f) {
-                    reply.write_to(w, limits)?;
+                let header_opt = f.header_value().ok();
+                let req_id = header_opt
+                    .as_ref()
+                    .and_then(|v| v.get("req_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let stream_chunks = header_opt
+                    .as_ref()
+                    .and_then(|v| v.get("stream_chunks"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if stream_chunks == 0 {
+                    for reply in handle(&f, &f.raw_payload) {
+                        reply.write_to(w, limits)?;
+                    }
+                    w.flush()?;
+                } else if !allow_inbound_streams {
+                    err_frame(
+                        &req_id,
+                        &OpError::new(
+                            WireErrorCode::GrantDenied,
+                            "inbound streamed frames are forbidden on the read plane",
+                        ),
+                    )
+                    .write_to(w, limits)?;
+                    w.flush()?;
+                    return Ok(());
+                } else if stream_chunks > MAX_INBOUND_STREAM_CHUNKS {
+                    err_frame(
+                        &req_id,
+                        &OpError::new(
+                            WireErrorCode::SizeLimitExceeded,
+                            format!(
+                                "inbound stream_chunks {stream_chunks} exceeds max {MAX_INBOUND_STREAM_CHUNKS}"
+                            ),
+                        ),
+                    )
+                    .write_to(w, limits)?;
+                    w.flush()?;
+                    return Err(FrameError::FrameTooLarge {
+                        len: usize::try_from(stream_chunks).unwrap_or(usize::MAX),
+                        max: MAX_INBOUND_STREAM_CHUNKS as usize,
+                    });
+                } else {
+                    let mut assembled = f.raw_payload.clone();
+                    for expected_idx in 0..stream_chunks {
+                        let chunk_frame = match read_incoming(r, limits) {
+                            Ok(Some(Incoming::Frame(cf))) => cf,
+                            Ok(None) => {
+                                let err = FrameError::InvalidLength {
+                                    frame_len: 0,
+                                    json_len: 0,
+                                };
+                                err_frame(&req_id, &err.to_wire_error().into()).write_to(w, limits)?;
+                                w.flush()?;
+                                return Err(err);
+                            }
+                            Ok(Some(Incoming::BadHeader(e))) => {
+                                err_frame(&req_id, &e.to_wire_error().into()).write_to(w, limits)?;
+                                w.flush()?;
+                                return Err(e);
+                            }
+                            Err(e) => {
+                                let _ = write_wire_error(w, e.to_wire_error(), limits);
+                                return Err(e);
+                            }
+                        };
+                        let ch_hdr = match chunk_frame.header_value() {
+                            Ok(v) => v,
+                            Err(e) => {
+                                err_frame(&req_id, &e.to_wire_error().into()).write_to(w, limits)?;
+                                w.flush()?;
+                                return Err(e);
+                            }
+                        };
+                        let version_ok = ch_hdr.get("v").and_then(Value::as_u64)
+                            == Some(u64::from(WIRE_PROTOCOL_VERSION));
+                        let rid_ok =
+                            ch_hdr.get("req_id").and_then(Value::as_str) == Some(req_id.as_str());
+                        let idx_ok = ch_hdr.get("chunk_idx").and_then(Value::as_u64)
+                            == Some(expected_idx);
+                        if !version_ok || !rid_ok || !idx_ok {
+                            let err = OpError::invalid(format!(
+                                "invalid stream chunk {expected_idx} for req_id `{req_id}`"
+                            ));
+                            err_frame(&req_id, &err).write_to(w, limits)?;
+                            w.flush()?;
+                            return Err(FrameError::InvalidLength {
+                                frame_len: 0,
+                                json_len: 0,
+                            });
+                        }
+                        if assembled
+                            .len()
+                            .checked_add(chunk_frame.raw_payload.len())
+                            .is_none_or(|n| n > MAX_INBOUND_STREAM_BYTES)
+                        {
+                            err_frame(
+                                &req_id,
+                                &OpError::new(
+                                    WireErrorCode::SizeLimitExceeded,
+                                    format!(
+                                        "assembled inbound stream exceeds max {MAX_INBOUND_STREAM_BYTES} bytes"
+                                    ),
+                                ),
+                            )
+                            .write_to(w, limits)?;
+                            w.flush()?;
+                            return Err(FrameError::FrameTooLarge {
+                                len: MAX_INBOUND_STREAM_BYTES + 1,
+                                max: MAX_INBOUND_STREAM_BYTES,
+                            });
+                        }
+                        assembled.extend_from_slice(&chunk_frame.raw_payload);
+                    }
+                    for reply in handle(&f, &assembled) {
+                        reply.write_to(w, limits)?;
+                    }
+                    w.flush()?;
                 }
-                w.flush()?;
             }
             Ok(Some(Incoming::BadHeader(e))) => {
                 write_wire_error(w, e.to_wire_error(), limits)?;
@@ -6346,5 +6476,152 @@ rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
                 );
             }
         }
+    }
+
+    #[test]
+    fn run_frame_loop_reassembles_inbound_stream_chunks_and_read_plane_rejects_them() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+
+        let big_bytes: Vec<u8> = (0..(2100 * 1024))
+            .map(|i| ((i * 29 + (i >> 7)) & 0xff) as u8)
+            .collect();
+        let (blob_id, blob_sz) = put_blob(&d, &big_bytes);
+        let tree_id = put_tree(
+            &d,
+            vec![TreeEntry {
+                name: b"big.bin".to_vec(),
+                kind: EntryKind::File,
+                id: EntryId::Wot(blob_id),
+                size: blob_sz,
+            }],
+        );
+        let cid = ChangeId::new_v7();
+        let ts = Timestamps {
+            author_ns: 100,
+            author_tz_min: 0,
+            commit_ns: 100,
+            commit_tz_min: 0,
+        };
+        let by = ByChain::user("alice", "Alice", "alice@example.com");
+        let rev_id = d
+            .store
+            .put_model_object(&WotObject::Revision(RevisionObject {
+                tree: tree_id,
+                parents: vec![],
+                changed: vec![wot_model::ChangedEntry {
+                    path: b"big.bin".to_vec(),
+                    old_path: None,
+                    op: wot_model::ChangedOp::Add,
+                    new_kind: Some(EntryKind::File),
+                    new_id: Some(EntryId::Wot(blob_id)),
+                    old_kind: None,
+                }],
+                change_id: cid,
+                description: "big stream".into(),
+                by,
+                provenance: Provenance::default(),
+                timestamps: ts,
+                git_meta_hash: None,
+                co_authors: vec![],
+                predecessors: vec![],
+                git_author: None,
+            }))
+            .unwrap();
+        let objs = vec![
+            d.store.get_obj(&blob_id).unwrap(),
+            d.store.get_obj(&tree_id).unwrap(),
+            d.store.get_obj(&rev_id).unwrap(),
+        ];
+
+        // Push those objects into a clean destination dispatcher `d2` across 3 inbound stream chunks.
+        let (_dir2, d2) = setup();
+        seed_user_session(&d2, "tok-alice");
+        let pack_stream = wot_vcs::sync::encode_pack_stream(&objs);
+        assert!(pack_stream.len() > 2 * MAX_STREAM_CHUNK);
+
+        let chunks: Vec<&[u8]> = pack_stream.chunks(MAX_STREAM_CHUNK).collect();
+        assert!(chunks.len() >= 3);
+
+        let mut hdr = serde_json::to_value(WireRequest::new(
+            "r-stream-in-1",
+            None,
+            WireOp::ApiCall {
+                method: "sync_push".to_owned(),
+                caller_principal: "token:tok-alice".to_owned(),
+                args: json!({
+                    "repo": "r",
+                    "base_heads": [],
+                    "changes": [{
+                        "change_id": cid,
+                        "head_rev": rev_id,
+                        "description": "big stream",
+                    }],
+                    "pack_stream": [],
+                    "rebase_onto_main": true
+                }),
+            },
+        ))
+        .unwrap();
+        hdr.as_object_mut()
+            .unwrap()
+            .insert("stream_chunks".to_owned(), json!(chunks.len()));
+
+        let limits = FrameLimits::default();
+        let mut input = Vec::new();
+        Frame::from_header(&hdr, Vec::new(), limits)
+            .unwrap()
+            .write_to(&mut input, limits)
+            .unwrap();
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let ch_hdr = json!({
+                "v": 1,
+                "req_id": "r-stream-in-1",
+                "chunk_idx": idx,
+                "encoding": "raw",
+            });
+            Frame::from_header(&ch_hdr, chunk.to_vec(), limits)
+                .unwrap()
+                .write_to(&mut input, limits)
+                .unwrap();
+        }
+
+        let mut output = Vec::new();
+        run_frame_loop(&d2, &mut input.as_slice(), &mut output).unwrap();
+        let mut cur = Cursor::new(output);
+        let reply = read_frame(&mut cur, limits).unwrap().unwrap();
+        let rep_val = reply.header_value().unwrap();
+        assert_eq!(rep_val["ok"], true, "streamed sync_push failed: {rep_val}");
+        assert!(d2.store.get_obj(&blob_id).is_ok());
+
+        // Read plane MUST reject inbound `stream_chunks > 0` with `grant_denied`.
+        let mut rp_hdr = serde_json::to_value(WireRequest::new(
+            "r-rp-stream",
+            None,
+            WireOp::ApiCall {
+                method: "stat".to_owned(),
+                caller_principal: "token:tok-alice".to_owned(),
+                args: json!({"repo": "r", "path": "x", "at": "main@tip"}),
+            },
+        ))
+        .unwrap();
+        rp_hdr
+            .as_object_mut()
+            .unwrap()
+            .insert("stream_chunks".to_owned(), json!(1));
+        let mut rp_in = Vec::new();
+        Frame::from_header(&rp_hdr, Vec::new(), limits)
+            .unwrap()
+            .write_to(&mut rp_in, limits)
+            .unwrap();
+        let mut rp_out = Vec::new();
+        run_frame_loop_with(&mut rp_in.as_slice(), &mut rp_out, false, |f, _p| {
+            d2.handle_read_only_frame(f)
+        })
+        .unwrap();
+        let rp_reply = read_frame(&mut Cursor::new(rp_out), limits).unwrap().unwrap();
+        let rp_val = rp_reply.header_value().unwrap();
+        assert_eq!(rp_val["ok"], false);
+        assert_eq!(rp_val["err"]["code"], "grant_denied");
     }
 }

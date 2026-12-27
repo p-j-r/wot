@@ -437,6 +437,11 @@ validate_args_repo_id(Args) ->
         {ok, RepoVal} -> wot_ref:validate_repo_id(RepoVal)
     end.
 
+check_caller_authorization(CallerCtx, <<"auth_me">>, _Args, _Mutating) ->
+    case maps:get(principal_kind, CallerCtx, undefined) of
+        machine -> {error, user_session_required};
+        _ -> ok
+    end;
 check_caller_authorization(CallerCtx, Method, Args, Mutating) ->
     case is_agent_caller(CallerCtx) of
         true ->
@@ -1314,19 +1319,24 @@ route_operation(CallerCtx, <<"read">>, Args, _Payload, _ExtraInFrames) ->
             Err
     end;
 
-route_operation(CallerCtx, <<"bundle_import">>, Args, Payload, _ExtraInFrames) ->
-    case call_engine_api(CallerCtx, <<"bundle_import">>, Args, Payload) of
-        {ok, #{<<"changes">> := Changes} = Data} ->
-            case verify_trusted_bundle_signature(Payload) of
-                true ->
-                    Repo = maps:get(<<"repo">>, Args, <<>>),
-                    Updated = mark_bundle_changes_verified(Repo, Changes),
-                    {ok, Data#{<<"changes">> => Updated}};
-                false ->
-                    {ok, Data}
-            end;
-        Other ->
-            Other
+route_operation(CallerCtx, <<"bundle_import">>, Args, Payload, ExtraInFrames) ->
+    case reassemble_inbound_payload(Args, Payload, ExtraInFrames) of
+        {error, _} = Err ->
+            Err;
+        {ok, EffectivePayload, CleanArgs} ->
+            case call_engine_api(CallerCtx, <<"bundle_import">>, CleanArgs, EffectivePayload) of
+                {ok, #{<<"changes">> := Changes} = Data} ->
+                    case verify_trusted_bundle_signature(EffectivePayload) of
+                        true ->
+                            Repo = maps:get(<<"repo">>, CleanArgs, <<>>),
+                            Updated = mark_bundle_changes_verified(Repo, Changes),
+                            {ok, Data#{<<"changes">> => Updated}};
+                        false ->
+                            {ok, Data}
+                    end;
+                Other ->
+                    Other
+            end
     end;
 
 route_operation(CallerCtx, <<"sync_pull">>, Args, _Payload, _ExtraInFrames) ->
@@ -1405,16 +1415,21 @@ route_operation(CallerCtx, <<"impact">>, Args, Payload, _ExtraInFrames) ->
             Other
     end;
 
-route_operation(CallerCtx, Method, Args, Payload, _ExtraInFrames) ->
+route_operation(CallerCtx, Method, Args, Payload, ExtraInFrames) ->
     case is_known_vcs_method(Method) of
         true ->
             case wot_grant:is_mutating_method(Method) of
                 false -> maybe_derive_fence(Args);
                 true -> ok
             end,
-            Res = call_engine_api(CallerCtx, Method, Args, Payload),
-            maybe_refresh_main_after_mutation(Method, Args, Res),
-            Res;
+            case reassemble_inbound_payload(Args, Payload, ExtraInFrames) of
+                {error, _} = Err ->
+                    Err;
+                {ok, EffectivePayload, CleanArgs} ->
+                    Res = call_engine_api(CallerCtx, Method, CleanArgs, EffectivePayload),
+                    maybe_refresh_main_after_mutation(Method, CleanArgs, Res),
+                    Res
+            end;
         false ->
             {error, {not_found, <<"unknown API operation `", Method/binary, "`">>}}
     end.
@@ -1992,7 +2007,18 @@ count_cache_lookup(Level, Reply) ->
     end,
     Reply.
 
-handle_sync_push(CallerCtx, Args, Payload0, ExtraInFrames) ->
+reassemble_inbound_payload(Args, Payload0, []) ->
+    CleanArgs = maps:without([<<"stream_chunks">>, <<"bao_chunks">>], Args),
+    case Payload0 of
+        <<>> ->
+            {ok, <<>>, CleanArgs};
+        _ ->
+            case unpack_header_payload_bytes(Args, Payload0) of
+                {ok, Bin} -> {ok, Bin, CleanArgs};
+                {error, _} = Err -> Err
+            end
+    end;
+reassemble_inbound_payload(Args, Payload0, ExtraInFrames) ->
     FirstRes = case Payload0 of
         <<>> -> {ok, <<>>};
         _ -> unpack_header_payload_bytes(Args, Payload0)
@@ -2004,13 +2030,22 @@ handle_sync_push(CallerCtx, Args, Payload0, ExtraInFrames) ->
             Err;
         false ->
             EffectivePayload = iolist_to_binary([B || {ok, B} <- All]),
-            PackFlag = maps:get(<<"pack_stream">>, Args, undefined),
-            CleanArgs0 = case is_boolean(PackFlag) of
-                true -> Args#{<<"pack_stream">> => []};
-                false -> Args
+            CleanArgs = maps:without([<<"stream_chunks">>, <<"bao_chunks">>], Args),
+            {ok, EffectivePayload, CleanArgs}
+    end.
+
+handle_sync_push(CallerCtx, Args, Payload0, ExtraInFrames) ->
+    case reassemble_inbound_payload(Args, Payload0, ExtraInFrames) of
+        {error, _} = Err ->
+            Err;
+        {ok, EffectivePayload, CleanArgs0} ->
+            PackFlag = maps:get(<<"pack_stream">>, CleanArgs0, undefined),
+            CleanArgs1 = case is_boolean(PackFlag) of
+                true -> CleanArgs0#{<<"pack_stream">> => []};
+                false -> CleanArgs0
             end,
-            CleanArgs = CleanArgs0#{
-                <<"rebase_onto_main">> => maps:get(<<"rebase_onto_main">>, CleanArgs0, true)
+            CleanArgs = CleanArgs1#{
+                <<"rebase_onto_main">> => maps:get(<<"rebase_onto_main">>, CleanArgs1, true)
             },
             call_engine_api(CallerCtx, <<"sync_push">>, CleanArgs, EffectivePayload)
     end.
@@ -2103,7 +2138,7 @@ call_engine_api_transport(Port, Method, Req, Payload, TimeoutMs) ->
         andalso is_read_plane_eligible_method(Method),
     case UseReadPlane of
         false ->
-            wot_port:call(Port, Req, Payload, TimeoutMs);
+            wot_port:call_chunked(Port, Req, Payload, TimeoutMs);
         true ->
             case wot_port:read_sock_path() of
                 SockPath when is_list(SockPath), SockPath =/= "" ->

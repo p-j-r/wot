@@ -3220,13 +3220,28 @@ impl WotVcsEngine<'_> {
         );
 
         loop {
-            let next_cmd = res.truncated.then(|| {
+            let needs_cold_index_hint = (res.truncated
+                && !opts.cold_index
+                && (!res.graph_indexed || res.truncation_reason.as_deref() == Some("deadline")))
+                || (!res.graph_indexed
+                    && res.seeds.is_empty()
+                    && !opts.cold_index
+                    && (!opts.symbols.is_empty() || !opts.paths.is_empty()));
+            let next_cmd = if needs_cold_index_hint {
+                Some("wot inspect --impact --cold-index".to_owned())
+            } else if res.truncated {
                 if let Some(ref cur) = res.next_cursor {
-                    format!("wot inspect --impact --depth {} --cursor {cur}", depth.min(2))
+                    Some(format!(
+                        "wot inspect --impact --depth {} --cursor {cur}",
+                        depth.min(2)
+                    ))
                 } else {
-                    format!("wot inspect --impact --depth {}", depth.min(2))
+                    Some(format!("wot inspect --impact --depth {}", depth.min(2)))
                 }
-            });
+            } else {
+                None
+            };
+            env.insert("graph_indexed".to_owned(), json!(res.graph_indexed));
             env.insert("truncated".to_owned(), json!(res.truncated));
             env.insert("truncation_reason".to_owned(), json!(res.truncation_reason));
             env.insert("next_cursor".to_owned(), json!(res.next_cursor));

@@ -543,7 +543,8 @@ auth_me(CallerCtx) when is_map(CallerCtx) ->
                 <<"channel_u8">> => maps:get(channel_u8, CallerCtx, 0),
                 <<"acl_epoch">> => get_acl_epoch(),
                 <<"purge_epoch">> => PurgeEpoch,
-                <<"csrf_token">> => Csrf
+                <<"csrf_token">> => Csrf,
+                <<"session_context">> => caller_principal_map(CallerCtx)
             }}
     end;
 auth_me(_) ->
@@ -1058,10 +1059,10 @@ format_via_hop({user, Id}) -> <<"user:", (to_bin(Id))/binary>>;
 format_via_hop({agent_session, Id}) -> <<"session:", (to_bin(Id))/binary>>;
 format_via_hop({machine, Id}) -> <<"machine:", (to_bin(Id))/binary>>.
 
-%% @doc Serialize an authenticated `CallerCtx` into the exact JSON `SessionContext`
-%% string accepted by `WotVcsEngine::resolve_caller` on the `wot-engine` port.
--spec caller_principal_json(map()) -> binary().
-caller_principal_json(Ctx) when is_map(Ctx) ->
+%% @doc Serialize an authenticated `CallerCtx` into the exact JSON map shape
+%% accepted by `wot_model::SessionContext`.
+-spec caller_principal_map(map()) -> map().
+caller_principal_map(Ctx) when is_map(Ctx) ->
     KindStr = case maps:get(principal_kind, Ctx, user) of
         user -> <<"User">>;
         agent_session -> <<"AgentSession">>;
@@ -1098,7 +1099,7 @@ caller_principal_json(Ctx) when is_map(Ctx) ->
     ExpNs = maps:get(expires_ns, Ctx, NowNs + ?DEFAULT_SESSION_TTL_NS),
     LoginNs = maps:get(login_ns, Ctx, NowNs),
     HwFlags = maps:get(hw_flags, Ctx, 0),
-    JsonMap = #{
+    #{
         <<"principal_kind">> => KindStr,
         <<"user_id">> => UserId,
         <<"user_name">> => UserName,
@@ -1110,8 +1111,13 @@ caller_principal_json(Ctx) when is_map(Ctx) ->
         <<"login_key_fp">> => binary_to_list(FpBin),
         <<"login_ns">> => LoginNs,
         <<"hw_flags">> => HwFlags
-    },
-    iolist_to_binary(json:encode(JsonMap)).
+    }.
+
+%% @doc Serialize an authenticated `CallerCtx` into the exact JSON `SessionContext`
+%% string accepted by `WotVcsEngine::resolve_caller` on the `wot-engine` port.
+-spec caller_principal_json(map()) -> binary().
+caller_principal_json(Ctx) when is_map(Ctx) ->
+    iolist_to_binary(json:encode(caller_principal_map(Ctx))).
 
 %%--------------------------------------------------------------------
 %% gen_server Callbacks

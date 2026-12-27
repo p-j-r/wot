@@ -4388,3 +4388,85 @@ package_adapter = "cargo"
         "expected open change on crates/core/src/lib.rs in radar_warnings: {with_radar}"
     );
 }
+
+#[test]
+fn impact_unindexed_returns_graph_indexed_flag_and_cold_index_next_cmd() {
+    let h = Harness::new(VcsConfig {
+        derive_fence_timeout_ms: 5,
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@example.com", true);
+    let alice = h.user_session("alice", 0);
+    let eng = h.engine();
+    let ro_eng = h.engine().with_read_only(true);
+
+    let c1 = commit_files(
+        &eng,
+        &alice,
+        "cold-imp",
+        Some(ObjectId::ZERO),
+        &[("src/lib.rs", b"pub fn existing_sym() -> u32 { 1 }\n")],
+        "seed",
+    )
+    .unwrap();
+    let cid1 = eng.parse_change("cold-imp", &c1.change_id).unwrap();
+    let _landed = eng.land(&alice, "cold-imp", &cid1, Some(&c1.rev_id)).unwrap();
+
+    // Cold unindexed read-plane query with missing symbol suggests `--cold-index`.
+    let cold_missing = ro_eng
+        .api_call(
+            "impact",
+            &alice,
+            json!({
+                "repo": "cold-imp",
+                "at": "main@1",
+                "symbols": ["DoesNotExistYet"],
+                "direction": "callers",
+                "depth": 2
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(cold_missing["graph_indexed"], false);
+    assert_eq!(cold_missing["next_cmd"], "wot inspect --impact --cold-index");
+
+    // Passing `cold_index: true` does not loop on suggesting `--cold-index`.
+    let cold_retried = ro_eng
+        .api_call(
+            "impact",
+            &alice,
+            json!({
+                "repo": "cold-imp",
+                "at": "main@1",
+                "symbols": ["DoesNotExistYet"],
+                "direction": "callers",
+                "depth": 2,
+                "cold_index": true
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(cold_retried["graph_indexed"], false);
+    assert!(cold_retried["next_cmd"].is_null());
+
+    // After indexing, `graph_indexed` becomes `true`.
+    wot_derived::derive_step(&*h.store, "cold-imp", 1).unwrap();
+    let indexed = ro_eng
+        .api_call(
+            "impact",
+            &alice,
+            json!({
+                "repo": "cold-imp",
+                "at": "main@1",
+                "symbols": ["existing_sym"],
+                "direction": "callers",
+                "depth": 2
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(indexed["graph_indexed"], true);
+}

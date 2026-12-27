@@ -2592,6 +2592,10 @@ fn plain_open_preserves_pre_imported_main_seq_materializes_files_diff_stat_and_e
         base_rev_json["parent_revs"],
         serde_json::json!([imp_tip_hex])
     );
+    assert!(
+        ws_dir.join(".wot-ws/shim-state.json").is_file(),
+        "shim-state.json must be written immediately on wot open"
+    );
 
     let ver_out = isolated_wot_cmd(&state_dir, &ws_dir)
         .args([

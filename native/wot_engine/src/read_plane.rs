@@ -215,7 +215,7 @@ pub fn spawn_read_plane_with_config(
                 while let Some(stream) = q.dequeue() {
                     let mut reader = BufReader::new(&stream);
                     let mut writer = BufWriter::new(&stream);
-                    let _ = run_frame_loop_with(&mut reader, &mut writer, |f| {
+                    let _ = run_frame_loop_with(&mut reader, &mut writer, false, |f, _payload| {
                         d.handle_read_only_frame(f)
                     });
                 }

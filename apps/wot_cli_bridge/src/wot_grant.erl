@@ -325,6 +325,7 @@ is_mutating_method(Method0) ->
         <<"build">> -> false;
         <<"auth_challenge">> -> false;
         <<"auth_verify">> -> false;
+        <<"auth_me">> -> false;
         <<"machine_list">> -> false;
         <<"disk_stat">> -> false;
         <<"sccache_get">> -> false;

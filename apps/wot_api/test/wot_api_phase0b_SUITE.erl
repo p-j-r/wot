@@ -26,7 +26,8 @@
     t_maybe_derive_fence_main_tip_and_zero_seq/1,
     t_read_sock_concurrent_while_engine_port_stalled_and_fallback/1,
     t_phase1_methods_routing_globs_and_acl_narrowing/1,
-    t_impact_live_radar_fusion_dedup_and_acl_grant_filtering/1
+    t_impact_live_radar_fusion_dedup_and_acl_grant_filtering/1,
+    t_auth_me_session_context_and_large_stream_port_and_api_srv/1
 ]).
 
 %% Exported for EUnit wrapper
@@ -40,7 +41,8 @@ all() ->
         t_maybe_derive_fence_main_tip_and_zero_seq,
         t_read_sock_concurrent_while_engine_port_stalled_and_fallback,
         t_phase1_methods_routing_globs_and_acl_narrowing,
-        t_impact_live_radar_fusion_dedup_and_acl_grant_filtering
+        t_impact_live_radar_fusion_dedup_and_acl_grant_filtering,
+        t_auth_me_session_context_and_large_stream_port_and_api_srv
     ].
 
 init_per_suite(Config) ->
@@ -958,3 +960,145 @@ short_sock_path(Prefix) ->
 
 unique_suffix() ->
     os:getpid() ++ "_" ++ integer_to_list(erlang:unique_integer([positive])).
+
+%%--------------------------------------------------------------------
+%% 5. `auth_me` `session_context` & >1.5 MiB inbound chunked port streaming
+%%--------------------------------------------------------------------
+
+t_auth_me_session_context_and_large_stream_port_and_api_srv(_Config) ->
+    AliceCtx = init_alice_ctx(),
+    {ok, UserMe} = wot_api_srv:dispatch(AliceCtx, <<"auth_me">>, #{}, <<>>),
+    ?assertMatch(#{<<"session_context">> := #{
+        <<"principal_kind">> := <<"User">>,
+        <<"user_id">> := <<"alice">>,
+        <<"revoked">> := false
+    }}, UserMe),
+
+    %% Delegated agent token with narrow `repos`, `read_only` profile, and narrow `cli_allow`
+    %% MUST still succeed on `auth_me` over TLS wire requests and expose `session_context`.
+    Repo = <<"stream_large_repo">>,
+    {ok, #{<<"session_token">> := AgentTok}} = wot_auth:session_delegate(
+        AliceCtx,
+        #{
+            <<"repos">> => [Repo],
+            <<"ro">> => [<<>>],
+            <<"rw">> => [],
+            <<"deny">> => [<<".wot/">>],
+            <<"cli_allow">> => [<<"st">>, <<"search">>, <<"symbols">>],
+            <<"profile">> => <<"read_only">>
+        },
+        3600
+    ),
+    [{AuthMeReplyHdr, <<>>}] = wot_api_srv:handle_wire_request(
+        undefined,
+        tls,
+        #{
+            <<"v">> => 1,
+            <<"req_id">> => <<"req-authme-agent">>,
+            <<"op">> => <<"auth_me">>,
+            <<"token">> => AgentTok
+        },
+        <<>>,
+        []
+    ),
+    ?assertEqual(true, maps:get(<<"ok">>, AuthMeReplyHdr)),
+    AgentData = maps:get(<<"data">>, AuthMeReplyHdr),
+    ?assertMatch(#{
+        <<"principal_kind">> := <<"agent_session">>,
+        <<"session_context">> := #{
+            <<"principal_kind">> := <<"AgentSession">>,
+            <<"user_id">> := <<"alice">>,
+            <<"grant">> := #{
+                <<"repos">> := #{<<"Allow">> := [<<"stream_large_repo">>]},
+                <<"allow_owners_approval">> := false
+            }
+        }
+    }, AgentData),
+
+    %% Seed & land a revision so `symbols_ingest` >1.5 MiB runs cleanly end-to-end across
+    %% `wot_api_srv` -> `wot_port:call/4` (`call_chunked`) -> live `wot-engine`!
+    {ok, #{<<"change_id">> := Cid1, <<"rev_id">> := Rev1}} = commit_single_file(
+        AliceCtx,
+        Repo,
+        <<"src/lib.rs">>,
+        <<"pub fn big_stream_sym() -> u32 { 1 }\n">>,
+        <<"seed">>
+    ),
+    {ok, #{<<"main_seq">> := 1}} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
+        <<"repo">> => Repo,
+        <<"change_id">> => Cid1,
+        <<"expected_change_rev">> => Rev1
+    }, <<>>),
+
+    BigScip = build_large_scip_protobuf(<<"src/lib.rs">>, 28000),
+    ?assert(byte_size(BigScip) > 1500000),
+    {ok, IngestData} = wot_api_srv:dispatch_stream(
+        AliceCtx,
+        <<"symbols_ingest">>,
+        #{<<"repo">> => Repo, <<"at">> => <<"main@1">>},
+        BigScip,
+        []
+    ),
+    ?assertMatch(#{<<"files_indexed">> := 1}, IngestData),
+
+    %% Multi-frame TLS `sync_push` (`stream_chunks = 2`, ~1.6 MiB) reaches `wot-engine`
+    %% without `frame_too_large` / `brain_unreachable` and returns engine's decoded `path_invalid`.
+    FakePart1 = binary:copy(<<$A>>, 900000),
+    FakePart2 = binary:copy(<<$B>>, 700000),
+    [{PushReplyHdr, <<>>}] = wot_api_srv:handle_wire_request(
+        AliceCtx,
+        tls,
+        #{
+            <<"v">> => 1,
+            <<"req_id">> => <<"req-big-push">>,
+            <<"op">> => <<"sync_push">>,
+            <<"repo">> => Repo,
+            <<"base_heads">> => [],
+            <<"changes">> => [],
+            <<"stream_chunks">> => 2
+        },
+        <<>>,
+        [
+            {#{<<"chunk_idx">> => 0, <<"encoding">> => <<"raw">>}, FakePart1},
+            {#{<<"chunk_idx">> => 1, <<"encoding">> => <<"raw">>}, FakePart2}
+        ]
+    ),
+    ?assertEqual(false, maps:get(<<"ok">>, PushReplyHdr)),
+    ?assertMatch(#{<<"code">> := <<"path_invalid">>}, maps:get(<<"err">>, PushReplyHdr)),
+    ok.
+
+build_large_scip_protobuf(RelPath, OccCount) ->
+    PathField = pb_bytes(1, RelPath),
+    SymBytes = <<"rust-analyzer cargo demo 0.1.0 big_stream_sym().">>,
+    DefOcc = iolist_to_binary([
+        pb_bytes(1, <<0, 0, 14>>),
+        pb_bytes(2, SymBytes),
+        pb_varint_field(3, 1)
+    ]),
+    RefOcc = iolist_to_binary([
+        pb_bytes(1, <<1, 0, 14>>),
+        pb_bytes(2, SymBytes),
+        pb_varint_field(3, 0)
+    ]),
+    DocFields = [
+        PathField,
+        pb_bytes(2, DefOcc),
+        lists:duplicate(OccCount, pb_bytes(2, RefOcc)),
+        pb_bytes(4, <<"rust">>)
+    ],
+    DocBytes = iolist_to_binary(DocFields),
+    pb_bytes(2, DocBytes).
+
+pb_varint(N) when N < 128 ->
+    <<N:8>>;
+pb_varint(N) ->
+    B = (N band 16#7f) bor 16#80,
+    <<B:8, (pb_varint(N bsr 7))/binary>>.
+
+pb_varint_field(FieldNo, Val) ->
+    <<(pb_varint(FieldNo bsl 3))/binary, (pb_varint(Val))/binary>>.
+
+pb_bytes(FieldNo, Bin) ->
+    Tag = pb_varint((FieldNo bsl 3) bor 2),
+    Len = pb_varint(byte_size(Bin)),
+    <<Tag/binary, Len/binary, Bin/binary>>.

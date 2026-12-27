@@ -1450,13 +1450,14 @@ pub fn build_repo_map(
     let mut pkg_exports: BTreeMap<String, Vec<String>> = BTreeMap::new();
 
     if graph_indexed || opts.refresh || opts.detail != MapDetail::Brief {
-        let fg_map = load_visible_file_graph_entries(
+        let (fg_map, _timed_out) = load_visible_file_graph_entries(
             store,
             repo,
             &visible_files,
             graph_meta.map(|m| m.latest_ckpt_seq),
             overlay,
             graph_indexed || opts.refresh,
+            &[],
             Instant::now() + Duration::from_millis(DEFAULT_DEADLINE_MS),
         )?;
         if !fg_map.is_empty() {
@@ -1893,6 +1894,8 @@ pub struct ImpactPath {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImpactResult {
     pub index_tier: String,
+    #[serde(default)]
+    pub graph_indexed: bool,
     pub seeds: Vec<usize>,
     pub nodes: Vec<ImpactNode>,
     pub edges: Vec<ImpactEdge>,
@@ -1972,15 +1975,24 @@ pub fn compute_impact(
         .map(|(p, ef)| (p.clone(), ef))
         .collect();
 
-    // Load or scan `BlobFragment`s ONLY for ACL-visible source files.
+    // Load or scan `BlobFragment`s ONLY for ACL-visible source files, prioritizing explicit seeds.
     let graph_meta = read_graph_meta(store, repo)?;
-    let file_entries = load_visible_file_graph_entries(
+    let has_deltas = !store
+        .kv_prefix_scan(
+            KvPartition::Derived,
+            &derived_key(repo, DERIVED_KIND_CODE_GRAPH, &[0x04]),
+        )?
+        .is_empty();
+    let graph_indexed = graph_meta.is_some() || has_deltas;
+    let priority_paths = collect_impact_priority_paths(opts);
+    let (file_entries, scan_timed_out) = load_visible_file_graph_entries(
         store,
         repo,
         &visible_files,
         graph_meta.map(|m| m.latest_ckpt_seq),
         overlay,
         true,
+        &priority_paths,
         deadline,
     )?;
 
@@ -2046,6 +2058,8 @@ pub fn compute_impact(
             budget_tokens,
             deadline,
             index_tier,
+            graph_indexed,
+            scan_timed_out,
         );
     }
 
@@ -2107,8 +2121,8 @@ pub fn compute_impact(
     let mut seeds: Vec<usize> = Vec::new();
     let mut suppressed_ambiguous_count: usize = 0;
     let mut hub_dampened_nodes: usize = 0;
-    let mut truncated = false;
-    let mut truncation_reason: Option<String> = None;
+    let mut truncated = scan_timed_out;
+    let mut truncation_reason: Option<String> = scan_timed_out.then(|| "deadline".to_owned());
 
     for seed_id in seed_node_ids {
         if nodes.len() >= max_nodes {
@@ -2336,6 +2350,7 @@ pub fn compute_impact(
 
     let mut result = ImpactResult {
         index_tier,
+        graph_indexed,
         seeds,
         nodes,
         edges,
@@ -2367,6 +2382,8 @@ fn compute_bidirectional_paths(
     budget_tokens: usize,
     deadline: Instant,
     index_tier: String,
+    graph_indexed: bool,
+    scan_timed_out: bool,
 ) -> Result<ImpactResult, DerivedError> {
     const MAX_SHORTEST_PATHS: usize = 3;
 
@@ -2376,6 +2393,7 @@ fn compute_bidirectional_paths(
     if starts.is_empty() || goals.is_empty() {
         return Ok(ImpactResult {
             index_tier,
+            graph_indexed,
             seeds: Vec::new(),
             nodes: Vec::new(),
             edges: Vec::new(),
@@ -2385,8 +2403,8 @@ fn compute_bidirectional_paths(
             affected_owners: BTreeMap::new(),
             suppressed_ambiguous_count: 0,
             hub_dampened_nodes: 0,
-            truncated: false,
-            truncation_reason: None,
+            truncated: scan_timed_out,
+            truncation_reason: scan_timed_out.then(|| "deadline".to_owned()),
             next_cursor: None,
             tokens_approx: 0,
         });
@@ -2417,8 +2435,8 @@ fn compute_bidirectional_paths(
     let mut meeting_nodes: BTreeSet<CanonicalNodeId> = BTreeSet::new();
     let mut best_total_len: Option<usize> = None;
     let mut suppressed_ambiguous_count = 0usize;
-    let mut truncated = false;
-    let mut truncation_reason = None;
+    let mut truncated = scan_timed_out;
+    let mut truncation_reason = scan_timed_out.then(|| "deadline".to_owned());
 
     for s in &starts {
         if goals.contains(s) {
@@ -2650,6 +2668,7 @@ fn compute_bidirectional_paths(
 
     let mut result = ImpactResult {
         index_tier,
+        graph_indexed,
         seeds: seeds.into_iter().collect(),
         nodes,
         edges,
@@ -4126,6 +4145,39 @@ pub fn read_graph_meta(
     }
 }
 
+fn collect_impact_priority_paths(opts: &ImpactOptions) -> Vec<String> {
+    let mut out = opts.paths.clone();
+    for spec in opts
+        .symbols
+        .iter()
+        .map(String::as_str)
+        .chain(opts.from.as_deref())
+        .chain(opts.to.as_deref())
+    {
+        if let Some((path_part, _)) = spec.split_once("::")
+            && !path_part.is_empty()
+        {
+            out.push(path_part.to_owned());
+        }
+    }
+    out
+}
+
+fn matches_priority_path(path: &str, priority_paths: &[String]) -> bool {
+    priority_paths.iter().any(|raw| {
+        let norm = raw
+            .trim()
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .trim_end_matches('/');
+        if norm.is_empty() {
+            return false;
+        }
+        path == norm || path.starts_with(&format!("{norm}/"))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_visible_file_graph_entries(
     store: &dyn StoreBackend,
     repo: &str,
@@ -4133,15 +4185,18 @@ fn load_visible_file_graph_entries(
     ckpt_seq_opt: Option<u64>,
     overlay: &BTreeMap<String, Option<WsOverlayFile>>,
     allow_scan_miss: bool,
+    priority_paths: &[String],
     deadline: Instant,
-) -> Result<BTreeMap<String, FileGraphEntry>, DerivedError> {
+) -> Result<(BTreeMap<String, FileGraphEntry>, bool), DerivedError> {
     let mut cached_by_path: BTreeMap<String, FileGraphEntry> = BTreeMap::new();
+    let mut timed_out = false;
 
     // 1. Load checkpoint `0x02` entries ONLY for visible paths when a checkpoint exists.
     if let Some(ckpt_seq) = ckpt_seq_opt {
         let pfx = file_graph_ckpt_prefix(repo, ckpt_seq);
         for (_k, raw) in store.kv_prefix_scan(KvPartition::Derived, &pfx)? {
             if Instant::now() >= deadline {
+                timed_out = true;
                 break;
             }
             if let Ok(bucket) = FileGraphBucket::from_cbor_bytes(&raw) {
@@ -4160,79 +4215,113 @@ fn load_visible_file_graph_entries(
     // 2. Replay `0x04` deltas atop checkpoint strictly for visible paths.
     let delta_pfx = derived_key(repo, DERIVED_KIND_CODE_GRAPH, &[0x04]);
     let min_seq = ckpt_seq_opt.unwrap_or(0);
-    for (k, raw) in store.kv_prefix_scan(KvPartition::Derived, &delta_pfx)? {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if k.len() == delta_pfx.len() + 8 {
-            let seq = u64::from_be_bytes(k[delta_pfx.len()..].try_into().expect("8 bytes"));
-            if seq <= min_seq {
-                continue;
+    if !timed_out {
+        for (k, raw) in store.kv_prefix_scan(KvPartition::Derived, &delta_pfx)? {
+            if Instant::now() >= deadline {
+                timed_out = true;
+                break;
             }
-            if let Ok(delta) = GraphLandingDelta::from_cbor_bytes(&raw) {
-                for rem in &delta.removed_paths {
-                    cached_by_path.remove(rem);
+            if k.len() == delta_pfx.len() + 8 {
+                let seq = u64::from_be_bytes(k[delta_pfx.len()..].try_into().expect("8 bytes"));
+                if seq <= min_seq {
+                    continue;
                 }
-                for entry in delta.upserted_paths {
-                    if let Some(ef) = visible_files.get(&entry.path)
-                        && ef.id() == entry.blob_id
-                        && !overlay.contains_key(&entry.path)
-                    {
-                        cached_by_path.insert(entry.path.clone(), entry);
+                if let Ok(delta) = GraphLandingDelta::from_cbor_bytes(&raw) {
+                    for rem in &delta.removed_paths {
+                        cached_by_path.remove(rem);
+                    }
+                    for entry in delta.upserted_paths {
+                        if let Some(ef) = visible_files.get(&entry.path)
+                            && ef.id() == entry.blob_id
+                            && !overlay.contains_key(&entry.path)
+                        {
+                            cached_by_path.insert(entry.path.clone(), entry);
+                        }
                     }
                 }
             }
         }
     }
 
-    // 3. Fill any missing or dirty `@` visible source files using `0x01 | blob_id` or in-memory scan (ZERO store writes!).
+    // 3. Fill any missing or dirty `@` visible source files using `0x01 | blob_id` or in-memory scan (ZERO store writes!),
+    // scanning any explicit `priority_paths` first so targeted queries always index their seeds.
     if allow_scan_miss {
-        for (path, ef) in visible_files {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let lang = LangId::from_path(path);
-            if lang == LangId::Unknown {
-                continue;
-            }
-            if let Some(existing) = cached_by_path.get(path)
-                && existing.blob_id == ef.id()
-            {
-                continue;
-            }
-            // Check pathless `0x01 | blob_id` cache for non-inline blobs.
-            let frag = if let EffectiveFile::Blob(bid) = ef {
-                let bkey = blob_fragment_key(repo, bid);
-                if let Some(raw) = store.kv_get(KvPartition::Derived, &bkey)?
-                    && let Ok(f) = BlobFragment::from_cbor_bytes(&raw)
-                    && f.schema_ver == BLOB_FRAGMENT_SCHEMA_VER
-                    && f.lang == lang
-                {
-                    f
-                } else if let Some(bytes) = ef.read_bytes(store)? {
-                    scan_blob_fragment(lang, &bytes)
-                } else {
+        let mut priority_scanned: BTreeSet<&str> = BTreeSet::new();
+        if !priority_paths.is_empty() {
+            for (path, &ef) in visible_files {
+                if !matches_priority_path(path, priority_paths) {
                     continue;
                 }
-            } else if let Some(bytes) = ef.read_bytes(store)? {
-                scan_blob_fragment(lang, &bytes)
-            } else {
-                continue;
-            };
-            cached_by_path.insert(
-                path.clone(),
-                FileGraphEntry {
-                    path: path.clone(),
-                    blob_id: ef.id(),
-                    lang,
-                    pkg_id: None,
-                    fragment: frag,
-                },
-            );
+                if priority_scanned.len() >= 64 && Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                scan_or_load_visible_file_entry(store, repo, path, ef, &mut cached_by_path)?;
+                priority_scanned.insert(path.as_str());
+            }
+        }
+        if !timed_out {
+            for (path, &ef) in visible_files {
+                if priority_scanned.contains(path.as_str()) {
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    break;
+                }
+                scan_or_load_visible_file_entry(store, repo, path, ef, &mut cached_by_path)?;
+            }
         }
     }
 
-    Ok(cached_by_path)
+    Ok((cached_by_path, timed_out))
+}
+
+fn scan_or_load_visible_file_entry(
+    store: &dyn StoreBackend,
+    repo: &str,
+    path: &str,
+    ef: &EffectiveFile,
+    cached_by_path: &mut BTreeMap<String, FileGraphEntry>,
+) -> Result<(), DerivedError> {
+    let lang = LangId::from_path(path);
+    if lang == LangId::Unknown {
+        return Ok(());
+    }
+    if let Some(existing) = cached_by_path.get(path)
+        && existing.blob_id == ef.id()
+    {
+        return Ok(());
+    }
+    let frag = if let EffectiveFile::Blob(bid) = ef {
+        let bkey = blob_fragment_key(repo, bid);
+        if let Some(raw) = store.kv_get(KvPartition::Derived, &bkey)?
+            && let Ok(f) = BlobFragment::from_cbor_bytes(&raw)
+            && f.schema_ver == BLOB_FRAGMENT_SCHEMA_VER
+            && f.lang == lang
+        {
+            f
+        } else if let Some(bytes) = ef.read_bytes(store)? {
+            scan_blob_fragment(lang, &bytes)
+        } else {
+            return Ok(());
+        }
+    } else if let Some(bytes) = ef.read_bytes(store)? {
+        scan_blob_fragment(lang, &bytes)
+    } else {
+        return Ok(());
+    };
+    cached_by_path.insert(
+        path.to_owned(),
+        FileGraphEntry {
+            path: path.to_owned(),
+            blob_id: ef.id(),
+            lang,
+            pkg_id: None,
+            fragment: frag,
+        },
+    );
+    Ok(())
 }
 
 // ── Cryptographic Erasure Helper (`kind = 3, 6, 8`) ─────────────────────────

@@ -531,6 +531,42 @@ pub fn resolve_agent_session_from_store(
     Ok(ctx)
 }
 
+/// Resolve an agent session token fail-closed: checks `local_store` first, and if unknown locally
+/// while a central `brain` is configured, live-verifies the token via [`RemoteBrain::resolve_session`].
+/// Never falls back to `User` when invalid, expired, revoked, or disconnected.
+pub async fn resolve_agent_session(
+    store: &dyn StoreBackend,
+    brain: Option<&dyn RemoteBrain>,
+    token: &str,
+) -> Result<SessionContext> {
+    if token.trim().is_empty() {
+        return Err(WorkstationError::domain(
+            WireErrorCode::Unauthenticated,
+            "WOT_AGENT_TOKEN is empty",
+        ));
+    }
+    match resolve_agent_session_from_store(store, token) {
+        Ok(ctx) => Ok(ctx),
+        Err(local_err) => {
+            let unknown_locally = local_err.wire_code() == WireErrorCode::Unauthenticated
+                && local_err.to_string().contains("unknown session token");
+            if unknown_locally
+                && let Some(b) = brain
+            {
+                let ctx = b.resolve_session(token).await?;
+                if ctx.revoked || now_ns() >= ctx.expires_ns {
+                    return Err(WorkstationError::domain(
+                        WireErrorCode::Unauthenticated,
+                        "session is revoked or expired",
+                    ));
+                }
+                return Ok(ctx);
+            }
+            Err(local_err)
+        }
+    }
+}
+
 /// Build [`ProtectedPathMatcher`] (`OWNERS`, `*/OWNERS`, `.wot/**`, plus `.wot/config.toml`
 /// `protected_paths` at `main@tip`, falling back to built-in rules if no `main@tip` exists).
 #[must_use]
@@ -1647,16 +1683,35 @@ impl WorkstationDaemon {
             let b = brain.clone();
             Box::pin(async move {
                 let req_id = req.req_id.clone();
+                let mut agent_tok_override: Option<String> = None;
                 let effective_caller = match req.agent_token.as_deref().filter(|s| !s.is_empty()) {
-                    Some(tok) => match resolve_agent_session_from_store(d.local_store.as_ref(), tok)
+                    Some(tok) => match resolve_agent_session(
+                        d.local_store.as_ref(),
+                        b.as_deref(),
+                        tok,
+                    )
+                    .await
                     {
-                        Ok(c) => c,
+                        Ok(c) => {
+                            agent_tok_override = Some(tok.to_owned());
+                            c
+                        }
                         Err(e) => return IpcReplyFrame::err(req_id, e.to_wire()),
                     },
                     None => default_caller,
                 };
                 match req.op {
-                    WireOp::WsCmd { action, args } => {
+                    WireOp::WsCmd { action, mut args } => {
+                        if let Some(tok) = agent_tok_override {
+                            match args.as_object_mut() {
+                                Some(obj) => {
+                                    obj.insert("token".to_owned(), serde_json::Value::String(tok));
+                                }
+                                None => {
+                                    args = serde_json::json!({ "token": tok });
+                                }
+                            }
+                        }
                         if action != WsCmdAction::Open
                             && action != WsCmdAction::CheckpointList
                             && action != WsCmdAction::CheckpointDelete

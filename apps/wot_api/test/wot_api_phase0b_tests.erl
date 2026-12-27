@@ -27,5 +27,10 @@ phase0b_api_srv_test_() ->
             ok = wot_api_phase0b_SUITE:run_standalone_testcase(
                 t_impact_live_radar_fusion_dedup_and_acl_grant_filtering
             )
+        end},
+        {timeout, 60, fun() ->
+            ok = wot_api_phase0b_SUITE:run_standalone_testcase(
+                t_auth_me_session_context_and_large_stream_port_and_api_srv
+            )
         end}
     ]}.

@@ -55,8 +55,8 @@ pub use daemon::{
     WorkstationDaemon, check_agent_write_path, load_repo_scratch_paths,
     load_repo_scratch_paths_with_warning, persist_workspace_runtime,
     protected_matcher_for_repo, read_persisted_workspace_runtime, read_prompt_status,
-    read_workspace_marker, resolve_agent_session_from_store, scan_existing_base_entries,
-    write_base_rev_if_changed, write_prompt_status, write_shim_state,
+    read_workspace_marker, resolve_agent_session, resolve_agent_session_from_store,
+    scan_existing_base_entries, write_base_rev_if_changed, write_prompt_status, write_shim_state,
 };
 pub use ipc::{
     ActivityGuard, ActivityTracker, IpcClient, IpcEndpoint, IpcPayloadHandler, IpcReplyFrame,

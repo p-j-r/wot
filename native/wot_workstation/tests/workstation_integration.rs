@@ -3265,3 +3265,585 @@ async fn plan_affected_local_and_ws_cmd_check_dry_run_make_zero_writes() {
         "dry-run check MUST write zero DERIVED_KIND_CHECK_RUNS rows"
     );
 }
+
+struct SpyBrain {
+    inner: Arc<TlsBrainClient>,
+    seen_tokens: Arc<std::sync::Mutex<Vec<String>>>,
+    push_payload_bytes: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+impl SpyBrain {
+    fn new(inner: Arc<TlsBrainClient>) -> Self {
+        Self {
+            inner,
+            seen_tokens: Arc::new(std::sync::Mutex::new(Vec::new())),
+            push_payload_bytes: Arc::new(std::sync::Mutex::new(Vec::new())),
+        }
+    }
+
+    fn record_tok(&self, token: &str) {
+        self.seen_tokens.lock().unwrap().push(token.to_owned());
+    }
+}
+
+impl RemoteBrain for SpyBrain {
+    fn sync_pull<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        since_main_seq: u64,
+        change_ids: &'a [ChangeId],
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<wot_vcs::sync::SyncPullResponse>> {
+        self.record_tok(token);
+        self.inner.sync_pull(token, repo, since_main_seq, change_ids)
+    }
+
+    fn sync_push<'a>(
+        &'a self,
+        token: &'a str,
+        req: &'a wot_vcs::sync::SyncPushRequest,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<wot_vcs::sync::SyncPushResponse>> {
+        self.record_tok(token);
+        let size = if req.pack_stream.is_empty() {
+            wot_vcs::sync::encode_pack_stream(&req.objects).len()
+        } else {
+            req.pack_stream.len()
+        };
+        self.push_payload_bytes.lock().unwrap().push(size);
+        self.inner.sync_push(token, req)
+    }
+
+    fn bundle_import<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        bundle_bytes: &'a [u8],
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<Vec<wot_vcs::sync::ImportedChangeResult>>> {
+        self.record_tok(token);
+        self.inner.bundle_import(token, repo, bundle_bytes)
+    }
+
+    fn submit<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
+        expected_rev: wot_proto::ObjectId,
+        stack: bool,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.submit(token, repo, change_id, expected_rev, stack)
+    }
+
+    fn approve<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
+        rev_id: wot_proto::ObjectId,
+        verdict: wot_proto::WireVerdict,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.approve(token, repo, change_id, rev_id, verdict)
+    }
+
+    fn comment<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
+        rev_id: wot_proto::ObjectId,
+        path: Option<&'a str>,
+        line: Option<u32>,
+        body: &'a str,
+        thread_id: Option<[u8; 16]>,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner
+            .comment(token, repo, change_id, rev_id, path, line, body, thread_id)
+    }
+
+    fn handoff<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
+        target: &'a str,
+        note: Option<&'a str>,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.handoff(token, repo, change_id, target, note)
+    }
+
+    fn radar<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        paths: &'a [String],
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<Vec<serde_json::Value>>> {
+        self.record_tok(token);
+        self.inner.radar(token, repo, paths)
+    }
+
+    fn workspace_snapshot<'a>(
+        &'a self,
+        token: &'a str,
+        ws_id: &'a str,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.workspace_snapshot(token, ws_id)
+    }
+
+    fn drop_change<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        change_id: ChangeId,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.drop_change(token, repo, change_id)
+    }
+
+    fn search<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.search(token, args)
+    }
+
+    fn symbols<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.symbols(token, args)
+    }
+
+    fn symbols_ingest<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        at: wot_proto::AtSelector,
+        scip_bytes: &'a [u8],
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.symbols_ingest(token, repo, at, scip_bytes)
+    }
+
+    fn map<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.map(token, args)
+    }
+
+    fn impact<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<serde_json::Value>> {
+        self.record_tok(token);
+        self.inner.impact(token, args)
+    }
+
+    fn resolve_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> wot_workstation::BoxFuture<'a, wot_workstation::Result<SessionContext>> {
+        self.record_tok(token);
+        self.inner.resolve_session(token)
+    }
+}
+
+#[tokio::test]
+async fn bug1_live_agent_token_resolves_over_tls_on_daemon_ipc_and_enforces_token() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_store = Arc::new(wot_store::FjallPackStore::open(&td.path().join("brain_store")).unwrap());
+    let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+
+    let alice = user_session("alice", "Alice");
+    let seed = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "nyx-repo".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![
+                    Edit::WriteBytes {
+                        path: "Cargo.toml".into(),
+                        content: Content::Bytes(b"[workspace]\nmembers = [\"crates/core\"]\n".to_vec()),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/core/Cargo.toml".into(),
+                        content: Content::Bytes(b"[package]\nname = \"nyx_core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n".to_vec()),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/core/src/lib.rs".into(),
+                        content: Content::Bytes(b"pub fn BuildProvenance() -> u32 { 42 }\n".to_vec()),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: ".wot/config.toml".into(),
+                        content: Content::Bytes(b"[workspace]\nprotected_paths = [\"deny.toml\"]\n[access]\nhardware_key_for_owner_actions = true\n".to_vec()),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "deny.toml".into(),
+                        content: Content::Bytes(b"[advisories]\n".to_vec()),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "OWNERS".into(),
+                        content: Content::Bytes(b"owners = [\"alice\"]\n".to_vec()),
+                        executable: None,
+                    },
+                ],
+                description: "seed nyx-repo".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let seed_cid: ChangeId = seed.change_id.parse().unwrap();
+    let landed = eng.land(&alice, "nyx-repo", &seed_cid, Some(&seed.rev_id)).unwrap();
+    wot_derived::derive_step(brain_store.as_ref(), "nyx-repo", 1).unwrap();
+    wot_derived::backfill_code_graph_checkpoint(brain_store.as_ref(), "nyx-repo", 1, &landed.tree_id).unwrap();
+
+    let mut agent_ctx = agent_session("alice", "Alice", "s_brain_only");
+    agent_ctx.grant = DelegationGrant {
+        repos: wot_model::RepoScope::Allow(BTreeSet::from(["nyx-repo".to_owned()])),
+        ro_prefixes: BTreeSet::from([String::new()]),
+        rw_prefixes: BTreeSet::from(["crates/core".to_owned()]),
+        deny_prefixes: BTreeSet::from([".wot/".to_owned()]),
+        cli_allow: Some(BTreeSet::from([
+            "st".to_owned(),
+            "inspect".to_owned(),
+            "map".to_owned(),
+            "search".to_owned(),
+            "symbols".to_owned(),
+            "start".to_owned(),
+            "sync".to_owned(),
+        ])),
+        allow_owners_approval: false,
+    };
+
+    let brain = Arc::new(LoopbackBrainClient::new(Arc::clone(&brain_store) as Arc<dyn StoreBackend>, VcsConfig::default()));
+    brain.register_session("tok-alice", alice.clone());
+    let agent_tok = "wot_agt_brain_only_token_001";
+    brain.register_session(agent_tok, agent_ctx.clone());
+
+    let brain_key = SigningKey::from_bytes(&[91u8; 32]);
+    let tls_srv = TlsBrainServer::start(&brain_key, Arc::clone(&brain)).await.unwrap();
+    let tls_client = Arc::new(TlsBrainClient::new(tls_srv.addr(), tls_srv.brain_pubkey()).unwrap());
+    let spy = Arc::new(SpyBrain::new(Arc::clone(&tls_client)));
+
+    let mut cfg = test_ws_config(td.path());
+    cfg.workstation.brain_addr = Some(tls_srv.addr().to_owned());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg.clone()).unwrap());
+    let ws_dir = td.path().join("ws_bug1");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // Open as owner alice, and confirm Minor #4: `.wot-ws/base-rev` & `shim-state.json` exist immediately!
+    let _rep = open_workspace(
+        &daemon,
+        &alice,
+        tls_client.as_ref(),
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws-bug1".into(),
+            repo: "nyx-repo".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(ws_dir.join(".wot-ws/base-rev").is_file(), "base-rev missing right after open");
+    assert!(ws_dir.join(".wot-ws/shim-state.json").is_file(), "shim-state.json missing right after open");
+
+    // Agent token does NOT exist in workstation `local_store`!
+    assert!(
+        wot_workstation::resolve_agent_session_from_store(daemon.local_store().as_ref(), agent_tok).is_err()
+    );
+
+    let ipc_srv = daemon
+        .start_daemon_ipc(alice.clone(), Some(Arc::clone(&spy) as Arc<dyn RemoteBrain>))
+        .await
+        .unwrap();
+    let client = IpcClient::new(cfg.daemon_endpoint(), cfg.cookie_path());
+
+    // 1. Agent commands over `ws_daemon.sock` (even with smuggled owner token in `args["token"]`) succeed!
+    let st = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::St,
+                args: serde_json::json!({ "ws_id": "ws-bug1", "token": "tok-alice" }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap()
+        .reply;
+    assert!(st.ok, "wot st under brain agent token failed: {:?}", st.err);
+    assert_eq!(st.data.as_ref().unwrap()["connected"], true);
+
+    let map_r = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::Map,
+                args: serde_json::json!({ "ws_id": "ws-bug1", "token": "tok-alice" }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap()
+        .reply;
+    assert!(map_r.ok, "map failed: {:?}", map_r.err);
+
+    let search_r = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::Search,
+                args: serde_json::json!({
+                    "ws_id": "ws-bug1",
+                    "regex": "BuildProvenance",
+                    "paths": ["crates/**"],
+                }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap()
+        .reply;
+    assert!(search_r.ok, "search failed: {:?}", search_r.err);
+    assert_eq!(search_r.data.as_ref().unwrap()["total_hits"], 1);
+
+    let sym_r = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::Symbols,
+                args: serde_json::json!({
+                    "ws_id": "ws-bug1",
+                    "name": "BuildProvenance",
+                    "prefix": true,
+                }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap()
+        .reply;
+    assert!(sym_r.ok, "symbols failed: {:?}", sym_r.err);
+
+    // Every RemoteBrain call triggered by those agent IPC requests must carry `agent_tok`, NEVER `tok-alice`!
+    {
+        let toks = spy.seen_tokens.lock().unwrap();
+        assert!(!toks.is_empty());
+        assert!(toks.iter().all(|t| t == agent_tok), "owner token leaked to RemoteBrain: {toks:?}");
+    }
+
+    // 2. `.wot/**` search under agent token returns 0 hits / is denied.
+    let wot_search = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::Search,
+                args: serde_json::json!({
+                    "ws_id": "ws-bug1",
+                    "regex": "hardware_key",
+                    "paths": [".wot/**"],
+                }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap()
+        .reply;
+    if wot_search.ok {
+        assert_eq!(wot_search.data.as_ref().unwrap()["total_hits"], 0);
+    } else {
+        assert!(matches!(
+            wot_search.err.as_ref().unwrap().code,
+            WireErrorCode::GrantDenied | WireErrorCode::AclDenied
+        ));
+    }
+
+    // 3. Modifying protected `deny.toml` under agent token fails closed (`grant_denied`).
+    fs::write(ws_dir.join("deny.toml"), b"[advisories]\nhijack = true\n").unwrap();
+    let deny_st = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::St,
+                args: serde_json::json!({ "ws_id": "ws-bug1" }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap()
+        .reply;
+    assert!(!deny_st.ok);
+    assert_eq!(deny_st.err.as_ref().unwrap().code, WireErrorCode::GrantDenied);
+    fs::write(ws_dir.join("deny.toml"), b"[advisories]\n").unwrap();
+
+    // 4. Revoking the agent session on the brain immediately fails closed on the next `ws_daemon.sock` call!
+    let mut revoked = agent_ctx.clone();
+    revoked.revoked = true;
+    brain.register_session(agent_tok, revoked);
+    let after_revoke = client
+        .call_with_payload(
+            WireOp::WsCmd {
+                action: WsCmdAction::St,
+                args: serde_json::json!({ "ws_id": "ws-bug1", "token": "tok-alice" }),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap()
+        .reply;
+    assert!(!after_revoke.ok);
+    assert_eq!(after_revoke.err.as_ref().unwrap().code, WireErrorCode::Unauthenticated);
+
+    ipc_srv.shutdown().await;
+    tls_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn bug2_sync_push_prunes_unchanged_tree_and_streams_large_file_over_tls() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_store = Arc::new(wot_store::FjallPackStore::open(&td.path().join("brain_store")).unwrap());
+    let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+    let alice = user_session("alice", "Alice");
+
+    let mut edits = Vec::new();
+    for i in 0..120 {
+        let content: Vec<u8> = (0..(12 * 1024))
+            .map(|j| ((i * 17 + j * 13 + (j >> 5)) & 0xff) as u8)
+            .collect();
+        edits.push(Edit::WriteBytes {
+            path: format!("src/mod_{:02}/file_{:03}.dat", i / 10, i),
+            content: Content::Bytes(content),
+            executable: None,
+        });
+    }
+    let seed = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "nyx-scale".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits,
+                description: "seed 1.5 MiB 120 files".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let seed_cid: ChangeId = seed.change_id.parse().unwrap();
+    eng.land(&alice, "nyx-scale", &seed_cid, Some(&seed.rev_id)).unwrap();
+
+    let brain = Arc::new(LoopbackBrainClient::new(Arc::clone(&brain_store) as Arc<dyn StoreBackend>, VcsConfig::default()));
+    brain.register_session("tok-alice", alice.clone());
+    let brain_key = SigningKey::from_bytes(&[92u8; 32]);
+    let tls_srv = TlsBrainServer::start(&brain_key, Arc::clone(&brain)).await.unwrap();
+    let tls_client = Arc::new(TlsBrainClient::new(tls_srv.addr(), tls_srv.brain_pubkey()).unwrap());
+    let spy = SpyBrain::new(Arc::clone(&tls_client));
+
+    let mut cfg = test_ws_config(td.path());
+    cfg.workstation.brain_addr = Some(tls_srv.addr().to_owned());
+    let daemon = WorkstationDaemon::open(cfg).unwrap();
+    let ws_dir = td.path().join("ws_bug2");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    open_workspace(
+        &daemon,
+        &alice,
+        &spy,
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws-bug2".into(),
+            repo: "nyx-scale".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Part A: Add a single 83-byte file and sync -> pushed pack must be tiny (< 32 KiB, NOT 1.5 MiB!).
+    let drill_bytes = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef01\n";
+    assert_eq!(drill_bytes.len(), 83);
+    fs::create_dir_all(ws_dir.join("docs")).unwrap();
+    fs::write(ws_dir.join("docs/wot-v4-drill.txt"), drill_bytes).unwrap();
+
+    let rep1 = sync_workspace(&daemon, &alice, Some(&spy), "tok-alice", "ws-bug2", false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rep1.synced_changes.len(), 1);
+    let pushed_small = spy.push_payload_bytes.lock().unwrap()[0];
+    assert!(
+        pushed_small < 32 * 1024,
+        "83-byte edit pushed bloated pack of {pushed_small} bytes (expected < 32 KiB)"
+    );
+
+    // Part B: Add a >2 MiB incompressible file -> multi-frame TLS SyncPush succeeds!
+    let big_file: Vec<u8> = (0..(2150 * 1024))
+        .map(|i| ((i * 41 + (i >> 9) ^ (i >> 3)) & 0xff) as u8)
+        .collect();
+    fs::create_dir_all(ws_dir.join("docs/mockups")).unwrap();
+    fs::write(ws_dir.join("docs/mockups/08-field-viewer.png"), &big_file).unwrap();
+
+    let rep2 = sync_workspace(&daemon, &alice, Some(&spy), "tok-alice", "ws-bug2", false)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rep2.synced_changes.len(), 1);
+    let pushed_large = spy.push_payload_bytes.lock().unwrap()[1];
+    assert!(pushed_large > 2 * 1024 * 1024);
+
+    let rev_tip = wot_vcs::read_change_meta(
+        brain_store.as_ref(),
+        "nyx-scale",
+        &rep2.synced_changes[0],
+    )
+    .unwrap()
+    .unwrap()
+    .revisions
+    .last()
+    .copied()
+    .unwrap();
+    let read_back = eng
+        .read(
+            "nyx-scale",
+            "docs/mockups/08-field-viewer.png",
+            &wot_vcs::At::Rev(rev_tip),
+            &alice,
+        )
+        .unwrap();
+    assert_eq!(read_back.bytes, big_file);
+
+    tls_srv.shutdown().await;
+}

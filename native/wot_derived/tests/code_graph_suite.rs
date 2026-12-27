@@ -1597,3 +1597,53 @@ fn purge_code_graph_and_scip_for_blobs_leaves_zero_residuals_in_derived() {
     // Sanity check `WriteBatch` import isn't unused
     assert!(WriteBatch::new().is_empty());
 }
+
+#[test]
+fn cold_impact_prioritizes_seed_paths_and_reports_deadline_and_graph_indexed() {
+    let dir = tempdir().unwrap();
+    let store = FjallPackStore::open(dir.path()).unwrap();
+    let repo = "cold_priority_repo";
+
+    let mut files = BTreeMap::new();
+    for i in 0..40 {
+        files.insert(
+            format!("crates/a_{i:02}/src/lib.rs"),
+            format!("pub fn noise_{i}() -> u32 {{ {i} }}\n").into_bytes(),
+        );
+    }
+    files.insert(
+        "crates/z_seed/src/provenance.rs".into(),
+        b"pub struct BuildProvenance { pub id: u64 }\npub fn verify_prov(p: &BuildProvenance) -> u64 { p.id }\n".to_vec(),
+    );
+
+    let tree_id = store_tree(&store, &files);
+    let rev_id = store_rev(&store, tree_id, vec![], vec![], "cold unindexed tree");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 100).unwrap();
+
+    // Verify cold unindexed repo with explicit target path + symbol + expired deadline (`0ms`):
+    // `z_seed/src/provenance.rs` must still be prioritized & scanned so `seeds` is non-empty,
+    // `graph_indexed` is `false`, and `truncated` / `truncation_reason: "deadline"` are recorded.
+    let res = compute_impact(
+        &store,
+        repo,
+        Some(&rev_id),
+        Some(&tree_id),
+        &BTreeMap::new(),
+        None,
+        true,
+        &ImpactOptions {
+            paths: vec!["crates/z_seed/src/provenance.rs".into()],
+            symbols: vec!["BuildProvenance".into()],
+            direction: ImpactDirection::Callers,
+            depth: 2,
+            deadline_ms: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!res.graph_indexed);
+    assert!(!res.seeds.is_empty(), "seed file must be scanned first even on tight deadline");
+    assert!(res.nodes.iter().any(|n| n.path == "crates/z_seed/src/provenance.rs"));
+    assert!(res.truncated);
+    assert_eq!(res.truncation_reason.as_deref(), Some("deadline"));
+}

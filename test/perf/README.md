@@ -44,6 +44,7 @@ make perf-quick
 | `p0004-merge-move.sh` | Creating stacked changes & `wot move --onto` vs `git rebase` | stack 3 | stack 5 | stack 10 | stack 20 |
 | `p0005-revset-search.sh` | `wot graph -r ...` revset queries vs `git log` | 8 commits | 50 commits | 150 commits | 300 commits |
 | `p0006-git-bridge.sh` | `wot-git import` + `wot verify --strict` + `wot-git export` + `git fsck --strict` round-trip | 15 commits | 50 commits | 200 commits | 500 commits |
+| `p0007-code-graph.sh` | `wot search`, `wot symbols --prefix`, `wot inspect --map --detail brief`, `wot inspect --impact` with `@` overlay | 60 files / 5 pkgs | 300 files / 12 pkgs | 1,500 files / 30 pkgs | 5,000 files / 50 pkgs |
 
 ## Output Format & Portability
 

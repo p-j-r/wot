@@ -204,6 +204,11 @@ pub trait RemoteBrain: Send + Sync {
         token: &'a str,
         args: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn resolve_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<SessionContext>>;
 }
 
 // ─────────────────────────────── TLS 1.3 client & loopback server ───────────────────────────────
@@ -1003,6 +1008,36 @@ impl RemoteBrain for TlsBrainClient {
             Ok(data)
         })
     }
+
+    fn resolve_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<SessionContext>> {
+        Box::pin(async move {
+            let (data, _) = self
+                .call_op("auth_me", token, WireOp::AuthMe {}, Vec::new())
+                .await?;
+            let sc_val = data.get("session_context").ok_or_else(|| {
+                WorkstationError::domain(
+                    WireErrorCode::Unauthenticated,
+                    "brain auth_me response missing session_context",
+                )
+            })?;
+            let ctx: SessionContext = serde_json::from_value(sc_val.clone()).map_err(|e| {
+                WorkstationError::domain(
+                    WireErrorCode::Unauthenticated,
+                    format!("invalid session_context from brain: {e}"),
+                )
+            })?;
+            if ctx.revoked || now_ns() >= ctx.expires_ns {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::Unauthenticated,
+                    "session is revoked or expired",
+                ));
+            }
+            Ok(ctx)
+        })
+    }
 }
 
 fn req_json_str(args: &serde_json::Value, key: &str) -> Result<String> {
@@ -1388,6 +1423,23 @@ impl RemoteBrain for LoopbackBrainClient {
             Ok(eng.api_call("impact", &caller, args.clone(), &[])?.data)
         })
     }
+
+    fn resolve_session<'a>(
+        &'a self,
+        token: &'a str,
+    ) -> BoxFuture<'a, Result<SessionContext>> {
+        Box::pin(async move {
+            self.require_connected("auth_me")?;
+            let ctx = self.caller(token)?;
+            if ctx.revoked || now_ns() >= ctx.expires_ns {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::Unauthenticated,
+                    "session is revoked or expired",
+                ));
+            }
+            Ok(ctx)
+        })
+    }
 }
 
 /// Real TLS 1.3 loopback brain server (`tokio-rustls`) serving [`LoopbackBrainClient`] for tests.
@@ -1720,6 +1772,31 @@ impl TlsBrainServer {
                                         Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
                                 }
+                                WireOp::AuthMe {} => match b.resolve_session(&tok).await {
+                                    Ok(ctx) => {
+                                        let kind_str = match ctx.principal_kind {
+                                            PrincipalKind::User => "user",
+                                            PrincipalKind::AgentSession => "agent_session",
+                                            PrincipalKind::Machine => "machine",
+                                        };
+                                        WireReply::ok(
+                                            req_id.clone(),
+                                            json!({
+                                                "principal_kind": kind_str,
+                                                "user": {
+                                                    "user_id": ctx.user_id,
+                                                    "display_name": ctx.user_name,
+                                                    "email": ctx.user_email,
+                                                },
+                                                "session_context": ctx,
+                                                "hw_flags": ctx.hw_flags,
+                                                "login_ns": ctx.login_ns,
+                                                "expires_ns": ctx.expires_ns,
+                                            }),
+                                        )
+                                    }
+                                    Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                },
                                 _ => WireReply::err_code(req_id.clone(), WireErrorCode::PathInvalid, "unsupported op"),
                             };
                             if let Ok(resp) = Frame::from_header(&reply, Vec::new(), limits)
@@ -1983,6 +2060,13 @@ pub async fn open_workspace_plain(
             symlink_fallbacks: symlink_fallbacks.clone(),
             main_seq,
         })?;
+        let sentinel_dir = dir.join(wot_model::SENTINEL_WOT_WS);
+        if matches!(
+            fs::symlink_metadata(&sentinel_dir),
+            Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+        ) {
+            fs::create_dir_all(&sentinel_dir)?;
+        }
         let _ = daemon.refresh_prompt(&ws_id, false)?;
         let _ = meta;
         let prefix = short_k_to_z_prefix(
@@ -2238,6 +2322,13 @@ fn finish_open_workspace(
         symlink_fallbacks: report.symlink_fallbacks.clone(),
         main_seq: main_tip_seq,
     })?;
+    let sentinel_dir = req.dir.join(wot_model::SENTINEL_WOT_WS);
+    if matches!(
+        fs::symlink_metadata(&sentinel_dir),
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        fs::create_dir_all(&sentinel_dir)?;
+    }
     let _ = daemon.refresh_prompt(&req.ws_id, !fallback_to_plain)?;
     let baseline = capture_ws_snapshot(daemon, &req.ws_id)?;
     write_cursor_snapshot(daemon.local_store().as_ref(), &req.ws_id, &baseline)?;
@@ -2613,6 +2704,14 @@ pub async fn status_report(
     let (radar_warnings, connected) = match (brain, token) {
         (Some(b), Some(tok)) => match b.radar(tok, &info.repo_id, &touched_paths).await {
             Ok(w) => (w, true),
+            Err(e)
+                if matches!(
+                    e.wire_code(),
+                    WireErrorCode::GrantDenied | WireErrorCode::AclDenied
+                ) =>
+            {
+                (Vec::new(), true)
+            }
             Err(_) => (Vec::new(), false),
         },
         _ => (Vec::new(), false),
@@ -5164,13 +5263,25 @@ pub async fn sync_workspace_with_opts(
         }
     }
 
-    // Stop closure at revisions already on `main` or previously known synced heads.
+    // Stop closure at revisions already on `main` or previously known synced heads,
+    // and seed known tree/blob hashes from `main@tip` + stopped ancestor revisions so small edits
+    // in large repos never re-pack unchanged subtrees/blobs.
     let mut stop_at: HashSet<ObjectId> = ws_state.last_synced_heads.values().copied().collect();
-    for (_, e) in wot_vcs::main_entries_since(daemon.local_store().as_ref(), &info.repo_id, 0)? {
+    let mut extra_known_revs: Vec<ObjectId> = stop_at.iter().copied().collect();
+    let main_entries =
+        wot_vcs::main_entries_since(daemon.local_store().as_ref(), &info.repo_id, 0)?;
+    for (_, e) in &main_entries {
         stop_at.insert(e.revision);
     }
-    let push_objects =
-        collect_local_push_objects(daemon.local_store().as_ref(), &push_roots, &stop_at)?;
+    if let Some((_, tip)) = main_entries.last() {
+        extra_known_revs.push(tip.revision);
+    }
+    let push_objects = collect_local_push_objects_with_anchors(
+        daemon.local_store().as_ref(),
+        &push_roots,
+        &stop_at,
+        &extra_known_revs,
+    )?;
     let pack_stream = encode_pack_stream(&push_objects);
     let base_heads: Vec<SyncChangeHeadRef> = ws_state
         .last_synced_heads
@@ -7367,32 +7478,118 @@ fn import_pull_into_local_store(
     Ok(())
 }
 
+#[allow(dead_code)]
 fn collect_local_push_objects(
     store: &dyn StoreBackend,
     roots: &[ObjectId],
     stop_at: &HashSet<ObjectId>,
 ) -> Result<Vec<Vec<u8>>> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    collect_local_push_objects_with_anchors(store, roots, stop_at, &[])
+}
+
+fn collect_local_push_objects_with_anchors(
+    store: &dyn StoreBackend,
+    roots: &[ObjectId],
+    stop_at: &HashSet<ObjectId>,
+    extra_known_revs: &[ObjectId],
+) -> Result<Vec<Vec<u8>>> {
     let mut q: VecDeque<ObjectId> = roots.iter().copied().collect();
     let mut visited_revs = HashSet::new();
+    let mut revs_to_push: Vec<(ObjectId, RevisionObject)> = Vec::new();
+    let mut boundary_stop_revs: HashSet<ObjectId> = extra_known_revs
+        .iter()
+        .copied()
+        .filter(|id| *id != ObjectId::ZERO)
+        .collect();
 
+    // Pass 1: walk only unpushed revisions until `stop_at`, recording all boundary revisions
+    // already present on the brain.
     while let Some(rev_id) = q.pop_front() {
-        if rev_id == ObjectId::ZERO || stop_at.contains(&rev_id) || !visited_revs.insert(rev_id) {
+        if rev_id == ObjectId::ZERO || stop_at.contains(&rev_id) {
+            if rev_id != ObjectId::ZERO {
+                boundary_stop_revs.insert(rev_id);
+            }
             continue;
         }
-        if push_raw(store, &mut seen, &mut out, &rev_id)?.is_none() {
+        if !visited_revs.insert(rev_id) {
             continue;
         }
-        let rev = load_revision(store, &rev_id)?;
-        collect_tree_closure(store, &rev.tree, &mut seen, &mut out)?;
+        let rev = match store.get_obj(&rev_id) {
+            Ok(_) => load_revision(store, &rev_id)?,
+            Err(StoreError::Purged(_)) | Err(StoreError::NotFound(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
         for &p in rev.parents.iter().chain(rev.predecessors.iter()) {
-            if !visited_revs.contains(&p) && !stop_at.contains(&p) {
+            if p == ObjectId::ZERO {
+                continue;
+            }
+            if stop_at.contains(&p) {
+                boundary_stop_revs.insert(p);
+            } else if !visited_revs.contains(&p) {
                 q.push_back(p);
             }
         }
+        revs_to_push.push((rev_id, rev));
+    }
+
+    // Pass 2: pre-seed `seen` with tree/blob IDs already reachable from known remote revisions
+    // without reading any blob contents.
+    let mut seen: HashSet<ObjectId> = boundary_stop_revs.clone();
+    for stop_rev_id in &boundary_stop_revs {
+        if let Ok(rev) = load_revision(store, stop_rev_id) {
+            mark_tree_known(store, &rev.tree, &mut seen)?;
+        }
+    }
+
+    // Pass 3: emit only delta revisions, modified trees, and new/modified blobs (and their chunks).
+    let mut out = Vec::new();
+    for (rev_id, rev) in &revs_to_push {
+        if push_raw(store, &mut seen, &mut out, rev_id)?.is_none() {
+            continue;
+        }
+        collect_tree_closure(store, &rev.tree, &mut seen, &mut out)?;
     }
     Ok(out)
+}
+
+fn mark_tree_known(
+    store: &dyn StoreBackend,
+    tree_id: &ObjectId,
+    known: &mut HashSet<ObjectId>,
+) -> Result<()> {
+    if *tree_id == ObjectId::ZERO || !known.insert(*tree_id) {
+        return Ok(());
+    }
+    let Ok(tree) = load_tree(store, tree_id) else {
+        return Ok(());
+    };
+    for e in &tree.entries {
+        let EntryId::Wot(eid) = e.id else { continue };
+        match e.kind {
+            EntryKind::Tree => mark_tree_known(store, &eid, known)?,
+            EntryKind::File | EntryKind::Exec | EntryKind::Symlink => {
+                known.insert(eid);
+            }
+            EntryKind::Conflict => {
+                if known.insert(eid)
+                    && let Ok(c) = load_conflict(store, &eid)
+                {
+                    for s in c.removes.iter().chain(c.adds.iter()) {
+                        let EntryId::Wot(sid) = s.id else { continue };
+                        match s.kind {
+                            EntryKind::Tree => mark_tree_known(store, &sid, known)?,
+                            EntryKind::File | EntryKind::Exec | EntryKind::Symlink => {
+                                known.insert(sid);
+                            }
+                            EntryKind::Gitlink | EntryKind::Conflict => {}
+                        }
+                    }
+                }
+            }
+            EntryKind::Gitlink => {}
+        }
+    }
+    Ok(())
 }
 
 fn push_raw(

@@ -3004,18 +3004,15 @@ fn resolve_workspace_context(
             let repo_id = repo_override
                 .map(str::to_owned)
                 .unwrap_or_else(|| "default".to_owned());
-            let sess = load_stored_session(cfg).ok().flatten();
+            let (token, user_id) = resolve_context_token_and_user(cfg);
             return Ok(WorkspaceContext {
                 ws_root: cwd,
                 ws_id,
                 repo_id,
                 marker: None,
                 plain: plain_flag,
-                token: sess.as_ref().map(|s| s.session_token.clone()).unwrap_or_default(),
-                user_id: sess
-                    .as_ref()
-                    .map(|s| s.user_id.clone())
-                    .unwrap_or_else(|| cfg.user.user_id.clone()),
+                token,
+                user_id,
             });
         }
     };
@@ -3027,7 +3024,7 @@ fn resolve_workspace_context(
     let repo_id = repo_override
         .map(str::to_owned)
         .unwrap_or_else(|| marker.as_ref().expect("some").repo_id.clone());
-    let sess = load_stored_session(cfg).ok().flatten();
+    let (token, user_id) = resolve_context_token_and_user(cfg);
 
     Ok(WorkspaceContext {
         ws_root,
@@ -3035,12 +3032,22 @@ fn resolve_workspace_context(
         repo_id,
         marker,
         plain: plain_flag,
-        token: sess.as_ref().map(|s| s.session_token.clone()).unwrap_or_default(),
-        user_id: sess
-            .as_ref()
-            .map(|s| s.user_id.clone())
-            .unwrap_or_else(|| cfg.user.user_id.clone()),
+        token,
+        user_id,
     })
+}
+
+fn resolve_context_token_and_user(cfg: &WorkstationConfig) -> (String, String) {
+    let sess = load_stored_session(cfg).ok().flatten();
+    let user_id = sess
+        .as_ref()
+        .map(|s| s.user_id.clone())
+        .unwrap_or_else(|| cfg.user.user_id.clone());
+    let token = env::var("WOT_AGENT_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sess.as_ref().map(|s| s.session_token.clone()).unwrap_or_default());
+    (token, user_id)
 }
 
 async fn exec_ws_cmd(
@@ -3055,6 +3062,10 @@ async fn exec_ws_cmd(
             .or_insert_with(|| serde_json::Value::String(ctx.ws_id.clone()));
         obj.entry("ws_root")
             .or_insert_with(|| serde_json::Value::String(ctx.ws_root.to_string_lossy().into_owned()));
+        if !ctx.token.is_empty() {
+            obj.entry("token")
+                .or_insert_with(|| serde_json::Value::String(ctx.token.clone()));
+        }
     }
     if ctx.is_plain() {
         let marker = ctx.marker.clone().unwrap_or(WorkspaceMarker {
@@ -6592,6 +6603,12 @@ fn print_impact_report(
         } else {
             println!("Truncated ({reason}).");
         }
+    } else if let Some(nc) = val
+        .get("next_cmd")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        println!("Hint: run '{nc}'");
     }
     Ok(())
 }

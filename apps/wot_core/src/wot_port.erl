@@ -24,6 +24,7 @@
     stop/1,
     reset/1,
     call/4,
+    call_chunked/4,
     call_stream/5,
     encode_frame/2,
     decode_frame_prefix/1,
@@ -47,6 +48,8 @@
 
 -define(MAX_CONTROL, 4194304).       %% 4 MiB
 -define(MAX_STREAM_CHUNK, 1048576).  %% 1 MiB
+-define(MAX_STREAM_FOLLOWUP_CHUNKS, 256).
+-define(WIRE_VERSION, 1).
 -define(ETF_VERSION, 131).
 -define(FAST_CRASH_WINDOW_MS, 200).
 -define(MAX_FAST_RESPAWNS, 2).
@@ -178,6 +181,38 @@ call(PortNameOrPid, ReqMap, RawPayload, TimeoutMs)
 call_stream(PortNameOrPid, ReqMap, RawPayload, OutFrames, TimeoutMs)
   when is_map(ReqMap), is_binary(RawPayload), is_list(OutFrames),
        is_integer(TimeoutMs), TimeoutMs >= 0 ->
+    submit_port_call(PortNameOrPid, ReqMap, RawPayload, OutFrames, TimeoutMs).
+
+-spec call_chunked(atom() | pid(), map(), binary(), non_neg_integer()) ->
+    {ok, map(), binary(), [{map(), binary()}]} | {error, term()}.
+call_chunked(PortNameOrPid, ReqMap, RawPayload, TimeoutMs)
+  when is_map(ReqMap), is_binary(RawPayload), is_integer(TimeoutMs), TimeoutMs >= 0 ->
+    case byte_size(RawPayload) > ?MAX_STREAM_CHUNK of
+        false ->
+            call_stream(PortNameOrPid, ReqMap, RawPayload, [], TimeoutMs);
+        true ->
+            Chunks = split_payload_chunks(RawPayload, ?MAX_STREAM_CHUNK),
+            ChunkCount = length(Chunks),
+            if
+                ChunkCount > ?MAX_STREAM_FOLLOWUP_CHUNKS ->
+                    {error, {frame_too_large, stream_chunks, ChunkCount}};
+                true ->
+                    {NormReq0, ReqId, _Op, _Method, _Direction} = normalize_request(ReqMap),
+                    NormReq = NormReq0#{<<"stream_chunks">> => ChunkCount},
+                    ExtraFrames = [
+                        {#{
+                            <<"v">> => ?WIRE_VERSION,
+                            <<"req_id">> => ReqId,
+                            <<"chunk_idx">> => Idx,
+                            <<"encoding">> => <<"raw">>
+                        }, Chunk}
+                        || {Idx, Chunk} <- lists:zip(lists:seq(0, ChunkCount - 1), Chunks)
+                    ],
+                    submit_port_call(PortNameOrPid, NormReq, <<>>, ExtraFrames, TimeoutMs)
+            end
+    end.
+
+submit_port_call(PortNameOrPid, ReqMap, RawPayload, OutFrames, TimeoutMs) ->
     try
         {NormReq, ReqId, Op, Method, Direction} = normalize_request(ReqMap),
         FirstFrame = encode_frame(NormReq, RawPayload),
@@ -193,6 +228,14 @@ call_stream(PortNameOrPid, ReqMap, RawPayload, OutFrames, TimeoutMs)
         error:Reason -> {error, Reason};
         exit:Reason -> {error, Reason}
     end.
+
+split_payload_chunks(<<>>, _Max) ->
+    [];
+split_payload_chunks(Bin, Max) when byte_size(Bin) =< Max ->
+    [Bin];
+split_payload_chunks(Bin, Max) ->
+    <<Chunk:Max/binary, Rest/binary>> = Bin,
+    [Chunk | split_payload_chunks(Rest, Max)].
 
 -spec encode_frame(map(), binary()) -> binary().
 encode_frame(JsonMap, RawPayload) when is_map(JsonMap), is_binary(RawPayload) ->

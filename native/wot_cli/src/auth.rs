@@ -69,49 +69,144 @@ pub fn ensure_not_agent_token(action: &str) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Path to persisted session file (`<state_dir>/session.json`).
+fn sanitize_session_user_id(user_id: &str) -> String {
+    let clean: String = user_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." || clean != user_id {
+        let h = hex::encode(Sha256::digest(user_id.as_bytes()));
+        let prefix = if clean.is_empty() || clean == "." || clean == ".." {
+            "user"
+        } else {
+            clean.as_str()
+        };
+        format!("{prefix}-{}", &h[..12])
+    } else {
+        clean
+    }
+}
+
+/// Legacy single-file session path (`<state_dir>/session.json`).
 #[must_use]
-pub fn session_file_path(cfg: &WorkstationConfig) -> PathBuf {
+pub fn legacy_session_file_path(cfg: &WorkstationConfig) -> PathBuf {
     cfg.state_dir().join("session.json")
 }
 
-/// Load persisted session if present.
-pub fn load_stored_session(cfg: &WorkstationConfig) -> Result<Option<StoredSession>, CliError> {
-    let p = session_file_path(cfg);
-    if !p.exists() {
+/// Path to persisted session file scoped to `user_id` (`<state_dir>/sessions/<user_id>.json`),
+/// falling back to `session.json` when `user_id` is empty.
+#[must_use]
+pub fn session_file_path_for_user(cfg: &WorkstationConfig, user_id: &str) -> PathBuf {
+    let trimmed = user_id.trim();
+    if trimmed.is_empty() {
+        legacy_session_file_path(cfg)
+    } else {
+        cfg.state_dir()
+            .join("sessions")
+            .join(format!("{}.json", sanitize_session_user_id(trimmed)))
+    }
+}
+
+/// Path to persisted session file for `cfg.user.user_id`.
+#[must_use]
+pub fn session_file_path(cfg: &WorkstationConfig) -> PathBuf {
+    session_file_path_for_user(cfg, &cfg.user.user_id)
+}
+
+fn read_session_file_checked(path: &Path) -> Result<Option<StoredSession>, CliError> {
+    if !path.exists() {
         return Ok(None);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let meta = fs::metadata(&p)?;
+        let meta = fs::metadata(path)?;
         let mode = meta.permissions().mode() & 0o777;
         if mode & 0o077 != 0 {
             return Err(CliError::permission(
                 WireErrorCode::Unauthenticated,
                 format!(
                     "Refusing session file '{}' with insecure permissions {mode:04o} (must be 0600).",
-                    p.display()
+                    path.display()
                 ),
-                vec![p.display().to_string()],
+                vec![path.display().to_string()],
                 "wot auth logout && wot auth login",
             ));
         }
     }
-    let text = fs::read_to_string(&p)?;
+    let text = fs::read_to_string(path)?;
     let sess: StoredSession = serde_json::from_str(&text).map_err(|e| {
         CliError::domain(
-            format!("Corrupt session file '{}': {e}", p.display()),
-            vec![p.display().to_string()],
+            format!("Corrupt session file '{}': {e}", path.display()),
+            vec![path.display().to_string()],
             "wot auth logout && wot auth login",
         )
     })?;
     Ok(Some(sess))
 }
 
-/// Save session atomically with `0600` permissions on Unix.
+fn is_unspecified_user_id(wanted: &str) -> bool {
+    wanted.is_empty() || wanted == "user"
+}
+
+fn sole_scoped_session_path(cfg: &WorkstationConfig) -> Option<PathBuf> {
+    let dir = cfg.state_dir().join("sessions");
+    let entries = fs::read_dir(dir).ok()?;
+    let mut found: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let is_json = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".json"));
+        if !is_json {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(path);
+    }
+    found
+}
+
+/// Load persisted session if present (checks per-user path first, then legacy `session.json` when
+/// its stored `user_id` matches `cfg.user.user_id` or `user_id` is unspecified, and finally a
+/// sole `<state_dir>/sessions/*.json` file when `user_id` is unspecified).
+pub fn load_stored_session(cfg: &WorkstationConfig) -> Result<Option<StoredSession>, CliError> {
+    let scoped = session_file_path(cfg);
+    if let Some(sess) = read_session_file_checked(&scoped)? {
+        return Ok(Some(sess));
+    }
+    let wanted = cfg.user.user_id.trim();
+    let unspecified = is_unspecified_user_id(wanted);
+    let legacy = legacy_session_file_path(cfg);
+    if legacy != scoped
+        && let Some(sess) = read_session_file_checked(&legacy)?
+        && (unspecified || sess.user_id == wanted)
+    {
+        return Ok(Some(sess));
+    }
+    if unspecified
+        && let Some(sole) = sole_scoped_session_path(cfg)
+    {
+        return read_session_file_checked(&sole);
+    }
+    Ok(None)
+}
+
+/// Save session atomically to its per-`user_id` path with `0600` permissions on Unix.
 pub fn save_stored_session(cfg: &WorkstationConfig, session: &StoredSession) -> Result<(), CliError> {
-    let p = session_file_path(cfg);
+    let p = session_file_path_for_user(cfg, &session.user_id);
     if let Some(parent) = p.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
@@ -120,7 +215,7 @@ pub fn save_stored_session(cfg: &WorkstationConfig, session: &StoredSession) -> 
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let tmp = p.with_extension("json.tmp");
+    let tmp = p.with_extension(format!("json.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let body = serde_json::to_string_pretty(session).map_err(|e| {
         CliError::domain(
@@ -148,13 +243,37 @@ pub fn save_stored_session(cfg: &WorkstationConfig, session: &StoredSession) -> 
 
 /// Delete local session file (`wot auth logout`).
 pub fn logout(cfg: &WorkstationConfig) -> Result<bool, CliError> {
+    let mut removed = false;
     let p = session_file_path(cfg);
     if p.exists() {
         fs::remove_file(&p)?;
-        Ok(true)
-    } else {
-        Ok(false)
+        removed = true;
     }
+    let wanted = cfg.user.user_id.trim();
+    let unspecified = is_unspecified_user_id(wanted);
+    let legacy = legacy_session_file_path(cfg);
+    if legacy != p && legacy.exists() {
+        let should_remove = if unspecified {
+            true
+        } else {
+            fs::read_to_string(&legacy)
+                .ok()
+                .and_then(|s| serde_json::from_str::<StoredSession>(&s).ok())
+                .is_some_and(|s| s.user_id == wanted)
+        };
+        if should_remove {
+            fs::remove_file(&legacy)?;
+            removed = true;
+        }
+    }
+    if unspecified
+        && let Some(sole) = sole_scoped_session_path(cfg)
+        && sole.exists()
+    {
+        fs::remove_file(&sole)?;
+        removed = true;
+    }
+    Ok(removed)
 }
 
 /// Compute lowercase hex SHA-256 of the X.509 Ed25519 SubjectPublicKeyInfo DER for a 32-byte key.
@@ -561,4 +680,104 @@ pub async fn call_brain_op(
             let next_cmd = suggested_next_command(code, &reason);
             CliError::from_wire(code, reason, vec![format!("brain: {addr}")], next_cmd)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cfg(store_dir: &Path, user_id: &str) -> WorkstationConfig {
+        let mut cfg = WorkstationConfig::default();
+        cfg.user.user_id = user_id.to_owned();
+        cfg.workstation.local_store_dir = store_dir.to_string_lossy().into_owned();
+        cfg
+    }
+
+    fn mk_session(user_id: &str, token: &str) -> StoredSession {
+        StoredSession {
+            user_id: user_id.to_owned(),
+            session_token: token.to_owned(),
+            expires_ns: i64::MAX,
+            hw_flags: 0,
+            brain_spki_sha256: "00".repeat(32),
+            key_kind: "ssh-ed25519".to_owned(),
+            pubkey_openssh: "ssh-ed25519 AAAA".to_owned(),
+            key_fp_hex: "11".repeat(32),
+            brain_addr: "127.0.0.1:9443".to_owned(),
+            login_ns: 1,
+        }
+    }
+
+    #[test]
+    fn per_user_session_isolation_logout_and_legacy_fallback() {
+        let td = tempfile::tempdir().unwrap();
+        let store_dir = td.path().join("state").join("local_store");
+        let primary = mk_cfg(&store_dir, "p-j-r");
+        let backup = mk_cfg(&store_dir, "p-j-r-backup");
+
+        save_stored_session(&primary, &mk_session("p-j-r", "tok-primary")).unwrap();
+        save_stored_session(&backup, &mk_session("p-j-r-backup", "tok-backup")).unwrap();
+
+        assert_eq!(
+            load_stored_session(&primary).unwrap().unwrap().session_token,
+            "tok-primary"
+        );
+        assert_eq!(
+            load_stored_session(&backup).unwrap().unwrap().session_token,
+            "tok-backup"
+        );
+        assert!(!legacy_session_file_path(&primary).exists());
+
+        // Unconfigured `user_id` (`""` or default `"user"`) refuses to guess when multiple sessions
+        // exist, and loads/logs out cleanly when only one session exists.
+        let unset = mk_cfg(&store_dir, "");
+        let default_cfg = mk_cfg(&store_dir, "user");
+        assert!(load_stored_session(&unset).unwrap().is_none());
+        assert!(load_stored_session(&default_cfg).unwrap().is_none());
+
+        // Logging out backup leaves primary completely intact.
+        assert!(logout(&backup).unwrap());
+        assert!(load_stored_session(&backup).unwrap().is_none());
+        assert_eq!(
+            load_stored_session(&primary).unwrap().unwrap().session_token,
+            "tok-primary"
+        );
+        assert_eq!(
+            load_stored_session(&unset).unwrap().unwrap().session_token,
+            "tok-primary"
+        );
+        assert_eq!(
+            load_stored_session(&default_cfg).unwrap().unwrap().session_token,
+            "tok-primary"
+        );
+        assert!(logout(&unset).unwrap());
+        assert!(load_stored_session(&primary).unwrap().is_none());
+
+        // Legacy `<state_dir>/session.json` loads only when user_id matches (or is empty).
+        let legacy_owner = mk_cfg(&store_dir, "legacy-u");
+        let other_user = mk_cfg(&store_dir, "other-u");
+        let legacy_path = legacy_session_file_path(&legacy_owner);
+        fs::write(
+            &legacy_path,
+            serde_json::to_vec(&mk_session("legacy-u", "tok-legacy")).unwrap(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&legacy_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert_eq!(
+            load_stored_session(&legacy_owner).unwrap().unwrap().session_token,
+            "tok-legacy"
+        );
+        assert!(load_stored_session(&other_user).unwrap().is_none());
+        assert!(logout(&legacy_owner).unwrap());
+        assert!(!legacy_path.exists());
+
+        // Sanitization prevents path traversal while remaining deterministic.
+        let escaped = sanitize_session_user_id("../evil/user");
+        assert!(!escaped.contains('/'));
+        assert_ne!(escaped, "..");
+    }
 }

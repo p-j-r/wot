@@ -82,15 +82,42 @@ Resolved directly against crates.io on `2026-12-13`:
 | **Q12** | Windows workstation speed (NTFS vs ReFS Dev Drive) | Verified natively on GitHub Actions `windows-latest` CI (Rust, Erlang/OTP CT, `test/windows/smoke.ps1`, and `volume_clone` / `test/windows/volume-timing.ps1` across NTFS and ReFS virtual disks): `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (`ReFsBlockClone`) verified on ReFS vs `PlainCopy` fallback on NTFS, alongside `\\.\pipe\wot-<user>` SID auth, `windows_unsafe` enforcement, and `\\?\` paths. | Keep `ReFsBlockClone` on ReFS Dev Drive with automatic `PlainCopy` fallback on NTFS; track longitudinal NTFS vs ReFS CI timings. |
 | **Q13** | Agent approval wait friction vs `auto_approve_if` | `self_approve` (disabled for agent sessions) & per-directory `auto_approve_if` (`none` / `coordinator` / `checks_pass`) implemented & CT-tested (`wot_land_SUITE`). | Pending live D2 team telemetry. |
 
-### Baselines Comparison (§17.1, `--release`, macOS APFS, 10 concurrent workspaces, 500-file / 10 MiB repo + edit + snapshot)
+### Baselines Comparison (§17.1, `--release`, macOS APFS, `589a2e6` / `wot-api-0.5.0` / `rustc 1.100.1`, `git 2.39.5`, median of 3 runs, 10 concurrent workspaces, 500-file / 10 MiB repo + edit + snapshot)
 | System | Total Wall (ms) | Workspace + Status (ms) | Logical Total (MiB) | `du -sk` Apparent (MiB) | APFS Physical Unique (MiB) | Inodes |
 |---|---:|---:|---:|---:|---:|---:|
-| **Baseline A** (`10` plain `git clone`s) | `1208.39` | `1208.39` | `200.85` | `218.79` | `200.85` | `5,260` |
-| **Baseline B** (`1` frozen git base + `10` APFS `clonefile` views) | `775.01` | `527.31` | `220.96` | `240.69` | `20.53` | `5,786` |
-| **Baseline C** (`1` git clone + `10` `git worktree`s) | `923.34` | — | `120.34` | `139.63` | `120.34` | `5,616` |
-| **Wot** (`1` `ObjectCache` + `10` `clonefile` workspaces + snapshot) | **`659.93`** | **`480.02`** | **`119.81`** | **`140.43`** | **`20.01`** | `6,000` |
+| **Baseline A** (`10` plain `git clone`s) | `1260.73` | `1260.73` | `200.85` | `219.09` | `200.85` | `5,260` |
+| **Baseline B** (`1` frozen git base + `10` APFS `clonefile` views) | `746.32` | `501.32` | `220.96` | `240.69` | `20.53` | `5,786` |
+| **Baseline C** (`1` git clone + `10` `git worktree`s) | `870.70` | — | `120.34` | `139.63` | `120.34` | `5,616` |
+| **Wot** (`1` `ObjectCache` + `10` `clonefile` workspaces + snapshot) | **`659.49`** | **`480.29`** | **`119.81`** | **`140.43`** | **`20.01`** | `6,000` |
 
-*Wot is **1.83x faster** and uses **10.0x less physical APFS disk** than Baseline A, **1.40x faster** and **6.0x less physical disk** than `git worktree` (Baseline C), and **1.17x faster** than Baseline B.*
+*Wot is **1.91x faster** and uses **10.0x less physical APFS disk** than Baseline A, **1.32x faster** and **6.0x less physical disk** than `git worktree` (Baseline C), and **1.13x faster** than Baseline B (unchanged disk footprints and inodes vs initial `775df58`, with `659.49 ms` vs `659.93 ms` wall time on Wot and small `git`/APFS block-rounding variance in Baseline A/B/C).*
+
+#### End-to-End CLI vs Git Suite (`test/perf/`, `--scale small --vs-git`, `--release`, macOS APFS, `WOT_NO_AUTO_DAEMON=1`)
+| Benchmark / Case | Corpus Scale | Wot `p50` (ms) | Git `p50` (ms) | Ratio (Wot/Git) & Notes |
+|---|---|---:|---:|---|
+| `p0001`: `wot prompt` | `1,000` files | `5.156` | — | Cold CLI subprocess (`WOT_NO_AUTO_DAEMON=1`); warm binary read in `Q11` |
+| `p0001`: `wot st` vs `git status --porcelain` | `1,000` files | `63.421` | `12.329` | `5.14x` (cold `fjall` open + tree snapshot per CLI call) |
+| `p0001`: `wot` (bare) vs `git status` | `1,000` files | `107.018` | `12.028` | `8.90x` (cold `fjall` open + status/graph summary) |
+| `p0002`: `5x wot open --plain` | `5` ws / `100` files | `6569.882` | — | `phys=2760.0 KiB`, `app=328010.0 KiB` (5 separate standalone `local_store`s) |
+| `p0002`: `wot_open_materialize` vs `git_clone_concurrent` / `git_worktree_add` | `5` ws / `100` files | `7842.175` | `125.618` / `219.137` | `62.43x` / `35.79x`; `phys=21200.0 KiB` vs `8640.0` / `5964.0 KiB` (unshared standalone `--plain` stores + bundle import; shared `ObjectCache` + `clonefile` is §17.1 above) |
+| `p0003`: `wot-git import` (`store_import`) | `50` commits / `25` files | `1899.171` | — | `24.2 commits/s`, `phys=796.0 KiB`, `app=65678.3 KiB` |
+| `p0003`: `wot verify --store ... --full --strict --json` vs `git fsck --strict --full` | `50` commits / `200` objs | `26.774` | `17.702` | `1.51x` (`7,470 obj/s`) |
+| `p0004`: `wot_create_stack` vs `git_create_stack` | stack `5`, `100` files | `357.058` | `144.577` | `2.47x` (`5x (wot start + edit + wot st)`) |
+| `p0004`: `wot_move_onto` vs `git_rebase_onto` | stack `5`, `100` files | `146.064` | `32.119` | `4.55x` (`5` separate cold `wot move --onto` CLI spawns vs `1` `git rebase`) |
+| `p0005`: `wot graph -r 'mine()'` vs `git log --author` | `50` commits | `27.932` | `9.421` | `2.96x` |
+| `p0005`: `wot graph -r 'ancestors(<tip>)'` vs `git log --oneline HEAD` | `50` commits | `26.840` | `9.443` | `2.84x` |
+| `p0005`: `wot graph -r 'main..<tip>'` vs `git log --oneline main..HEAD` | `50` commits | `27.022` | `9.546` | `2.83x` |
+| `p0006`: `wot-git import` vs `git clone --bare` | `50` commits / `30` files | `1881.127` | `31.139` | `60.41x` (per-commit Git -> BLAKE3 + `git_map` + `PersistMode::SyncAll`) |
+| `p0006`: `wot verify --strict --json` vs `git fsck --strict` | `50` commits / `198` objs | `36.222` | `23.802` | `1.52x` |
+| `p0006`: `wot-git export` / `wot_bridge_roundtrip` | `50` commits / `30` files | `53.846` / `1997.920` | — | Export + full import/verify/export/`git fsck --strict` round-trip |
+
+#### Native Code Graph & Exploration (`p0007-code-graph.sh`, `wot-api-0.5.0`, `--release`, macOS APFS, `WOT_NO_AUTO_DAEMON=1`)
+| Benchmark / Command (`@` live overlay over warmed `kind = 3, 8`) | `small` (`300` files / `12` pkgs, 5 iters) `p50` / `p95` (ms) | `medium` (`1,500` files / `30` pkgs, 3 iters) `p50` / `p95` (ms) |
+|---|---:|---:|
+| `wot --json search compute_step_00000` (`wot_search_code`) | `32.870` / `37.043` | `65.858` / `65.881` |
+| `wot --json symbols compute_step_000 --prefix --limit 50` (`wot_symbols_prefix`) | `35.418` / `36.184` | `80.946` / `80.985` |
+| `wot --json inspect --map --detail brief` (`wot_inspect_map_brief`) | `31.513` / `33.047` | `75.305` / `89.218` |
+| `wot --json inspect --impact -s compute_step_00000 --depth 3` (`wot_inspect_impact`) | `32.983` / `35.839` | `105.979` / `112.647` |
 
 ---
 

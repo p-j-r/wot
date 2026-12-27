@@ -560,6 +560,7 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
                 "radar_warnings",
                 "hub_dampened",
                 "suppressed_ambiguous_count",
+                "graph_indexed",
             ],
             &[
                 "schema_version",
@@ -584,6 +585,7 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
                 "radar_warnings",
                 "hub_dampened",
                 "suppressed_ambiguous_count",
+                "graph_indexed",
             ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
