@@ -49,7 +49,7 @@ use crate::local_mode::{
 };
 use crate::manpages::generate_manpages;
 use crate::overview::{GraphEntryView, format_graph_dag, format_mode_badge, format_overview};
-use crate::prompt::run_prompt;
+use crate::prompt::{format_prompt_line, read_prompt_for_cli, run_prompt};
 use std::io::Write as _;
 use crate::schema::{ApiSchemaTopic, CommandAudience, GuideTopic, SchemaCategory, build_api_schema_json, build_grouped_help_template, build_schema_json, render_guide};
 use crate::{
@@ -923,6 +923,12 @@ pub enum BundleSub {
         /// Target revset flag (`-r`/`--rev`/`--revset`).
         #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET", conflicts_with = "revset")]
         rev: Option<String>,
+        /// Omit ancestor history and shared trees already on `main` (for peers sharing `main`).
+        #[arg(long, alias = "exclude-main")]
+        shallow: bool,
+        /// Stop ancestor traversal at the given base revision(s) and omit shared base tree objects.
+        #[arg(long, value_name = "REVSET")]
+        base: Option<String>,
         #[arg(short = 'o', long = "out", value_name = "FILE")]
         out: PathBuf,
     },
@@ -1231,9 +1237,30 @@ pub struct GuideArgs {
 pub fn dispatch(cli: Cli) -> Result<(), CliError> {
     match &cli.command {
         Some(Commands::Prompt(args)) => {
-            let line = run_prompt(args.ws.as_deref().or(cli.ws.as_deref()), cli.config.as_deref())?;
-            if !line.is_empty() {
-                println!("{line}");
+            let ws_arg = args.ws.as_deref().or(cli.ws.as_deref());
+            if cli.json {
+                let status_opt = read_prompt_for_cli(ws_arg, cli.config.as_deref())?;
+                let payload = match status_opt {
+                    Some(status) => {
+                        let line = format_prompt_line(&status);
+                        let mut val = serde_json::to_value(&status).unwrap_or_default();
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("in_workspace".to_owned(), serde_json::Value::Bool(true));
+                            obj.insert("line".to_owned(), serde_json::Value::String(line));
+                        }
+                        val
+                    }
+                    None => serde_json::json!({
+                        "in_workspace": false,
+                        "line": "",
+                    }),
+                };
+                print_json_value(&payload, cli.fields.as_deref());
+            } else {
+                let line = run_prompt(ws_arg, cli.config.as_deref())?;
+                if !line.is_empty() {
+                    println!("{line}");
+                }
             }
             return Ok(());
         }
@@ -1245,10 +1272,8 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
         Some(Commands::Manpages(args)) => {
             let files = generate_manpages(args.out.as_deref())?;
             if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&files).unwrap_or_else(|_| "[]".to_owned())
-                );
+                let val = serde_json::to_value(&files).unwrap_or_else(|_| serde_json::json!([]));
+                print_json_value(&val, cli.fields.as_deref());
             } else if let Some(dir) = &args.out {
                 println!("Generated {} manpage(s) in {}", files.len(), dir.display());
             }
@@ -1265,16 +1290,19 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                     cli.plain,
                 )
             };
-            let filtered = apply_json_fields(payload, cli.fields.as_deref());
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&filtered).unwrap_or_else(|_| "{}".to_owned())
-            );
+            print_json_value(&payload, cli.fields.as_deref());
             return Ok(());
         }
         Some(Commands::Guide(args)) => {
             let rendered = render_guide(args.topic, cli.json, cli.ws.as_deref(), cli.plain);
-            println!("{rendered}");
+            if cli.json
+                && cli.fields.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&rendered)
+            {
+                print_json_value(&val, cli.fields.as_deref());
+            } else {
+                println!("{rendered}");
+            }
             return Ok(());
         }
         _ => {}
@@ -1315,13 +1343,12 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let st_val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::St, serde_json::json!({})).await?;
             let gr_val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::Graph, serde_json::json!({})).await?;
             if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                print_json_value(
+                    &serde_json::json!({
                         "status": st_val,
                         "graph": gr_val,
-                    }))
-                    .unwrap_or_default()
+                    }),
+                    fields_mask.as_deref(),
                 );
             } else {
                 let status: WorkstationStatusReport = serde_json::from_value(st_val).map_err(|e| {
@@ -1335,9 +1362,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             }
             Ok(())
         }
-        Some(Commands::Auth(cmd)) => handle_auth(&cfg, cmd, json_out).await,
+        Some(Commands::Auth(cmd)) => handle_auth(&cfg, cmd, json_out, fields_mask.as_deref()).await,
         Some(Commands::Open(args)) => {
-            handle_open(&mut cfg, config_path.as_deref(), args, plain_flag, json_out).await
+            handle_open(&mut cfg, config_path.as_deref(), args, plain_flag, json_out, fields_mask.as_deref()).await
         }
         Some(Commands::Start(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1352,7 +1379,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, |v| {
+            print_value_or_msg(&val, json_out, fields_mask.as_deref(), |v| {
                 format!("Started change {}", v["change_id"].as_str().unwrap_or(""))
             });
             Ok(())
@@ -1370,7 +1397,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 serde_json::json!({ "revset": target }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, |v| {
+            print_value_or_msg(&val, json_out, fields_mask.as_deref(), |v| {
                 format!("Switched @ to {}", v["change_id"].as_str().unwrap_or(""))
             });
             Ok(())
@@ -1379,7 +1406,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::St, serde_json::json!({})).await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else {
                 let status: WorkstationStatusReport = serde_json::from_value(val).map_err(|e| {
                     CliError::domain(format!("Invalid status payload: {e}"), Vec::new(), "wot st")
@@ -1415,12 +1442,12 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             if args.stat {
                 let stat = summarize_diff_stat(changes);
                 if json_out {
-                    println!("{}", serde_json::to_string_pretty(&stat).unwrap_or_default());
+                    print_json_value(&stat, fields_mask.as_deref());
                 } else {
                     print_diff_stat(&stat);
                 }
             } else if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else {
                 print_diff_changes(changes);
             }
@@ -1438,7 +1465,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else {
                 let entries: Vec<GraphEntryView> = val
                     .get("entries")
@@ -1596,7 +1623,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, |v| {
+            print_value_or_msg(&val, json_out, fields_mask.as_deref(), |v| {
                 format!("Updated description on {}", v["change_id"].as_str().unwrap_or("@"))
             });
             Ok(())
@@ -1628,7 +1655,10 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     }
                     None => {
                         if json_out {
-                            println!("{}", serde_json::json!({ "cancelled": true }));
+                            print_json_value(
+                                &serde_json::json!({ "cancelled": true }),
+                                fields_mask.as_deref(),
+                            );
                         } else {
                             println!("Split cancelled.");
                         }
@@ -1657,7 +1687,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot split")
@@ -1698,7 +1728,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot fold")
@@ -1727,7 +1757,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot move")
@@ -1760,7 +1790,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot drop")
@@ -1773,7 +1803,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Resolve(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_resolve(&cfg, config_path.as_deref(), &ctx, args, json_out).await
+            handle_resolve(&cfg, config_path.as_deref(), &ctx, args, json_out, fields_mask.as_deref()).await
         }
         Some(Commands::Undo(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1786,9 +1816,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if args.dry_run {
-                print_undo_redo_dry_run(&val, json_out)
+                print_undo_redo_dry_run(&val, json_out, fields_mask.as_deref())
             } else {
-                print_restore_outcome(&val, "Undid", json_out)
+                print_restore_outcome(&val, "Undid", json_out, fields_mask.as_deref())
             }
         }
         Some(Commands::Redo(args)) => {
@@ -1802,9 +1832,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if args.dry_run {
-                print_undo_redo_dry_run(&val, json_out)
+                print_undo_redo_dry_run(&val, json_out, fields_mask.as_deref())
             } else {
-                print_restore_outcome(&val, "Redid", json_out)
+                print_restore_outcome(&val, "Redid", json_out, fields_mask.as_deref())
             }
         }
         Some(Commands::Recover(args)) => {
@@ -1823,7 +1853,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_recover_result(&val, list_only, json_out)
+            print_recover_result(&val, list_only, json_out, fields_mask.as_deref())
         }
         Some(Commands::History(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1836,11 +1866,11 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     serde_json::json!({ "restore": op_id }),
                 )
                 .await?;
-                return print_restore_outcome(&val, "Restored", json_out);
+                return print_restore_outcome(&val, "Restored", json_out, fields_mask.as_deref());
             }
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::History, serde_json::json!({})).await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
                 if entries.is_empty() {
                     println!("No operations recorded in this workspace yet.");
@@ -1864,7 +1894,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Checkpoint(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_checkpoint(&cfg, config_path.as_deref(), &ctx, cmd, json_out).await
+            handle_checkpoint(&cfg, config_path.as_deref(), &ctx, cmd, json_out, fields_mask.as_deref()).await
         }
         Some(Commands::Sync(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1886,7 +1916,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields_mask.as_deref());
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val).map_err(|e| {
                     CliError::domain(format!("Invalid sync dry-run payload: {e}"), Vec::new(), "wot sync")
@@ -1921,7 +1951,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
         Some(Commands::Check(args)) => {
@@ -1942,7 +1972,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
         Some(Commands::Submit(args)) => {
@@ -1952,7 +1982,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let (cid, tip) = resolve_change_and_tip(&cfg, config_path.as_deref(), &ctx, target.as_deref()).await?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain.submit(&tok, &ctx.repo_id, cid, tip, args.stack).await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
         Some(Commands::Review(args)) => {
@@ -1962,7 +1992,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 rev: None,
                 summary: args.summary,
             };
-            handle_review(&cfg, config_path.as_deref(), &ctx, norm, json_out).await
+            handle_review(&cfg, config_path.as_deref(), &ctx, norm, json_out, fields_mask.as_deref()).await
         }
         Some(Commands::Comment(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -2036,7 +2066,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 },
             };
             let (data, _) = call_brain_op(&addr, pk, Some(&tok), "export-name", op, Vec::new()).await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
         Some(Commands::Handoff(args)) => {
@@ -2050,7 +2080,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let data = brain
                 .handoff(&tok, &ctx.repo_id, cid, &args.to, args.note.as_deref())
                 .await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
         Some(Commands::Inspect(args)) => {
@@ -2076,13 +2106,19 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_inspect_report(&val, json_out);
+            print_inspect_report(&val, json_out, fields_mask.as_deref());
             Ok(())
         }
         Some(Commands::Bundle(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let (is_import, args) = match cmd.sub {
-                BundleSub::Create { revset, rev, out } => {
+                BundleSub::Create {
+                    revset,
+                    rev,
+                    shallow,
+                    base,
+                    out,
+                } => {
                     let raw_target = revset.or(rev).unwrap_or_else(|| "@".to_owned());
                     let resolved_revset = if raw_target.trim() == "@" {
                         resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, Some("@"))
@@ -2096,6 +2132,8 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                         serde_json::json!({
                             "subaction": "create",
                             "revset": resolved_revset,
+                            "shallow": shallow,
+                            "base": base,
                             "file": out.to_string_lossy(),
                         }),
                     )
@@ -2110,7 +2148,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 ),
             };
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::Bundle, args).await?;
-            print_bundle_report(&val, is_import, json_out);
+            print_bundle_report(&val, is_import, json_out, fields_mask.as_deref());
             Ok(())
         }
         Some(Commands::Approve(args)) => {
@@ -2123,19 +2161,19 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let data = brain
                 .approve(&tok, &ctx.repo_id, cid, rev_id, args.verdict.into())
                 .await?;
-            print_approve_report(&data, &cid, &rev_id, json_out);
+            print_approve_report(&data, &cid, &rev_id, json_out, fields_mask.as_deref());
             Ok(())
         }
         Some(Commands::Admin(cmd)) => match cmd.sub {
-            AdminSub::Machine(sub) => handle_machine(&cfg, sub, json_out).await,
-            AdminSub::User(sub) => handle_user(&cfg, sub, json_out).await,
-            AdminSub::Purge(sub) => handle_purge(&cfg, sub, json_out).await,
-            AdminSub::Kek(sub) => handle_kek(&cfg, sub, json_out).await,
-            AdminSub::Flaky(sub) => handle_flaky(&cfg, sub, json_out).await,
-            AdminSub::Release(sub) => handle_release(&cfg, sub, json_out).await,
-            AdminSub::Git(sub) => handle_git_bridge(&cfg, sub, json_out).await,
+            AdminSub::Machine(sub) => handle_machine(&cfg, sub, json_out, fields_mask.as_deref()).await,
+            AdminSub::User(sub) => handle_user(&cfg, sub, json_out, fields_mask.as_deref()).await,
+            AdminSub::Purge(sub) => handle_purge(&cfg, sub, json_out, fields_mask.as_deref()).await,
+            AdminSub::Kek(sub) => handle_kek(&cfg, sub, json_out, fields_mask.as_deref()).await,
+            AdminSub::Flaky(sub) => handle_flaky(&cfg, sub, json_out, fields_mask.as_deref()).await,
+            AdminSub::Release(sub) => handle_release(&cfg, sub, json_out, fields_mask.as_deref()).await,
+            AdminSub::Git(sub) => handle_git_bridge(&cfg, sub, json_out, fields_mask.as_deref()).await,
         },
-        Some(Commands::Flaky(cmd)) => handle_flaky(&cfg, cmd, json_out).await,
+        Some(Commands::Flaky(cmd)) => handle_flaky(&cfg, cmd, json_out, fields_mask.as_deref()).await,
         Some(Commands::Pin(args)) => {
             if is_plain_invocation(ws_override.as_deref(), plain_flag) {
                 return Err(plain_brain_unreachable_err("pin"));
@@ -2162,7 +2200,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
         Some(Commands::Unpin(args)) => {
@@ -2181,15 +2219,15 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
-        Some(Commands::Release(cmd)) => handle_release(&cfg, cmd, json_out).await,
-        Some(Commands::Git(cmd)) => handle_git_bridge(&cfg, cmd, json_out).await,
-        Some(Commands::Purge(args)) => handle_purge(&cfg, args, json_out).await,
-        Some(Commands::Kek(cmd)) => handle_kek(&cfg, cmd, json_out).await,
-        Some(Commands::Machine(cmd)) => handle_machine(&cfg, cmd, json_out).await,
-        Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out).await,
+        Some(Commands::Release(cmd)) => handle_release(&cfg, cmd, json_out, fields_mask.as_deref()).await,
+        Some(Commands::Git(cmd)) => handle_git_bridge(&cfg, cmd, json_out, fields_mask.as_deref()).await,
+        Some(Commands::Purge(args)) => handle_purge(&cfg, args, json_out, fields_mask.as_deref()).await,
+        Some(Commands::Kek(cmd)) => handle_kek(&cfg, cmd, json_out, fields_mask.as_deref()).await,
+        Some(Commands::Machine(cmd)) => handle_machine(&cfg, cmd, json_out, fields_mask.as_deref()).await,
+        Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out, fields_mask.as_deref()).await,
         Some(Commands::Token(cmd)) => {
             ensure_not_agent_token("wot token create")?;
             let (addr, pk, tok) = require_brain_only(&cfg, "token create")?;
@@ -2212,7 +2250,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty(&data, json_out);
+            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
             Ok(())
         }
         Some(Commands::Radar(args)) => {
@@ -2241,7 +2279,8 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 });
             }
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&warnings).unwrap_or_default());
+                let val = serde_json::to_value(&warnings).unwrap_or_else(|_| serde_json::json!([]));
+                print_json_value(&val, fields_mask.as_deref());
             } else if warnings.is_empty() {
                 println!("No nearby conflicting edits reported by wot_radar.");
             } else {
@@ -2271,6 +2310,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 plain_flag,
                 args,
                 json_out,
+                fields_mask.as_deref(),
             )
             .await
         }
@@ -2287,7 +2327,12 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
     }
 }
 
-async fn handle_flaky(cfg: &WorkstationConfig, cmd: FlakyCmd, json_out: bool) -> Result<(), CliError> {
+async fn handle_flaky(
+    cfg: &WorkstationConfig,
+    cmd: FlakyCmd,
+    json_out: bool,
+    fields: Option<&str>,
+) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin flaky clear")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin flaky")?;
     let FlakySub::Clear { repo, check_name } = cmd.sub;
@@ -2300,11 +2345,16 @@ async fn handle_flaky(cfg: &WorkstationConfig, cmd: FlakyCmd, json_out: bool) ->
         Vec::new(),
     )
     .await?;
-    print_json_or_pretty(&data, json_out);
+    print_json_or_pretty_fields(&data, fields, json_out);
     Ok(())
 }
 
-async fn handle_release(cfg: &WorkstationConfig, cmd: ReleaseCmd, json_out: bool) -> Result<(), CliError> {
+async fn handle_release(
+    cfg: &WorkstationConfig,
+    cmd: ReleaseCmd,
+    json_out: bool,
+    fields: Option<&str>,
+) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin release cherry-pick")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin release cherry-pick")?;
     let ReleaseSub::CherryPick {
@@ -2332,7 +2382,7 @@ async fn handle_release(cfg: &WorkstationConfig, cmd: ReleaseCmd, json_out: bool
         Vec::new(),
     )
     .await?;
-    print_json_or_pretty(&data, json_out);
+    print_json_or_pretty_fields(&data, fields, json_out);
     Ok(())
 }
 
@@ -2340,6 +2390,7 @@ async fn handle_git_bridge(
     cfg: &WorkstationConfig,
     cmd: GitBridgeCmd,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin git")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin git")?;
@@ -2366,11 +2417,16 @@ async fn handle_git_bridge(
         },
     };
     let (data, _) = call_brain_op(&addr, pk, Some(&tok), "git", op, Vec::new()).await?;
-    print_json_or_pretty(&data, json_out);
+    print_json_or_pretty_fields(&data, fields, json_out);
     Ok(())
 }
 
-async fn handle_purge(cfg: &WorkstationConfig, args: PurgeArgs, json_out: bool) -> Result<(), CliError> {
+async fn handle_purge(
+    cfg: &WorkstationConfig,
+    args: PurgeArgs,
+    json_out: bool,
+    fields: Option<&str>,
+) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin purge")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin purge")?;
     let blob_id: ObjectId = args.blake3.parse().map_err(|e| {
@@ -2397,7 +2453,7 @@ async fn handle_purge(cfg: &WorkstationConfig, args: PurgeArgs, json_out: bool) 
         Vec::new(),
     )
     .await?;
-    print_json_or_pretty(&data, json_out);
+    print_json_or_pretty_fields(&data, fields, json_out);
     Ok(())
 }
 
@@ -2405,6 +2461,7 @@ async fn handle_machine(
     cfg: &WorkstationConfig,
     cmd: MachineCmd,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin machine")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin machine")?;
@@ -2437,11 +2494,16 @@ async fn handle_machine(
         MachineSub::List => WireOp::MachineList {},
     };
     let (data, _) = call_brain_op(&addr, pk, Some(&tok), "machine", op, Vec::new()).await?;
-    print_json_or_pretty(&data, json_out);
+    print_json_or_pretty_fields(&data, fields, json_out);
     Ok(())
 }
 
-async fn handle_user(cfg: &WorkstationConfig, cmd: UserCmd, json_out: bool) -> Result<(), CliError> {
+async fn handle_user(
+    cfg: &WorkstationConfig,
+    cmd: UserCmd,
+    json_out: bool,
+    fields: Option<&str>,
+) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin user")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin user")?;
     let op = match cmd.sub {
@@ -2469,7 +2531,7 @@ async fn handle_user(cfg: &WorkstationConfig, cmd: UserCmd, json_out: bool) -> R
         UserSub::Disable { user_id } => WireOp::UserDisable { user_id },
     };
     let (data, _) = call_brain_op(&addr, pk, Some(&tok), "user", op, Vec::new()).await?;
-    print_json_or_pretty(&data, json_out);
+    print_json_or_pretty_fields(&data, fields, json_out);
     Ok(())
 }
 
@@ -2648,6 +2710,7 @@ async fn handle_checkpoint(
     ctx: &WorkspaceContext,
     cmd: CheckpointCmd,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     match cmd.sub {
         CheckpointSub::Create { name, desc, force } => {
@@ -2663,7 +2726,7 @@ async fn handle_checkpoint(
                 }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, |v| {
+            print_value_or_msg(&val, json_out, fields, |v| {
                 format!(
                     "Saved checkpoint '{}' ({} entries)",
                     v["name"].as_str().unwrap_or(""),
@@ -2681,7 +2744,7 @@ async fn handle_checkpoint(
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields);
             } else if let Some(items) = val.get("checkpoints").and_then(|v| v.as_array()) {
                 if items.is_empty() {
                     println!("No checkpoints recorded.");
@@ -2709,7 +2772,7 @@ async fn handle_checkpoint(
             )
             .await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                print_json_value(&val, fields);
             } else {
                 let meta = &val["meta"];
                 println!(
@@ -2743,7 +2806,7 @@ async fn handle_checkpoint(
                 serde_json::json!({ "name": name, "dry_run": dry_run }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, |v| {
+            print_value_or_msg(&val, json_out, fields, |v| {
                 let written = v["written"].as_array().map_or(0, Vec::len);
                 let deleted = v["deleted"].as_array().map_or(0, Vec::len);
                 let preserved = v["ignored_preserved_count"].as_u64().unwrap_or(0);
@@ -2763,7 +2826,7 @@ async fn handle_checkpoint(
                 serde_json::json!({ "name": name }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, |v| {
+            print_value_or_msg(&val, json_out, fields, |v| {
                 let deleted = v["deleted"].as_bool().unwrap_or(false);
                 if deleted {
                     format!("Deleted checkpoint '{}'", v["name"].as_str().unwrap_or(""))
@@ -2854,7 +2917,12 @@ fn require_brain_only(
     Ok((addr, pk, sess.session_token))
 }
 
-async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> Result<(), CliError> {
+async fn handle_auth(
+    cfg: &WorkstationConfig,
+    cmd: AuthCmd,
+    json_out: bool,
+    fields: Option<&str>,
+) -> Result<(), CliError> {
     match cmd.sub {
         AuthSub::Login {
             ssh_key,
@@ -2863,7 +2931,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
         } => {
             let sess = login(cfg, ssh_key.as_deref(), user.as_deref(), brain.as_deref()).await?;
             if json_out {
-                println!("{}", serde_json::to_string_pretty(&sess).unwrap_or_default());
+                print_json_serializable(&sess, fields);
             } else {
                 println!(
                     "Signed in as '{}' ({}, hw_flags=0x{:02x}, brain_spki={}).",
@@ -2879,13 +2947,13 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
             if let Some(tok) = env::var_os("WOT_AGENT_TOKEN").filter(|v| !v.is_empty()) {
                 let _ = tok;
                 if json_out {
-                    println!(
-                        "{}",
-                        serde_json::json!({
+                    print_json_value(
+                        &serde_json::json!({
                             "authenticated": true,
                             "principal_kind": "agent_session",
                             "agent_token": true,
-                        })
+                        }),
+                        fields,
                     );
                 } else {
                     println!("Active credential: agent session (WOT_AGENT_TOKEN); owner commands require a user session.");
@@ -2895,7 +2963,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
             match load_stored_session(cfg)? {
                 Some(sess) => {
                     if json_out {
-                        println!("{}", serde_json::to_string_pretty(&sess).unwrap_or_default());
+                        print_json_serializable(&sess, fields);
                     } else {
                         println!(
                             "Signed in as '{}' ({}, hw_up={}, hw_uv={}, brain_spki={}).",
@@ -2909,7 +2977,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
                 }
                 None => {
                     if json_out {
-                        println!("{}", serde_json::json!({ "authenticated": false }));
+                        print_json_value(&serde_json::json!({ "authenticated": false }), fields);
                     } else {
                         println!("Not signed in. Run: wot auth login");
                     }
@@ -2921,7 +2989,7 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
             ensure_not_agent_token("wot auth logout")?;
             let removed = logout(cfg)?;
             if json_out {
-                println!("{}", serde_json::json!({ "logged_out": removed }));
+                print_json_value(&serde_json::json!({ "logged_out": removed }), fields);
             } else if removed {
                 println!("Signed out and cleared local session.");
             } else {
@@ -2957,15 +3025,14 @@ async fn handle_auth(cfg: &WorkstationConfig, cmd: AuthCmd, json_out: bool) -> R
                 .as_ref()
                 .map(|o| format!("{o}/auth/redeem"));
             if json_out {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                print_json_value(
+                    &serde_json::json!({
                         "code": resp.code,
                         "exp_ns": resp.exp_ns,
                         "origin": normalized_origin,
                         "redeem_url": redeem_url,
-                    }))
-                    .unwrap_or_default()
+                    }),
+                    fields,
                 );
             } else {
                 println!("One-time web login code (valid for 60s; single-use):");
@@ -3056,6 +3123,7 @@ async fn handle_open(
     args: OpenArgs,
     plain_flag: bool,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     if plain_flag && (args.local_full || args.sparse) {
         return Err(CliError::syntax(
@@ -3104,7 +3172,7 @@ async fn handle_open(
         let mut rep = init_plain_workspace(cfg, &dir, &repo_id, &ws_id, &caller).await?;
         rep.fallback_to_plain = fallback_to_plain;
         if json_out {
-            println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            print_json_serializable(&rep, fields);
         } else {
             println!(
                 "Opened plain local workspace '{}' for repo '{}' at {} (@ = {}, mode: plain).",
@@ -3228,7 +3296,7 @@ async fn handle_open(
     )?;
 
     if json_out {
-        println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+        print_json_serializable(&rep, fields);
     } else {
         let mode_label = if args.sparse { "sparse" } else { "local_full" };
         println!(
@@ -3254,6 +3322,7 @@ async fn handle_resolve(
     ctx: &WorkspaceContext,
     args: ResolveArgs,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     let norm_path = args.path.as_deref().map(normalize_cli_repo_path);
     if args.keep_mine || args.keep_incoming || args.keep_base || args.file.is_some() {
@@ -3284,7 +3353,7 @@ async fn handle_resolve(
             serde_json::json!({ "path": path, "resolution": resolution }),
         )
         .await?;
-        print_value_or_msg(&val, json_out, |v| {
+        print_value_or_msg(&val, json_out, fields, |v| {
             format!("Resolved '{path}' in {}", v["change_id"].as_str().unwrap_or("@"))
         });
         return Ok(());
@@ -3316,7 +3385,7 @@ async fn handle_resolve(
     }
     if items.is_empty() {
         if json_out {
-            println!("{}", serde_json::json!({ "resolved": [], "conflicts": [] }));
+            print_json_value(&serde_json::json!({ "resolved": [], "conflicts": [] }), fields);
         } else {
             println!("No unresolved conflicts in @.");
         }
@@ -3342,7 +3411,7 @@ async fn handle_resolve(
             resolved_paths.push(item.path.clone());
         }
         if json_out {
-            println!("{}", serde_json::json!({ "resolved": resolved_paths }));
+            print_json_value(&serde_json::json!({ "resolved": resolved_paths }), fields);
         } else {
             println!("Resolved {} conflicted path(s) via '{tool}'.", items.len());
         }
@@ -3511,6 +3580,7 @@ async fn handle_review(
     ctx: &WorkspaceContext,
     args: ReviewArgs,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     let target = args.revset.or(args.rev);
     let snapshot_first = target.as_deref().is_none_or(|s| s.trim() == "@");
@@ -3585,7 +3655,7 @@ async fn handle_review(
             "changed_count": diff_arr.len(),
             "approvals": approvals_count,
         });
-        print_json_or_pretty(&summary, json_out);
+        print_json_or_pretty_fields(&summary, fields, json_out);
         return Ok(());
     }
 
@@ -3972,6 +4042,7 @@ async fn handle_verify(
     plain_flag: bool,
     args: VerifyArgs,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     if args.brain && (args.local || args.store.is_some()) {
         return Err(CliError::syntax(
@@ -4098,10 +4169,7 @@ async fn handle_verify(
     };
 
     if json_out {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".to_owned())
-        );
+        print_json_serializable(&report, fields);
     } else {
         println!(
             "Verified {} store: {} objects, {} pack segments, {} bao records, {} refs ({} ref-log entries), {} purge tombstones",
@@ -4890,7 +4958,12 @@ async fn handle_attach(
     }
 }
 
-async fn handle_kek(cfg: &WorkstationConfig, cmd: KekCmd, json_out: bool) -> Result<(), CliError> {
+async fn handle_kek(
+    cfg: &WorkstationConfig,
+    cmd: KekCmd,
+    json_out: bool,
+    fields: Option<&str>,
+) -> Result<(), CliError> {
     use base64::Engine as _;
     use wot_model::kek::SealedKekFile;
 
@@ -4911,7 +4984,7 @@ async fn handle_kek(cfg: &WorkstationConfig, cmd: KekCmd, json_out: bool) -> Res
                 "active_kek_id": kek.active_kek_id,
                 "initialized": true,
             });
-            print_json_or_pretty(&out, json_out);
+            print_json_or_pretty_fields(&out, fields, json_out);
             Ok(())
         }
         KekSub::Rotate { path } => {
@@ -4924,7 +4997,7 @@ async fn handle_kek(cfg: &WorkstationConfig, cmd: KekCmd, json_out: bool) -> Res
                 "key_count": kek.keys.len(),
                 "rotated": true,
             });
-            print_json_or_pretty(&out, json_out);
+            print_json_or_pretty_fields(&out, fields, json_out);
             Ok(())
         }
         KekSub::Rewrap { path, old_kek_id } => {
@@ -5000,7 +5073,7 @@ async fn handle_kek(cfg: &WorkstationConfig, cmd: KekCmd, json_out: bool) -> Res
                 "rewrapped_count": rewrapped_count,
                 "skipped_count": skipped_count,
             });
-            print_json_or_pretty(&out, json_out);
+            print_json_or_pretty_fields(&out, fields, json_out);
             Ok(())
         }
     }
@@ -5010,58 +5083,123 @@ fn apply_json_fields(val: serde_json::Value, mask: Option<&str>) -> serde_json::
     let Some(raw_mask) = mask.map(str::trim).filter(|s| !s.is_empty()) else {
         return val;
     };
-    let wanted: Vec<&str> = raw_mask
+    let paths: Vec<Vec<&str>> = raw_mask
         .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .map(|tok| {
+            tok.trim()
+                .split('.')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|p| !p.is_empty())
         .collect();
-    if wanted.is_empty() {
+    if paths.is_empty() {
         return val;
     }
-    project_value(&val, &wanted)
+    project_value_with_paths(&val, &paths).0
 }
 
-fn project_value(val: &serde_json::Value, wanted: &[&str]) -> serde_json::Value {
+fn project_value_with_paths(val: &serde_json::Value, paths: &[Vec<&str>]) -> (serde_json::Value, bool) {
     match val {
         serde_json::Value::Object(map) => {
-            let direct: serde_json::Map<String, serde_json::Value> = map
-                .iter()
-                .filter(|(k, _)| wanted.contains(&k.as_str()))
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            if !direct.is_empty() {
-                return serde_json::Value::Object(direct);
-            }
-            let mut out = serde_json::Map::new();
+            let mut direct = serde_json::Map::new();
             for (k, v) in map {
-                if let serde_json::Value::Array(arr) = v {
-                    out.insert(
-                        k.clone(),
-                        serde_json::Value::Array(arr.iter().map(|item| project_value(item, wanted)).collect()),
-                    );
-                } else {
-                    out.insert(k.clone(), v.clone());
+                let mut whole = false;
+                let mut sub_paths: Vec<Vec<&str>> = Vec::new();
+                for path in paths {
+                    if path[0] == k {
+                        if path.len() == 1 {
+                            whole = true;
+                        } else {
+                            sub_paths.push(path[1..].to_vec());
+                        }
+                    }
+                }
+                if whole {
+                    direct.insert(k.clone(), v.clone());
+                } else if !sub_paths.is_empty() {
+                    let (projected, _) = project_value_with_paths(v, &sub_paths);
+                    direct.insert(k.clone(), projected);
                 }
             }
-            serde_json::Value::Object(out)
+            if !direct.is_empty() {
+                return (serde_json::Value::Object(direct), true);
+            }
+
+            let mut env_out = serde_json::Map::new();
+            for (k, v) in map {
+                if let serde_json::Value::Array(arr) = v {
+                    let mut proj_items = Vec::with_capacity(arr.len());
+                    let mut any_row_matched = false;
+                    for item in arr {
+                        if matches!(item, serde_json::Value::Object(_) | serde_json::Value::Array(_)) {
+                            let (p_item, matched) = project_value_with_paths(item, paths);
+                            if matched {
+                                any_row_matched = true;
+                            }
+                            proj_items.push(p_item);
+                        }
+                    }
+                    if any_row_matched {
+                        env_out.insert(k.clone(), serde_json::Value::Array(proj_items));
+                    }
+                }
+            }
+            if !env_out.is_empty() {
+                (serde_json::Value::Object(env_out), true)
+            } else {
+                (serde_json::Value::Object(serde_json::Map::new()), false)
+            }
         }
         serde_json::Value::Array(arr) => {
-            serde_json::Value::Array(arr.iter().map(|item| project_value(item, wanted)).collect())
+            let mut out = Vec::with_capacity(arr.len());
+            let mut any_matched = false;
+            for item in arr {
+                let (p_item, matched) = project_value_with_paths(item, paths);
+                if matched {
+                    any_matched = true;
+                }
+                out.push(p_item);
+            }
+            (serde_json::Value::Array(out), any_matched)
         }
-        other => other.clone(),
+        other => (other.clone(), false),
     }
 }
 
 // ─────────────────────────────── Output Formatters ───────────────────────────────
 
-fn print_json_or_pretty(val: &serde_json::Value, json_out: bool) {
-    if json_out {
+fn print_json_value(val: &serde_json::Value, fields: Option<&str>) {
+    if fields.is_some_and(|s| !s.trim().is_empty()) {
+        let filtered = apply_json_fields(val.clone(), fields);
+        println!("{}", serde_json::to_string_pretty(&filtered).unwrap_or_default());
+    } else {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    }
+}
+
+fn print_json_serializable<T: serde::Serialize>(val: &T, fields: Option<&str>) {
+    if fields.is_some_and(|s| !s.trim().is_empty()) {
+        let j = serde_json::to_value(val).unwrap_or(serde_json::Value::Null);
+        print_json_value(&j, fields);
+    } else {
+        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+    }
+}
+
+fn print_json_or_pretty_fields(val: &serde_json::Value, fields: Option<&str>, json_out: bool) {
+    if json_out {
+        print_json_value(val, fields);
     } else {
         let mut out = String::new();
         format_pretty_json_value(val, 0, &mut out);
         print!("{out}");
     }
+}
+
+fn print_json_or_pretty(val: &serde_json::Value, json_out: bool) {
+    print_json_or_pretty_fields(val, None, json_out);
 }
 
 fn format_pretty_json_value(val: &serde_json::Value, indent: usize, out: &mut String) {
@@ -5124,9 +5262,9 @@ fn format_pretty_json_value(val: &serde_json::Value, indent: usize, out: &mut St
     }
 }
 
-fn print_inspect_report(val: &serde_json::Value, json_out: bool) {
+fn print_inspect_report(val: &serde_json::Value, json_out: bool, fields: Option<&str>) {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        print_json_value(val, fields);
         return;
     }
     let ws = val.get("ws_id").and_then(|v| v.as_str()).unwrap_or("(unknown)");
@@ -5168,9 +5306,9 @@ fn print_inspect_report(val: &serde_json::Value, json_out: bool) {
     }
 }
 
-fn print_bundle_report(val: &serde_json::Value, is_import: bool, json_out: bool) {
+fn print_bundle_report(val: &serde_json::Value, is_import: bool, json_out: bool, fields: Option<&str>) {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        print_json_value(val, fields);
         return;
     }
     if is_import {
@@ -5200,6 +5338,11 @@ fn print_bundle_report(val: &serde_json::Value, is_import: bool, json_out: bool)
             rep.change_ids.len(),
             rep.signed
         );
+        if !rep.shallow && rep.bytes_written > 10 * 1024 * 1024 {
+            println!(
+                "Hint: pass `--shallow` or `--base main` for a smaller delta bundle when the recipient already shares `main`."
+            );
+        }
         return;
     }
     print_json_or_pretty(val, false);
@@ -5210,9 +5353,10 @@ fn print_approve_report(
     cid: &ChangeId,
     rev_id: &ObjectId,
     json_out: bool,
+    fields: Option<&str>,
 ) {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        print_json_value(val, fields);
         return;
     }
     let verdict = val
@@ -5236,9 +5380,13 @@ fn print_approve_report(
     }
 }
 
-fn print_undo_redo_dry_run(val: &serde_json::Value, json_out: bool) -> Result<(), CliError> {
+fn print_undo_redo_dry_run(
+    val: &serde_json::Value,
+    json_out: bool,
+    fields: Option<&str>,
+) -> Result<(), CliError> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        print_json_value(val, fields);
         return Ok(());
     }
     let rep: UndoRedoDryRunReport = serde_json::from_value(val.clone()).map_err(|e| {
@@ -5273,9 +5421,10 @@ fn print_recover_result(
     val: &serde_json::Value,
     list_only: bool,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        print_json_value(val, fields);
         return Ok(());
     }
     if list_only {
@@ -5336,12 +5485,17 @@ fn print_recover_result(
     Ok(())
 }
 
-fn print_value_or_msg<F>(val: &serde_json::Value, json_out: bool, msg_fn: F)
+fn print_value_or_msg<F>(
+    val: &serde_json::Value,
+    json_out: bool,
+    fields: Option<&str>,
+    msg_fn: F,
+)
 where
     F: FnOnce(&serde_json::Value) -> String,
 {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        print_json_value(val, fields);
     } else {
         println!("{}", msg_fn(val));
     }
@@ -5528,9 +5682,10 @@ fn print_restore_outcome(
     val: &serde_json::Value,
     verb: &str,
     json_out: bool,
+    fields: Option<&str>,
 ) -> Result<(), CliError> {
     if json_out {
-        println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        print_json_value(val, fields);
         return Ok(());
     }
     let out: LocalRestoreOutcome = serde_json::from_value(val.clone()).map_err(|e| {
@@ -5609,6 +5764,67 @@ mod tests {
         assert!(Cli::try_parse_from(["wot", "handoff", "-r", "kmqw", "--to", "bob"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "bundle", "create", "-r", "kmqw", "-o", "b.wotbundle"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "bundle", "create", "-o", "b.wotbundle"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "bundle", "create", "-r", "@", "--shallow", "-o", "b.wotbundle"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "bundle", "create", "--exclude-main", "-o", "b.wotbundle"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "bundle", "create", "-r", "@", "--base", "main", "-o", "b.wotbundle"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "bundle", "import", "b.wotbundle", "--allow-unrelated"]).is_ok());
+    }
+
+    #[test]
+    fn apply_json_fields_projects_flat_envelope_nested_and_empty_masks() {
+        let st_payload = serde_json::json!({
+            "current_change_id": "kmqw",
+            "repo": "nyx",
+            "main_seq": 326,
+            "files": [
+                { "path": "a.rs", "op": "mod", "hash": "blake3:11" },
+                { "path": "b.rs", "op": "add", "hash": "blake3:22" }
+            ],
+            "conflicts": []
+        });
+
+        let flat = apply_json_fields(st_payload.clone(), Some("current_change_id,files"));
+        assert_eq!(
+            flat,
+            serde_json::json!({
+                "current_change_id": "kmqw",
+                "files": [
+                    { "path": "a.rs", "op": "mod", "hash": "blake3:11" },
+                    { "path": "b.rs", "op": "add", "hash": "blake3:22" }
+                ]
+            })
+        );
+
+        let dotted = apply_json_fields(st_payload.clone(), Some("current_change_id,files.path"));
+        assert_eq!(
+            dotted,
+            serde_json::json!({
+                "current_change_id": "kmqw",
+                "files": [
+                    { "path": "a.rs" },
+                    { "path": "b.rs" }
+                ]
+            })
+        );
+
+        let no_match = apply_json_fields(st_payload, Some("nonexistent_key"));
+        assert_eq!(no_match, serde_json::json!({}));
+
+        let graph_payload = serde_json::json!({
+            "entries": [
+                { "change_id": "kmqw", "desc": "feat", "rev": "blake3:aa", "seq": 1 },
+                { "change_id": "yoxv", "desc": "base", "rev": "blake3:bb", "seq": 2 }
+            ]
+        });
+        let graph_proj = apply_json_fields(graph_payload, Some("change_id,desc"));
+        assert_eq!(
+            graph_proj,
+            serde_json::json!({
+                "entries": [
+                    { "change_id": "kmqw", "desc": "feat" },
+                    { "change_id": "yoxv", "desc": "base" }
+                ]
+            })
+        );
     }
 }

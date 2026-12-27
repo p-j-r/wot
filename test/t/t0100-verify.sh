@@ -68,10 +68,20 @@ sys.stdout.buffer.write(
     b"M 100644 :1 notes.txt\n"
 )
 PYEOF
+  mkdir -p loose_clean/objects &&
   wot-git import --store loose_clean --repo lclean --source clean.git >"$TRASH_DIRECTORY/imp1.out" &&
   wot verify --store loose_clean --full --strict --json >"$TRASH_DIRECTORY/lclean.json" &&
   test_json_check "$TRASH_DIRECTORY/lclean.json" "data[\"ok\"] is True and data[\"store_kind\"] == \"loose\"" &&
   test_json_check "$TRASH_DIRECTORY/lclean.json" "data[\"objects_scanned\"] == 3 and data[\"reachable_objects\"] == 3" &&
+
+  # Fresh wot-git import defaults to FjallPackStore, and split-brain layouts fail closed.
+  wot-git import --store pack_from_git --repo pclean --source clean.git >"$TRASH_DIRECTORY/imp_pack.out" &&
+  wot verify --store pack_from_git --full --strict --json >"$TRASH_DIRECTORY/pclean.json" &&
+  test_json_check "$TRASH_DIRECTORY/pclean.json" "data[\"ok\"] is True and data[\"store_kind\"] == \"fjall_pack\"" &&
+  cp -R pack_from_git split_brain_store &&
+  mkdir -p split_brain_store/objects &&
+  must_fail_nonzero wot verify --store split_brain_store 2>"$TRASH_DIRECTORY/split_brain.err" &&
+  test_grep "split-brain" "$TRASH_DIRECTORY/split_brain.err" &&
 
   git_clean init --bare coll.git &&
   python3 - "$REAL_GIT" coll.git <<\PYEOF &&
@@ -86,6 +96,7 @@ env.update({"GIT_AUTHOR_NAME": "Alice", "GIT_AUTHOR_EMAIL": "alice@example.com",
 commit_oid = subprocess.run(base_cmd + ["commit-tree", tree_oid, "-m", "collision"], capture_output=True, env=env, check=True).stdout.decode().strip()
 subprocess.run(base_cmd + ["update-ref", "refs/heads/main", commit_oid], check=True)
 PYEOF
+  mkdir -p loose_coll/objects &&
   wot-git import --store loose_coll --repo lcoll --source coll.git >"$TRASH_DIRECTORY/imp2.out" &&
   must_fail_nonzero wot verify --store loose_coll --strict --json >"$TRASH_DIRECTORY/lcoll_strict.json" &&
   test_json_check "$TRASH_DIRECTORY/lcoll_strict.json" "data[\"ok\"] is False and any(f[\"check\"] == \"case_collision\" for f in data[\"findings\"])" &&

@@ -55,15 +55,15 @@ use wot_store::fjall_kv::{
 };
 use wot_store::{KvPartition, StoreBackend, StoreError, object_children, shard_for_ref};
 use wot_vcs::sync::{
-    ImportedChangeResult, SyncChangeHeadRef, SyncPullResponse, SyncPushChange, SyncPushRequest,
-    SyncPushResponse, bundle_import_changes, decode_pack_stream, encode_pack_stream, sync_pull,
-    sync_push,
+    BundleCreateOptions, ImportedChangeResult, SyncChangeHeadRef, SyncPullResponse, SyncPushChange,
+    SyncPushRequest, SyncPushResponse, bundle_import_changes, decode_pack_stream,
+    encode_pack_stream, sync_pull, sync_push,
 };
 use wot_vcs::traits::{ChangeMeta, VcsConfig, change_ref_name, main_tip, read_change_meta, scan_change_metas, stage_change_meta};
 use wot_vcs::{At, ChangedView, LogEntry, RefTxn, WotVcsEngine, cid_str, principal_of};
 
 use crate::bundle::{
-    create_bundle_from_revset, import_bundle_file_with_opts,
+    create_bundle_from_revset_with_opts, import_bundle_file_with_opts,
 };
 use crate::daemon::{
     WorkspaceRegistration, WorkstationDaemon, build_tree_from_flat, check_agent_write_path,
@@ -5536,13 +5536,53 @@ pub async fn handle_ws_cmd(
                     .get("file")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `file`"))?;
-                let rep = create_bundle_from_revset(
+                let shallow = args
+                    .get("shallow")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let mut base_revs = Vec::new();
+                if let Some(base_expr) = args
+                    .get("base")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let is_single_alias = matches!(base_expr, "@" | "@-" | "main" | "main@tip")
+                        || base_expr.starts_with("main@")
+                        || base_expr.parse::<At>().is_ok()
+                        || eng.parse_change(&info.repo_id, base_expr).is_ok();
+                    if is_single_alias {
+                        base_revs.push(resolve_local_revision(
+                            daemon,
+                            caller,
+                            &info.repo_id,
+                            ws_id,
+                            base_expr,
+                        )?);
+                    } else {
+                        let ctx = EvalContext::new(&info.repo_id).with_user(&caller.user_id);
+                        let revs = eval_revset(daemon.local_store().as_ref(), &ctx, base_expr)?;
+                        if revs.is_empty() {
+                            return Err(WorkstationError::domain(
+                                WireErrorCode::NotFound,
+                                format!("--base revset `{base_expr}` matched no revisions"),
+                            ));
+                        }
+                        base_revs.extend(revs);
+                    }
+                }
+                let opts = BundleCreateOptions {
+                    exclude_main: shallow,
+                    base_revs,
+                };
+                let rep = create_bundle_from_revset_with_opts(
                     &eng,
                     caller,
                     &info.repo_id,
                     revset,
                     Path::new(file),
                     None,
+                    &opts,
                 )?;
                 Ok(serde_json::to_value(rep)?)
             }
@@ -6088,9 +6128,10 @@ pub(crate) fn sync_working_copy_to_tree_with_seq(
     } else {
         info.scratch_paths.iter().map(String::as_str).collect()
     };
+    let scratch_matcher = wot_model::ScratchPathMatcher::from_lossy(&effective_scratch);
     for old_path in info.base_entries.keys() {
         if !desired_paths.contains(old_path)
-            && !effective_scratch.iter().any(|p| under_prefix(old_path, p))
+            && !scratch_matcher.is_match(old_path)
             && !info.unmounted_prefixes.iter().any(|p| under_prefix(old_path, p))
             && !ignore_matcher.is_ignored_path(old_path, false)
         {

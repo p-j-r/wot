@@ -1332,6 +1332,28 @@ pub(crate) fn safe_resolve(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(cur)
 }
 
+/// Resolve destination `rel` below `root` refusing `..`, absolute paths, and any symlink
+/// among parent directory components. A pre-existing leaf symlink is permitted so the caller
+/// can safely unlink and replace it via `remove_existing_dest` without following its target.
+pub(crate) fn safe_resolve_dest(root: &Path, rel: &str) -> Option<PathBuf> {
+    let comps: Vec<_> = Path::new(rel).components().collect();
+    if comps.is_empty() {
+        return None;
+    }
+    let mut cur = root.to_path_buf();
+    let last = comps.len() - 1;
+    for (i, c) in comps.into_iter().enumerate() {
+        cur.push(safe_component(c)?);
+        if i < last
+            && let Ok(m) = fs::symlink_metadata(&cur)
+            && m.file_type().is_symlink()
+        {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
 struct StubTmpGuard(Option<PathBuf>);
 
 impl Drop for StubTmpGuard {

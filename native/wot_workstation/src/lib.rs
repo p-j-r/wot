@@ -40,8 +40,9 @@ pub mod watcher;
 pub mod ws_sync;
 
 pub use bundle::{
-    BundleCreateReport, BundleImportReport, create_bundle_file, create_bundle_from_revset,
-    import_bundle_file, import_bundle_file_with_opts,
+    BundleCreateReport, BundleImportReport, create_bundle_file, create_bundle_file_with_opts,
+    create_bundle_from_revset, create_bundle_from_revset_with_opts, import_bundle_file,
+    import_bundle_file_with_opts,
 };
 pub use checkpoints::{
     CheckpointDetail, CheckpointDiffEntry, CheckpointMeta, CheckpointRestoreReport,

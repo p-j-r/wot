@@ -2718,3 +2718,325 @@ fn plain_open_preserves_pre_imported_main_seq_materializes_files_diff_stat_and_e
     assert!(commit_msg.contains("feat: stacked change"), "{commit_msg}");
     assert!(commit_msg.contains("Wot-Rev: blake3:"), "{commit_msg}");
 }
+
+#[test]
+fn git_shim_configured_glob_scratch_paths_allows_init_inside_match_and_refuses_sibling() {
+    let td = tempfile::tempdir().unwrap();
+    let ws = td.path().join("ws");
+    fs::create_dir_all(ws.join(".wot-ws")).unwrap();
+    fs::create_dir_all(ws.join(".wot")).unwrap();
+    fs::create_dir_all(ws.join("formal/harnesses/a/target/sub")).unwrap();
+    fs::create_dir_all(ws.join("formal/harnesses/a/src")).unwrap();
+    fs::write(
+        ws.join(".wot/config.toml"),
+        "[workspace]\nscratch_paths = [\"formal/harnesses/*/target/\"]\n",
+    )
+    .unwrap();
+
+    let ok = Command::new(shim_bin())
+        .current_dir(ws.join("formal/harnesses/a/target/sub"))
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "git init inside glob-matched scratch path should pass: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(ws.join("formal/harnesses/a/target/sub/.git").is_dir());
+
+    let refused = Command::new(shim_bin())
+        .current_dir(ws.join("formal/harnesses/a/src"))
+        .args(["init"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        refused.status.code(),
+        Some(1),
+        "git init outside glob-matched scratch path must fail closed"
+    );
+    assert!(!ws.join("formal/harnesses/a/src/.git").exists());
+}
+
+#[test]
+fn cli_json_prompt_global_fields_projection_and_shallow_bundle() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = td.path().join("workstation.toml");
+    let state = td.path().join("state");
+    fs::write(
+        &cfg,
+        format!(
+            "[user]\nuser_id = \"alice\"\nname = \"Alice\"\nemail = \"alice@example.com\"\n[workstation]\nlocal_store_dir = {:?}\nprompts_dir = {:?}\nchange_notify_hint = false\n",
+            state.join("local_store"),
+            state.join("prompts"),
+        ),
+    )
+    .unwrap();
+
+    // 1. Outside a workspace: `wot --plain --json prompt` emits valid JSON with in_workspace = false.
+    let outside_dir = td.path().join("outside");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let out_empty = Command::new(wot_bin())
+        .current_dir(&outside_dir)
+        .args(["--config", cfg.to_str().unwrap(), "--plain", "--json", "prompt"])
+        .output()
+        .unwrap();
+    assert_eq!(out_empty.status.code(), Some(0));
+    let outside_json: serde_json::Value = serde_json::from_slice(&out_empty.stdout).unwrap();
+    assert_eq!(outside_json["in_workspace"], false);
+    assert_eq!(outside_json["line"], "");
+
+    // 2. Open a plain workspace and create 2 commits + edits so st, graph, diff --stat, prompt, bundle work.
+    let ws = td.path().join("ws");
+    let open_out = Command::new(wot_bin())
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "open",
+            "demo",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(open_out.status.code(), Some(0));
+
+    fs::write(ws.join("alpha.txt"), "hello world\nline two\n").unwrap();
+    let _ = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args(["--config", cfg.to_str().unwrap(), "--plain", "desc", "-m", "feat: alpha"])
+        .output()
+        .unwrap();
+
+    // Prompt inside workspace: valid JSON with full status + line, and --fields filtering.
+    let prompt_out = Command::new(wot_bin())
+        .current_dir(&ws)
+        .args(["--config", cfg.to_str().unwrap(), "--plain", "--json", "prompt"])
+        .output()
+        .unwrap();
+    assert_eq!(prompt_out.status.code(), Some(0));
+    let pj: serde_json::Value = serde_json::from_slice(&prompt_out.stdout).unwrap();
+    assert_eq!(pj["in_workspace"], true);
+    assert_eq!(pj["repo_id"], "demo");
+    assert!(pj["line"].as_str().unwrap().starts_with("wot:demo:"));
+
+    let prompt_fields = Command::new(wot_bin())
+        .current_dir(&ws)
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "--fields",
+            "line,change_prefix",
+            "prompt",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(prompt_fields.status.code(), Some(0));
+    let pfj: serde_json::Value = serde_json::from_slice(&prompt_fields.stdout).unwrap();
+    let pf_keys: Vec<_> = pfj.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(pf_keys, vec!["change_prefix", "line"]);
+
+    // 3. `wot st` with top-level and dotted `--fields`.
+    let st_masked = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "--fields",
+            "current_change_id,files",
+            "st",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(st_masked.status.code(), Some(0));
+    let stj: serde_json::Value = serde_json::from_slice(&st_masked.stdout).unwrap();
+    let st_keys: Vec<_> = stj.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(st_keys, vec!["current_change_id", "files"]);
+
+    let st_dotted = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "--fields",
+            "current_change_id,files.path",
+            "st",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(st_dotted.status.code(), Some(0));
+    let stdot: serde_json::Value = serde_json::from_slice(&st_dotted.stdout).unwrap();
+    let file_keys: Vec<_> = stdot["files"][0].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(file_keys, vec!["path"]);
+    assert_eq!(stdot["files"][0]["path"], "alpha.txt");
+
+    // 4. `wot graph` envelope row projection with `--fields change_id,desc`.
+    let gr_masked = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "--fields",
+            "change_id,desc",
+            "graph",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gr_masked.status.code(), Some(0));
+    let grj: serde_json::Value = serde_json::from_slice(&gr_masked.stdout).unwrap();
+    let row_keys: Vec<_> = grj["entries"][0].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(row_keys, vec!["change_id", "desc"]);
+
+    // 5. `wot diff --stat` with `--fields files_changed,insertions`.
+    let df_masked = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "--fields",
+            "files_changed,insertions",
+            "diff",
+            "--stat",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(df_masked.status.code(), Some(0));
+    let dfj: serde_json::Value = serde_json::from_slice(&df_masked.stdout).unwrap();
+    let df_keys: Vec<_> = dfj.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(df_keys, vec!["files_changed", "insertions"]);
+    assert_eq!(dfj["files_changed"], 1);
+    assert_eq!(dfj["insertions"], 2);
+
+    // 6. `wot bundle create --shallow` and `--base main`.
+    let shallow_bundle = td.path().join("shallow.wotbundle");
+    let sb_out = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "bundle",
+            "create",
+            "-r",
+            "@",
+            "--shallow",
+            "-o",
+            shallow_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sb_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&sb_out.stderr)
+    );
+    let sbj: serde_json::Value = serde_json::from_slice(&sb_out.stdout).unwrap();
+    assert_eq!(sbj["shallow"], true);
+
+    let base_bundle = td.path().join("base.wotbundle");
+    let bb_out = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "bundle",
+            "create",
+            "-r",
+            "@",
+            "--base",
+            "main",
+            "-o",
+            base_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bb_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&bb_out.stderr)
+    );
+    let bbj: serde_json::Value = serde_json::from_slice(&bb_out.stdout).unwrap();
+    assert_eq!(bbj["shallow"], true);
+}
+
+#[test]
+fn git_shim_isolated_shimdir_uses_wot_bin_when_wot_not_on_path() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = td.path().join("workstation.toml");
+    let state = td.path().join("state");
+    fs::write(
+        &cfg,
+        format!(
+            "[user]\nuser_id = \"alice\"\nname = \"Alice\"\nemail = \"alice@example.com\"\n[workstation]\nlocal_store_dir = {:?}\nprompts_dir = {:?}\nchange_notify_hint = false\n",
+            state.join("local_store"),
+            state.join("prompts"),
+        ),
+    )
+    .unwrap();
+
+    let ws = td.path().join("ws");
+    let open_out = Command::new(wot_bin())
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "open",
+            "demo",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(open_out.status.code(), Some(0));
+
+    // Remove shim-state.json so the copied shim MUST locate and run `wot` via WOT_BIN even though
+    // `shimbin/` does not contain `wot` and PATH contains only `shimbin/`.
+    let _ = fs::remove_file(ws.join(".wot-ws").join("shim-state.json"));
+    let shimdir = td.path().join("shimbin");
+    fs::create_dir_all(&shimdir).unwrap();
+    let copied_git = shimdir.join(if cfg!(windows) { "git.exe" } else { "git" });
+    fs::copy(shim_bin(), &copied_git).unwrap();
+
+    let out = Command::new(&copied_git)
+        .current_dir(&ws)
+        .args(["rev-parse", "HEAD"])
+        .env("PATH", &shimdir)
+        .env("WOT_BIN", wot_bin())
+        .env("WOT_CONFIG", &cfg)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "isolated shim rev-parse HEAD failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let head_hex = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert_eq!(head_hex.len(), 40, "expected 40-char hex, got {head_hex:?}");
+}

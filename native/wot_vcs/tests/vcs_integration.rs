@@ -1325,6 +1325,194 @@ write = ["alice"]
 }
 
 #[test]
+fn shallow_and_base_bundles_omit_shared_main_history_and_fail_cleanly_on_empty_store() {
+    use wot_vcs::sync::BundleCreateOptions;
+
+    let h1 = Harness::new(VcsConfig {
+        brain_id: "brain-src".to_owned(),
+        ..VcsConfig::default()
+    });
+    h1.add_user("alice", "Alice", "alice@ex.com", true);
+    let alice = h1.user_session("alice", 0);
+    let eng1 = h1.engine();
+
+    let h2 = Harness::new(VcsConfig {
+        brain_id: "brain-dst".to_owned(),
+        ..VcsConfig::default()
+    });
+    h2.add_user("bob", "Bob", "bob@ex.com", true);
+    let bob = h2.user_session("bob", 0);
+    let eng2 = h2.engine();
+
+    // Seed shared base history on main with a large 128 KiB asset so full vs shallow differs sharply.
+    let large_payload = vec![0x5Au8; 131_072];
+    let c_base1 = eng1
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "repo".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "assets/large.bin".into(),
+                    content: Content::Bytes(large_payload.clone()),
+                    executable: None,
+                }],
+                description: "base 1".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let cid_b1: ChangeId = c_base1.change_id.parse().unwrap();
+    eng1.land(&alice, "repo", &cid_b1, Some(&c_base1.rev_id)).unwrap();
+
+    let c_base2 = eng1
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "repo".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "docs/note.txt".into(),
+                    content: Content::Bytes(b"base 2 note\n".to_vec()),
+                    executable: None,
+                }],
+                description: "base 2".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let cid_b2: ChangeId = c_base2.change_id.parse().unwrap();
+    let landed_b2 = eng1.land(&alice, "repo", &cid_b2, Some(&c_base2.rev_id)).unwrap();
+    let main_tip_rev = landed_b2.rev_id;
+
+    // Replicate main@1..2 onto peer Brain 2 via sync_pull + apply, simulating shared main history.
+    let pull = sync_pull(&eng1, &alice, "repo", 0, &[]).unwrap();
+    for raw in &pull.objects {
+        h2.store.put_obj(raw).unwrap();
+    }
+    let mut txn = wot_vcs::RefTxn::new(&*h2.store);
+    let who = wot_vcs::principal_of(&bob);
+    let main_shard = wot_store::shard_for_ref("repo", "main");
+    for entry in &pull.main_entries {
+        txn.advance(
+            "repo",
+            "main",
+            entry.revision_id,
+            &who,
+            entry.landed_ns,
+            "seed_main",
+        )
+        .unwrap();
+        let ms_entry = wot_store::fjall_kv::MainSeqEntry {
+            revision: entry.revision_id,
+            tree: entry.tree_id,
+            landed_ns: entry.landed_ns,
+        };
+        txn.batch.put(
+            wot_store::KvPartition::MainSeq,
+            wot_store::fjall_kv::main_seq_key(main_shard, "repo", entry.main_seq),
+            ms_entry.encode(),
+        );
+    }
+    h2.store.commit_durable(&txn.batch).unwrap();
+
+    // Create a small 1-file change on Brain 1 atop main@2.
+    let feat = eng1
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "repo".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "src/delta.rs".into(),
+                    content: Content::Bytes(b"pub fn delta() -> u32 { 7 }\n".to_vec()),
+                    executable: None,
+                }],
+                description: "small feature".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let feat_cid: ChangeId = feat.change_id.parse().unwrap();
+
+    let full_bundle = bundle_create(&eng1, &alice, "repo", &[feat_cid], None).unwrap();
+    let shallow_bundle = wot_vcs::sync::bundle_create_with_opts(
+        &eng1,
+        &alice,
+        "repo",
+        &[feat_cid],
+        None,
+        &BundleCreateOptions {
+            exclude_main: true,
+            base_revs: Vec::new(),
+        },
+    )
+    .unwrap();
+    let base_bundle = wot_vcs::sync::bundle_create_with_opts(
+        &eng1,
+        &alice,
+        "repo",
+        &[feat_cid],
+        None,
+        &BundleCreateOptions {
+            exclude_main: false,
+            base_revs: vec![main_tip_rev],
+        },
+    )
+    .unwrap();
+
+    assert!(full_bundle.len() > 128 * 1024);
+    assert!(
+        shallow_bundle.len() < 8 * 1024,
+        "shallow bundle unexpectedly large: {} bytes vs full {} bytes",
+        shallow_bundle.len(),
+        full_bundle.len()
+    );
+    assert!(
+        base_bundle.len() < 8 * 1024,
+        "--base bundle unexpectedly large: {} bytes",
+        base_bundle.len()
+    );
+
+    // Compact bundle imports cleanly into peer sharing main and passes strict full verify.
+    let imported = bundle_import_changes(&eng2, &bob, "repo", &shallow_bundle).unwrap();
+    assert_eq!(imported.len(), 1);
+    assert_eq!(imported[0].change_id, feat_cid);
+    assert_eq!(
+        eng2.read("repo", "src/delta.rs", &At::Rev(imported[0].rev_id), &bob)
+            .unwrap()
+            .bytes
+            .as_slice(),
+        b"pub fn delta() -> u32 { 7 }\n"
+    );
+    let report = wot_store::verify_pack_store(
+        h2.store.as_ref(),
+        &wot_store::VerifyOptions {
+            full: true,
+            strict: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(report.ok, "{:?}", report.findings);
+    assert_eq!(report.error_count, 0);
+
+    // Importing shallow bundle into an empty store lacking base history must fail with MissingObject.
+    let h_empty = Harness::new(VcsConfig::default());
+    h_empty.add_user("carol", "Carol", "carol@ex.com", true);
+    let carol = h_empty.user_session("carol", 0);
+    let err = bundle_import_changes(&h_empty.engine(), &carol, "repo", &base_bundle).unwrap_err();
+    assert_eq!(err.code, WireErrorCode::MissingObject);
+    assert!(err.msg.contains("requires parent revision"));
+}
+
+#[test]
 fn checks_load_strictly_from_main_tip_and_ref_chain_verifies() {
     let h = Harness::new(VcsConfig {
         brain_owners: vec!["alice".to_owned()],

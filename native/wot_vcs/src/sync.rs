@@ -437,6 +437,43 @@ fn collect_tree_acl(
     Ok(())
 }
 
+fn mark_tree_oids_seen(
+    store: &dyn StoreBackend,
+    root_tree_id: &ObjectId,
+    seen: &mut HashSet<ObjectId>,
+) -> VcsResult<()> {
+    let mut stack = vec![*root_tree_id];
+    while let Some(tree_id) = stack.pop() {
+        if tree_id == ObjectId::ZERO || !seen.insert(tree_id) {
+            continue;
+        }
+        let tree = match load_tree(store, &tree_id) {
+            Ok(t) => t,
+            Err(wot_merge::MergeError::Store(StoreError::Purged(_) | StoreError::NotFound(_))) => {
+                continue;
+            }
+            Err(e) => return Err(VcsError::from(e)),
+        };
+        for e in &tree.entries {
+            let EntryId::Wot(eid) = e.id else {
+                continue;
+            };
+            match e.kind {
+                EntryKind::Tree => {
+                    if !seen.contains(&eid) {
+                        stack.push(eid);
+                    }
+                }
+                EntryKind::File | EntryKind::Exec | EntryKind::Symlink | EntryKind::Conflict => {
+                    seen.insert(eid);
+                }
+                EntryKind::Gitlink => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 fn collect_revision_closure(
     engine: &WotVcsEngine<'_>,
     caller: &wot_model::SessionContext,
@@ -444,22 +481,74 @@ fn collect_revision_closure(
     root_revs: &[ObjectId],
     follow_ancestors: bool,
 ) -> VcsResult<Vec<Vec<u8>>> {
+    collect_revision_closure_with_stops(
+        engine,
+        caller,
+        repo,
+        root_revs,
+        follow_ancestors,
+        &HashSet::new(),
+    )
+}
+
+fn collect_revision_closure_with_stops(
+    engine: &WotVcsEngine<'_>,
+    caller: &wot_model::SessionContext,
+    repo: &str,
+    root_revs: &[ObjectId],
+    follow_ancestors: bool,
+    stop_revs: &HashSet<ObjectId>,
+) -> VcsResult<Vec<Vec<u8>>> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut q: VecDeque<ObjectId> = root_revs.iter().copied().collect();
     let mut visited_revs = HashSet::new();
 
+    if stop_revs.is_empty() {
+        while let Some(rev_id) = q.pop_front() {
+            if rev_id == ObjectId::ZERO || !visited_revs.insert(rev_id) {
+                continue;
+            }
+            let _ = push_raw_object(engine.store, &mut seen, &mut out, &rev_id)?;
+            let rev = match load_revision(engine.store, &rev_id) {
+                Ok(r) => r,
+                Err(wot_merge::MergeError::Store(StoreError::Purged(_))) => continue,
+                Err(e) => return Err(VcsError::from(e)),
+            };
+            collect_tree_acl(engine, caller, repo, &rev.tree, "", &mut seen, &mut out)?;
+            if follow_ancestors {
+                for &p in rev.parents.iter().chain(rev.predecessors.iter()) {
+                    if !visited_revs.contains(&p) {
+                        q.push_back(p);
+                    }
+                }
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut included_revs: Vec<(ObjectId, RevisionObject)> = Vec::new();
+    let mut boundary_stops: Vec<ObjectId> = Vec::new();
+    let mut seen_stops = HashSet::new();
+
     while let Some(rev_id) = q.pop_front() {
-        if rev_id == ObjectId::ZERO || !visited_revs.insert(rev_id) {
+        if rev_id == ObjectId::ZERO {
             continue;
         }
-        let _ = push_raw_object(engine.store, &mut seen, &mut out, &rev_id)?;
+        if stop_revs.contains(&rev_id) {
+            if seen_stops.insert(rev_id) {
+                boundary_stops.push(rev_id);
+            }
+            continue;
+        }
+        if !visited_revs.insert(rev_id) {
+            continue;
+        }
         let rev = match load_revision(engine.store, &rev_id) {
             Ok(r) => r,
             Err(wot_merge::MergeError::Store(StoreError::Purged(_))) => continue,
             Err(e) => return Err(VcsError::from(e)),
         };
-        collect_tree_acl(engine, caller, repo, &rev.tree, "", &mut seen, &mut out)?;
         if follow_ancestors {
             for &p in rev.parents.iter().chain(rev.predecessors.iter()) {
                 if !visited_revs.contains(&p) {
@@ -467,6 +556,21 @@ fn collect_revision_closure(
                 }
             }
         }
+        included_revs.push((rev_id, rev));
+    }
+
+    for stop_id in boundary_stops {
+        seen.insert(stop_id);
+        match load_revision(engine.store, &stop_id) {
+            Ok(stop_rev) => mark_tree_oids_seen(engine.store, &stop_rev.tree, &mut seen)?,
+            Err(wot_merge::MergeError::Store(StoreError::Purged(_) | StoreError::NotFound(_))) => {}
+            Err(e) => return Err(VcsError::from(e)),
+        }
+    }
+
+    for (rev_id, rev) in included_revs {
+        let _ = push_raw_object(engine.store, &mut seen, &mut out, &rev_id)?;
+        collect_tree_acl(engine, caller, repo, &rev.tree, "", &mut seen, &mut out)?;
     }
     Ok(out)
 }
@@ -1258,6 +1362,16 @@ impl BundleManifest {
     }
 }
 
+/// Options controlling what ancestors and shared base objects a `GRVBNDL1` bundle omits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BundleCreateOptions {
+    /// Stop ancestor traversal at any revision in `main` and omit objects already present in
+    /// those `main` boundary trees (produces compact bundles for peers sharing `main`).
+    pub exclude_main: bool,
+    /// Explicit base revisions whose ancestors and boundary tree objects are omitted.
+    pub base_revs: Vec<ObjectId>,
+}
+
 /// Create a `GRVBNDL1` bundle of `change_ids` (optionally signed with the source brain's Ed25519
 /// key so trusted importing brains mark foreign `by` chains `verified: true`).
 pub fn bundle_create(
@@ -1266,6 +1380,25 @@ pub fn bundle_create(
     repo: &str,
     change_ids: &[ChangeId],
     signing_key: Option<&SigningKey>,
+) -> VcsResult<Vec<u8>> {
+    bundle_create_with_opts(
+        engine,
+        caller,
+        repo,
+        change_ids,
+        signing_key,
+        &BundleCreateOptions::default(),
+    )
+}
+
+/// Like [`bundle_create`], with `opts` controlling shallow/`--base` ancestor and base-tree pruning.
+pub fn bundle_create_with_opts(
+    engine: &WotVcsEngine<'_>,
+    caller: &wot_model::SessionContext,
+    repo: &str,
+    change_ids: &[ChangeId],
+    signing_key: Option<&SigningKey>,
+    opts: &BundleCreateOptions,
 ) -> VcsResult<Vec<u8>> {
     engine.check_repo(caller, repo)?;
     let main_rev_seq: HashMap<ObjectId, u64> = main_entries_since(engine.store, repo, 0)?
@@ -1304,7 +1437,37 @@ pub fn bundle_create(
         min_seq = 0;
     }
 
-    let objects = collect_revision_closure(engine, caller, repo, &rev_roots, true)?;
+    let mut stop_revs: HashSet<ObjectId> = HashSet::new();
+    if opts.exclude_main {
+        stop_revs.extend(main_rev_seq.keys().copied());
+    }
+    if !opts.base_revs.is_empty() {
+        let mut q: VecDeque<ObjectId> = opts.base_revs.iter().copied().collect();
+        while let Some(rid) = q.pop_front() {
+            if rid == ObjectId::ZERO || !stop_revs.insert(rid) {
+                continue;
+            }
+            match load_revision(engine.store, &rid) {
+                Ok(rev) => {
+                    for p in rev.parents {
+                        if !stop_revs.contains(&p) {
+                            q.push_back(p);
+                        }
+                    }
+                }
+                Err(wot_merge::MergeError::Store(
+                    StoreError::Purged(_) | StoreError::NotFound(_),
+                )) => {}
+                Err(e) => return Err(VcsError::from(e)),
+            }
+        }
+    }
+    for root in &rev_roots {
+        stop_revs.remove(root);
+    }
+
+    let objects =
+        collect_revision_closure_with_stops(engine, caller, repo, &rev_roots, true, &stop_revs)?;
     let pack = encode_pack_stream(&objects);
     let manifest = BundleManifest {
         source_brain_id: engine.cfg.brain_id.clone(),
@@ -1471,6 +1634,16 @@ pub fn bundle_import_changes_with_opts(
                 rev.change_id.to_k_to_z(),
                 entry.change_id.to_k_to_z()
             )));
+        }
+        for parent in &rev.parents {
+            if !overlay.has_obj(parent)? {
+                return Err(VcsError::new(
+                    WireErrorCode::MissingObject,
+                    format!(
+                        "bundle revision {tip} requires parent revision {parent} which is not in this store; import into a workspace sharing that base or recreate the bundle without --shallow/--base"
+                    ),
+                ));
+            }
         }
         // Intentionally skip `verify_attribution` (§9.1 / §22.2 item 5): foreign `by` is preserved.
         verify_revision_tree_and_writes(engine, &overlay, caller, repo, &rev, &tc.protected)?;

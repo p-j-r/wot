@@ -19,9 +19,10 @@ use wot_cache_mount::cow::{ClonePolicy, HostFs, clone_file_with};
 use wot_cache_mount::plain::{BaseEntry, ChangeKind, ScanOptions, content_blob_id, scan_workspace_changes};
 use wot_merge::{read_blob_bytes, write_blob_bytes};
 use wot_model::{
-    CborValue, EntryId, EntryKind, IntKeyMap, IntMapReader, PrincipalKind, TreeEntry, TreeObject,
-    WotObject, check_windows_unsafe, detect_case_collisions, is_forbidden_git_component,
-    is_forbidden_wot_ws_component, validate_repo_path, validate_symlink_target,
+    CborValue, EntryId, EntryKind, IntKeyMap, IntMapReader, PrincipalKind, ScratchPathMatcher,
+    TreeEntry, TreeObject, WotObject, check_windows_unsafe, detect_case_collisions,
+    is_forbidden_git_component, is_forbidden_wot_ws_component, validate_repo_path,
+    validate_symlink_target,
 };
 use wot_model::SessionContext;
 use wot_proto::{ObjectId, WireErrorCode};
@@ -407,14 +408,14 @@ fn prune_empty_parent_dirs(
     ws_root: &Path,
     rel_file: &str,
     ignore_matcher: &WorkspaceIgnoreMatcher,
-    scratch_paths: &[String],
+    scratch_matcher: &ScratchPathMatcher,
 ) {
     let Some(rel_parent) = Path::new(rel_file).parent() else {
         return;
     };
     let mut cur_rel = rel_parent.to_string_lossy().replace('\\', "/");
     while !cur_rel.is_empty() {
-        if scratch_paths.iter().any(|p| under_prefix(&cur_rel, p))
+        if scratch_matcher.is_match(&cur_rel)
             || ignore_matcher.is_ignored_path(&cur_rel, true)
             || cur_rel
                 .split('/')
@@ -756,12 +757,13 @@ pub fn checkpoint_restore(
 
     let (live, ignored_preserved_count) = collect_live_workspace_map(daemon, ws_id)?;
     let scratch_paths = effective_scratch_paths(&info.scratch_paths);
+    let scratch_matcher = ScratchPathMatcher::from_lossy(&scratch_paths);
     let ignore_matcher = WorkspaceIgnoreMatcher::from_workspace(&info.ws_root);
 
     let mut to_delete: Vec<String> = Vec::new();
     for live_path in live.keys() {
         if !desired.contains_key(live_path)
-            && !scratch_paths.iter().any(|p| under_prefix(live_path, p))
+            && !scratch_matcher.is_match(live_path)
             && !info.unmounted_prefixes.iter().any(|p| under_prefix(live_path, p))
             && !ignore_matcher.is_ignored_path(live_path, false)
         {
@@ -811,7 +813,7 @@ pub fn checkpoint_restore(
         for del_path in &to_delete {
             let full = info.ws_root.join(del_path);
             let _ = fs::remove_file(&full);
-            prune_empty_parent_dirs(&info.ws_root, del_path, &ignore_matcher, &scratch_paths);
+            prune_empty_parent_dirs(&info.ws_root, del_path, &ignore_matcher, &scratch_matcher);
         }
         for (path, entry) in &to_write {
             let dst = info.ws_root.join(path);

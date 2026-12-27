@@ -218,7 +218,13 @@ impl RepoConfig {
                 DerivedError::ConfigParse("`[workspace]` must be a TOML table".to_owned())
             })?;
             if let Some(v) = ws_tbl.get("scratch_paths") {
-                cfg.workspace.scratch_paths = extract_string_array(v, "workspace.scratch_paths")?;
+                let entries = extract_string_array(v, "workspace.scratch_paths")?;
+                for entry in &entries {
+                    wot_model::validate_scratch_pattern(entry).map_err(|e| {
+                        DerivedError::ConfigParse(format!("workspace.scratch_paths: {e}"))
+                    })?;
+                }
+                cfg.workspace.scratch_paths = entries;
             }
             if let Some(v) = ws_tbl.get("keep_ignored") {
                 cfg.workspace.keep_ignored = extract_string_array(v, "workspace.keep_ignored")?;

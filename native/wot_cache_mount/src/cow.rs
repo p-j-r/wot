@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use wot_model::{check_windows_unsafe, detect_case_collisions, validate_repo_path, validate_symlink_target};
 use wot_proto::ObjectId;
 
-use crate::cache::{ObjectCache, PURGED_STUB, safe_resolve};
+use crate::cache::{ObjectCache, PURGED_STUB, safe_resolve_dest};
 use crate::plain::copy_file_plain;
 use crate::{CacheMountError, Result};
 
@@ -646,7 +646,7 @@ pub fn materialize_tree(
         .partition(|e| matches!(e.kind, MountEntryKind::Symlink { .. }));
 
     for e in rest {
-        let Some(dst) = safe_resolve(root, &e.path) else {
+        let Some(dst) = safe_resolve_dest(root, &e.path) else {
             report.refused.push(Refusal {
                 path: e.path.clone(),
                 reason: RefusalReason::ForbiddenPath("path crosses a symlink".into()),
@@ -655,6 +655,10 @@ pub fn materialize_tree(
         };
         match &e.kind {
             MountEntryKind::EmptyDir => {
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                remove_existing_dest(&dst)?;
                 fs::create_dir_all(&dst)?;
                 report.written.push(e.path.clone());
             }
@@ -683,7 +687,13 @@ pub fn materialize_tree(
     }
     for e in links {
         let MountEntryKind::Symlink { target } = &e.kind else { continue };
-        let Some(dst) = safe_resolve(root, &e.path) else { continue };
+        let Some(dst) = safe_resolve_dest(root, &e.path) else {
+            report.refused.push(Refusal {
+                path: e.path.clone(),
+                reason: RefusalReason::ForbiddenPath("path crosses a symlink".into()),
+            });
+            continue;
+        };
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -978,5 +988,52 @@ mod tests {
         let rep = materialize_tree(&c, &[e], &td.path().join("ws"), &MaterializeOptions::default()).unwrap();
         assert_eq!(rep.purged_stubs, vec!["creds.env"]);
         assert_eq!(fs::read(td.path().join("ws/creds.env")).unwrap(), PURGED_STUB);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_tree_replaces_preexisting_leaf_symlink_but_refuses_parent_dir_symlink() {
+        let (td, c) = setup();
+        let outside = td.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let root = td.path().join("ws");
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(root.join("a.txt"), b"stale regular").unwrap();
+        std::os::unix::fs::symlink("/tmp/nonexistent-wot-target", root.join("b.txt")).unwrap();
+        std::os::unix::fs::symlink("old_target", root.join("c_link")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+
+        let entries = vec![
+            file(&c, "a.txt", b"fresh a", false),
+            file(&c, "b.txt", b"fresh b", false),
+            MountEntry {
+                path: "c_link".into(),
+                kind: MountEntryKind::Symlink {
+                    target: "a.txt".into(),
+                },
+            },
+            file(&c, "escape_dir/pwn.txt", b"should not escape", false),
+        ];
+
+        let rep = materialize_tree(&c, &entries, &root, &MaterializeOptions::default()).unwrap();
+        assert_eq!(rep.written, vec!["a.txt", "b.txt", "c_link"]);
+        assert_eq!(rep.refused.len(), 1);
+        assert_eq!(rep.refused[0].path, "escape_dir/pwn.txt");
+        assert!(matches!(rep.refused[0].reason, RefusalReason::ForbiddenPath(_)));
+
+        let meta_a = fs::symlink_metadata(root.join("a.txt")).unwrap();
+        assert!(meta_a.is_file() && !meta_a.file_type().is_symlink());
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"fresh a");
+
+        let meta_b = fs::symlink_metadata(root.join("b.txt")).unwrap();
+        assert!(meta_b.is_file() && !meta_b.file_type().is_symlink());
+        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"fresh b");
+
+        let meta_c = fs::symlink_metadata(root.join("c_link")).unwrap();
+        assert!(meta_c.file_type().is_symlink());
+        assert_eq!(fs::read_link(root.join("c_link")).unwrap(), Path::new("a.txt"));
+
+        assert!(!outside.join("pwn.txt").exists());
     }
 }

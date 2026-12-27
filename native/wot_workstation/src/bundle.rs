@@ -13,7 +13,8 @@ use wot_proto::WireErrorCode;
 use wot_revset::{EvalContext, eval_revset};
 use wot_vcs::WotVcsEngine;
 use wot_vcs::sync::{
-    ImportedChangeResult, bundle_create, bundle_import_changes_with_opts,
+    BundleCreateOptions, ImportedChangeResult, bundle_create_with_opts,
+    bundle_import_changes_with_opts,
 };
 
 use crate::{Result, WorkstationError};
@@ -25,6 +26,8 @@ pub struct BundleCreateReport {
     pub bytes_written: usize,
     pub change_ids: Vec<ChangeId>,
     pub signed: bool,
+    #[serde(default)]
+    pub shallow: bool,
 }
 
 /// Summary returned by [`import_bundle_file`].
@@ -45,13 +48,34 @@ pub fn create_bundle_file(
     out_path: &Path,
     signing_key: Option<&SigningKey>,
 ) -> Result<BundleCreateReport> {
+    create_bundle_file_with_opts(
+        engine,
+        caller,
+        repo,
+        change_ids,
+        out_path,
+        signing_key,
+        &BundleCreateOptions::default(),
+    )
+}
+
+/// Like [`create_bundle_file`], with `opts` controlling shallow / `--base` omission.
+pub fn create_bundle_file_with_opts(
+    engine: &WotVcsEngine<'_>,
+    caller: &SessionContext,
+    repo: &str,
+    change_ids: &[ChangeId],
+    out_path: &Path,
+    signing_key: Option<&SigningKey>,
+    opts: &BundleCreateOptions,
+) -> Result<BundleCreateReport> {
     if change_ids.is_empty() {
         return Err(WorkstationError::domain(
             WireErrorCode::NotFound,
             "specify at least one change or revset to export into a bundle",
         ));
     }
-    let bytes = bundle_create(engine, caller, repo, change_ids, signing_key)?;
+    let bytes = bundle_create_with_opts(engine, caller, repo, change_ids, signing_key, opts)?;
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -70,6 +94,7 @@ pub fn create_bundle_file(
         bytes_written: bytes.len(),
         change_ids: change_ids.to_vec(),
         signed: signing_key.is_some(),
+        shallow: opts.exclude_main || !opts.base_revs.is_empty(),
     })
 }
 
@@ -83,6 +108,27 @@ pub fn create_bundle_from_revset(
     out_path: &Path,
     signing_key: Option<&SigningKey>,
 ) -> Result<BundleCreateReport> {
+    create_bundle_from_revset_with_opts(
+        engine,
+        caller,
+        repo,
+        revset,
+        out_path,
+        signing_key,
+        &BundleCreateOptions::default(),
+    )
+}
+
+/// Like [`create_bundle_from_revset`], with `opts` controlling shallow / `--base` omission.
+pub fn create_bundle_from_revset_with_opts(
+    engine: &WotVcsEngine<'_>,
+    caller: &SessionContext,
+    repo: &str,
+    revset: &str,
+    out_path: &Path,
+    signing_key: Option<&SigningKey>,
+    opts: &BundleCreateOptions,
+) -> Result<BundleCreateReport> {
     let ctx = EvalContext::new(repo).with_user(&caller.user_id);
     let rev_ids = eval_revset(engine.store, &ctx, revset)?;
     let mut cids = Vec::new();
@@ -94,7 +140,7 @@ pub fn create_bundle_from_revset(
     }
     // Eval returns newest-first; reverse so stack parents appear before dependents.
     cids.reverse();
-    create_bundle_file(engine, caller, repo, &cids, out_path, signing_key)
+    create_bundle_file_with_opts(engine, caller, repo, &cids, out_path, signing_key, opts)
 }
 
 /// Load a `GRVBNDL1` bundle file and import its changes into `repo` (never directly onto `main`).

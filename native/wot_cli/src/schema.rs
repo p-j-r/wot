@@ -905,7 +905,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         requires_brain: false,
         requires_owner_session: false,
         requires_user_session: false,
-        supports_json: false,
+        supports_json: true,
         supports_dry_run: false,
         agent_restrictions: "",
         summary: "Print compact shell prompt status (<= 5 ms)",

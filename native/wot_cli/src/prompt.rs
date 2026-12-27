@@ -152,18 +152,30 @@ pub fn format_prompt_line(status: &PromptStatus) -> String {
     parts.join(" ")
 }
 
+/// Directly read `prompts/<ws_id>.bin` and return [`PromptStatus`] when available.
+///
+/// Returns `Ok(None)` when outside a workspace or when `prompts/<ws_id>.bin` does not yet exist.
+pub fn read_prompt_for_cli(
+    ws_arg: Option<&str>,
+    config_arg: Option<&Path>,
+) -> Result<Option<PromptStatus>, CliError> {
+    let Some((ws_id, candidates)) = resolve_prompt_candidates(ws_arg, config_arg) else {
+        return Ok(None);
+    };
+    for prompts_dir in candidates {
+        if let Ok(status) = read_prompt_fast(&prompts_dir, &ws_id) {
+            return Ok(Some(status));
+        }
+    }
+    Ok(None)
+}
+
 /// Execute `wot prompt [--ws <dir_or_id>]`.
 ///
 /// Returns empty string when outside a workspace or when `prompts/<ws_id>.bin` does not yet
 /// exist so shell `PS1`/`PROMPT` integrations never fail noisily.
 pub fn run_prompt(ws_arg: Option<&str>, config_arg: Option<&Path>) -> Result<String, CliError> {
-    let Some((ws_id, candidates)) = resolve_prompt_candidates(ws_arg, config_arg) else {
-        return Ok(String::new());
-    };
-    for prompts_dir in candidates {
-        if let Ok(status) = read_prompt_fast(&prompts_dir, &ws_id) {
-            return Ok(format_prompt_line(&status));
-        }
-    }
-    Ok(String::new())
+    Ok(read_prompt_for_cli(ws_arg, config_arg)?
+        .map(|status| format_prompt_line(&status))
+        .unwrap_or_default())
 }

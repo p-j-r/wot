@@ -25,7 +25,7 @@ use std::time::SystemTime;
 
 use wot_cache_mount::plain::list_unignored_workspace_files;
 use wot_derived::RepoConfig;
-use wot_model::SENTINEL_WOT_WS;
+use wot_model::{SENTINEL_WOT_WS, ScratchPathMatcher, normalize_scratch_pattern};
 use wot_workstation::ShimState;
 
 const DEFAULT_SCRATCH_PATHS: &[&str] = &["target/", "node_modules/", ".venv/", "dist/"];
@@ -440,54 +440,12 @@ fn resolve_explicit_clone_or_init_dest(
     }
 }
 
-fn normalize_scratch_entry(raw: &str) -> Option<String> {
-    let cleaned = raw.replace('\\', "/");
-    let trimmed = cleaned.trim().trim_start_matches("./").trim_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return None;
-        }
-        parts.push(seg);
-    }
-    if matches!(parts.first().copied(), Some(".wot" | SENTINEL_WOT_WS)) {
-        return None;
-    }
-    Some(parts.join("/"))
-}
-
-fn read_small_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
-    }
-    let mut f = opts.open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let mut buf = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    f.read_to_string(&mut buf).ok()?;
-    Some(buf)
-}
-
 /// Load `[workspace].scratch_paths` from `<ws_root>/.wot/config.toml` merged with defaults,
-/// normalized to `/`-separated relative paths without leading/trailing `/`.
+/// normalized to `/`-separated relative patterns without leading/trailing `/`.
 fn load_workspace_scratch_paths(ws_root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |raw: &str| {
-        if let Some(norm) = normalize_scratch_entry(raw)
+        if let Some(norm) = normalize_scratch_pattern(raw)
             && !out.iter().any(|existing: &String| existing == &norm)
         {
             out.push(norm);
@@ -508,31 +466,15 @@ fn load_workspace_scratch_paths(ws_root: &Path) -> Vec<String> {
     out
 }
 
-fn rel_matches_scratch_prefix(rel: &str, sp: &str) -> bool {
+fn compile_scratch_matcher(patterns: &[String]) -> ScratchPathMatcher {
     #[cfg(windows)]
     {
-        if rel.eq_ignore_ascii_case(sp) {
-            return true;
-        }
-        rel.get(..sp.len()).is_some_and(|head| {
-            head.eq_ignore_ascii_case(sp) && rel.as_bytes().get(sp.len()) == Some(&b'/')
-        })
+        ScratchPathMatcher::from_lossy_case_insensitive(patterns)
     }
     #[cfg(not(windows))]
     {
-        rel == sp
-            || rel
-                .strip_prefix(sp)
-                .is_some_and(|rest| rest.starts_with('/'))
+        ScratchPathMatcher::from_lossy(patterns)
     }
-}
-
-fn match_scratch_prefix<'a>(rel: &str, scratch_paths: &'a [String]) -> Option<&'a str> {
-    scratch_paths
-        .iter()
-        .filter(|sp| rel_matches_scratch_prefix(rel, sp))
-        .max_by_key(|sp| sp.len())
-        .map(String::as_str)
 }
 
 fn relative_posix_under(root: &Path, target: &Path) -> Option<String> {
@@ -557,7 +499,8 @@ fn scratch_match_for_path(target: &Path) -> Option<(PathBuf, PathBuf)> {
         return None;
     }
     let scratch_paths = load_workspace_scratch_paths(&ws_root);
-    let matched = match_scratch_prefix(&rel, &scratch_paths)?;
+    let matcher = compile_scratch_matcher(&scratch_paths);
+    let matched = matcher.matched_root_prefix(&rel)?;
     let mut scratch_root = ws_root.clone();
     for seg in matched.split('/') {
         scratch_root.push(seg);
@@ -709,16 +652,108 @@ fn read_shim_state_nofollow(ws_root: &Path) -> Option<ShimState> {
     serde_json::from_slice(&buf).ok()
 }
 
-fn find_sibling_wot_bin() -> PathBuf {
-    if let Ok(exe) = env::current_exe()
-        && let Some(dir) = exe.parent()
+fn wot_exe_name() -> &'static str {
+    if cfg!(windows) { "wot.exe" } else { "wot" }
+}
+
+fn default_user_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let push_dir = |dirs: &mut Vec<PathBuf>, cand: PathBuf| {
+        if !cand.as_os_str().is_empty() && !dirs.contains(&cand) {
+            dirs.push(cand);
+        }
+    };
+    #[cfg(windows)]
     {
-        let cand = dir.join(if cfg!(windows) { "wot.exe" } else { "wot" });
+        if let Some(up) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(up);
+            push_dir(&mut dirs, p.join(".local").join("bin"));
+            push_dir(&mut dirs, p.join(".cargo").join("bin"));
+        }
+        if let Some(la) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            push_dir(&mut dirs, PathBuf::from(la).join("wot").join("bin"));
+        }
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(home);
+            push_dir(&mut dirs, p.join(".local").join("bin"));
+            push_dir(&mut dirs, p.join(".cargo").join("bin"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(home);
+            push_dir(&mut dirs, p.join(".local").join("bin"));
+            push_dir(&mut dirs, p.join(".cargo").join("bin"));
+        }
+    }
+    dirs
+}
+
+fn resolve_wot_bin(
+    wot_bin_env: Option<OsString>,
+    current_exe: Option<PathBuf>,
+    path_env: Option<OsString>,
+    user_bin_dirs: &[PathBuf],
+) -> PathBuf {
+    let bin_name = wot_exe_name();
+    if let Some(raw) = wot_bin_env {
+        let s = raw.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(exe) = current_exe {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+        if let Ok(canon) = fs::canonicalize(&exe)
+            && let Some(dir) = canon.parent()
+        {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    if let Some(pv) = path_env {
+        for dir in env::split_paths(&pv) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    for dir in user_bin_dirs {
+        let cand = dir.join(bin_name);
         if cand.is_file() {
             return cand;
         }
     }
-    PathBuf::from("wot")
+    PathBuf::from(bin_name)
+}
+
+fn find_sibling_wot_bin() -> PathBuf {
+    resolve_wot_bin(
+        env::var_os("WOT_BIN"),
+        env::current_exe().ok(),
+        env::var_os("PATH"),
+        &default_user_bin_dirs(),
+    )
+}
+
+fn format_wot_spawn_error(prefix: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        format!(
+            "{prefix}: {err} (set WOT_BIN=/path/to/wot or add wot's directory to PATH)"
+        )
+    } else {
+        format!("{prefix}: {err}")
+    }
 }
 
 fn is_no_spawn_mode() -> bool {
@@ -729,10 +764,33 @@ fn entry_mtime(p: &Path) -> Option<SystemTime> {
     fs::symlink_metadata(p).ok()?.modified().ok()
 }
 
+fn read_small_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let mut f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    f.read_to_string(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn dir_has_newer_mtime(
     dir: &Path,
     rel_prefix: &str,
-    scratch_paths: &[String],
+    scratch_matcher: &ScratchPathMatcher,
     ref_time: SystemTime,
     depth: usize,
     budget: &mut usize,
@@ -758,7 +816,7 @@ fn dir_has_newer_mtime(
         } else {
             format!("{rel_prefix}/{name_s}")
         };
-        if match_scratch_prefix(&entry_rel, scratch_paths).is_some() {
+        if scratch_matcher.is_match(&entry_rel) {
             continue;
         }
         let path = ent.path();
@@ -770,7 +828,7 @@ fn dir_has_newer_mtime(
         }
         if meta.file_type().is_dir()
             && !meta.file_type().is_symlink()
-            && dir_has_newer_mtime(&path, &entry_rel, scratch_paths, ref_time, depth + 1, budget)
+            && dir_has_newer_mtime(&path, &entry_rel, scratch_matcher, ref_time, depth + 1, budget)
         {
             return true;
         }
@@ -805,8 +863,9 @@ fn is_shim_state_stale(ws_root: &Path) -> bool {
         }
     }
     let scratch_paths = load_workspace_scratch_paths(ws_root);
+    let scratch_matcher = compile_scratch_matcher(&scratch_paths);
     let mut budget = 1024usize;
-    dir_has_newer_mtime(ws_root, "", &scratch_paths, shim_mtime, 0, &mut budget)
+    dir_has_newer_mtime(ws_root, "", &scratch_matcher, shim_mtime, 0, &mut budget)
 }
 
 fn format_cmd_failure(cmd_label: &str, out: &std::process::Output) -> String {
@@ -842,7 +901,9 @@ fn load_or_refresh_shim_state(ws_root: &Path, no_spawn: bool) -> Result<Option<S
         .arg("st")
         .env("WOT_SHIM_BOOTSTRAP", "1")
         .output()
-        .map_err(|e| format!("failed to run 'wot st' to refresh workspace state: {e}"))?;
+        .map_err(|e| {
+            format_wot_spawn_error("failed to run 'wot st' to refresh workspace state", &e)
+        })?;
     if !out.status.success() {
         return Err(format_cmd_failure("wot st", &out));
     }
@@ -1355,6 +1416,16 @@ fn handle_ls_files(ws_root: &Path, sub_args: &[String]) -> Result<u8, String> {
 }
 
 fn collect_ws_files(root: &Path, dir: &Path, scratch_paths: &[String], out: &mut Vec<String>) {
+    let matcher = compile_scratch_matcher(scratch_paths);
+    collect_ws_files_inner(root, dir, &matcher, out);
+}
+
+fn collect_ws_files_inner(
+    root: &Path,
+    dir: &Path,
+    scratch: &ScratchPathMatcher,
+    out: &mut Vec<String>,
+) {
     let Ok(rd) = fs::read_dir(dir) else {
         return;
     };
@@ -1376,7 +1447,7 @@ fn collect_ws_files(root: &Path, dir: &Path, scratch_paths: &[String], out: &mut
                 }
                 s.push_str(&comp.as_os_str().to_string_lossy());
             }
-            if !s.is_empty() && match_scratch_prefix(&s, scratch_paths).is_some() {
+            if !s.is_empty() && scratch.is_match(&s) {
                 continue;
             }
         }
@@ -1384,7 +1455,7 @@ fn collect_ws_files(root: &Path, dir: &Path, scratch_paths: &[String], out: &mut
             continue;
         };
         if meta.file_type().is_dir() {
-            collect_ws_files(root, &path, scratch_paths, out);
+            collect_ws_files_inner(root, &path, scratch, out);
         } else if let Ok(rel) = path.strip_prefix(root) {
             let mut s = String::new();
             for (idx, comp) in rel.components().enumerate() {
@@ -1513,7 +1584,7 @@ fn handle_diff(
             }
             let out = cmd
                 .output()
-                .map_err(|e| format!("failed to run 'wot diff': {e}"))?;
+                .map_err(|e| format_wot_spawn_error("failed to run 'wot diff'", &e))?;
             if !out.status.success() {
                 return Err(format_cmd_failure("wot diff", &out));
             }
@@ -1562,7 +1633,7 @@ fn count_head_ancestors(ws_root: &Path, no_spawn: bool) -> Result<u64, String> {
         .args(["--json", "graph", "-r", "ancestors(@)"])
         .env("WOT_SHIM_BOOTSTRAP", "1")
         .output()
-        .map_err(|e| format!("failed to run 'wot graph' to count revisions: {e}"))?;
+        .map_err(|e| format_wot_spawn_error("failed to run 'wot graph' to count revisions", &e))?;
     if !out.status.success() {
         return Err(format_cmd_failure("wot graph", &out));
     }
@@ -2760,13 +2831,43 @@ mod tests {
         );
 
         assert_eq!(
-            normalize_scratch_entry(r"formal\math\.lake\"),
+            normalize_scratch_pattern(r"formal\math\.lake\"),
             Some("formal/math/.lake".to_owned())
         );
-        assert_eq!(normalize_scratch_entry(".wot/"), None);
-        assert_eq!(normalize_scratch_entry(".wot-ws/"), None);
-        assert_eq!(normalize_scratch_entry("../escape"), None);
-        assert_eq!(normalize_scratch_entry("/"), None);
+        assert_eq!(normalize_scratch_pattern(".wot/"), None);
+        assert_eq!(normalize_scratch_pattern(".wot-ws/"), None);
+        assert_eq!(normalize_scratch_pattern("../escape"), None);
+        assert_eq!(normalize_scratch_pattern("/"), None);
+    }
+
+    #[test]
+    fn find_enclosing_wot_ws_with_scratch_matches_wildcard_patterns() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path().join("ws");
+        fs::create_dir_all(ws.join(".wot-ws")).unwrap();
+        fs::create_dir_all(ws.join(".wot")).unwrap();
+        fs::write(
+            ws.join(".wot/config.toml"),
+            "[workspace]\nscratch_paths = [\"formal/harnesses/*/target/\"]\n",
+        )
+        .unwrap();
+        let target_dir = ws.join("formal/harnesses/nyx-fv-mixed/target/debug");
+        fs::create_dir_all(&target_dir).unwrap();
+        let src_dir = ws.join("formal/harnesses/nyx-fv-mixed/src");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        let status_args = parse_git_args(&["status".into()]);
+        assert_eq!(
+            find_enclosing_wot_ws_with_scratch(&target_dir, &status_args),
+            Some((
+                ws.clone(),
+                ws.join("formal")
+                    .join("harnesses")
+                    .join("nyx-fv-mixed")
+                    .join("target")
+            ))
+        );
+        assert_eq!(find_enclosing_wot_ws_with_scratch(&src_dir, &status_args), None);
     }
 
     #[test]
@@ -2812,5 +2913,85 @@ mod tests {
             "formal/math/src/new_dep".into(),
         ]);
         assert_eq!(find_enclosing_wot_ws_with_scratch(&ws, &clone_src), None);
+    }
+
+    #[test]
+    fn resolve_wot_bin_honors_override_canonical_sibling_path_and_user_fallbacks() {
+        let td = tempfile::tempdir().unwrap();
+        let bin_name = wot_exe_name();
+
+        let real_dir = td.path().join("real_bin");
+        let shim_dir = td.path().join("shim_bin");
+        let path_dir = td.path().join("path_bin");
+        let user_dir = td.path().join("user_bin");
+        let override_bin = td.path().join("override").join(bin_name);
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::create_dir_all(&path_dir).unwrap();
+        fs::create_dir_all(&user_dir).unwrap();
+        fs::create_dir_all(override_bin.parent().unwrap()).unwrap();
+
+        let real_wot = real_dir.join(bin_name);
+        let real_shim = real_dir.join("wot-git-shim");
+        let isolated_shim = shim_dir.join("git");
+        let path_wot = path_dir.join(bin_name);
+        let user_wot = user_dir.join(bin_name);
+
+        fs::write(&real_wot, b"").unwrap();
+        fs::write(&real_shim, b"").unwrap();
+        fs::write(&path_wot, b"").unwrap();
+        fs::write(&user_wot, b"").unwrap();
+        fs::write(&override_bin, b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real_shim, &isolated_shim).unwrap();
+        #[cfg(not(unix))]
+        fs::write(&isolated_shim, b"").unwrap();
+
+        // 1. WOT_BIN override wins over everything.
+        assert_eq!(
+            resolve_wot_bin(
+                Some(override_bin.as_os_str().to_os_string()),
+                Some(real_shim.clone()),
+                Some(path_dir.as_os_str().to_os_string()),
+                std::slice::from_ref(&user_dir),
+            ),
+            override_bin
+        );
+
+        // 2. Sibling of canonicalized symlink target works even with empty PATH.
+        #[cfg(unix)]
+        assert_eq!(
+            resolve_wot_bin(
+                None,
+                Some(isolated_shim.clone()),
+                Some(OsString::new()),
+                std::slice::from_ref(&user_dir),
+            ),
+            fs::canonicalize(&real_dir).unwrap().join(bin_name)
+        );
+
+        // 3. Explicit PATH beats standard user bin fallbacks when exe dir lacks wot.
+        let unlinked_shim = shim_dir.join("copied-git");
+        fs::write(&unlinked_shim, b"").unwrap();
+        assert_eq!(
+            resolve_wot_bin(
+                None,
+                Some(unlinked_shim.clone()),
+                Some(path_dir.as_os_str().to_os_string()),
+                std::slice::from_ref(&user_dir),
+            ),
+            path_wot
+        );
+
+        // 4. User bin fallback is used when exe dir and PATH do not contain wot.
+        assert_eq!(
+            resolve_wot_bin(
+                None,
+                Some(unlinked_shim),
+                Some(OsString::new()),
+                std::slice::from_ref(&user_dir),
+            ),
+            user_wot
+        );
     }
 }

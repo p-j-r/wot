@@ -1612,3 +1612,35 @@ write = ["alice"]
         Err(wot_derived::DerivedError::ConfigParse(_))
     ));
 }
+
+#[test]
+fn repo_config_validates_glob_scratch_paths_and_rejects_malformed() {
+    let valid = RepoConfig::from_toml_layers(
+        Some(
+            r#"
+[workspace]
+scratch_paths = ["target/", "tools/*/target/", "formal/harnesses/*/target/"]
+"#,
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(valid.workspace.scratch_paths.len(), 3);
+
+    for bad in [
+        r#"[workspace]
+scratch_paths = ["tools/[unclosed/target/"]"#,
+        r#"[workspace]
+scratch_paths = ["../escape"]"#,
+        r#"[workspace]
+scratch_paths = [".wot/"]"#,
+    ] {
+        assert!(
+            matches!(
+                RepoConfig::from_toml_layers(Some(bad), None),
+                Err(wot_derived::DerivedError::ConfigParse(_))
+            ),
+            "expected config parse error for:\n{bad}"
+        );
+    }
+}

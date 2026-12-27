@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobBuilder, GlobSet, GlobSetBuilder};
 use thiserror::Error;
 use wot_proto::WireErrorCode;
 
@@ -56,8 +56,8 @@ pub enum PathValidationError {
     #[error("path `{path}` is unsafe on Windows: {reason}")]
     WindowsUnsafe { path: String, reason: String },
 
-    /// Invalid glob pattern in `protected_paths`.
-    #[error("invalid protected_paths glob `{pattern}`: {err}")]
+    /// Invalid glob pattern in configuration.
+    #[error("invalid glob `{pattern}`: {err}")]
     InvalidGlob { pattern: String, err: String },
 }
 
@@ -444,7 +444,7 @@ where
     })
 }
 
-/// Protected-path matcher (§4.3, §9.2):
+    /// Protected-path matcher (§4.3, §9.2):
 /// Matches `(^|.*/)OWNERS$`, `.wot/**`, plus configurable `protected_paths` globs.
 #[derive(Debug, Clone)]
 pub struct ProtectedPathMatcher {
@@ -513,6 +513,270 @@ pub fn is_builtin_protected_path(path: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Normalize one `[workspace].scratch_paths` entry into a `/`-separated relative pattern
+/// without leading `./` or leading/trailing `/`.
+///
+/// Rejects empty strings, `.` / `..` components, and reserved `.wot`, `.wot-ws`, or `.git` roots.
+#[must_use]
+pub fn normalize_scratch_pattern(raw: &str) -> Option<String> {
+    let cleaned = raw.replace('\\', "/");
+    let trimmed = cleaned.trim().trim_start_matches("./").trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if let Some(&first) = parts.first()
+        && (is_forbidden_git_component(first)
+            || is_forbidden_wot_ws_component(first)
+            || first.eq_ignore_ascii_case(".wot"))
+    {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn has_scratch_glob_meta(pat: &str) -> bool {
+    pat.chars()
+        .any(|c| matches!(c, '*' | '?' | '[' | ']' | '{' | '}'))
+}
+
+/// Normalize and validate one `[workspace].scratch_paths` entry, failing fast on empty,
+/// traversal, reserved, or syntactically invalid glob patterns.
+pub fn validate_scratch_pattern(raw: &str) -> Result<String, PathValidationError> {
+    let norm = normalize_scratch_pattern(raw).ok_or_else(|| PathValidationError::InvalidGlob {
+        pattern: raw.to_owned(),
+        err: "invalid scratch_paths pattern (empty, traversal, or reserved directory)".to_owned(),
+    })?;
+    if has_scratch_glob_meta(&norm) {
+        GlobBuilder::new(&norm)
+            .literal_separator(true)
+            .build()
+            .map_err(|e| PathValidationError::InvalidGlob {
+                pattern: raw.to_owned(),
+                err: e.to_string(),
+            })?;
+    }
+    Ok(norm)
+}
+
+/// Unified `[workspace].scratch_paths` matcher supporting both literal directory prefixes
+/// (e.g. `"target/"`) and `globset` wildcards (e.g. `"formal/harnesses/*/target/"`, `"**/dist/"`).
+#[derive(Debug, Clone)]
+pub struct ScratchPathMatcher {
+    literals: Vec<String>,
+    exact_globs: GlobSet,
+    subtree_globs: GlobSet,
+    case_insensitive: bool,
+}
+
+impl Default for ScratchPathMatcher {
+    fn default() -> Self {
+        Self {
+            literals: Vec::new(),
+            exact_globs: GlobSet::empty(),
+            subtree_globs: GlobSet::empty(),
+            case_insensitive: false,
+        }
+    }
+}
+
+impl ScratchPathMatcher {
+    fn build<I, S>(
+        patterns: I,
+        case_insensitive: bool,
+        strict: bool,
+    ) -> Result<Self, PathValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut literals: Vec<String> = Vec::new();
+        let mut exact_builder = GlobSetBuilder::new();
+        let mut subtree_builder = GlobSetBuilder::new();
+        let mut has_globs = false;
+
+        for raw in patterns {
+            let raw_s = raw.as_ref();
+            let norm = if strict {
+                validate_scratch_pattern(raw_s)?
+            } else {
+                let Some(n) = normalize_scratch_pattern(raw_s) else {
+                    continue;
+                };
+                n
+            };
+            if !has_scratch_glob_meta(&norm) {
+                if !literals.iter().any(|existing| {
+                    if case_insensitive {
+                        existing.eq_ignore_ascii_case(&norm)
+                    } else {
+                        existing == &norm
+                    }
+                }) {
+                    literals.push(norm);
+                }
+                continue;
+            }
+            let exact = match GlobBuilder::new(&norm)
+                .literal_separator(true)
+                .case_insensitive(case_insensitive)
+                .build()
+            {
+                Ok(g) => g,
+                Err(e) if strict => {
+                    return Err(PathValidationError::InvalidGlob {
+                        pattern: raw_s.to_owned(),
+                        err: e.to_string(),
+                    });
+                }
+                Err(_) => continue,
+            };
+            let subtree_pat = if norm == "**" || norm.ends_with("/**") {
+                norm.clone()
+            } else {
+                format!("{norm}/**")
+            };
+            let subtree = match GlobBuilder::new(&subtree_pat)
+                .literal_separator(true)
+                .case_insensitive(case_insensitive)
+                .build()
+            {
+                Ok(g) => g,
+                Err(e) if strict => {
+                    return Err(PathValidationError::InvalidGlob {
+                        pattern: raw_s.to_owned(),
+                        err: e.to_string(),
+                    });
+                }
+                Err(_) => continue,
+            };
+            exact_builder.add(exact);
+            subtree_builder.add(subtree);
+            has_globs = true;
+        }
+
+        let (exact_globs, subtree_globs) = if has_globs {
+            (
+                exact_builder
+                    .build()
+                    .map_err(|e| PathValidationError::InvalidGlob {
+                        pattern: "<scratch_paths>".to_owned(),
+                        err: e.to_string(),
+                    })?,
+                subtree_builder
+                    .build()
+                    .map_err(|e| PathValidationError::InvalidGlob {
+                        pattern: "<scratch_paths>".to_owned(),
+                        err: e.to_string(),
+                    })?,
+            )
+        } else {
+            (GlobSet::empty(), GlobSet::empty())
+        };
+
+        Ok(Self {
+            literals,
+            exact_globs,
+            subtree_globs,
+            case_insensitive,
+        })
+    }
+
+    /// Construct a case-sensitive matcher, rejecting invalid patterns.
+    pub fn new<I, S>(patterns: I) -> Result<Self, PathValidationError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::build(patterns, false, true)
+    }
+
+    /// Construct a case-sensitive matcher, skipping invalid patterns.
+    #[must_use]
+    pub fn from_lossy<I, S>(patterns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::build(patterns, false, false).unwrap_or_default()
+    }
+
+    /// Construct a case-insensitive matcher (e.g. for Windows scratch paths), skipping invalid patterns.
+    #[must_use]
+    pub fn from_lossy_case_insensitive<I, S>(patterns: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        Self::build(patterns, true, false).unwrap_or_default()
+    }
+
+    fn matches_exact(&self, clean_rel: &str) -> bool {
+        let lit_hit = self.literals.iter().any(|lit| {
+            if self.case_insensitive {
+                clean_rel.eq_ignore_ascii_case(lit)
+            } else {
+                clean_rel == lit
+            }
+        });
+        lit_hit || (!self.exact_globs.is_empty() && self.exact_globs.is_match(clean_rel))
+    }
+
+    /// Returns `true` if `rel` matches any configured scratch path or lies beneath one.
+    #[must_use]
+    pub fn is_match(&self, rel: &str) -> bool {
+        let clean = rel.trim_matches('/');
+        if clean.is_empty() {
+            return false;
+        }
+        let lit_hit = self.literals.iter().any(|lit| {
+            if self.case_insensitive {
+                clean.eq_ignore_ascii_case(lit)
+                    || clean.get(..lit.len()).is_some_and(|head| {
+                        head.eq_ignore_ascii_case(lit) && clean.as_bytes().get(lit.len()) == Some(&b'/')
+                    })
+            } else {
+                clean == lit
+                    || (clean.starts_with(lit) && clean.as_bytes().get(lit.len()) == Some(&b'/'))
+            }
+        });
+        if lit_hit {
+            return true;
+        }
+        !self.exact_globs.is_empty()
+            && (self.exact_globs.is_match(clean) || self.subtree_globs.is_match(clean))
+    }
+
+    /// Return the longest concrete path prefix of `rel` (at `/` boundaries) matching a scratch
+    /// directory pattern itself (not merely descendants beneath it).
+    #[must_use]
+    pub fn matched_root_prefix<'a>(&self, rel: &'a str) -> Option<&'a str> {
+        let clean = rel.trim_matches('/');
+        if clean.is_empty() {
+            return None;
+        }
+        let mut best: Option<&'a str> = None;
+        for (idx, b) in clean.bytes().enumerate() {
+            if b == b'/' {
+                let cand = &clean[..idx];
+                if self.matches_exact(cand) {
+                    best = Some(cand);
+                }
+            }
+        }
+        if self.matches_exact(clean) {
+            best = Some(clean);
+        }
+        best
+    }
 }
 
 #[cfg(test)]
@@ -668,5 +932,64 @@ mod tests {
             audit_tree_paths(entries, false),
             Err(PathValidationError::TooManyTreeEntries { .. })
         ));
+    }
+
+    #[test]
+    fn scratch_path_matcher_supports_literals_and_globs() {
+        assert_eq!(
+            normalize_scratch_pattern(r"formal\math\.lake\"),
+            Some("formal/math/.lake".to_owned())
+        );
+        assert_eq!(normalize_scratch_pattern(".wot/"), None);
+        assert_eq!(normalize_scratch_pattern(".wot-ws/"), None);
+        assert_eq!(normalize_scratch_pattern("../escape"), None);
+        assert_eq!(normalize_scratch_pattern("/"), None);
+        assert!(validate_scratch_pattern("tools/[unclosed/target/").is_err());
+
+        let m = ScratchPathMatcher::new([
+            "target/",
+            "tools/*/target/",
+            "formal/harnesses/*/target/",
+            "**/cache/",
+        ])
+        .unwrap();
+
+        assert!(m.is_match("target"));
+        assert!(m.is_match("target/debug/nyx"));
+        assert!(!m.is_match("target_other/file.rs"));
+
+        assert!(m.is_match("formal/harnesses/nyx-fv-mixed/target"));
+        assert!(m.is_match("formal/harnesses/nyx-fv-mixed/target/debug/repo"));
+        assert!(!m.is_match("formal/harnesses/nyx-fv-mixed/src/lib.rs"));
+        assert!(!m.is_match("formal/harnesses/nested/deep/target/debug/repo"));
+        assert_eq!(
+            m.matched_root_prefix("formal/harnesses/nyx-fv-mixed/target/debug/repo"),
+            Some("formal/harnesses/nyx-fv-mixed/target")
+        );
+
+        assert!(m.is_match("tools/xtask/target/release/app"));
+        assert_eq!(
+            m.matched_root_prefix("tools/xtask/target/release/app"),
+            Some("tools/xtask/target")
+        );
+
+        assert!(m.is_match("cache"));
+        assert!(m.is_match("cache/tmp.bin"));
+        assert!(m.is_match("apps/sub/cache/item"));
+        assert_eq!(
+            m.matched_root_prefix("apps/sub/cache/item"),
+            Some("apps/sub/cache")
+        );
+
+        let ci = ScratchPathMatcher::from_lossy_case_insensitive([
+            "Target/",
+            "Formal/Harnesses/*/Target/",
+        ]);
+        assert!(ci.is_match("target/Debug/App.exe"));
+        assert!(ci.is_match("formal/harnesses/NYX/target/out.bin"));
+        assert_eq!(
+            ci.matched_root_prefix("formal/harnesses/NYX/target/out.bin"),
+            Some("formal/harnesses/NYX/target")
+        );
     }
 }

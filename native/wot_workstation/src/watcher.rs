@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use wot_cache_mount::plain::{BaseEntry, ScanOptions, ScanReport, scan_workspace_changes};
 use wot_merge::{CONFLICT_SIDECAR_PREFIX, has_unresolved_conflict_markers};
-use wot_model::{SENTINEL_WOT_WS, is_forbidden_git_component};
+use wot_model::{SENTINEL_WOT_WS, ScratchPathMatcher, is_forbidden_git_component};
 
 use crate::Result;
 
@@ -163,6 +163,7 @@ pub struct WorkspaceWatcher {
     ws_id: String,
     ws_root: PathBuf,
     scratch_paths: Vec<String>,
+    scratch_matcher: ScratchPathMatcher,
     dirty_hints: Arc<Mutex<BTreeSet<String>>>,
     needs_full_scan: Arc<AtomicBool>,
     ws_lock: Arc<WsLock>,
@@ -196,11 +197,12 @@ impl WorkspaceWatcher {
     ) -> Self {
         let ws_id = ws_id.into();
         let ws_root = ws_root.into();
+        let scratch_matcher = ScratchPathMatcher::from_lossy(&scratch_paths);
         let dirty_hints = Arc::new(Mutex::new(BTreeSet::new()));
         let needs_full_scan = Arc::new(AtomicBool::new(!enable_notify_hint));
 
         let watcher = if enable_notify_hint {
-            Self::start_notify(&ws_root, &scratch_paths, &dirty_hints, &needs_full_scan)
+            Self::start_notify(&ws_root, scratch_matcher.clone(), &dirty_hints, &needs_full_scan)
         } else {
             None
         };
@@ -212,6 +214,7 @@ impl WorkspaceWatcher {
             ws_id,
             ws_root,
             scratch_paths,
+            scratch_matcher,
             dirty_hints,
             needs_full_scan,
             ws_lock,
@@ -221,13 +224,12 @@ impl WorkspaceWatcher {
 
     fn start_notify(
         ws_root: &Path,
-        scratch_paths: &[String],
+        scratch: ScratchPathMatcher,
         dirty_hints: &Arc<Mutex<BTreeSet<String>>>,
         needs_full_scan: &Arc<AtomicBool>,
     ) -> Option<RecommendedWatcher> {
         let root_owned = ws_root.to_path_buf();
         let canonical_root = fs::canonicalize(ws_root).unwrap_or_else(|_| root_owned.clone());
-        let scratch = scratch_paths.to_vec();
         let hints = Arc::clone(dirty_hints);
         let full_scan = Arc::clone(needs_full_scan);
 
@@ -311,7 +313,7 @@ impl WorkspaceWatcher {
     /// Record a dirty-path hint manually (useful in tests or after editor save hooks).
     pub fn record_hint(&self, rel_path: &str) {
         let clean = rel_path.trim_start_matches('/');
-        if !clean.is_empty() && !is_excluded_hint(clean, &self.scratch_paths)
+        if !clean.is_empty() && !is_excluded_hint(clean, &self.scratch_matcher)
             && let Ok(mut g) = self.dirty_hints.lock()
         {
             g.insert(clean.to_owned());
@@ -438,12 +440,7 @@ fn to_rel_path(root: &Path, canonical_root: &Path, path: &Path) -> Option<String
     }
 }
 
-fn under_prefix(path: &str, prefix: &str) -> bool {
-    let p = prefix.trim_matches('/');
-    !p.is_empty() && (path == p || path.starts_with(&format!("{p}/")))
-}
-
-fn is_excluded_hint(rel: &str, scratch_paths: &[String]) -> bool {
+fn is_excluded_hint(rel: &str, scratch_matcher: &ScratchPathMatcher) -> bool {
     if rel.split('/').any(|c| {
         is_forbidden_git_component(c)
             || c == SENTINEL_WOT_WS
@@ -451,7 +448,7 @@ fn is_excluded_hint(rel: &str, scratch_paths: &[String]) -> bool {
     }) {
         return true;
     }
-    scratch_paths.iter().any(|s| under_prefix(rel, s))
+    scratch_matcher.is_match(rel)
 }
 
 #[cfg(test)]
@@ -551,9 +548,14 @@ mod tests {
 
     #[test]
     fn conflict_sidecars_are_excluded_from_hints_and_case_insensitive_prefix_works() {
-        assert!(is_excluded_hint(".wot-conflict.app.rs", &[]));
-        assert!(is_excluded_hint("sub/.wot-conflict.bin", &[]));
-        assert!(!is_excluded_hint("sub/app.rs", &[]));
+        let empty = ScratchPathMatcher::default();
+        assert!(is_excluded_hint(".wot-conflict.app.rs", &empty));
+        assert!(is_excluded_hint("sub/.wot-conflict.bin", &empty));
+        assert!(!is_excluded_hint("sub/app.rs", &empty));
+
+        let glob_m = ScratchPathMatcher::new(["formal/harnesses/*/target/"]).unwrap();
+        assert!(is_excluded_hint("formal/harnesses/a/target/out.bin", &glob_m));
+        assert!(!is_excluded_hint("formal/harnesses/a/src/lib.rs", &glob_m));
 
         let td = tempfile::tempdir().unwrap();
         let ws_root = td.path().join("ws");

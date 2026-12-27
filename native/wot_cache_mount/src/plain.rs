@@ -19,7 +19,7 @@ use std::time::UNIX_EPOCH;
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use wot_model::{
-    MAX_BLOB_BYTES, MAX_TREE_ENTRIES, WotObject, is_forbidden_git_component,
+    MAX_BLOB_BYTES, MAX_TREE_ENTRIES, ScratchPathMatcher, WotObject, is_forbidden_git_component,
     is_forbidden_wot_ws_component, validate_symlink_target,
 };
 use wot_proto::ObjectId;
@@ -503,6 +503,7 @@ const MAX_SCAN_THREADS: usize = 8;
 struct Scanner<'a> {
     base: &'a BTreeMap<String, BaseEntry>,
     opts: &'a ScanOptions,
+    scratch: &'a ScratchPathMatcher,
     /// Entries visited by all threads.
     visited: &'a AtomicUsize,
     ignore: Arc<IgnoreStack>,
@@ -513,7 +514,7 @@ struct Scanner<'a> {
 
 impl Scanner<'_> {
     fn is_scratch(&self, rel: &str) -> bool {
-        self.opts.scratch_paths.iter().any(|p| under(rel, p))
+        self.scratch.is_match(rel)
     }
 
     fn has_tracked_prefix(&self, rel_dir: &str) -> bool {
@@ -813,9 +814,11 @@ fn scan_with_threads(
 ) -> Result<ScanReport> {
     let visited = AtomicUsize::new(0);
     let root_rules = Arc::new(IgnoreStack::new(root));
+    let scratch = ScratchPathMatcher::from_lossy(&opts.scratch_paths);
     let new_scanner = || Scanner {
         base,
         opts,
+        scratch: &scratch,
         visited: &visited,
         ignore: Arc::clone(&root_rules),
         subdirs: Vec::new(),
@@ -894,7 +897,7 @@ fn scan_with_threads(
         while found.next_if(|f| *f < path.as_str()).is_some() {}
         if found.peek() == Some(&path.as_str())
             || accounted.contains(path.as_str())
-            || opts.scratch_paths.iter().any(|p| under(path, p))
+            || scratch.is_match(path)
             || opts.unmounted_prefixes.iter().any(|p| under(path, p))
         {
             continue;
@@ -1043,6 +1046,24 @@ mod tests {
         assert!(rej.contains(&".git"), "{rej:?}");
         assert!(rej.contains(&".wot-ws"), "{rej:?}");
         assert!(rej.contains(&"sub/.GIT"), "{rej:?}");
+    }
+
+    #[test]
+    fn scan_prunes_glob_scratch_paths() {
+        let td = tempfile::tempdir().unwrap();
+        let r = td.path();
+        write(r, "formal/harnesses/a/target/out.bin", b"scratch");
+        write(r, "formal/harnesses/b/target/debug/tool", b"scratch2");
+        write(r, "formal/harnesses/a/src/lib.rs", b"pub fn ok() {}\n");
+
+        let opts = ScanOptions {
+            scratch_paths: vec!["formal/harnesses/*/target/".into()],
+            ..ScanOptions::default()
+        };
+        let rep = scan_workspace_changes(r, &BTreeMap::new(), &opts).unwrap();
+        let paths: Vec<_> = rep.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["formal/harnesses/a/src/lib.rs"]);
+        assert_eq!(rep.scratch_skipped, 2);
     }
 
     #[cfg(unix)]
