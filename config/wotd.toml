@@ -39,3 +39,4 @@ radar_window_secs = 3600
 
 [git_bridge]
 default_push_policy = "protected_main"
+mirror_roots = []

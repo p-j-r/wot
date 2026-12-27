@@ -3040,3 +3040,189 @@ fn git_shim_isolated_shimdir_uses_wot_bin_when_wot_not_on_path() {
     let head_hex = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     assert_eq!(head_hex.len(), 40, "expected 40-char hex, got {head_hex:?}");
 }
+
+#[test]
+fn cli_bundle_accepts_compound_at_revsets_and_warns_on_invalid_repo_config() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = td.path().join("workstation.toml");
+    let state = td.path().join("state");
+    fs::write(
+        &cfg,
+        format!(
+            "[user]\nuser_id = \"alice\"\nname = \"Alice\"\nemail = \"alice@example.com\"\n[workstation]\nlocal_store_dir = {:?}\nprompts_dir = {:?}\nchange_notify_hint = false\n",
+            state.join("local_store"),
+            state.join("prompts"),
+        ),
+    )
+    .unwrap();
+
+    // Seed a `main` base revision and open a stacked 2-change workspace on top of it (`main` -> c1 -> c2=@).
+    let local_store_dir = state.join("local_store");
+    let bare = td.path().join("seed.git");
+    let seed_work = td.path().join("seed_work");
+    assert!(Command::new("git").args(["init", "--bare"]).arg(&bare).output().unwrap().status.success());
+    assert!(Command::new("git").args(["init"]).arg(&seed_work).output().unwrap().status.success());
+    assert!(Command::new("git").current_dir(&seed_work).args(["config", "user.name", "Alice"]).output().unwrap().status.success());
+    assert!(Command::new("git").current_dir(&seed_work).args(["config", "user.email", "alice@example.com"]).output().unwrap().status.success());
+    fs::write(seed_work.join("base.txt"), b"base\n").unwrap();
+    assert!(Command::new("git").current_dir(&seed_work).args(["add", "."]).output().unwrap().status.success());
+    assert!(Command::new("git").current_dir(&seed_work).args(["commit", "-m", "base"]).output().unwrap().status.success());
+    assert!(Command::new("git").current_dir(&seed_work).args(["branch", "-M", "main"]).output().unwrap().status.success());
+    assert!(Command::new("git").current_dir(&seed_work).args(["push", bare.to_str().unwrap(), "main"]).output().unwrap().status.success());
+    {
+        let store = wot_store::FjallPackStore::open(&local_store_dir).unwrap();
+        let mut opts = wot_git::import::ImportOptions::new("demo");
+        opts.assign_main_seq = true;
+        let rep = wot_git::import::import_path(&store, &bare, &opts).unwrap();
+        let mut txn = wot_vcs::RefTxn::new(&store);
+        txn.cas(&wot_vcs::RefCas {
+            repo: "demo".to_owned(),
+            ref_name: "main".to_owned(),
+            expected_seq: 0,
+            expected_head: None,
+            new_rev: rep.tip_rev,
+            who: "alice".to_owned(),
+            when_ns: 1,
+            reason: "seed main".to_owned(),
+        })
+        .unwrap();
+        store.commit_durable(&txn.batch).unwrap();
+    }
+
+    let ws = td.path().join("ws");
+    let open_out = Command::new(wot_bin())
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "open",
+            "demo",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        open_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+
+    // Edit c1 (`change1.txt`), describe, then start stacked c2 (`change2.txt`) = `@`.
+    fs::write(ws.join("change1.txt"), "one\n").unwrap();
+    let d1 = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args(["--config", cfg.to_str().unwrap(), "--plain", "desc", "-m", "feat: one"])
+        .output()
+        .unwrap();
+    assert_eq!(d1.status.code(), Some(0));
+
+    let s2 = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args(["--config", cfg.to_str().unwrap(), "--plain", "start", "-m", "feat: two"])
+        .output()
+        .unwrap();
+    assert_eq!(s2.status.code(), Some(0));
+    fs::write(ws.join("change2.txt"), "two\n").unwrap();
+
+    // m1a: `wot --plain --json bundle create --shallow -r "main..@" -o stack.wotbundle` exports both changes.
+    let stack_bundle = td.path().join("stack.wotbundle");
+    let sb = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "bundle",
+            "create",
+            "--shallow",
+            "-r",
+            "main..@",
+            "-o",
+            stack_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        sb.status.code(),
+        Some(0),
+        "bundle create -r main..@ failed: {}",
+        String::from_utf8_lossy(&sb.stderr)
+    );
+    let sb_json: serde_json::Value = serde_json::from_slice(&sb.stdout).unwrap();
+    assert_eq!(sb_json["shallow"], true);
+    assert_eq!(sb_json["change_ids"].as_array().unwrap().len(), 2);
+
+    // m1b: `wot --plain --json bundle create --base "main..@-" -r "@" -o top.wotbundle` resolves compound `@-` `--base` too.
+    let top_bundle = td.path().join("top.wotbundle");
+    let tb = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "--json",
+            "bundle",
+            "create",
+            "--base",
+            "main..@-",
+            "-r",
+            "@",
+            "-o",
+            top_bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        tb.status.code(),
+        Some(0),
+        "bundle create --base main..@- -r @ failed: {}",
+        String::from_utf8_lossy(&tb.stderr)
+    );
+    let tb_json: serde_json::Value = serde_json::from_slice(&tb.stdout).unwrap();
+    assert_eq!(tb_json["shallow"], true);
+    assert_eq!(tb_json["change_ids"].as_array().unwrap().len(), 1);
+
+    // m3: invalid glob in `.wot/config.toml` causes `wot --plain --json st` to warn on stderr AND in JSON `"warnings"`,
+    // while `wot-git-shim` (`git status`) also prints a `wot-git-shim: warning:` diagnostic on stderr.
+    fs::create_dir_all(ws.join(".wot")).unwrap();
+    fs::write(
+        ws.join(".wot/config.toml"),
+        "[workspace]\nscratch_paths = [\"formal/[unclosed/target/\"]\n",
+    )
+    .unwrap();
+
+    let st_warn = Command::new(wot_bin())
+        .current_dir(&ws)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args(["--config", cfg.to_str().unwrap(), "--plain", "--json", "st"])
+        .output()
+        .unwrap();
+    assert_eq!(st_warn.status.code(), Some(0));
+    let st_json: serde_json::Value = serde_json::from_slice(&st_warn.stdout).unwrap();
+    assert_eq!(st_json["warnings"].as_array().unwrap().len(), 1);
+    let st_stderr = String::from_utf8_lossy(&st_warn.stderr);
+    assert!(st_stderr.contains("warning:"), "expected stderr warning, got: {st_stderr}");
+
+    let shim_warn = Command::new(shim_bin())
+        .current_dir(&ws)
+        .args(["status"])
+        .env("WOT_BIN", wot_bin())
+        .env("WOT_CONFIG", &cfg)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .output()
+        .unwrap();
+    assert_eq!(shim_warn.status.code(), Some(0));
+    let shim_stderr = String::from_utf8_lossy(&shim_warn.stderr);
+    assert!(
+        shim_stderr.contains("wot-git-shim: warning:"),
+        "expected shim stderr warning, got: {shim_stderr}"
+    );
+}

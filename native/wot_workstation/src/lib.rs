@@ -41,8 +41,8 @@ pub mod ws_sync;
 
 pub use bundle::{
     BundleCreateReport, BundleImportReport, create_bundle_file, create_bundle_file_with_opts,
-    create_bundle_from_revset, create_bundle_from_revset_with_opts, import_bundle_file,
-    import_bundle_file_with_opts,
+    create_bundle_from_revset, create_bundle_from_revset_with_ctx,
+    create_bundle_from_revset_with_opts, import_bundle_file, import_bundle_file_with_opts,
 };
 pub use checkpoints::{
     CheckpointDetail, CheckpointDiffEntry, CheckpointMeta, CheckpointRestoreReport,
@@ -52,7 +52,8 @@ pub use checkpoints::{
 pub use daemon::{
     BaseRevMarker, PROMPT_MAGIC, PersistedWorkspaceRuntime, PromptStatus, ShimState,
     ShimStatusEntry, WorkspaceMarker, WorkspaceMarkerMode, WorkspaceRegistration,
-    WorkstationDaemon, check_agent_write_path, load_repo_scratch_paths, persist_workspace_runtime,
+    WorkstationDaemon, check_agent_write_path, load_repo_scratch_paths,
+    load_repo_scratch_paths_with_warning, persist_workspace_runtime,
     protected_matcher_for_repo, read_persisted_workspace_runtime, read_prompt_status,
     read_workspace_marker, resolve_agent_session_from_store, scan_existing_base_entries,
     write_base_rev_if_changed, write_prompt_status, write_shim_state,

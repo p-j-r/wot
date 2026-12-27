@@ -33,7 +33,8 @@
     t_phase0_hardening_and_channel_guards/1,
     t_day1_web_auth_and_events_bridge/1,
     t_forge_agent_grants_and_escalation_guards/1,
-    t_webauthn_gateway_passkey_stepup_and_revocation/1
+    t_webauthn_gateway_passkey_stepup_and_revocation/1,
+    t_git_mirror_roots_allowlist_and_live_export/1
 ]).
 
 suite() ->
@@ -55,7 +56,8 @@ all() ->
         t_phase0_hardening_and_channel_guards,
         t_day1_web_auth_and_events_bridge,
         t_forge_agent_grants_and_escalation_guards,
-        t_webauthn_gateway_passkey_stepup_and_revocation
+        t_webauthn_gateway_passkey_stepup_and_revocation,
+        t_git_mirror_roots_allowlist_and_live_export
     ].
 
 init_per_suite(Config) ->
@@ -66,6 +68,24 @@ end_per_suite(_Config) ->
     wot_ct_helpers:stop_lingering_apps(),
     ok.
 
+init_per_testcase(t_git_mirror_roots_allowlist_and_live_export, Config) ->
+    PrivDir = proplists:get_value(priv_dir, Config),
+    TcDir = filename:join(PrivDir, "t_git_mirror_roots_allowlist_and_live_export"),
+    DataDir = filename:join(TcDir, "data"),
+    AuditDir = filename:join(TcDir, "audit"),
+    TokensPath = filename:join(TcDir, "tokens"),
+    MirrorRoot = filename:join(TcDir, "mirrors"),
+    ok = filelib:ensure_dir(filename:join(MirrorRoot, ".keep")),
+    WotdToml = iolist_to_binary(io_lib:format(
+        "[server]\ndata_dir = '~s'\naudit_dir = '~s'\ntokens_file = '~s'\n\n"
+        "[git_bridge]\nmirror_roots = ['~s']\n",
+        [DataDir, AuditDir, TokensPath, MirrorRoot]
+    )),
+    Env = wot_ct_helpers:start_isolated_env(TcDir, #{
+        group_commit_window_ms => 0,
+        wotd_toml => WotdToml
+    }),
+    [{env, Env}, {tc_dir, TcDir}, {mirror_root, MirrorRoot} | Config];
 init_per_testcase(t_bundle_imported_from_verified_and_unverified, Config) ->
     PrivDir = proplists:get_value(priv_dir, Config),
     TcDir = filename:join(PrivDir, "t_bundle_imported_from_verified_and_unverified"),
@@ -1191,6 +1211,93 @@ t_webauthn_gateway_passkey_stepup_and_revocation(Config) ->
     after
         wot_ct_helpers:transport_close(TlsSock)
     end,
+    ok.
+
+%%--------------------------------------------------------------------
+%% 16. M1: Configured `[git_bridge].mirror_roots` live `:9443` import/export
+%%--------------------------------------------------------------------
+
+t_git_mirror_roots_allowlist_and_live_export(Config) ->
+    TcDir = proplists:get_value(tc_dir, Config),
+    MirrorRoot = proplists:get_value(mirror_root, Config),
+    OutsideRoot = filename:join(TcDir, "outside"),
+    SiblingRoot = filename:join(TcDir, "mirrors-evil"),
+    ok = filelib:ensure_dir(filename:join(OutsideRoot, ".keep")),
+    ok = filelib:ensure_dir(filename:join(SiblingRoot, ".keep")),
+
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    Repo = <<"nyx">>,
+    {ok, #{<<"change_id">> := Cid, <<"rev_id">> := RevId}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"README.md">>, <<"hello live mirror\n">>, <<"init">>),
+    {ok, #{<<"main_seq">> := 1}} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => Cid, <<"expected_change_rev">> => RevId
+    }, <<>>),
+
+    %% 1. Paths outside `mirror_roots`, sibling prefixes, `..` traversal, and unlisted HTTPS are denied.
+    OutsideTarget = unicode:characters_to_binary(filename:join(OutsideRoot, "evil.git")),
+    SiblingTarget = unicode:characters_to_binary(filename:join(SiblingRoot, "evil.git")),
+    TravTarget = unicode:characters_to_binary(filename:join([MirrorRoot, "..", "outside", "evil.git"])),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AliceCtx, <<"git_export">>, #{
+        <<"repo">> => Repo, <<"target">> => OutsideTarget, <<"force_with_lease">> => false
+    }, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AliceCtx, <<"git_export">>, #{
+        <<"repo">> => Repo, <<"target">> => SiblingTarget, <<"force_with_lease">> => false
+    }, <<>>)),
+    ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AliceCtx, <<"git_export">>, #{
+        <<"repo">> => Repo, <<"target">> => TravTarget, <<"force_with_lease">> => false
+    }, <<>>)),
+    ?assertMatch({error, #{<<"code">> := <<"grant_denied">>}}, wot_api_srv:dispatch(AliceCtx, <<"git_export">>, #{
+        <<"repo">> => Repo, <<"target">> => <<"https://github.com/p-j-r/nyx.git">>, <<"force_with_lease">> => false
+    }, <<>>)),
+
+    %% Symlink escapes / intra-root symlinks are denied on Unix.
+    case os:type() of
+        {unix, _} ->
+            EscapeLink = filename:join(MirrorRoot, "escape_link"),
+            ok = file:make_symlink(OutsideRoot, EscapeLink),
+            ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AliceCtx, <<"git_export">>, #{
+                <<"repo">> => Repo,
+                <<"target">> => unicode:characters_to_binary(filename:join(EscapeLink, "evil.git")),
+                <<"force_with_lease">> => false
+            }, <<>>)),
+            RealSub = filename:join(MirrorRoot, "real_sub"),
+            IntraLink = filename:join(MirrorRoot, "intra_link"),
+            ok = filelib:ensure_dir(filename:join(RealSub, ".keep")),
+            ok = file:make_symlink(RealSub, IntraLink),
+            ?assertEqual({error, grant_denied}, wot_api_srv:dispatch(AliceCtx, <<"git_export">>, #{
+                <<"repo">> => Repo,
+                <<"target">> => unicode:characters_to_binary(filename:join(IntraLink, "sub.git")),
+                <<"force_with_lease">> => false
+            }, <<>>));
+        _ ->
+            ok
+    end,
+
+    %% 2. Live `git_export` into a bare mirror under `[git_bridge].mirror_roots` succeeds over `wot_api_srv`.
+    MirrorBare = filename:join([MirrorRoot, "nested", "nyx.git"]),
+    MirrorBareBin = unicode:characters_to_binary(MirrorBare),
+    {ok, ExportRes} = wot_api_srv:dispatch(AliceCtx, <<"git_export">>, #{
+        <<"repo">> => Repo, <<"target">> => MirrorBareBin, <<"force_with_lease">> => false
+    }, <<>>),
+    TipGitOid = maps:get(<<"tip_git_oid">>, ExportRes),
+    ?assertEqual(40, byte_size(TipGitOid)),
+    ?assert(filelib:is_dir(MirrorBare)),
+
+    %% 3. Live `git_import` from a bare repo inside `[git_bridge].mirror_roots` succeeds too.
+    MirrorImpBare = filename:join(MirrorRoot, "incoming.git"),
+    GitExe = case os:find_executable("git") of
+        false -> ct:fail(git_executable_not_found);
+        P -> P
+    end,
+    _ = run_exec_stdout(GitExe, ["clone", "--bare", MirrorBare, MirrorImpBare]),
+    MirrorImpBin = unicode:characters_to_binary(MirrorImpBare),
+    {ok, ImportRes} = wot_api_srv:dispatch(AliceCtx, <<"git_import">>, #{
+        <<"repo">> => <<"nyx_imp">>, <<"url">> => MirrorImpBin, <<"incremental">> => false
+    }, <<>>),
+    ?assertEqual(1, maps:get(<<"main_seq_last">>, ImportRes)),
     ok.
 
 %%--------------------------------------------------------------------

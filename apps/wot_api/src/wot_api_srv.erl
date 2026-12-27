@@ -8,6 +8,7 @@
 -module(wot_api_srv).
 -behaviour(gen_server).
 
+-include_lib("kernel/include/file.hrl").
 -include_lib("kernel/include/logger.hrl").
 
 -export([
@@ -2757,9 +2758,260 @@ has_drive_prefix(<<C, $:, _/binary>>) when (C >= $A andalso C =< $Z); (C >= $a a
 has_drive_prefix(_) -> false.
 
 validate_api_git_remote(UrlBin) ->
-    case application:get_env(wot_api, allow_local_git_paths, false) of
-        true -> ok;
-        false -> validate_remote_https_url(UrlBin)
+    Bin = to_bin(UrlBin),
+    case Bin of
+        <<"https://", _/binary>> ->
+            validate_remote_https_url(Bin);
+        _ ->
+            MirrorRoots = load_git_mirror_roots(),
+            case MirrorRoots of
+                [] ->
+                    case application:get_env(wot_api, allow_local_git_paths, false) of
+                        true -> ok;
+                        false -> {error, grant_denied}
+                    end;
+                _ ->
+                    validate_local_mirror_path(Bin, MirrorRoots)
+            end
+    end.
+
+load_git_mirror_roots() ->
+    RawList = case application:get_env(wot_api, git_mirror_roots) of
+        {ok, L} when is_list(L) -> L;
+        _ ->
+            case application:get_env(wot_core, git_mirror_roots) of
+                {ok, L2} when is_list(L2) -> L2;
+                _ -> read_git_mirror_roots_from_toml()
+            end
+    end,
+    [to_bin(R) || R <- RawList, is_binary(R) orelse is_list(R)].
+
+read_git_mirror_roots_from_toml() ->
+    CfgPath = case application:get_env(wot_api, config_path) of
+        {ok, P1} when P1 =/= undefined -> P1;
+        _ -> application:get_env(wot_core, config_path, "config/wotd.toml")
+    end,
+    case tomerl:read_file(CfgPath) of
+        {ok, #{<<"git_bridge">> := #{<<"mirror_roots">> := List}}} when is_list(List) -> List;
+        _ -> []
+    end.
+
+validate_local_mirror_path(UrlBin, MirrorRoots) ->
+    case strip_file_mirror_scheme(UrlBin) of
+        {error, _} = Err ->
+            Err;
+        {ok, PathBin} ->
+            case PathBin =/= <<>>
+                andalso not has_ctrl_char(PathBin)
+                andalso is_abs_mirror_path(PathBin)
+                andalso not has_parent_dir_seg(PathBin) of
+                false ->
+                    {error, grant_denied};
+                true ->
+                    CanonRoots = canonical_mirror_roots(MirrorRoots),
+                    case CanonRoots of
+                        [] ->
+                            {error, grant_denied};
+                        _ ->
+                            case resolve_realpath(PathBin) of
+                                {error, _} ->
+                                    {error, grant_denied};
+                                {ok, TargetCanon} ->
+                                    Matched = lists:any(
+                                        fun({RawRoot, RootCanon}) ->
+                                            is_path_prefix(RootCanon, TargetCanon)
+                                                andalso no_symlinks_to_root(PathBin, RawRoot, RootCanon)
+                                        end,
+                                        CanonRoots
+                                    ),
+                                    case Matched of
+                                        true -> ok;
+                                        false -> {error, grant_denied}
+                                    end
+                            end
+                    end
+            end
+    end.
+
+strip_file_mirror_scheme(<<"file://", Rest/binary>>) ->
+    case os:type() of
+        {win32, nt} ->
+            case Rest of
+                <<"/", Drive, ":", Tail/binary>>
+                  when (Drive >= $A andalso Drive =< $Z); (Drive >= $a andalso Drive =< $z) ->
+                    {ok, <<Drive, ":", Tail/binary>>};
+                <<"/", _/binary>> ->
+                    {ok, Rest};
+                _ ->
+                    {error, grant_denied}
+            end;
+        _ ->
+            case Rest of
+                <<"/", _/binary>> -> {ok, Rest};
+                _ -> {error, grant_denied}
+            end
+    end;
+strip_file_mirror_scheme(UrlBin) ->
+    case {binary:match(UrlBin, <<"://">>), binary:match(UrlBin, <<"git@">>)} of
+        {nomatch, nomatch} -> {ok, UrlBin};
+        {nomatch, {0, _}} -> {error, grant_denied};
+        {nomatch, _} -> {ok, UrlBin};
+        _ -> {error, grant_denied}
+    end.
+
+has_ctrl_char(<<>>) -> false;
+has_ctrl_char(<<C, _Rest/binary>>) when C < 32; C =:= 127 -> true;
+has_ctrl_char(<<_, Rest/binary>>) -> has_ctrl_char(Rest).
+
+is_abs_mirror_path(<<>>) ->
+    false;
+is_abs_mirror_path(<<"/", _/binary>>) ->
+    true;
+is_abs_mirror_path(<<Drive, $:, Sep, _/binary>>)
+  when ((Drive >= $A andalso Drive =< $Z) orelse (Drive >= $a andalso Drive =< $z)),
+       (Sep =:= $/ orelse Sep =:= $\\) ->
+    os:type() =:= {win32, nt};
+is_abs_mirror_path(<<"\\\\", _/binary>>) ->
+    os:type() =:= {win32, nt};
+is_abs_mirror_path(_) ->
+    false.
+
+has_parent_dir_seg(PathBin) ->
+    NormSep = case os:type() of
+        {win32, nt} -> binary:replace(PathBin, <<"\\">>, <<"/">>, [global]);
+        _ -> PathBin
+    end,
+    Segs = binary:split(NormSep, <<"/">>, [global]),
+    lists:any(fun(Seg) -> Seg =:= <<"..">> end, Segs).
+
+canonical_mirror_roots(RawRoots) ->
+    lists:filtermap(
+        fun(Raw0) ->
+            Raw = to_bin(string:trim(Raw0)),
+            case Raw =/= <<>>
+                andalso not has_ctrl_char(Raw)
+                andalso is_abs_mirror_path(Raw)
+                andalso not has_parent_dir_seg(Raw) of
+                true ->
+                    case file:read_file_info(Raw) of
+                        {ok, #file_info{type = directory}} ->
+                            case resolve_realpath(Raw) of
+                                {ok, Canon} -> {true, {normalize_lexical_bin(Raw), Canon}};
+                                _ -> false
+                            end;
+                        _ ->
+                            false
+                    end;
+                false ->
+                    false
+            end
+        end,
+        RawRoots
+    ).
+
+normalize_lexical_bin(PathBin) ->
+    case filename:split(PathBin) of
+        [] ->
+            PathBin;
+        [Root | Rest] ->
+            Clean = [to_bin(S) || S <- Rest, to_bin(S) =/= <<".">>],
+            to_bin(filename:join([to_bin(Root) | Clean]))
+    end.
+
+resolve_realpath(PathBin) ->
+    resolve_realpath_parts([to_bin(S) || S <- filename:split(PathBin)], 32).
+
+resolve_realpath_parts([], _Hops) ->
+    {error, grant_denied};
+resolve_realpath_parts([Root | Rest], Hops) ->
+    resolve_parts([Root], Rest, Hops).
+
+resolve_parts(Acc, [], _Hops) ->
+    {ok, to_bin(filename:join(Acc))};
+resolve_parts(Acc, [<<".">> | Rest], Hops) ->
+    resolve_parts(Acc, Rest, Hops);
+resolve_parts(Acc, [<<"..">> | Rest], Hops) ->
+    NewAcc = case length(Acc) > 1 of
+        true -> lists:droplast(Acc);
+        false -> Acc
+    end,
+    resolve_parts(NewAcc, Rest, Hops);
+resolve_parts(Acc, [Seg | Rest], Hops) ->
+    CandParts = Acc ++ [Seg],
+    CandBin = to_bin(filename:join(CandParts)),
+    case file:read_link_info(CandBin) of
+        {ok, #file_info{type = symlink}} when Hops > 0 ->
+            case file:read_link(CandBin) of
+                {ok, TargetRaw} ->
+                    TargetBin = to_bin(TargetRaw),
+                    TargetParts = [to_bin(S) || S <- filename:split(TargetBin)],
+                    NewParts = case is_abs_mirror_path(TargetBin) of
+                        true -> TargetParts ++ Rest;
+                        false -> Acc ++ TargetParts ++ Rest
+                    end,
+                    resolve_realpath_parts(NewParts, Hops - 1);
+                {error, _} ->
+                    {error, grant_denied}
+            end;
+        {ok, #file_info{type = symlink}} ->
+            {error, grant_denied};
+        {ok, _Info} ->
+            resolve_parts(CandParts, Rest, Hops);
+        {error, enoent} ->
+            append_nonexistent_tail(CandParts, Rest);
+        {error, _} ->
+            {error, grant_denied}
+    end.
+
+append_nonexistent_tail(Acc, []) ->
+    {ok, to_bin(filename:join(Acc))};
+append_nonexistent_tail(Acc, [<<".">> | Rest]) ->
+    append_nonexistent_tail(Acc, Rest);
+append_nonexistent_tail(_Acc, [<<"..">> | _]) ->
+    {error, grant_denied};
+append_nonexistent_tail(Acc, [Seg | Rest]) ->
+    append_nonexistent_tail(Acc ++ [Seg], Rest).
+
+split_for_prefix(PathBin) ->
+    Parts = [to_bin(S) || S <- filename:split(PathBin)],
+    case os:type() of
+        {win32, nt} -> [to_bin(string:lowercase(P)) || P <- Parts];
+        _ -> Parts
+    end.
+
+is_path_prefix(RootCanon, TargetCanon) ->
+    lists:prefix(split_for_prefix(RootCanon), split_for_prefix(TargetCanon)).
+
+paths_equal(A, B) ->
+    split_for_prefix(A) =:= split_for_prefix(B).
+
+no_symlinks_to_root(Cur0, RawRootNorm, RootCanon) ->
+    Cur = normalize_lexical_bin(Cur0),
+    case file:read_link_info(Cur) of
+        {ok, #file_info{type = symlink}} ->
+            paths_equal(Cur, RawRootNorm);
+        {ok, _} ->
+            step_up_or_match_root(Cur, RawRootNorm, RootCanon);
+        {error, enoent} ->
+            step_up_or_match_root(Cur, RawRootNorm, RootCanon);
+        {error, _} ->
+            false
+    end.
+
+step_up_or_match_root(Cur, RawRootNorm, RootCanon) ->
+    ReachingRoot = case resolve_realpath(Cur) of
+        {ok, CurCanon} -> paths_equal(CurCanon, RootCanon);
+        _ -> false
+    end,
+    case ReachingRoot of
+        true ->
+            true;
+        false ->
+            Parent = to_bin(filename:dirname(Cur)),
+            case Parent =:= Cur of
+                true -> false;
+                false -> no_symlinks_to_root(Parent, RawRootNorm, RootCanon)
+            end
     end.
 
 validate_remote_https_url(<<"https://", Rest/binary>>) when byte_size(Rest) > 0 ->

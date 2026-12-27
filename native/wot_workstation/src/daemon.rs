@@ -138,32 +138,123 @@ pub fn write_base_rev_if_changed(
 }
 
 /// Merge `DEFAULT_SCRATCH_PATHS` with any `[workspace].scratch_paths` declared in
-/// `<ws_root>/.wot/config.toml` (deduplicated, preserving order).
+/// `<ws_root>/.wot/config.toml` (deduplicated, preserving order), also returning an optional
+/// human-readable warning when `.wot/config.toml` exists on disk but could not be parsed.
 #[must_use]
-pub fn load_repo_scratch_paths(ws_root: &Path) -> Vec<String> {
+pub fn load_repo_scratch_paths_with_warning(ws_root: &Path) -> (Vec<String>, Option<String>) {
     let mut out: Vec<String> = DEFAULT_SCRATCH_PATHS
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
     let wot_dir = ws_root.join(".wot");
-    if let Ok(meta) = fs::symlink_metadata(&wot_dir)
-        && !meta.file_type().is_symlink()
-        && meta.is_dir()
-    {
-        let cfg_path = wot_dir.join("config.toml");
-        if let Ok(raw) = read_file_nofollow(&cfg_path)
-            && let Ok(text) = std::str::from_utf8(&raw)
-            && let Ok(repo_cfg) = wot_derived::owners::RepoConfig::from_toml_layers(Some(text), None)
-        {
-            for p in repo_cfg.workspace.scratch_paths {
-                let trimmed = p.trim();
-                if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-                    out.push(trimmed.to_owned());
-                }
+    match fs::symlink_metadata(&wot_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, None),
+        Err(e) => {
+            return (
+                out,
+                Some(format!(
+                    "could not inspect .wot directory (falling back to default scratch_paths): {e}"
+                )),
+            );
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse_meta(&meta) {
+                return (
+                    out,
+                    Some(
+                        "ignoring .wot/config.toml: .wot is a symlink (falling back to default scratch_paths)"
+                            .to_owned(),
+                    ),
+                );
+            }
+            if !meta.is_dir() {
+                return (
+                    out,
+                    Some(
+                        "ignoring .wot/config.toml: .wot is not a directory (falling back to default scratch_paths)"
+                            .to_owned(),
+                    ),
+                );
             }
         }
     }
-    out
+
+    let cfg_path = wot_dir.join("config.toml");
+    match fs::symlink_metadata(&cfg_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (out, None),
+        Err(e) => (
+            out,
+            Some(format!(
+                "could not inspect .wot/config.toml (falling back to default scratch_paths): {e}"
+            )),
+        ),
+        Ok(cm) if is_symlink_or_reparse_meta(&cm) => (
+            out,
+            Some(
+                "ignoring .wot/config.toml: file is a symlink (falling back to default scratch_paths)"
+                    .to_owned(),
+            ),
+        ),
+        Ok(_) => match read_file_nofollow(&cfg_path) {
+            Err(e) => (
+                out,
+                Some(format!(
+                    "could not read .wot/config.toml (falling back to default scratch_paths): {e}"
+                )),
+            ),
+            Ok(raw) => match std::str::from_utf8(&raw) {
+                Err(e) => (
+                    out,
+                    Some(format!(
+                        "invalid UTF-8 in .wot/config.toml (falling back to default scratch_paths): {e}"
+                    )),
+                ),
+                Ok(text) => match wot_derived::owners::RepoConfig::from_toml_layers(Some(text), None) {
+                    Ok(repo_cfg) => {
+                        for p in repo_cfg.workspace.scratch_paths {
+                            let trimmed = p.trim();
+                            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed)
+                            {
+                                out.push(trimmed.to_owned());
+                            }
+                        }
+                        (out, None)
+                    }
+                    Err(e) => (
+                        out,
+                        Some(format!(
+                            "invalid .wot/config.toml (falling back to default scratch_paths): {e}"
+                        )),
+                    ),
+                },
+            },
+        },
+    }
+}
+
+fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Merge `DEFAULT_SCRATCH_PATHS` with any `[workspace].scratch_paths` declared in
+/// `<ws_root>/.wot/config.toml` (deduplicated, preserving order).
+#[must_use]
+pub fn load_repo_scratch_paths(ws_root: &Path) -> Vec<String> {
+    let (paths, warn) = load_repo_scratch_paths_with_warning(ws_root);
+    if let Some(msg) = warn {
+        tracing::warn!(ws_root = %ws_root.display(), "{msg}");
+    }
+    paths
 }
 
 pub(crate) fn merge_scratch_paths(
@@ -3140,5 +3231,29 @@ mod tests {
             "custom scratch_paths must be excluded from status_report: {:?}",
             st.files
         );
+        assert!(st.warnings.is_empty());
+
+        // Invalid `.wot/config.toml` falls back to DEFAULT_SCRATCH_PATHS AND surfaces a diagnostic warning.
+        fs::write(
+            ws.join(".wot/config.toml"),
+            "[workspace]\nscratch_paths = [\"formal/[unclosed/target/\"]\n",
+        )
+        .unwrap();
+        let (fallback_paths, cfg_warn) = load_repo_scratch_paths_with_warning(&ws);
+        assert_eq!(
+            fallback_paths,
+            DEFAULT_SCRATCH_PATHS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+        );
+        assert!(
+            cfg_warn
+                .as_deref()
+                .is_some_and(|w| w.contains("invalid .wot/config.toml")),
+            "expected warning for invalid glob in .wot/config.toml, got {cfg_warn:?}"
+        );
+        let warned_st = crate::ws_sync::status_report(&daemon, &test_user(), None, None, "ws")
+            .await
+            .unwrap();
+        assert_eq!(warned_st.warnings.len(), 1);
+        assert!(warned_st.warnings[0].contains("invalid .wot/config.toml"));
     }
 }

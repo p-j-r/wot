@@ -15,12 +15,14 @@
 //!   - Spawns `real_git_bin` (`/usr/bin/git` or `WOT_REAL_GIT_BIN`) with
 //!     `-c core.fsmonitor=false -c core.hooksPath=/dev/null -c protocol.ext.allow=never`.
 
+use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use wot_cache_mount::plain::list_unignored_workspace_files;
@@ -440,9 +442,11 @@ fn resolve_explicit_clone_or_init_dest(
     }
 }
 
+static WARNED_CONFIG_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
 /// Load `[workspace].scratch_paths` from `<ws_root>/.wot/config.toml` merged with defaults,
-/// normalized to `/`-separated relative patterns without leading/trailing `/`.
-fn load_workspace_scratch_paths(ws_root: &Path) -> Vec<String> {
+/// returning `(paths, optional_warning)` when `.wot/config.toml` exists but cannot be read/parsed.
+fn load_workspace_scratch_paths_with_warning(ws_root: &Path) -> (Vec<String>, Option<String>) {
     let mut out = Vec::new();
     let mut push_unique = |raw: &str| {
         if let Some(norm) = normalize_scratch_pattern(raw)
@@ -455,15 +459,94 @@ fn load_workspace_scratch_paths(ws_root: &Path) -> Vec<String> {
         push_unique(def);
     }
     let dot_wot = ws_root.join(".wot");
-    if is_real_dir(&dot_wot)
-        && let Some(text) = read_small_file_nofollow(&dot_wot.join("config.toml"), 1024 * 1024)
-        && let Ok(cfg) = RepoConfig::from_toml_layers(Some(&text), None)
-    {
-        for sp in &cfg.workspace.scratch_paths {
-            push_unique(sp);
+    match fs::symlink_metadata(&dot_wot) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, None),
+        Err(e) => {
+            return (
+                out,
+                Some(format!(
+                    "could not inspect .wot directory (falling back to default scratch_paths): {e}"
+                )),
+            );
+        }
+        Ok(meta) => {
+            if is_symlink_or_reparse(&dot_wot) {
+                return (
+                    out,
+                    Some(
+                        "ignoring .wot/config.toml: .wot is a symlink (falling back to default scratch_paths)"
+                            .to_owned(),
+                    ),
+                );
+            }
+            if !meta.is_dir() {
+                return (
+                    out,
+                    Some(
+                        "ignoring .wot/config.toml: .wot is not a directory (falling back to default scratch_paths)"
+                            .to_owned(),
+                    ),
+                );
+            }
         }
     }
-    out
+    let cfg_path = dot_wot.join("config.toml");
+    match fs::symlink_metadata(&cfg_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (out, None),
+        Err(e) => (
+            out,
+            Some(format!(
+                "could not inspect .wot/config.toml (falling back to default scratch_paths): {e}"
+            )),
+        ),
+        Ok(_) if is_symlink_or_reparse(&cfg_path) => (
+            out,
+            Some(
+                "ignoring .wot/config.toml: file is a symlink (falling back to default scratch_paths)"
+                    .to_owned(),
+            ),
+        ),
+        Ok(_) => match read_small_file_nofollow_result(&cfg_path, 1024 * 1024) {
+            Err(e) => (
+                out,
+                Some(format!(
+                    "could not read .wot/config.toml (falling back to default scratch_paths): {e}"
+                )),
+            ),
+            Ok(text) => match RepoConfig::from_toml_layers(Some(&text), None) {
+                Ok(cfg) => {
+                    for sp in &cfg.workspace.scratch_paths {
+                        push_unique(sp);
+                    }
+                    (out, None)
+                }
+                Err(e) => (
+                    out,
+                    Some(format!(
+                        "invalid .wot/config.toml (falling back to default scratch_paths): {e}"
+                    )),
+                ),
+            },
+        },
+    }
+}
+
+/// Load `[workspace].scratch_paths` from `<ws_root>/.wot/config.toml` merged with defaults,
+/// normalized to `/`-separated relative patterns without leading/trailing `/`.
+fn load_workspace_scratch_paths(ws_root: &Path) -> Vec<String> {
+    let (paths, warning) = load_workspace_scratch_paths_with_warning(ws_root);
+    if let Some(msg) = warning {
+        let cfg_path = ws_root.join(".wot").join("config.toml");
+        let set = WARNED_CONFIG_PATHS.get_or_init(|| Mutex::new(HashSet::new()));
+        let first_time = set
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cfg_path);
+        if first_time {
+            eprintln!("wot-git-shim: warning: {msg}");
+        }
+    }
+    paths
 }
 
 fn compile_scratch_matcher(patterns: &[String]) -> ScratchPathMatcher {
@@ -764,7 +847,7 @@ fn entry_mtime(p: &Path) -> Option<SystemTime> {
     fs::symlink_metadata(p).ok()?.modified().ok()
 }
 
-fn read_small_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
+fn read_small_file_nofollow_result(path: &Path, max_bytes: u64) -> Result<String, String> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -777,14 +860,17 @@ fn read_small_file_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(0x0020_0000);
     }
-    let mut f = opts.open(path).ok()?;
-    let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return None;
+    let mut f = opts.open(path).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".to_owned());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("exceeds {max_bytes} bytes"));
     }
     let mut buf = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    f.read_to_string(&mut buf).ok()?;
-    Some(buf)
+    f.read_to_string(&mut buf).map_err(|e| e.to_string())?;
+    Ok(buf)
 }
 
 fn dir_has_newer_mtime(
@@ -997,6 +1083,8 @@ fn handle_wot_workspace_query(ws_root: &Path, parsed: &ParsedGitArgs) -> Result<
             ));
         }
     }
+
+    let _ = load_workspace_scratch_paths(ws_root);
 
     let env_rev = env::var("WOT_REV").ok().filter(|s| !s.is_empty());
     let live_state = if env_rev.is_some() {
@@ -1854,36 +1942,85 @@ fn strip_trailing_sep(p: &Path) -> PathBuf {
     }
 }
 
-fn find_default_real_git_bin() -> OsString {
-    #[cfg(unix)]
-    {
-        OsString::from("/usr/bin/git")
+fn is_same_executable(
+    cand: &Path,
+    self_exe: Option<&Path>,
+    self_canon: Option<&PathBuf>,
+) -> bool {
+    if self_exe.is_some_and(|s| s == cand) {
+        return true;
     }
-    #[cfg(windows)]
-    {
-        let self_canon = env::current_exe().ok().and_then(|p| fs::canonicalize(p).ok());
-        if let Some(path_var) = env::var_os("PATH") {
-            for dir in env::split_paths(&path_var) {
-                let cand = dir.join("git.exe");
-                if cand.is_file() {
-                    let cand_canon = fs::canonicalize(&cand).ok();
-                    if self_canon.as_ref().is_some_and(|s| cand_canon.as_ref() == Some(s)) {
-                        continue;
-                    }
-                    return cand.into_os_string();
+    self_canon
+        .as_ref()
+        .is_some_and(|sc| fs::canonicalize(cand).ok().as_ref() == Some(sc))
+}
+
+fn resolve_real_git_bin(
+    override_bin: Option<OsString>,
+    self_exe: Option<&Path>,
+    path_var: Option<&std::ffi::OsStr>,
+    program_files_dirs: &[PathBuf],
+    is_windows: bool,
+) -> Result<OsString, String> {
+    let self_canon = self_exe.and_then(|p| fs::canonicalize(p).ok());
+    if let Some(ov) = override_bin.filter(|v| !v.is_empty()) {
+        if is_same_executable(Path::new(&ov), self_exe, self_canon.as_ref()) {
+            return Err(
+                "WOT_REAL_GIT_BIN points to wot-git-shim itself; set WOT_REAL_GIT_BIN to a real git executable"
+                    .to_owned(),
+            );
+        }
+        return Ok(ov);
+    }
+    let exe_name = if is_windows { "git.exe" } else { "git" };
+    if !is_windows {
+        let usr_bin = Path::new("/usr/bin/git");
+        if usr_bin.is_file() && !is_same_executable(usr_bin, self_exe, self_canon.as_ref()) {
+            return Ok(OsString::from("/usr/bin/git"));
+        }
+    }
+    if let Some(pv) = path_var {
+        for dir in env::split_paths(pv) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() && !is_same_executable(&cand, self_exe, self_canon.as_ref()) {
+                return Ok(cand.into_os_string());
+            }
+        }
+    }
+    if is_windows {
+        for pf in program_files_dirs {
+            for sub in ["cmd", "bin"] {
+                let cand = pf.join("Git").join(sub).join("git.exe");
+                if cand.is_file() && !is_same_executable(&cand, self_exe, self_canon.as_ref()) {
+                    return Ok(cand.into_os_string());
                 }
             }
         }
-        for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(pf) = env::var_os(env_key).filter(|v| !v.is_empty()) {
-                let cand = PathBuf::from(pf).join("Git").join("cmd").join("git.exe");
-                if cand.is_file() {
-                    return cand.into_os_string();
-                }
-            }
-        }
-        OsString::from("git.exe")
+        return Err(
+            "real git.exe executable not found; install Git for Windows or set WOT_REAL_GIT_BIN"
+                .to_owned(),
+        );
     }
+    Err("real git executable not found; install git or set WOT_REAL_GIT_BIN".to_owned())
+}
+
+fn find_real_git_bin() -> Result<OsString, String> {
+    let override_bin = env::var_os("WOT_REAL_GIT_BIN").filter(|v| !v.is_empty());
+    let self_exe = env::current_exe().ok();
+    let path_var = env::var_os("PATH");
+    let mut program_files_dirs = Vec::new();
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(pf) = env::var_os(env_key).filter(|v| !v.is_empty()) {
+            program_files_dirs.push(PathBuf::from(pf));
+        }
+    }
+    resolve_real_git_bin(
+        override_bin,
+        self_exe.as_deref(),
+        path_var.as_deref(),
+        &program_files_dirs,
+        cfg!(windows),
+    )
 }
 
 fn is_dangerous_git_config_key(raw_spec: &str) -> bool {
@@ -2276,9 +2413,7 @@ fn run_verified_real_git(
         }
     }
 
-    let real_git_bin = env::var_os("WOT_REAL_GIT_BIN")
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(find_default_real_git_bin);
+    let real_git_bin = find_real_git_bin()?;
 
     let mut cmd = Command::new(&real_git_bin);
     cmd.current_dir(&active_dir);
@@ -2993,5 +3128,107 @@ mod tests {
             ),
             user_wot
         );
+    }
+
+    #[test]
+    fn resolve_real_git_bin_fails_closed_when_missing_or_self() {
+        let td = tempfile::tempdir().unwrap();
+        let shim_dir = td.path().join("shimbin");
+        let pf_dir = td.path().join("ProgramFiles");
+        let other_dir = td.path().join("other");
+        fs::create_dir_all(&shim_dir).unwrap();
+        fs::create_dir_all(pf_dir.join("Git").join("cmd")).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+
+        let self_git = shim_dir.join("git.exe");
+        let pf_git = pf_dir.join("Git").join("cmd").join("git.exe");
+        let path_git = other_dir.join("git.exe");
+        fs::write(&self_git, b"").unwrap();
+
+        // 1. Windows mode with only self on PATH and no Git for Windows installed fails closed (never bare "git.exe").
+        let empty_pf = td.path().join("EmptyPF");
+        let err = resolve_real_git_bin(
+            None,
+            Some(&self_git),
+            Some(shim_dir.as_os_str()),
+            std::slice::from_ref(&empty_pf),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("install Git for Windows or set WOT_REAL_GIT_BIN"),
+            "unexpected error: {err}"
+        );
+
+        // 2. WOT_REAL_GIT_BIN pointing at self fails closed rather than recursing infinitely.
+        let self_override_err = resolve_real_git_bin(
+            Some(self_git.as_os_str().to_os_string()),
+            Some(&self_git),
+            Some(shim_dir.as_os_str()),
+            std::slice::from_ref(&pf_dir),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            self_override_err.contains("points to wot-git-shim itself"),
+            "unexpected error: {self_override_err}"
+        );
+
+        // 3. Falls back to ProgramFiles\Git\cmd\git.exe when present and non-self.
+        fs::write(&pf_git, b"").unwrap();
+        assert_eq!(
+            resolve_real_git_bin(
+                None,
+                Some(&self_git),
+                Some(shim_dir.as_os_str()),
+                std::slice::from_ref(&pf_dir),
+                true,
+            )
+            .unwrap(),
+            pf_git.as_os_str()
+        );
+
+        // 4. Non-self git.exe on PATH takes priority over ProgramFiles.
+        fs::write(&path_git, b"").unwrap();
+        let joined_path = env::join_paths([&shim_dir, &other_dir]).unwrap();
+        assert_eq!(
+            resolve_real_git_bin(
+                None,
+                Some(&self_git),
+                Some(joined_path.as_os_str()),
+                std::slice::from_ref(&pf_dir),
+                true,
+            )
+            .unwrap(),
+            path_git.as_os_str()
+        );
+    }
+
+    #[test]
+    fn load_workspace_scratch_paths_warns_on_invalid_config_and_keeps_defaults() {
+        let td = tempfile::tempdir().unwrap();
+        let ws = td.path().join("ws");
+        fs::create_dir_all(ws.join(".wot")).unwrap();
+        fs::write(
+            ws.join(".wot/config.toml"),
+            "[workspace]\nscratch_paths = [\"formal/[unclosed/target/\"]\n",
+        )
+        .unwrap();
+        let (paths, warn) = load_workspace_scratch_paths_with_warning(&ws);
+        assert!(paths.iter().any(|p| p == "target"));
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("invalid .wot/config.toml")),
+            "expected warning for invalid glob, got: {warn:?}"
+        );
+
+        fs::write(
+            ws.join(".wot/config.toml"),
+            "[workspace]\nscratch_paths = [\"formal/*/target/\"]\n",
+        )
+        .unwrap();
+        let (ok_paths, ok_warn) = load_workspace_scratch_paths_with_warning(&ws);
+        assert!(ok_warn.is_none(), "unexpected warning: {ok_warn:?}");
+        assert!(ok_paths.iter().any(|p| p == "formal/*/target"));
     }
 }

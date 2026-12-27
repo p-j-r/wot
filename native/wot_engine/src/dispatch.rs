@@ -12,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Cursor, ErrorKind, Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -76,8 +76,16 @@ struct RawWotdToml {
     #[allow(dead_code)]
     refs: Option<toml::Value>,
     #[serde(default)]
+    git_bridge: RawGitBridgeSection,
+}
+
+#[derive(Default, Deserialize)]
+struct RawGitBridgeSection {
+    #[serde(default)]
     #[allow(dead_code)]
-    git_bridge: Option<toml::Value>,
+    default_push_policy: Option<String>,
+    #[serde(default)]
+    mirror_roots: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -157,6 +165,27 @@ pub fn load_wotd_config(toml_text: &str) -> Result<(VcsConfig, Option<PathBuf>),
         .map(|h| h.trim().to_ascii_lowercase())
         .filter(|h| !h.is_empty())
         .collect();
+    let mut mirror_roots = Vec::with_capacity(raw.git_bridge.mirror_roots.len());
+    for raw_root in raw.git_bridge.mirror_roots {
+        let trimmed = raw_root.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(
+                "git_bridge.mirror_roots entries must be non-empty paths without control characters"
+                    .to_owned(),
+            );
+        }
+        let p = Path::new(trimmed);
+        if !p.is_absolute()
+            || p.components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(format!(
+                "git_bridge.mirror_roots entry `{trimmed}` must be an absolute path without `..`"
+            ));
+        }
+        mirror_roots.push(p.to_path_buf());
+    }
+    cfg.git_mirror_roots = mirror_roots;
 
     let audit_dir = match raw.server.audit_dir {
         Some(dir) if dir.trim().is_empty() => {
@@ -1257,9 +1286,34 @@ impl EngineDispatcher {
             let field = if op == "git_import" { "url" } else { "target" };
             let target_url = header.get(field).and_then(Value::as_str).unwrap_or("");
             let cfg = self.cfg_snapshot();
-            validate_remote_git_url(target_url, &cfg.allowed_git_remote_hosts)?;
+            let mut sanitized_header;
+            let effective_header = if target_url.starts_with("https://") {
+                validate_remote_git_url(target_url, &cfg.allowed_git_remote_hosts)?;
+                header
+            } else {
+                let resolved = validate_local_mirror_path(
+                    target_url,
+                    &cfg.git_mirror_roots,
+                    op == "git_import",
+                )?;
+                sanitized_header = header.clone();
+                if let Some(obj) = sanitized_header.as_object_mut() {
+                    obj.insert(
+                        field.to_owned(),
+                        Value::String(resolved.to_string_lossy().into_owned()),
+                    );
+                }
+                &sanitized_header
+            };
+            let data = wot_git::dispatch_git_op(self.backend(), effective_header)
+                .map_err(op_err_from_git)?;
+            return self.finish_git_op(op, effective_header, data);
         }
         let data = wot_git::dispatch_git_op(self.backend(), header).map_err(op_err_from_git)?;
+        self.finish_git_op(op, header, data)
+    }
+
+    fn finish_git_op(&self, op: &str, header: &Value, data: Value) -> OpResult<Value> {
         if op == "git_import" {
             self.store.flush_objects()?;
             let repo = header.get("repo").and_then(Value::as_str).unwrap_or("");
@@ -2660,6 +2714,237 @@ fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
                 // Link-local fe80::/10
                 || (seg[0] & 0xffc0) == 0xfe80
         }
+    }
+}
+
+fn normalize_abs_mirror_path(path_str: &str) -> OpResult<PathBuf> {
+    if path_str.is_empty() || path_str.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(OpError::new(
+            WireErrorCode::PathInvalid,
+            "invalid local mirror path",
+        ));
+    }
+    let p = Path::new(path_str);
+    if !p.is_absolute() {
+        return Err(OpError::new(
+            WireErrorCode::PathInvalid,
+            "remote git_import/git_export local mirror path must be absolute",
+        ));
+    }
+    let mut clean = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(OpError::new(
+                    WireErrorCode::PathInvalid,
+                    "remote git_import/git_export local mirror path must not contain `..`",
+                ));
+            }
+            Component::CurDir => {}
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    Ok(clean)
+}
+
+fn verify_no_symlinks_to_root(
+    start: &Path,
+    canon_root: &Path,
+    raw_roots: &[PathBuf],
+) -> bool {
+    let mut cur = start;
+    loop {
+        let Ok(meta) = fs::symlink_metadata(cur) else {
+            return false;
+        };
+        let is_raw_root = raw_roots.iter().any(|r| r == cur);
+        if meta.file_type().is_symlink() && !is_raw_root {
+            return false;
+        }
+        if fs::canonicalize(cur).ok().as_deref() == Some(canon_root) {
+            return true;
+        }
+        let Some(parent) = cur.parent() else {
+            return false;
+        };
+        cur = parent;
+    }
+}
+
+fn validate_local_mirror_path(
+    raw: &str,
+    mirror_roots: &[PathBuf],
+    must_exist: bool,
+) -> OpResult<PathBuf> {
+    let path_str: &str = if let Some(rest) = raw.strip_prefix("file://") {
+        if rest.is_empty() || rest.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(OpError::new(
+                WireErrorCode::PathInvalid,
+                "invalid file:// URL for git mirror",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let bytes = rest.as_bytes();
+            if bytes.first() == Some(&b'/')
+                && bytes.get(1).is_some_and(u8::is_ascii_alphabetic)
+                && bytes.get(2) == Some(&b':')
+            {
+                &rest[1..]
+            } else if bytes.first() == Some(&b'/') {
+                rest
+            } else {
+                return Err(OpError::new(
+                    WireErrorCode::PathInvalid,
+                    "file:// mirror URL must use a local drive or absolute path",
+                ));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if !rest.starts_with('/') {
+                return Err(OpError::new(
+                    WireErrorCode::PathInvalid,
+                    "file:// mirror URL must start with `file:///`",
+                ));
+            }
+            rest
+        }
+    } else if raw.contains("://") || raw.starts_with("git@") {
+        return Err(OpError::new(
+            WireErrorCode::PathInvalid,
+            "remote git_import/git_export requires an https:// URL or a path under configured [git_bridge].mirror_roots (local/file/ssh/ext URLs rejected)",
+        ));
+    } else {
+        raw
+    };
+
+    if mirror_roots.is_empty() {
+        return Err(OpError::new(
+            WireErrorCode::PathInvalid,
+            "remote git_import/git_export requires an https:// URL or a path under configured [git_bridge].mirror_roots (local/file/ssh/ext URLs rejected)",
+        ));
+    }
+
+    let clean_target = normalize_abs_mirror_path(path_str)?;
+
+    let canon_roots: Vec<PathBuf> = mirror_roots
+        .iter()
+        .filter_map(|r| fs::canonicalize(r).ok().filter(|c| c.is_dir()))
+        .collect();
+    if canon_roots.is_empty() {
+        return Err(OpError::new(
+            WireErrorCode::GrantDenied,
+            "no configured [git_bridge].mirror_roots directory exists on disk",
+        ));
+    }
+
+    match fs::symlink_metadata(&clean_target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(OpError::new(
+                    WireErrorCode::GrantDenied,
+                    "symlink git mirror target is not allowed",
+                ));
+            }
+            let canon_target = fs::canonicalize(&clean_target).map_err(|_| {
+                OpError::new(
+                    WireErrorCode::GrantDenied,
+                    "cannot resolve git mirror target path",
+                )
+            })?;
+            let Some(matched_root) = canon_roots.iter().find(|r| canon_target.starts_with(r))
+            else {
+                return Err(OpError::new(
+                    WireErrorCode::GrantDenied,
+                    format!(
+                        "git mirror path `{}` is outside configured [git_bridge].mirror_roots",
+                        clean_target.display()
+                    ),
+                ));
+            };
+            if !verify_no_symlinks_to_root(&clean_target, matched_root, mirror_roots) {
+                return Err(OpError::new(
+                    WireErrorCode::GrantDenied,
+                    "symlink traversal inside [git_bridge].mirror_roots is not allowed",
+                ));
+            }
+            Ok(canon_target)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            let mut trailing_rev: Vec<std::ffi::OsString> = Vec::new();
+            let mut cur = clean_target.as_path();
+            let canon_anc = loop {
+                match fs::symlink_metadata(cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(OpError::new(
+                                WireErrorCode::GrantDenied,
+                                "symlink parent inside git mirror path is not allowed",
+                            ));
+                        }
+                        break fs::canonicalize(cur).map_err(|_| {
+                            OpError::new(
+                                WireErrorCode::GrantDenied,
+                                "cannot resolve git mirror ancestor path",
+                            )
+                        })?;
+                    }
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        let Some(name) = cur.file_name() else {
+                            return Err(OpError::new(
+                                WireErrorCode::GrantDenied,
+                                "git mirror path has no existing root",
+                            ));
+                        };
+                        trailing_rev.push(name.to_os_string());
+                        let Some(parent) = cur.parent() else {
+                            return Err(OpError::new(
+                                WireErrorCode::GrantDenied,
+                                "git mirror path has no existing parent",
+                            ));
+                        };
+                        cur = parent;
+                    }
+                    Err(_) => {
+                        return Err(OpError::new(
+                            WireErrorCode::GrantDenied,
+                            "cannot inspect git mirror path",
+                        ));
+                    }
+                }
+            };
+            let Some(matched_root) = canon_roots.iter().find(|r| canon_anc.starts_with(r)) else {
+                return Err(OpError::new(
+                    WireErrorCode::GrantDenied,
+                    format!(
+                        "git mirror path `{}` is outside configured [git_bridge].mirror_roots",
+                        clean_target.display()
+                    ),
+                ));
+            };
+            if !verify_no_symlinks_to_root(cur, matched_root, mirror_roots) {
+                return Err(OpError::new(
+                    WireErrorCode::GrantDenied,
+                    "symlink traversal inside [git_bridge].mirror_roots is not allowed",
+                ));
+            }
+            if must_exist {
+                return Err(OpError::new(
+                    WireErrorCode::NotFound,
+                    format!("git mirror path `{}` does not exist", clean_target.display()),
+                ));
+            }
+            let mut out = canon_anc;
+            for seg in trailing_rev.into_iter().rev() {
+                out.push(seg);
+            }
+            Ok(out)
+        }
+        Err(_) => Err(OpError::new(
+            WireErrorCode::GrantDenied,
+            "cannot inspect git mirror target path",
+        )),
     }
 }
 
@@ -4639,6 +4924,197 @@ rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
                 err(&res).0,
                 expected_code,
                 "unexpected error code for remote_api git_import `{bad_url}`"
+            );
+        }
+    }
+
+    #[test]
+    fn load_wotd_config_parses_and_validates_git_mirror_roots() {
+        let abs = if cfg!(windows) {
+            r"C:\wot\mirrors"
+        } else {
+            "/var/lib/wot/mirrors"
+        };
+        let toml_ok = format!(
+            "[git_bridge]\ndefault_push_policy = \"protected_main\"\nmirror_roots = [\"{abs}\"]\n",
+        )
+        .replace('\\', "\\\\");
+        let (cfg, _) = load_wotd_config(&toml_ok).unwrap();
+        assert_eq!(cfg.git_mirror_roots, vec![PathBuf::from(abs)]);
+
+        for bad in ["relative/dir", "", "   ", "/abs/../escape"] {
+            let bad_toml = format!("[git_bridge]\nmirror_roots = [\"{bad}\"]\n");
+            assert!(
+                load_wotd_config(&bad_toml).is_err(),
+                "expected invalid mirror_roots error for `{bad}`"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_api_git_import_and_export_allow_configured_mirror_roots_and_block_escapes() {
+        use std::process::Command;
+
+        let td = tempfile::tempdir().unwrap();
+        let mirror_root = td.path().join("mirrors");
+        let outside_root = td.path().join("outside");
+        let sibling_root = td.path().join("mirrors-evil");
+        fs::create_dir_all(&mirror_root).unwrap();
+        fs::create_dir_all(&outside_root).unwrap();
+        fs::create_dir_all(&sibling_root).unwrap();
+
+        let src_bare = mirror_root.join("nyx-src.git");
+        let src_work = td.path().join("work");
+        assert!(Command::new("git").args(["init", "--bare"]).arg(&src_bare).output().unwrap().status.success());
+        assert!(Command::new("git").args(["init"]).arg(&src_work).output().unwrap().status.success());
+        assert!(Command::new("git").current_dir(&src_work).args(["config", "user.name", "Alice"]).output().unwrap().status.success());
+        assert!(Command::new("git").current_dir(&src_work).args(["config", "user.email", "alice@example.com"]).output().unwrap().status.success());
+        fs::write(src_work.join("README.md"), b"hello mirror\n").unwrap();
+        assert!(Command::new("git").current_dir(&src_work).args(["add", "."]).output().unwrap().status.success());
+        assert!(Command::new("git").current_dir(&src_work).args(["commit", "-m", "init"]).output().unwrap().status.success());
+        assert!(Command::new("git").current_dir(&src_work).args(["branch", "-M", "main"]).output().unwrap().status.success());
+        assert!(Command::new("git").current_dir(&src_work).args(["push", src_bare.to_str().unwrap(), "main"]).output().unwrap().status.success());
+
+        let store_dir = td.path().join("store");
+        let store = Arc::new(FjallPackStore::open(&store_dir).unwrap());
+        let cfg = VcsConfig {
+            git_mirror_roots: vec![mirror_root.clone()],
+            ..Default::default()
+        };
+        let d = EngineDispatcher::new(Arc::clone(&store), cfg);
+
+        // Allowed plain path inside mirror_roots succeeds via remote_api=true.
+        let imp = call(
+            &d,
+            "git_import",
+            json!({
+                "repo": "nyx",
+                "url": src_bare.to_string_lossy(),
+                "incremental": false,
+                "remote_api": true,
+            }),
+        );
+        let imp_data = ok(&imp);
+        assert_eq!(imp_data["main_seq_last"], 1);
+
+        // Allowed file:// URI inside mirror_roots succeeds.
+        let file_url = if cfg!(windows) {
+            format!("file:///{}", src_bare.to_string_lossy().replace('\\', "/"))
+        } else {
+            format!("file://{}", src_bare.to_string_lossy())
+        };
+        let imp2 = call(
+            &d,
+            "git_import",
+            json!({
+                "repo": "nyx_file",
+                "url": file_url,
+                "incremental": false,
+                "remote_api": true,
+            }),
+        );
+        assert_eq!(ok(&imp2)["main_seq_last"], 1);
+
+        // Allowed git_export to a not-yet-existing bare target under mirror_roots succeeds.
+        let dst_bare = mirror_root.join("nested").join("nyx-out.git");
+        let exp = call(
+            &d,
+            "git_export",
+            json!({
+                "repo": "nyx",
+                "target": dst_bare.to_string_lossy(),
+                "force_with_lease": false,
+                "remote_api": true,
+            }),
+        );
+        assert!(ok(&exp)["tip_git_oid"].as_str().is_some());
+        assert!(dst_bare.is_dir());
+
+        // Fast-forward repeat export against existing target succeeds.
+        let exp2 = call(
+            &d,
+            "git_export",
+            json!({
+                "repo": "nyx",
+                "target": dst_bare.to_string_lossy(),
+                "force_with_lease": false,
+                "remote_api": true,
+            }),
+        );
+        assert!(ok(&exp2)["tip_git_oid"].as_str().is_some());
+
+        // Out-of-root, sibling-prefix, `..` traversal, missing inside root (import), and symlink escapes all fail.
+        let outside_bare = outside_root.join("evil.git");
+        let sibling_bare = sibling_root.join("evil.git");
+        assert_eq!(
+            err(&call(&d, "git_export", json!({
+                "repo": "nyx", "target": outside_bare.to_string_lossy(), "force_with_lease": false, "remote_api": true
+            }))).0,
+            "grant_denied"
+        );
+        assert_eq!(
+            err(&call(&d, "git_export", json!({
+                "repo": "nyx", "target": sibling_bare.to_string_lossy(), "force_with_lease": false, "remote_api": true
+            }))).0,
+            "grant_denied"
+        );
+        assert_eq!(
+            err(&call(&d, "git_export", json!({
+                "repo": "nyx",
+                "target": format!("{}/../outside/evil.git", mirror_root.display()),
+                "force_with_lease": false,
+                "remote_api": true
+            }))).0,
+            "path_invalid"
+        );
+        assert_eq!(
+            err(&call(&d, "git_import", json!({
+                "repo": "nyx",
+                "url": mirror_root.join("missing.git").to_string_lossy(),
+                "incremental": true,
+                "remote_api": true
+            }))).0,
+            "not_found"
+        );
+
+        #[cfg(unix)]
+        {
+            let escape_link = mirror_root.join("escape_link");
+            std::os::unix::fs::symlink(&outside_root, &escape_link).unwrap();
+            assert_eq!(
+                err(&call(&d, "git_export", json!({
+                    "repo": "nyx",
+                    "target": escape_link.join("evil.git").to_string_lossy(),
+                    "force_with_lease": false,
+                    "remote_api": true
+                }))).0,
+                "grant_denied"
+            );
+
+            let intra_dir = mirror_root.join("real_sub");
+            fs::create_dir_all(&intra_dir).unwrap();
+            let intra_link = mirror_root.join("intra_link");
+            std::os::unix::fs::symlink(&intra_dir, &intra_link).unwrap();
+            assert_eq!(
+                err(&call(&d, "git_export", json!({
+                    "repo": "nyx",
+                    "target": intra_link.join("sub.git").to_string_lossy(),
+                    "force_with_lease": false,
+                    "remote_api": true
+                }))).0,
+                "grant_denied"
+            );
+
+            let loop_link = mirror_root.join("loop_link");
+            std::os::unix::fs::symlink(&mirror_root, &loop_link).unwrap();
+            assert_eq!(
+                err(&call(&d, "git_export", json!({
+                    "repo": "nyx",
+                    "target": loop_link.join("loop.git").to_string_lossy(),
+                    "force_with_lease": false,
+                    "remote_api": true
+                }))).0,
+                "grant_denied"
             );
         }
     }

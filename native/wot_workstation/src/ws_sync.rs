@@ -63,7 +63,7 @@ use wot_vcs::traits::{ChangeMeta, VcsConfig, change_ref_name, main_tip, read_cha
 use wot_vcs::{At, ChangedView, LogEntry, RefTxn, WotVcsEngine, cid_str, principal_of};
 
 use crate::bundle::{
-    create_bundle_from_revset_with_opts, import_bundle_file_with_opts,
+    create_bundle_from_revset_with_ctx, import_bundle_file_with_opts,
 };
 use crate::daemon::{
     WorkspaceRegistration, WorkstationDaemon, build_tree_from_flat, check_agent_write_path,
@@ -1407,6 +1407,8 @@ pub struct WorkstationStatusReport {
     pub connected: bool,
     #[serde(default)]
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Preview report returned by `--dry-run` on `move`, `fold`, `drop`, or `sync` (§8.3).
@@ -1947,8 +1949,8 @@ fn resolve_local_change(
         return Ok(cid);
     }
 
-    // Fallback to revset evaluation (e.g. `main@N`, `k..z`, etc.).
-    let ctx = EvalContext::new(repo).with_user(&caller.user_id);
+    // Fallback to revset evaluation (e.g. `main@N`, `main..@`, `k..z`, etc.).
+    let ctx = workspace_eval_context(daemon.local_store().as_ref(), repo, ws_id, &caller.user_id);
     let revs = eval_revset(daemon.local_store().as_ref(), &ctx, raw)?;
     let first = revs.first().ok_or_else(|| {
         WorkstationError::domain(
@@ -1994,7 +1996,7 @@ fn resolve_local_revision(
         let (_, tip) = read_change_tip(daemon.local_store().as_ref(), repo, &cid)?;
         return Ok(tip);
     }
-    let ctx = EvalContext::new(repo).with_user(&caller.user_id);
+    let ctx = workspace_eval_context(daemon.local_store().as_ref(), repo, ws_id, &caller.user_id);
     let revs = eval_revset(daemon.local_store().as_ref(), &ctx, trimmed)?;
     revs.into_iter().next().ok_or_else(|| {
         WorkstationError::domain(
@@ -2002,6 +2004,22 @@ fn resolve_local_revision(
             format!("target `{revset_str}` did not resolve to any revision"),
         )
     })
+}
+
+fn workspace_eval_context<'a>(
+    store: &dyn StoreBackend,
+    repo: &'a str,
+    ws_id: &str,
+    user_id: &'a str,
+) -> EvalContext<'a> {
+    let mut ctx = EvalContext::new(repo).with_user(user_id);
+    if let Ok((Some(cid), _)) = crate::daemon::read_ws_change_and_base(store, ws_id) {
+        ctx = ctx.with_current_change(cid);
+        if let Ok((_, tip)) = read_change_tip(store, repo, &cid) {
+            ctx = ctx.with_current_rev(tip);
+        }
+    }
+    ctx
 }
 
 /// `wot start [<revset>] [-m <msg>]`: snapshots `@`, creates a new change stacked on `<revset>`
@@ -2164,6 +2182,8 @@ pub async fn status_report(
         info.sparse_paths.is_some(),
         daemon.config().workstation.brain_addr.is_none(),
     );
+    let (_, cfg_warning) = crate::daemon::load_repo_scratch_paths_with_warning(&info.ws_root);
+    let warnings: Vec<String> = cfg_warning.into_iter().collect();
 
     Ok(WorkstationStatusReport {
         ws_id: ws_id.to_owned(),
@@ -2179,6 +2199,7 @@ pub async fn status_report(
         radar_warnings,
         connected,
         mode,
+        warnings,
     })
 }
 
@@ -5531,6 +5552,17 @@ pub async fn handle_ws_cmd(
                 )?;
                 Ok(serde_json::to_value(rep)?)
             } else {
+                if let (Some(_), _) =
+                    crate::daemon::read_ws_change_and_base(daemon.local_store().as_ref(), ws_id)?
+                {
+                    let _ = daemon.snapshot_working_copy(ws_id, caller)?;
+                }
+                let ctx = workspace_eval_context(
+                    daemon.local_store().as_ref(),
+                    &info.repo_id,
+                    ws_id,
+                    &caller.user_id,
+                );
                 let revset = args.get("revset").and_then(|v| v.as_str()).unwrap_or("@");
                 let file = args
                     .get("file")
@@ -5560,7 +5592,6 @@ pub async fn handle_ws_cmd(
                             base_expr,
                         )?);
                     } else {
-                        let ctx = EvalContext::new(&info.repo_id).with_user(&caller.user_id);
                         let revs = eval_revset(daemon.local_store().as_ref(), &ctx, base_expr)?;
                         if revs.is_empty() {
                             return Err(WorkstationError::domain(
@@ -5575,10 +5606,10 @@ pub async fn handle_ws_cmd(
                     exclude_main: shallow,
                     base_revs,
                 };
-                let rep = create_bundle_from_revset_with_opts(
+                let rep = create_bundle_from_revset_with_ctx(
                     &eng,
                     caller,
-                    &info.repo_id,
+                    &ctx,
                     revset,
                     Path::new(file),
                     None,

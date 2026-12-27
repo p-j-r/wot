@@ -130,7 +130,21 @@ pub fn create_bundle_from_revset_with_opts(
     opts: &BundleCreateOptions,
 ) -> Result<BundleCreateReport> {
     let ctx = EvalContext::new(repo).with_user(&caller.user_id);
-    let rev_ids = eval_revset(engine.store, &ctx, revset)?;
+    create_bundle_from_revset_with_ctx(engine, caller, &ctx, revset, out_path, signing_key, opts)
+}
+
+/// Like [`create_bundle_from_revset_with_opts`], evaluating `revset` with an explicit [`EvalContext`]
+/// (e.g., carrying workspace `@` revision/change context for `@`, `main..@`, or `parents(@)`).
+pub fn create_bundle_from_revset_with_ctx(
+    engine: &WotVcsEngine<'_>,
+    caller: &SessionContext,
+    ctx: &EvalContext<'_>,
+    revset: &str,
+    out_path: &Path,
+    signing_key: Option<&SigningKey>,
+    opts: &BundleCreateOptions,
+) -> Result<BundleCreateReport> {
+    let rev_ids = eval_revset(engine.store, ctx, revset)?;
     let mut cids = Vec::new();
     for rid in rev_ids {
         let rev = wot_merge::load_revision(engine.store, &rid)?;
@@ -140,7 +154,7 @@ pub fn create_bundle_from_revset_with_opts(
     }
     // Eval returns newest-first; reverse so stack parents appear before dependents.
     cids.reverse();
-    create_bundle_file_with_opts(engine, caller, repo, &cids, out_path, signing_key, opts)
+    create_bundle_file_with_opts(engine, caller, ctx.repo, &cids, out_path, signing_key, opts)
 }
 
 /// Load a `GRVBNDL1` bundle file and import its changes into `repo` (never directly onto `main`).

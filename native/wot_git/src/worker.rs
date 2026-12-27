@@ -367,7 +367,7 @@ pub fn dispatch_git_op(store: &dyn StoreBackend, h: &Value) -> Result<Value> {
             .and_then(|o| import_path(store, local_path(str_field(h, "url")?)?, &o))
             .map(|r| r.to_json()),
         "git_export" => export_options(h)
-            .and_then(|o| export(store, &o, Path::new(str_field(h, "target")?)))
+            .and_then(|o| export(store, &o, local_path(str_field(h, "target")?)?))
             .map(|r| r.to_json()),
         "git_read_map" => read_map(store, h),
         "git_write_map" => write_map(store, h),

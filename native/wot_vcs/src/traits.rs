@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -157,6 +158,8 @@ pub struct VcsConfig {
     pub radar_window_secs: u64,
     /// Optional allowlisted `https://` hosts permitted for remote API `git_import`/`git_export`.
     pub allowed_git_remote_hosts: Vec<String>,
+    /// Optional allowlisted absolute local directories permitted for live API `git_import`/`git_export`.
+    pub git_mirror_roots: Vec<PathBuf>,
 }
 
 impl Default for VcsConfig {
@@ -177,6 +180,7 @@ impl Default for VcsConfig {
             acl_epoch: 0,
             radar_window_secs: 3600,
             allowed_git_remote_hosts: Vec::new(),
+            git_mirror_roots: Vec::new(),
         }
     }
 }

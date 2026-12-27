@@ -1342,6 +1342,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let st_val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::St, serde_json::json!({})).await?;
             let gr_val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::Graph, serde_json::json!({})).await?;
+            emit_status_warnings_to_stderr(&st_val);
             if json_out {
                 print_json_value(
                     &serde_json::json!({
@@ -1405,6 +1406,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         Some(Commands::St) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::St, serde_json::json!({})).await?;
+            emit_status_warnings_to_stderr(&val);
             if json_out {
                 print_json_value(&val, fields_mask.as_deref());
             } else {
@@ -2120,18 +2122,11 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     out,
                 } => {
                     let raw_target = revset.or(rev).unwrap_or_else(|| "@".to_owned());
-                    let resolved_revset = if raw_target.trim() == "@" {
-                        resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, Some("@"))
-                            .await?
-                            .to_k_to_z()
-                    } else {
-                        raw_target
-                    };
                     (
                         false,
                         serde_json::json!({
                             "subaction": "create",
-                            "revset": resolved_revset,
+                            "revset": raw_target,
                             "shallow": shallow,
                             "base": base,
                             "file": out.to_string_lossy(),
@@ -5498,6 +5493,18 @@ where
         print_json_value(val, fields);
     } else {
         println!("{}", msg_fn(val));
+    }
+}
+
+fn emit_status_warnings_to_stderr(val: &serde_json::Value) {
+    if let Some(arr) = val.get("warnings").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(w) = item.as_str()
+                && !w.is_empty()
+            {
+                eprintln!("warning: {w}");
+            }
+        }
     }
 }
 
