@@ -1,25 +1,40 @@
-# Wot — Local-First, Content-Addressed Version Control
+# Wot
 
-Wot is a local-first, content-addressed version control system built for both humans and AI agents. It replaces Git for daily development with zero colocated `.git` directory, zero staging ceremony, stable `k..z` change IDs, effortless change stacking, instant local `undo`/`redo`, and optional team-wide speculative landing trains and remote build caching.
+**Local-first, content-addressed version control built for humans and AI agents.**
 
-- **Zero `.git` & zero mutating Git verbs:** Wot workspaces are marked by `.wot-ws/workspace.toml` and snapshot your working tree automatically—no `clone`, `add`, `checkout`, or `stash` steps.
-- **Stable `k..z` change IDs & stacks:** Every change has a random-first UUID displayed as an unambiguous `k..z` prefix (such as `kmqw`) that stays constant as you describe, split, fold, or move stacked changes.
-- **Reversible operation journal:** `wot undo`, `wot redo`, and `wot history --restore <op_id>` restore local workspace states cleanly without rewriting shared `main@N` history.
-- **Standalone or connected:** Work completely offline on a single repository (`wot open --plain`), or connect to a central brain (`wotd`) and remote build cluster (`wot-node`) for team sync, code review, collision radar, checks, and landing trains.
-- **Agent-native by design:** Built-in `--json` output, deterministic exit codes (`0..=5`), 3-part actionable errors, scoped delegation tokens (`wot token`), and `wot-git-shim` for read-only build-script compatibility.
+[![CI](https://github.com/p-j-r/wot/actions/workflows/ci.yml/badge.svg)](https://github.com/p-j-r/wot/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
+Wot replaces Git for daily development with zero colocated `.git` directory, zero staging ceremony, stable `k..z` change IDs, effortless stacked changes, instant reversible `undo`/`redo`, and native structural code search, architecture mapping, and blast-radius analysis.
+
+Start offline in seconds on a single repository (`wot open --plain`), or connect to a central Erlang/OTP + Rust brain (`wotd` + `wot-engine`), optional Web Forge (`wot-web`), and sandboxed remote build nodes (`wot-node`) for team sync, live collision radar, inline reviews, and speculative landing trains.
 
 ---
 
-## Quick Install (End-User Only — Zero Erlang/OTP Required)
+## Why Wot?
 
-The `wot` client binary bundles the CLI, terminal UI (`ratatui`), `--plain` local mode, and auto-started local daemon (`wot _daemon`) with no runtime dependency on Erlang/OTP, `wotd`, `wot-engine`, `wot-git`, or `wot-node`.
+- **Zero `.git` & zero mutating Git verbs:** Workspaces are marked by `.wot-ws/workspace.toml` and snapshot edits automatically into `@`—no `clone`, `add`, `checkout`, or `stash`. Honors `.gitignore`, `.wotignore` (including `!negation` overrides), `.git/info/exclude`, OS/editor scratch defaults, and `~/.gitconfig` identity fallback.
+- **Stable `k..z` change IDs & stacked diffs:** Every change carries a random-first UUIDv7 ID rendered as a short, unambiguous `k..z` prefix (such as `kmqw`) that stays constant across `start`, `desc`, `split`, `fold`, `move`, and `submit --stack`, with consistent `-r`/`--rev` targeting.
+- **Reversible operation journal & viewpoint-neutral conflicts:** `wot undo`, `wot redo` (with `--dry-run` and lazy coalesced snapshotting of unsaved edits), `wot history --restore <op_id>`, `wot checkpoint`, and `wot recover` restore local states cleanly without rewriting shared `main@N` history. Conflicts use explicit `your change:` / `base:` / `incoming:` labels.
+- **Native codebase map, code graph & blast radius:** Built-in pure-Rust structural `LangSpec` scanner (Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C/C++, and Erlang — zero C/C++ FFI) plus canonical `.scip` protobuf ingestion (`wot symbols --ingest`), trigram search with live `@` overlay (`wot search`), hierarchical architecture overview (`wot inspect --map`), ACL-isolated 4-tier impact analysis and shortest paths fused with `wot_radar` collision warnings (`wot inspect --impact`), and affected check preview (`wot check --affected --dry-run`). `wot graph` stays dedicated strictly to your change-stack and `main@N` revision DAG.
+- **Agent-native by design:** Built-in `wot schema` and `wot guide` self-discovery, global `--json` with `--fields` / `--raw-fields` projection, deterministic exit codes (`0..=5`), 3-part actionable errors ending with a single `Run:` command, narrowed `WOT_AGENT_TOKEN` delegation sessions (`wot token`) verified against the brain, and lock-free read-only `wot-git-shim` (via `.wot-ws/shim-state.json`, `WOT_*` env vars, and `$TMPDIR`/scratch passthrough for `vergen`, `shadow-rs`, `git-version`, and `go build`).
+- **Central brain, speculative landing trains & optional Web Forge:** Central `wotd` (Erlang/OTP clustering via `ra` with only 3 Hex deps: `telemetry`, `tomerl`, `ra`) pairs with dual-plane `wot-engine` (`--read-sock` MVCC snapshot reads + chunked `> 1 MiB` write-plane sync), `wot_radar` collision warnings, Mode A/B speculative landing trains with cumulative culprit bisection, unified `#num` `issue`/`discuss` threads with CAS `attach`, and an optional isolated `wot-web` HTTP/2 + TLS 1.3 + SSE gateway supporting FIDO2 WebAuthn passkeys (`wot auth web`) and opt-in S3/R2 `AES-256-GCM` encrypted media (`wot kek`).
+- **Remote build cluster, Git bridge & integrity:** `wot-node` + `wot-sandbox-exec` (macOS Seatbelt, Linux `bwrap` + Landlock + seccomp, Windows isolation) with CoW workspaces (APFS `clonefile`, Linux `FICLONE`, Windows ReFS block cloning), shared `sccache` + REAPI v2 caching, bidirectional Git SHA-1 (`sha1dc` collision-hardened) and Git SHA-256 bridge (`wot-git`), offline `GRVBNDL1` bundles (`--shallow`, `--base`, `--allow-unrelated`), `wot verify` (`git fsck` equivalent), and physical cryptographic purge (`wot admin purge`).
+- **Cross-platform:** First-class support across Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`, including ReFS Dev Drive block cloning + NTFS fallback, named-pipe SID authentication, reserved-filename guards, and PowerShell installer/completions).
 
-### Option 1: Prebuilt `wot-client` Archive (`install.sh` on Linux/macOS, `install.ps1` on Windows)
+---
+
+## Quick Install (Client Only — Zero Erlang/OTP Required)
+
+The `wot` client binary bundles the CLI, terminal UI (`ratatui`), `--plain` local mode, and auto-started local daemon (`wot _daemon`) with **no runtime dependency** on Erlang/OTP, Node.js, `wotd`, `wot-engine`, `wot-git`, or `wot-node`.
+
+### Option 1: Prebuilt `wot-client` Archive (`install.sh` / `install.ps1`)
 
 ```bash
 # Linux / macOS:
 curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
-# Or run from a local checkout / downloaded archive:
+
+# Or run from a local checkout or downloaded archive:
 ./install.sh
 ./install.sh --from-archive wot-client-*.tar.gz --prefix ~/.local
 ```
@@ -27,93 +42,170 @@ curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
 ```powershell
 # Windows (PowerShell):
 irm https://raw.githubusercontent.com/p-j-r/wot/main/install.ps1 | iex
-# Or install from a downloaded .zip archive / custom prefix:
+
+# Or install from a downloaded .zip archive or custom prefix:
 .\install.ps1 -FromArchive wot-client-*.zip -Prefix "$env:LOCALAPPDATA\wot"
 ```
 
-Verifies the archive SHA-256 checksum and installs `wot` (`wot.exe`), `wot-git-shim` (`wot-git-shim.exe`), shell completions (`bash`, `zsh`, `fish`, `powershell`), and roff manpages. See [`install.sh`](install.sh) and [`install.ps1`](install.ps1) for all flags (`--version`/`-Version`, `--no-completions`/`-NoCompletions`, `--dry-run`/`-DryRun`).
+Both installers verify the archive SHA-256 checksum and install `wot` (`wot.exe`), `wot-git-shim` (`wot-git-shim.exe`), shell completions (`bash`, `zsh`, `fish`, `powershell`), and roff manpages. See [`install.sh`](install.sh) and [`install.ps1`](install.ps1) for flags (`--version`/`-Version`, `--no-completions`/`-NoCompletions`, `--dry-run`/`-DryRun`).
 
-### Option 2: Cargo, GitHub Releases & Homebrew Formula
+### Option 2: Cargo, GitHub Releases & Homebrew
 
 - **Cargo:** `cargo install --git https://github.com/p-j-r/wot wot_cli`
-- **GitHub Releases:** Download prebuilt archives for Linux (`x86_64`, `aarch64`), macOS (`x86_64`, `aarch64`), and Windows (`x86_64`) from [GitHub Releases](https://github.com/p-j-r/wot/releases).
-- **Homebrew:** [`packaging/homebrew/wot.rb`](packaging/homebrew/wot.rb) provides the Homebrew formula for the `wot-client` release tarballs on macOS and Linux.
+- **GitHub Releases:** Download prebuilt `wot-client`, `wot-server`, `wot-node`, `wot-web`, `wot-web-ui`, and VSCodium `.vsix` archives from [GitHub Releases](https://github.com/p-j-r/wot/releases).
+- **Homebrew:** [`packaging/homebrew/wot.rb`](packaging/homebrew/wot.rb) provides the Homebrew formula for `wot-client` release tarballs on macOS and Linux.
 
 ### Option 3: Build Just the CLI from Source
 
-Requires only a stable Rust toolchain (`rustc`/`cargo`); does not compile `wot-engine`, `wot-git`, `wot-node`, `wot-sandbox-exec`, or Erlang/OTP:
+Requires only a stable Rust toolchain (`rustc`/`cargo`); does not build `wot-engine`, `wot-git`, `wot-node`, `wot-sandbox-exec`, `wot-web`, or Erlang/OTP:
 
 ```bash
-make install-cli                # Installs wot, wot-git-shim, completions, and manpages to ~/.local
-# Or install binaries only via Cargo:
+make install-cli                  # Installs wot, wot-git-shim, completions, and manpages to ~/.local
+# Or binaries only via Cargo:
 cargo install --path native/wot_cli
 ```
 
 ---
 
-## 60-Second Quickstart (`--plain` Local Mode)
+## 60-Second Quickstart
 
-Start a standalone repository workspace immediately—no server setup required:
+### Standalone Local Mode (`--plain`)
+
+Start immediately on any project—no server setup required:
 
 ```bash
 # 1. Create and enter a standalone local workspace
 wot open --plain my-repo
 cd my-repo
 
-# 2. Check status (or run bare `wot` for full overview + graph)
+# 2. Check status (or run bare `wot` for full overview + stack graph)
 wot st
 
-# 3. Edit files — working copy changes snapshot automatically into `@`
+# 3. Edit files — working-copy edits snapshot automatically into `@`
 printf 'pub fn greet() -> &'\''static str { "hello wot" }\n' > lib.rs
 wot desc -m "feat: add greeting helper"
 
-# 4. Stack a second change on top of the first
+# 4. Stack a second change on top of `@`
 wot start -m "test: cover greeting helper"
 printf '#[test] fn works() {}\n' > lib_test.rs
 
-# 5. Inspect diffs and the stack graph
-wot diff
+# 5. Inspect summary stats, diffs, and the stack graph
+wot diff --stat
 wot graph
 
-# 6. Undo / redo workspace operations safely
+# 6. Preview and perform reversible undo / redo
+wot undo --dry-run
 wot undo
 wot redo
 ```
 
-When working against a team brain (`wotd`), authenticate once with `wot auth login`, open a workspace with `wot open <repo> [--local-full | --sparse --paths <dir>]`, sync with `wot sync`, and land your change or stack with:
+### Codebase Orientation & Impact Analysis
 
 ```bash
-wot submit           # Submit `@` to the landing train
-wot submit --stack   # Submit the entire open ancestor stack
+wot inspect --map                               # Architecture map (packages, owners, languages)
+wot search "greet"                              # Trigram code search + live `@` overlay
+wot symbols "greet" --prefix                    # Definition/reference symbols (`wot symbols --ingest` for SCIP)
+wot inspect --impact -s greet -p lib.rs         # Transitive blast radius + `wot_radar` collision warnings
+wot check --affected --dry-run                  # Preview affected packages and checks offline
+```
+
+### Connected Team Mode (`wotd`)
+
+```bash
+wot auth login                                  # Authenticate via Ed25519 / FIDO2 SSH key (or `wot auth web`)
+wot open <repo> [--local-full | --sparse --paths <dir>]
+wot sync                                        # Sync changes and `main@N` with the central brain
+wot submit --stack                              # Submit `@` or an entire open ancestor stack to the landing train
 ```
 
 ---
 
-## Machine-Readable Discovery (AI Agents & Tooling)
+## CLI Overview
 
-If you are an AI agent, editor plugin, or automation script operating inside a Wot workspace, start with structured discovery rather than guessing flags:
+`wot` organizes all 53 visible subcommands into seven categories (identical between `wot --help` and `wot -h`):
 
-```bash
-wot schema --json                  # Machine-readable command, flag, and exit-code schema
-wot guide --topic agent --json     # Agent workflow, safety rules, and workspace mode guide
-wot guide --topic code --json      # Architecture map, search, symbols, and blast-radius guide
-```
-
-See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`llms.txt`](llms.txt) for direct agent onboarding contracts.
-
-### Key Highlights
-- **Native Codebase Map, Search, Symbols & Impact:** Orient instantly and check blast radius locally or against the brain with `wot inspect --map`, `wot inspect --impact`, `wot search`, `wot symbols` (`--prefix`, `--ingest`), and `wot check --affected --dry-run`—keeping `wot graph` strictly dedicated to the change-stack and `main@N` revision DAG.
-- **Ignore & Identity Defaults:** Honors `.gitignore`, `.wotignore` (including `!negation` overrides), `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), with identity falling back from `WOT_USER_NAME`/`WOT_USER_EMAIL` and `~/.config/wot/workstation.toml` to `~/.gitconfig`.
-- **Safe Editing & Recovery:** Consistent `-r`/`--rev` across commands, `wot split -m` without copying descriptions, `wot undo`/`redo --dry-run` (with automatic unsaved working-copy snapshotting), `wot recover --list` / `<rev>` for superseded revisions, `wot inspect` on local workspaces offline, `wot bundle import --allow-unrelated`, and lock-free `wot-git-shim` metadata via `.wot-ws/shim-state.json`.
+| Category | Subcommands |
+| :--- | :--- |
+| **Workspace & Editing** | `open`, `start`, `switch`, `st`, `diff`, `desc`, `resolve`, `undo`, `redo`, `recover`, `history`, `checkpoint` |
+| **Stacks & Graph** | `graph` (`log`), `split`, `fold`, `move`, `drop`, `inspect`, `radar` |
+| **Code Search & Symbols** | `search`, `symbols` |
+| **Review, Checks & Landing** | `build`, `check`, `submit`, `review`, `comment`, `issue`, `discuss`, `attach`, `approve`, `handoff` |
+| **Sync, Auth & Offline** | `auth`, `sync`, `bundle`, `token`, `export-name`, `pin`, `unpin` |
+| **Admin / Owner Only** | `admin` (`machine`, `user`, `purge`, `kek`, `flaky`, `release`, `git`) |
+| **Setup & Diagnostics** | `verify`, `watch`, `prompt`, `completions`, `manpages`, `schema`, `guide` |
 
 ---
 
-## Documentation & Audience Map
+## AI Agents & Machine-Readable Discovery
 
-| Audience | What You Need | Guide & References |
+AI agents, editor plugins, and CI automation can query Wot's live contract without guessing flags or opening interactive prompts:
+
+```bash
+wot schema --json                  # Full CLI catalog, workspace discovery, exit codes & API topics
+wot schema --api forge --json      # Protocol schemas (rpc, batch, events, errors, forge, media, auth)
+wot guide --topic agent --json     # Agent workflow, safety invariants, and `--plain` / `--sparse` rules
+wot guide --topic code --json      # Architecture map, search, symbol, and blast-radius guide
+```
+
+- Pass `--json` globally together with `--fields <MASK>` (or `--raw-fields`) to project minimal payloads while preserving pagination/coverage envelope fields (`truncated`, `truncation_reason`, `next_cursor`, `coverage`).
+- Exit codes are deterministic across commands (`0` ok, `1` conflict/actionable error, `2` usage/CLI error, `3` auth/ACL/agent refusal, `4` CAS/stale revision mismatch, `5` network/brain unreachable).
+- Delegated agent sessions (`WOT_AGENT_TOKEN`) are verified locally or live against the brain, restricted strictly to their grant envelope, and refused on human-owner/admin actions (`exit 3`).
+
+See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), and [`llms.txt`](llms.txt) for full onboarding specs.
+
+---
+
+## Architecture & Component Separation
+
+Each deployable piece is isolated so end users, agents, operators, and contributors only install or run what belongs to their role:
+
+| Component | Binaries / Artifacts | Audience & Runtime Dependencies |
 | :--- | :--- | :--- |
-| **Human Developers** | Daily stack workflows, conflict resolution (`your change:` / `base:` / `incoming:`), `undo`/`redo --dry-run`, `recover`, offline bundles, shell prompt | [`docs/user-guide.md`](docs/user-guide.md) |
-| **IDE Users** | Gutter hunks, inline blame, hunk revert, and `wot_radar` collision warnings over `scm-server` | [`ide/vscodium-wot/README.md`](ide/vscodium-wot/README.md), [`ide/neovim-wot/README.md`](ide/neovim-wot/README.md) |
-| **AI Agents & Automation** | `wot schema`, `--json` loop, exit codes `0..=5`, `WOT_AGENT_TOKEN` boundaries, `wot-git-shim`, grant/event bridge | [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`llms.txt`](llms.txt) |
-| **Server & Build-Cluster Operators** | Deploying `wot-server` (`wotd` + `wot-engine` + `wot-git`) and pairing `wot-node` + `wot-sandbox-exec` runners | [`docs/operator-guide.md`](docs/operator-guide.md) |
-| **Contributors & Monorepo Devs** | Rust + Erlang architecture, `Makefile` test/lint/perf suites, Git corpus coverage, design decisions | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`DECISIONS.md`](DECISIONS.md), [`FEATURES.md`](FEATURES.md) |
+| **`wot-client`** | `wot`, `wot-git-shim`, completions, manpages | **Humans & AI agents.** Single self-contained Rust CLI + `ratatui` TUI + `wot _daemon`. Zero Erlang/OTP or Node.js. |
+| **`wot-server`** | `wotd` (Erlang/OTP release), `wot-engine`, `wot-git` | **Brain operators.** Authoritative `fjall` + BLAKE3/Bao pack store, `ra` Raft sharded refs, ACLs, landing train, and `--read-sock` MVCC read plane. |
+| **`wot-web` + `wot-web-ui`** *(optional)* | `wot-web`, signed `web/dist/` static bundle | **Web Forge operators.** Isolated Rust HTTP/2 + TLS 1.3 + SSE gateway (FIDO2 WebAuthn + opt-in S3/R2 `AES-256-GCM` media). |
+| **`wot-node`** *(optional)* | `wot-node`, `wot-sandbox-exec` | **Build-cluster operators.** Sandboxed remote checks, CoW clone isolation, shared `sccache`, and REAPI v2 action cache. |
+| **IDE Plugins** *(optional)* | `ide/vscodium-wot`, `ide/neovim-wot` | **Editor users.** Gutter hunks, inline blame, hunk revert, and `wot_radar` collision warnings over `scm.sock` / Windows named pipe. |
+
+---
+
+## Measured Performance Snapshot
+
+All numbers below are from release-mode measurements recorded in [`DECISIONS.md`](DECISIONS.md) (hardware, OS, and Git-comparison tradeoffs are documented there and in [`test/perf/README.md`](test/perf/README.md)):
+
+- **10 concurrent CoW workspaces** (500 files / 10 MiB, macOS APFS): **`659.49 ms`** wall time and **`20.01 MiB`** APFS physical disk — **1.91x faster** and **10.0x less physical disk** than 10 `git clone`s (`1260.73 ms` / `200.85 MiB`), and **1.32x faster** and **6.0x less physical disk** than `git worktree` (`870.70 ms` / `120.34 MiB`).
+- **`wot prompt` (`100K` files, `--release`):** **`0.037 ms`** direct binary read `p99` (`4.11 ms` warm subprocess `p99`, within the `<= 5 ms` interactive prompt budget).
+- **Workspace status scan (`100K` files, 10-core macOS APFS):** **`~158 ms`** clean / **`~261 ms`** single-edit full verification via thresholded parallel scan and incremental tree snapshots (`6.26 ms` `p99` under `notify`-narrowed dirty hints).
+- **Native code search & blast radius (`1,500` files / `30` packages, `--release`, `p50`):** `wot search` **`65.86 ms`**, `wot inspect --map --detail brief` **`75.31 ms`**, `wot symbols --prefix` **`80.95 ms`**, `wot inspect --impact --depth 3` **`105.98 ms`**.
+
+---
+
+## Testing & Verification
+
+Wot includes Rust unit/integration/property suites, Erlang Common Test + PropEr + Dialyzer checks, a `prove`-driven TAP shell suite modeled after Git's `t/` suite, upstream Git round-trip corpus tests, and scaled performance benchmarks:
+
+```bash
+make test-rust         # Run the 17-crate Rust workspace tests (--release)
+make test-erlang       # Compile and run Erlang/OTP Common Test suites
+make test-t            # Run TAP shell suites (test/t/t[0-9]*.sh)
+make test-git-compat   # Run upstream Git import/export/verify round-trip corpus
+make lint              # cargo clippy (-D warnings) + rebar3 dialyzer
+make perf-quick        # Run quick performance comparison smoke suite
+make test-web          # Optional: run wot_web security tests + web/ unit tests
+```
+
+See [`test/t/GIT_COVERAGE.md`](test/t/GIT_COVERAGE.md), [`test/git-compat/README.md`](test/git-compat/README.md), [`test/perf/README.md`](test/perf/README.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) for details.
+
+---
+
+## Documentation & License
+
+| Audience | What You Need | Guides & References |
+| :--- | :--- | :--- |
+| **Human Developers** | Daily stacks, `-r`/`--rev`, conflicts (`your change:` / `base:` / `incoming:`), `undo`/`redo`/`recover`, offline bundles, `wot-git-shim` | [`docs/user-guide.md`](docs/user-guide.md) |
+| **IDE Users** | VSCodium/VS Code & Neovim gutter hunks, inline blame, and live collision radar | [`ide/vscodium-wot/README.md`](ide/vscodium-wot/README.md), [`ide/neovim-wot/README.md`](ide/neovim-wot/README.md) |
+| **AI Agents & Automation** | `wot schema`, `wot guide`, `--json` / `--fields`, exit codes `0..=5`, `WOT_AGENT_TOKEN`, grant/event bridge | [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`llms.txt`](llms.txt) |
+| **Server, Web & Build Admins** | Deploying `wot-server` (`wotd` + `wot-engine` + `wot-git`), `wot-web`, and pairing `wot-node` + `wot-sandbox-exec` | [`docs/operator-guide.md`](docs/operator-guide.md), [`WOT_WEB_FORGE_SPEC.md`](WOT_WEB_FORGE_SPEC.md) |
+| **Contributors** | 17-crate Rust + Erlang/OTP monorepo structure, `Makefile` targets, design decisions, and separation boundaries | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`DECISIONS.md`](DECISIONS.md), [`FEATURES.md`](FEATURES.md) |
+
+Dual-licensed under [`MIT`](LICENSE-MIT) or [`Apache-2.0`](LICENSE-APACHE), at your option.
