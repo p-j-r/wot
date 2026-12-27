@@ -6,6 +6,8 @@
 //! - `kind = 4` (`pkg_graph`): G3 root manifests + G5 lockfiles (`--affected` with 0 false negatives & minimal `input_root`)
 //! - `kind = 5` (`owners`): `OWNERS` prefix tree, `.wot/config.toml` settings, `acls.toml`
 //! - `kind = 6` (`scip`): Structured G8 SCIP symbol index (Rust & TypeScript extractor + `.scip` binary protobuf ingestion)
+//! - `kind = 7` (`check_runs`): Stored check run outcomes keyed by `change_id(16) | rev(32)`
+//! - `kind = 8` (`code_graph`): Structural code graph fragments, checkpoints, deltas, and snapshots
 //! - `kind = 255` (`"seq"`): Atomic `derived_seq_u64` watermark & `derive_fence_timeout_ms = 250` fence helpers
 
 use std::collections::{BTreeMap, HashMap};
@@ -21,7 +23,9 @@ use wot_store::{BatchOp, KvPartition, StoreBackend, StoreError, WriteBatch};
 
 pub mod ancestry;
 pub mod blame;
+pub mod code_graph;
 pub mod history;
+pub mod lang_scan;
 pub mod owners;
 pub mod pkg_graph;
 pub mod scip;
@@ -31,12 +35,36 @@ pub use ancestry::{
     read_ancestry_record, stage_ancestry_for_revision,
 };
 pub use blame::{
-    BlameLine, MAX_BLAME_FILE_BYTES, MAX_BLAME_RANGE_LINES, blame_at_main_seq, blame_at_revision,
-    blame_cache_key, purge_blame_cache, slice_blame_lines,
+    BlameLine, MAX_BLAME_FILE_BYTES, MAX_BLAME_RANGE_LINES, blame_at_main_seq,
+    blame_at_main_seq_with_mode, blame_at_revision, blame_at_revision_with_mode, blame_cache_key,
+    purge_blame_cache, slice_blame_lines,
+};
+pub use code_graph::{
+    CODE_GRAPH_CHECKPOINT_INTERVAL, CODE_GRAPH_SCHEMA_VER, COLD_INDEX_DEADLINE_MS, CanonicalNodeId,
+    DEFAULT_BUDGET_TOKENS, DEFAULT_DEADLINE_MS, DEFAULT_IMPACT_DEPTH, DEFAULT_MAP_DEPTH,
+    DEFAULT_MAX_NODES, DirLanguageCensus, DirLanguageCensusEntry, EdgeConfidence, FileGraphBucket,
+    FileGraphEntry, GraphLandingDelta, GraphMeta, HARD_MAX_BUDGET_TOKENS, HARD_MAX_NODES,
+    HUB_DAMPEN_THRESHOLD, ImpactDirection, ImpactEdge, ImpactNode, ImpactOptions, ImpactPath,
+    ImpactResult, MAX_EDGES_PER_NODE, MAX_IMPORT_CHAIN_DEPTH, MAX_TRAVERSAL_DEPTH, MapCheckSummary,
+    MapDetail, MapHubEntry, MapOwnersSummary, MapPackageSummary, MapStructuralDiff, NodeKind,
+    PkgOwnersSnapshot, PurgeDerivedReport, REF_TOKEN_HUB_CAP, RefTokenBucket, RefTokenEntry,
+    RepoMapOptions, RepoMapResult, SAME_PKG_CANDIDATE_CAP, backfill_code_graph_checkpoint,
+    blob_fragment_key, build_repo_map, compute_impact, compute_manifest_tree_hash,
+    file_graph_bucket_key, file_graph_bucket_key_by_hash, file_graph_ckpt_prefix,
+    graph_landing_delta_key, graph_meta_key, is_snapshot_input_path,
+    load_or_build_pkg_owners_snapshot, object_reaches_purged, pkg_owners_snapshot_key,
+    purge_code_graph_and_scip_for_blobs, read_graph_meta, ref_token_bucket_key,
+    ref_token_bucket_key_by_hash, ref_token_ckpt_prefix, tightest_package_for_path,
 };
 pub use history::{
     blake3_trunc8, compute_touched_paths_for_landing, decode_history_seqs, encode_history_seqs,
     get_path_history, history_key, stage_history_for_landing,
+};
+pub use lang_scan::{
+    BLOB_FRAGMENT_SCHEMA_VER, BlobFragment, DefFrag, EdgeKind, ImportFrag, ImportItem, ImportKind,
+    LangId, MAX_AVG_LINE_LEN, MAX_BLOB_SCAN_MS, MAX_GRAPH_BLOB_BYTES, MAX_NESTING_DEPTH,
+    ParseStatus, RefFrag, RefKind, RelFrag, SKIP_DIRS, Visibility, hydrate_signature_span,
+    is_skip_dir_name, path_in_skip_dir, scan_blob_fragment, scan_blob_fragment_with_cap,
 };
 pub use owners::{
     AccessSection, AclConfig, AclRule, AutoApprovePolicy, ChecksSection, OwnersDecision, OwnersMap,
@@ -50,11 +78,16 @@ pub use pkg_graph::{
     read_ratified_checks_at_main_tip, resolve_check_target_packages, stage_pkg_graph,
 };
 pub use scip::{
-    SCIP_ROLE_DEFINITION_BIT, ScipRevIndex, SymbolKind, SymbolRecord, SymbolRole,
-    build_scip_index_from_sources, build_scip_index_from_tree, encode_scip_protobuf_bytes,
-    ingest_scip_binary_for_rev, load_or_build_scip_index, parse_scip_protobuf_bytes,
-    scip_file_shard_key, scip_index_key, scip_manifest_key, scip_symbol_shard_key, symbols,
-    symbols_with_acl,
+    ParsedScipExt, SCIP_EXT_SCHEMA_VER, SCIP_ROLE_DEFINITION_BIT, ScipExtFileEntry,
+    ScipExtProtoDoc, ScipExtShard, ScipIngestReport, ScipRecV2, ScipRelEdge, ScipRevIndex,
+    SymbolHit, SymbolKind, SymbolQueryOptions, SymbolQueryResult, SymbolRecord, SymbolRole,
+    build_scip_index_from_sources, build_scip_index_from_tree,
+    build_scip_index_from_tree_filtered, encode_scip_protobuf_bytes, encode_scip_protobuf_ext,
+    hydrate_symbol_signature, ingest_scip_binary_for_rev, ingest_scip_ext_for_rev,
+    load_or_build_scip_index, load_or_build_scip_index_with_mode, parse_scip_protobuf_bytes,
+    parse_scip_protobuf_ext, query_symbols_extended, scip_ext_shard_key,
+    scip_ext_shard_key_by_hash, scip_ext_shard_prefix, scip_file_shard_key, scip_index_key,
+    scip_manifest_key, scip_symbol_shard_key, symbols, symbols_with_acl, symbols_with_filter,
 };
 
 // ── §20.1 `KvPartition::Derived` Kind Discriminants & Constants ─────────────
@@ -73,6 +106,10 @@ pub const DERIVED_KIND_PKG_GRAPH: u8 = 4;
 pub const DERIVED_KIND_OWNERS: u8 = 5;
 /// `kind = 6` (`subkey = rev(32)`): `.scip` symbol index.
 pub const DERIVED_KIND_SCIP: u8 = 6;
+/// `kind = 7` (`subkey = change_id(16) | rev(32)`): stored check run outcomes.
+pub const DERIVED_KIND_CHECK_RUNS: u8 = 7;
+/// `kind = 8` (`0x01..0x07` subkeys): structural code graph & `.scip` extension shards.
+pub const DERIVED_KIND_CODE_GRAPH: u8 = 8;
 /// `kind = 255` (`subkey = "seq"`): `derived_seq_u64` watermark.
 pub const DERIVED_KIND_SEQ: u8 = 255;
 
@@ -253,6 +290,7 @@ pub fn derive_step(
 
     let mut batch = WriteBatch::new();
     let mut ancestry_cache: HashMap<ObjectId, AncestryRecord> = HashMap::new();
+    let mut frag_cache: HashMap<ObjectId, BlobFragment> = HashMap::new();
     let mut pending_history: BTreeMap<Vec<u8>, Vec<u64>> = BTreeMap::new();
     let mut need_pkg_graph = current == 0
         || store
@@ -262,6 +300,7 @@ pub fn derive_step(
         || store
             .kv_get(KvPartition::Derived, &owners_map_key(repo))?
             .is_none();
+    let mut need_pkg_owners_snapshot = current == 0 || need_pkg_graph || need_owners_map;
     let mut last_tree_id: Option<ObjectId> = None;
 
     for seq in (current + 1)..=target_main_seq {
@@ -299,10 +338,22 @@ pub fn derive_step(
 
         if touched.iter().any(|p| is_manifest_or_lockfile_path(p)) {
             need_pkg_graph = true;
+            need_pkg_owners_snapshot = true;
         }
         if touched.iter().any(|p| is_owners_or_config_path(p)) {
             need_owners_map = true;
+            need_pkg_owners_snapshot = true;
         }
+        if touched
+            .iter()
+            .any(|p| std::str::from_utf8(p).is_ok_and(code_graph::is_snapshot_input_path))
+        {
+            need_pkg_owners_snapshot = true;
+        }
+
+        // Compute structural blob diff ONCE per landing for both `kind = 3` (trigram) and `kind = 8` (code graph).
+        let mut blob_diff = BTreeMap::new();
+        diff_tree_blobs(store, prev_tree_opt.as_ref(), Some(&entry.tree_id), "", &mut blob_diff)?;
 
         // 3. Trigram search delta / every-100-landings checkpoint (`kind = 3`)
         stage_trigram_sync_step(
@@ -311,9 +362,23 @@ pub fn derive_step(
             repo,
             seq,
             entry.revision_id,
+            &entry.tree_id,
+            &blob_diff,
+        )?;
+
+        // 4. Structural code graph incremental delta / checkpoint (`kind = 8`: `0x01`, `0x02`, `0x03`, `0x04`, `0x07`)
+        if code_graph::stage_code_graph_step(
+            store,
+            &mut batch,
+            repo,
+            seq,
             prev_tree_opt.as_ref(),
             &entry.tree_id,
-        )?;
+            &blob_diff,
+            &mut frag_cache,
+        )? {
+            need_pkg_owners_snapshot = true;
+        }
 
         prev_tree_opt = Some(entry.tree_id);
         last_tree_id = Some(entry.tree_id);
@@ -329,6 +394,9 @@ pub fn derive_step(
         }
         if need_owners_map {
             stage_owners_map(store, &mut batch, repo, &final_tree)?;
+        }
+        if need_pkg_owners_snapshot {
+            code_graph::stage_pkg_owners_snapshot(store, &mut batch, repo, &final_tree)?;
         }
     }
 
@@ -351,8 +419,8 @@ fn stage_trigram_sync_step(
     repo: &str,
     main_seq: u64,
     rev_id: ObjectId,
-    prev_tree_id: Option<&ObjectId>,
     new_tree_id: &ObjectId,
+    diff: &BTreeMap<String, Option<ObjectId>>,
 ) -> Result<(), DerivedError> {
     if main_seq > 0 && main_seq.is_multiple_of(TRIGRAM_CHECKPOINT_INTERVAL) {
         // Drop any earlier trigram ops (`0x00`/`0x01`/`0x02`, or `0x03|s` with `s <= main_seq`) staged
@@ -451,14 +519,11 @@ fn stage_trigram_sync_step(
         );
     } else {
         // Incremental delta `0x03 | main_seq_u64_be(8)`
-        let mut diff = BTreeMap::new();
-        diff_tree_blobs(store, prev_tree_id, Some(new_tree_id), "", &mut diff)?;
-
         let mut upserts = Vec::new();
         let mut removals = Vec::new();
         for (path, opt_blob) in diff {
             match opt_blob {
-                Some(blob_id) => match load_trigram_eligible_blob(store, &blob_id)? {
+                Some(blob_id) => match load_trigram_eligible_blob(store, blob_id)? {
                     Some(text) => {
                         let tris = extract_sorted_trigrams(text.as_bytes());
                         let mut packed = Vec::with_capacity(tris.len() * 3);
@@ -471,9 +536,9 @@ fn stage_trigram_sync_step(
                         um.insert(2, CborValue::bytes(packed));
                         upserts.push(um.into_value());
                     }
-                    None => removals.push(CborValue::text(path)),
+                    None => removals.push(CborValue::text(path.as_str())),
                 },
-                None => removals.push(CborValue::text(path)),
+                None => removals.push(CborValue::text(path.as_str())),
             }
         }
 
@@ -783,6 +848,190 @@ pub fn scan_repo_main_seqs(
     Ok(out)
 }
 
+/// Dirty workspace overlay entry from `KvPartition::WsRec` key `5` (evaluated strictly in memory).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsOverlayFile {
+    /// File or executable entry backed by an existing non-purged CAS `ObjectId`.
+    Blob { kind: EntryKind, blob_id: ObjectId },
+    /// File or executable entry holding uncommitted inline bytes.
+    Inline { kind: EntryKind, bytes: Vec<u8> },
+}
+
+/// Resolved base revision (`None` for `main@0` or `ws` with `base_rev == ObjectId::ZERO`)
+/// plus any uncommitted `WsRec` key `5` dirty overlays (`path -> Some(WsOverlayFile)` or `None` tombstone).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAtOverlay {
+    pub base_rev: Option<ObjectId>,
+    pub overlay: BTreeMap<String, Option<WsOverlayFile>>,
+}
+
+/// Resolve an `AtSelector` alongside uncommitted `WsRec` key `5` dirty overlays without writing to `store`.
+pub fn resolve_at_with_overlay(
+    store: &dyn StoreBackend,
+    repo: &str,
+    at: &AtSelector,
+) -> Result<ResolvedAtOverlay, DerivedError> {
+    match at {
+        AtSelector::Main(0) => Ok(ResolvedAtOverlay {
+            base_rev: None,
+            overlay: BTreeMap::new(),
+        }),
+        AtSelector::Main(seq) => {
+            let rev = lookup_main_seq(store, repo, *seq)?
+                .map(|e| e.revision_id)
+                .ok_or_else(|| DerivedError::NotFound(format!("main@{seq}")))?;
+            Ok(ResolvedAtOverlay {
+                base_rev: Some(rev),
+                overlay: BTreeMap::new(),
+            })
+        }
+        AtSelector::MainTip => {
+            let rev = scan_repo_main_seqs(store, repo)?
+                .values()
+                .next_back()
+                .map(|e| e.revision_id)
+                .ok_or_else(|| DerivedError::NotFound("main@tip".to_owned()))?;
+            Ok(ResolvedAtOverlay {
+                base_rev: Some(rev),
+                overlay: BTreeMap::new(),
+            })
+        }
+        AtSelector::Rev(rev_id) => Ok(ResolvedAtOverlay {
+            base_rev: Some(*rev_id),
+            overlay: BTreeMap::new(),
+        }),
+        AtSelector::Change(uuid) => {
+            let rev = resolve_change_bytes(store, repo, uuid.as_bytes(), &at.to_string())?;
+            Ok(ResolvedAtOverlay {
+                base_rev: Some(rev),
+                overlay: BTreeMap::new(),
+            })
+        }
+        AtSelector::KToZ(prefix) => {
+            let cid = resolve_k_to_z_prefix_in_store(store, repo, prefix)?;
+            let rev = resolve_change_bytes(store, repo, cid.as_bytes(), &at.to_string())?;
+            Ok(ResolvedAtOverlay {
+                base_rev: Some(rev),
+                overlay: BTreeMap::new(),
+            })
+        }
+        AtSelector::Ws(ws_id) => {
+            let Some(bytes) = store.kv_get(KvPartition::WsRec, ws_id.as_bytes())? else {
+                return Err(DerivedError::NotFound(format!("ws:{ws_id}")));
+            };
+            let val = CborValue::decode(&bytes)?;
+            let mut r = IntMapReader::from_value(&val)
+                .map_err(|e| DerivedError::CorruptData(e.to_owned()))?;
+            if let Some(repo_val) = r.take_opt(0) {
+                match repo_val {
+                    CborValue::Text(ws_repo) if ws_repo == repo => {}
+                    CborValue::Text(_) => {
+                        return Err(DerivedError::NotFound(format!(
+                            "workspace `{ws_id}` belongs to another repository"
+                        )));
+                    }
+                    _ => {
+                        return Err(DerivedError::CorruptData(
+                            "ws_rec repo_id must be text".to_owned(),
+                        ));
+                    }
+                }
+            }
+            let _ = r.take_opt(1);
+            let _ = r.take_opt(2);
+            let base = match r.take_req(3).map_err(DerivedError::CorruptData)? {
+                CborValue::Bytes(b) => {
+                    ObjectId::from_slice(b).map_err(|e| DerivedError::CorruptData(e.to_string()))?
+                }
+                _ => {
+                    return Err(DerivedError::CorruptData(
+                        "ws_rec base_rev must be 32-byte bstr".to_owned(),
+                    ));
+                }
+            };
+            let _ = r.take_opt(4);
+            let mut overlay = BTreeMap::new();
+            if let Some(CborValue::Map(entries)) = r.take_opt(5) {
+                for (k, v) in entries {
+                    let CborValue::Text(raw_path) = k else {
+                        continue;
+                    };
+                    let norm_path = wot_model::validate_strict_api_path(raw_path, false)
+                        .map_err(|e| DerivedError::CorruptData(e.to_string()))?;
+                    let mut er = IntMapReader::from_value(v)
+                        .map_err(|e| DerivedError::CorruptData(e.to_owned()))?;
+                    let kind_u8 = er
+                        .take_req(0)
+                        .map_err(DerivedError::CorruptData)?
+                        .as_u8()?;
+                    let payload_opt = er.take_opt(1);
+                    match (kind_u8, payload_opt) {
+                        (0 | 1, Some(CborValue::Bytes(b))) => {
+                            let ek = if kind_u8 == 1 {
+                                EntryKind::Exec
+                            } else {
+                                EntryKind::File
+                            };
+                            if b.len() == 32
+                                && let Ok(oid) = ObjectId::from_slice(b)
+                            {
+                                if store.is_purged(&oid)? {
+                                    overlay.insert(norm_path, None);
+                                } else if store.has_obj(&oid)? {
+                                    overlay.insert(
+                                        norm_path,
+                                        Some(WsOverlayFile::Blob {
+                                            kind: ek,
+                                            blob_id: oid,
+                                        }),
+                                    );
+                                } else {
+                                    overlay.insert(
+                                        norm_path,
+                                        Some(WsOverlayFile::Inline {
+                                            kind: ek,
+                                            bytes: b.clone(),
+                                        }),
+                                    );
+                                }
+                            } else {
+                                overlay.insert(
+                                    norm_path,
+                                    Some(WsOverlayFile::Inline {
+                                        kind: ek,
+                                        bytes: b.clone(),
+                                    }),
+                                );
+                            }
+                        }
+                        (0 | 1, Some(CborValue::Text(t))) => {
+                            let ek = if kind_u8 == 1 {
+                                EntryKind::Exec
+                            } else {
+                                EntryKind::File
+                            };
+                            overlay.insert(
+                                norm_path,
+                                Some(WsOverlayFile::Inline {
+                                    kind: ek,
+                                    bytes: t.as_bytes().to_vec(),
+                                }),
+                            );
+                        }
+                        _ => {
+                            overlay.insert(norm_path, None);
+                        }
+                    }
+                }
+            }
+            Ok(ResolvedAtOverlay {
+                base_rev: (base != ObjectId::ZERO).then_some(base),
+                overlay,
+            })
+        }
+    }
+}
+
 /// Resolve an `AtSelector` (`main@<u64>`, `rev:<blake3>`, `change:<uuid>`, `k_to_z:<prefix>`, `ws:<ws_id>`)
 /// to its backing `Revision` `ObjectId`.
 pub fn resolve_at_to_revision(
@@ -812,7 +1061,21 @@ pub fn resolve_at_to_revision(
             let val = CborValue::decode(&bytes)?;
             let mut r = IntMapReader::from_value(&val)
                 .map_err(|e| DerivedError::CorruptData(e.to_owned()))?;
-            let _ = r.take_opt(0);
+            if let Some(repo_val) = r.take_opt(0) {
+                match repo_val {
+                    CborValue::Text(ws_repo) if ws_repo == repo => {}
+                    CborValue::Text(_) => {
+                        return Err(DerivedError::NotFound(format!(
+                            "workspace `{ws_id}` belongs to another repository"
+                        )));
+                    }
+                    _ => {
+                        return Err(DerivedError::CorruptData(
+                            "ws_rec repo_id must be text".to_owned(),
+                        ));
+                    }
+                }
+            }
             let _ = r.take_opt(1);
             let _ = r.take_opt(2);
             match r.take_req(3).map_err(DerivedError::CorruptData)? {

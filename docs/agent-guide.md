@@ -13,17 +13,19 @@ Avoid trial-and-error flag guessing. Wot provides self-describing, machine-reada
 ```bash
 wot schema --json
 wot schema --category workspace-editing --json
+wot schema --category code-explore --json
 wot schema --audience agent-safe --json
 wot schema --api forge --fields topic,ops
 
 wot guide --topic agent --json
+wot guide --topic code --json
 ```
 
-- Supported `wot schema --category` values: `workspace-editing`, `stacks-graph`, `review-checks-landing`, `sync-auth-offline`, `admin-owner`, `setup-diagnostics`.
+- Supported `wot schema --category` values: `workspace-editing`, `stacks-graph`, `code-explore`, `review-checks-landing`, `sync-auth-offline`, `admin-owner`, `setup-diagnostics`.
 - Supported `wot schema --audience` values: `everyone`, `agent-safe`, `owner-only`, `setup`.
 - Supported `wot schema --api` topics: `all`, `rpc`, `batch`, `events`, `errors`, `forge`, `media`, `auth`.
-- Pass global `--fields k1,k2` with `--json` to project minimal fields cleanly.
-- Supported `wot guide --topic` values: `all`, `quickstart`, `agent`, `conflicts`, `stacks`, `admin`.
+- Pass global `--fields k1,k2` with `--json` to project minimal fields cleanly. Nested/list projections preserve pagination and coverage envelope keys (`truncated`, `truncation_reason`, `next_cursor`, `coverage`) unless `--raw-fields` is set; unknown `--fields` keys fail with exit `2` (`Run: wot schema --json`).
+- Supported `wot guide --topic` values: `all`, `quickstart`, `agent`, `code`, `conflicts`, `stacks`, `admin`.
 
 ---
 
@@ -41,9 +43,9 @@ sparse_paths = []    # populated when mode == "sparse"
 
 | Mode | Behavior |
 | :--- | :--- |
-| **`plain`** | Standalone local repository in `<ws_root>/.wot-ws/local_store`. Local commands (including `wot inspect` on this or another local workspace, and `wot recover`) work offline; brain-only commands (`sync`, `submit`, `build`, `check`, `handoff`, `review` network actions, and remote `inspect <remote_ws>`) return exit `5` (`brain_unreachable`). |
-| **`local_full`** | Full workspace materialized from the central brain (`wotd`) via `wot _daemon`. |
-| **`sparse`** | Partial workspace materializing only `sparse_paths`. |
+| **`plain`** | Standalone local repository in `<ws_root>/.wot-ws/local_store`. Local commands (including `wot inspect` / `--map` / `--impact`, `wot search`, `wot symbols`, `wot check --affected --dry-run`, and `wot recover`) work offline with `"coverage": "local_full"`; brain-only commands (`sync`, `submit`, `build`, live `check` execution, `handoff`, `review` network actions, and remote `inspect <remote_ws>`) return exit `5` (`brain_unreachable`). |
+| **`local_full`** | Full workspace materialized from the central brain (`wotd`) via `wot _daemon` (serves `@` and locally synced revisions from `local_store` + dirty `@` overlay even offline, enriching `radar_warnings` when connected). |
+| **`sparse`** | Partial workspace materializing only `sparse_paths`. Codebase queries (`search`, `symbols`, `inspect --map`, `inspect --impact`) route to the brain for `"coverage": "full"` when online, and exit `1` offline unless `--local-sparse` is passed explicitly (`"coverage": "partial_sparse"` with `"unmounted_prefixes"`). |
 | **Not in workspace** | Unless targeted via `--ws <path_or_id>`, `WOT_WORKSPACE`, or `WOT_WS_ID`, workspace commands fail with exit `1`, context `cwd: <path>`, and `Run: wot open --plain <repo> [dir]` (when no brain is configured) or `Run: wot open <repo> [dir] --local-full` (when `brain_addr` is set). |
 
 You can override workspace selection explicitly via `--ws <path_or_id>`, `--repo <repo_id>`, `WOT_WORKSPACE`, or `--plain`.
@@ -55,6 +57,13 @@ You can override workspace selection explicitly via `--ws <path_or_id>`, `--repo
 Pass `--json` globally and use non-interactive flags so `wot` never blocks on `$EDITOR` or `ratatui` TUI screens:
 
 ```bash
+# Codebase orientation, search, symbols, and pre-edit blast radius
+wot --json inspect --map
+wot --json search "<pattern>" -p "src/**" --limit 50
+wot --json symbols "<query>" --prefix --role def
+wot --json inspect --impact -s <symbol> -p <path>
+wot --json inspect --impact --from <target_a> --to <target_b>
+
 # Status (auto-snapshots working tree into `@` first)
 wot --json st
 
@@ -77,7 +86,8 @@ wot --json move <k_to_z> --onto <dest_revset> --dry-run
 wot --json fold --from @ --into @- --dry-run
 wot --json drop <k_to_z> --dry-run
 
-# Ratified checks & local store verification
+# Ratified checks (preview offline/online vs live brain execution) & local store verification
+wot --json check --affected --dry-run
 wot --json check --affected
 wot --json verify --local --strict --full
 
@@ -114,6 +124,8 @@ wot --json bundle import feature.wotbundle --allow-unrelated
 
 ### Key JSON Payload Shapes
 
+- **`wot --json search` / `symbols` / `inspect --map` / `inspect --impact` (Code Exploration Envelope):**
+  Shared top-level metadata: `schema_version`, `repo`, `at` (`{selector, rev_id}`), `coverage` (`"full" | "local_full" | "partial_sparse"`), `unmounted_prefixes`, `index_tier` (`"pkg_graph" | "ast" | "ast+scip"`), `radar_status` (`"ok" | "offline_plain" | "brain_offline"`), `byte_budget`, `bytes_returned`, `truncated`, `truncation_reason`, `next_cursor`, `next_cmd`—plus `hits`/`total_hits` (`search`), `symbols` (`symbols`), `packages`/`directories`/`hubs`/`owners`/`checks` (`inspect --map`), or risk-ordered `radar_warnings`/`governance`/`affected_packages`/`nodes`/`edges`/`paths` (`inspect --impact`).
 - **`wot --json st` (`WorkstationStatusReport`):**
   `ws_id`, `repo`, `mode` (`"plain" | "local_full" | "sparse"`), `current_change_id`, `current_prefix`, `description`, `main_seq`, `unsynced_count`, `files` (`[{path, op, is_conflict, symlink_fallback}]`), `conflicts`, `symlink_fallbacks`, `radar_warnings`, `connected`.
 - **`--dry-run` (`SyncDryRunReport` on `split`, `fold`, `move`, `drop`, `sync`):**
@@ -139,9 +151,9 @@ Run: <exact next command>
 
 | Exit Code | Enum Variant | Mapped `WireErrorCode`s & Conditions |
 | :---: | :--- | :--- |
-| **`0`** | `Ok` | Success (including `--help`, `--version`, and clean `wot verify`) |
-| **`1`** | `DomainError` | `not_found`, `cas_mismatch`, `missing_object`, `purged`, `lease_rejected`, `purged_content_present`, `path_invalid`, `case_collision`, `size_limit_exceeded`, `exact_match_ambiguous`, `exact_match_missing`, `ambiguous_prefix`, `waiting_on_parent`, `check_failed`, `owners_approval_missing`, `windows_unsafe_path`, failing `wot verify`, outside workspace |
-| **`2`** | `CliSyntax` | Invalid flags/subcommands (including Git verbs `clone`/`add`/`checkout`/`stash`), missing `--config` path, conflicting flags (`--brain --local`), fatal check downgrade (`--check bad_blake3=warn`) |
+| **`0`** | `Ok` | Success (including `--help`, `--version`, `0`-match `wot search`, and clean `wot verify`) |
+| **`1`** | `DomainError` | `not_found`, `cas_mismatch`, `missing_object`, `purged`, `lease_rejected`, `purged_content_present`, `path_invalid`, `case_collision`, `size_limit_exceeded`, `exact_match_ambiguous`, `exact_match_missing`, `ambiguous_prefix`, `waiting_on_parent`, `check_failed`, `owners_approval_missing`, `windows_unsafe_path`, offline `--sparse` query without `--local-sparse`, failing `wot verify`, outside workspace |
+| **`2`** | `CliSyntax` | Invalid flags/subcommands (including Git verbs `clone`/`add`/`checkout`/`stash`), unknown `--fields` projection key, out-of-bounds `--depth > 6` or unpaired `--from`/`--to`, missing `--config` path, conflicting flags (`--brain --local`), fatal check downgrade (`--check bad_blake3=warn`) |
 | **`3`** | `PermissionDenied` | `grant_denied`, `acl_denied`, `unauthenticated`, `user_session_required` (e.g., `WOT_AGENT_TOKEN` on user/owner ops), `hardware_key_required`, `capability_missing`, `attribution_mismatch` |
 | **`4`** | `BudgetOrQuota` | `enospc` (storage full, quota exceeded, or fail-closed `audit_dir` failure) |
 | **`5`** | `TimeoutOrTransport` | `brain_unreachable` (including brain commands in `--plain` mode), `frame_too_large` (`> 4 MiB` control or `> 1 MiB` stream) |

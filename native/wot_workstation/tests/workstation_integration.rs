@@ -2254,3 +2254,1014 @@ async fn checkpoints_multi_session_non_destructive_gc_safe_and_purge_fail_closed
     assert!(!checkpoint_delete(&daemon, &alice, "sess-a/turn-1").unwrap());
     assert_eq!(checkpoint_list(&daemon, &alice, Some("sess-a")).unwrap().len(), 0);
 }
+
+fn parse_derived_key_test(key: &[u8]) -> Option<(&str, u8, &[u8])> {
+    let hdr = key.get(..2)?;
+    let rlen = usize::from(u16::from_be_bytes([hdr[0], hdr[1]]));
+    let repo = std::str::from_utf8(key.get(2..2 + rlen)?).ok()?;
+    let rest = key.get(2 + rlen..)?;
+    let (&kind, sub) = rest.split_first()?;
+    Some((repo, kind, sub))
+}
+
+#[tokio::test]
+async fn live_workspace_at_overlay_code_queries_match_committed_tree() {
+    use wot_workstation::open_workspace_plain;
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg).unwrap());
+    let alice = user_session("alice", "Alice");
+
+    let ws_dir = td.path().join("ws_plain_cg");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let rep = open_workspace_plain(
+        &daemon,
+        &alice,
+        OpenWorkspaceRequest {
+            ws_id: "ws-cg".into(),
+            repo: "repo-cg".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    fs::create_dir_all(ws_dir.join("crates/core/src")).unwrap();
+    fs::create_dir_all(ws_dir.join("crates/app/src")).unwrap();
+    fs::write(
+        ws_dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core\", \"crates/app\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join("crates/core/src/lib.rs"),
+        "pub fn base_fn() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_lib = { path = \"../core\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join("crates/app/src/lib.rs"),
+        "use core_lib::base_fn;\npub fn run() -> u32 { base_fn() }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join("crates/app/src/obsolete.rs"),
+        "pub fn obsolete_fn() -> u32 { 99 }\n",
+    )
+    .unwrap();
+
+    // Snapshot & land initial tree to main@1, then start a new working change `@`.
+    let _ = daemon.snapshot_working_copy("ws-cg", &alice).unwrap();
+    let eng = WotVcsEngine::new(daemon.local_store().as_ref(), VcsConfig::default());
+    eng.land(&alice, "repo-cg", &rep.current_change_id, None)
+        .unwrap();
+    let _next_cid = start_change(&daemon, &alice, "ws-cg", Some("main@1"), "dirty edits").unwrap();
+
+    // Dirty edits AND file deletion directly on disk (NOT manually snapshotted!).
+    fs::write(
+        ws_dir.join("crates/core/src/lib.rs"),
+        "pub fn base_fn() -> u32 { 1 }\npub fn live_dirty_helper() -> u32 { 7 }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join("crates/app/src/lib.rs"),
+        "use core_lib::{base_fn, live_dirty_helper};\npub fn run() -> u32 { base_fn() + live_dirty_helper() }\n",
+    )
+    .unwrap();
+    fs::remove_file(ws_dir.join("crates/app/src/obsolete.rs")).unwrap();
+
+    let live_search = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Search,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "regex": "live_dirty_helper",
+            "fixed_strings": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_search["coverage"], "local_full");
+    assert_eq!(live_search["radar_status"], "offline_plain");
+    assert_eq!(live_search["at"]["selector"], "@");
+    assert!(live_search["total_hits"].as_u64().unwrap() >= 2);
+
+    let deleted_search = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Search,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "regex": "obsolete_fn",
+            "fixed_strings": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted_search["total_hits"], 0);
+
+    let live_symbols = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Symbols,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "name": "live_dirty",
+            "prefix": true,
+            "role": "def",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_symbols["coverage"], "local_full");
+    assert!(
+        live_symbols["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "live_dirty_helper"),
+        "expected live_dirty_helper in {live_symbols}"
+    );
+
+    // Verify both `WsCmdAction::Map` and `WsCmdAction::Inspect` with `map: true`.
+    let live_map = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Inspect,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "map": true,
+            "detail": "standard",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_map["coverage"], "local_full");
+    assert_eq!(live_map["radar_status"], "offline_plain");
+
+    // Verify both `WsCmdAction::Impact` and `WsCmdAction::Inspect` with `impact: true`.
+    let live_impact = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Inspect,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "impact": true,
+            "symbols": ["live_dirty_helper"],
+            "direction": "callers",
+            "depth": 2,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_impact["coverage"], "local_full");
+    assert_eq!(live_impact["radar_status"], "offline_plain");
+    assert!(
+        live_impact["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["path"] == "crates/app/src/lib.rs"),
+        "expected caller crates/app/src/lib.rs in {live_impact}"
+    );
+
+    // Land `@` to `main@2` and verify committed `main@2` matches live `@` results identically!
+    let cur_cid = daemon.snapshot_working_copy("ws-cg", &alice).unwrap().change_id;
+    eng.land(&alice, "repo-cg", &cur_cid, None).unwrap();
+
+    let committed_search = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Search,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "rev": "main@2",
+            "regex": "live_dirty_helper",
+            "fixed_strings": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_search["hits"], committed_search["hits"]);
+
+    let committed_symbols = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Symbols,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "rev": "main@2",
+            "name": "live_dirty",
+            "prefix": true,
+            "role": "def",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_symbols["symbols"], committed_symbols["symbols"]);
+
+    let committed_map = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Map,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "rev": "main@2",
+            "detail": "standard",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_map["packages"], committed_map["packages"]);
+    assert_eq!(live_map["directories"], committed_map["directories"]);
+    assert_eq!(live_map["hubs"], committed_map["hubs"]);
+
+    let committed_impact = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Impact,
+        serde_json::json!({
+            "ws_id": "ws-cg",
+            "rev": "main@2",
+            "symbols": ["live_dirty_helper"],
+            "direction": "callers",
+            "depth": 2,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(live_impact["nodes"], committed_impact["nodes"]);
+    assert_eq!(live_impact["edges"], committed_impact["edges"]);
+}
+
+#[tokio::test]
+async fn apply_purge_tombs_scrubs_derived_kinds_3_6_and_8_in_local_store() {
+    use base64::Engine as _;
+    use wot_workstation::open_workspace_plain;
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg).unwrap());
+    let alice = user_session("alice", "Alice");
+
+    let ws_dir = td.path().join("ws_purge_derived");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let rep = open_workspace_plain(
+        &daemon,
+        &alice,
+        OpenWorkspaceRequest {
+            ws_id: "ws-pd".into(),
+            repo: "repo-pd".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    fs::create_dir_all(ws_dir.join("secret")).unwrap();
+    fs::create_dir_all(ws_dir.join("public")).unwrap();
+    let secret_bytes = b"pub fn UltraSecretLocalPurgeToken() -> u32 { 777 }\n";
+    fs::write(ws_dir.join("secret/vault.rs"), secret_bytes).unwrap();
+    fs::write(
+        ws_dir.join("public/keep.rs"),
+        b"pub fn PublicKeepLocalToken() -> u32 { 1 }\n",
+    )
+    .unwrap();
+
+    let _ = daemon.snapshot_working_copy("ws-pd", &alice).unwrap();
+    let eng = WotVcsEngine::new(daemon.local_store().as_ref(), VcsConfig::default());
+    let landed = eng
+        .land(&alice, "repo-pd", &rep.current_change_id, None)
+        .unwrap();
+
+    // Populate kind = 3 (trigram) + kind = 8 (`0x01`, `0x04`, `0x05`) + checkpoint (`0x02`, `0x03`, `0x07`).
+    wot_derived::derive_step(daemon.local_store().as_ref(), "repo-pd", 1).unwrap();
+    wot_derived::backfill_code_graph_checkpoint(
+        daemon.local_store().as_ref(),
+        "repo-pd",
+        1,
+        &landed.tree_id,
+    )
+    .unwrap();
+
+    // Populate kind = 6 + kind = 8 / `0x06` (`ScipExtShard`) via `WsCmdAction::SymbolsIngest` in `--plain`.
+    let scip_bytes = wot_derived::encode_scip_protobuf_ext(&[wot_derived::ScipExtProtoDoc {
+        relative_path: "secret/vault.rs".to_owned(),
+        language: "rust".to_owned(),
+        records: vec![wot_derived::ScipRecV2 {
+            record: wot_derived::SymbolRecord {
+                name: "UltraSecretLocalPurgeToken".to_owned(),
+                symbol: "wot rust secret/vault.rs UltraSecretLocalPurgeToken().".to_owned(),
+                role: wot_derived::SymbolRole::Definition,
+                kind: wot_derived::SymbolKind::Function,
+                path: "secret/vault.rs".to_owned(),
+                line: 1,
+                column: 8,
+                end_line: 1,
+                end_column: 34,
+                language: "rust".to_owned(),
+            },
+            enclosing_start_line: Some(1),
+            enclosing_end_line: Some(1),
+            doc_byte_len: None,
+        }],
+        relationships: Vec::new(),
+        documentation: std::collections::BTreeMap::new(),
+    }]);
+    let ingest_res = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::SymbolsIngest,
+        serde_json::json!({
+            "ws_id": "ws-pd",
+            "rev": "main@1",
+            "scip_b64": base64::engine::general_purpose::STANDARD.encode(&scip_bytes),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ingest_res["files_indexed"], 1);
+
+    // Seed a `kind = 6 / 0x03 | rev_id | path_id` row too.
+    let mut sub_03 = Vec::with_capacity(41);
+    sub_03.push(0x03);
+    sub_03.extend_from_slice(landed.rev_id.as_bytes());
+    sub_03.extend_from_slice(&wot_derived::blake3_trunc8(b"secret/vault.rs"));
+    daemon
+        .local_store()
+        .kv_put(
+            KvPartition::Derived,
+            &wot_derived::derived_key("repo-pd", wot_derived::DERIVED_KIND_SCIP, &sub_03),
+            b"UltraSecretLocalPurgeToken",
+        )
+        .unwrap();
+
+    let secret_blob_id = wot_cache_mount::plain::content_blob_id(secret_bytes).unwrap();
+    daemon
+        .apply_purge_tombs(
+            5,
+            &[wot_vcs::sync::SyncTomb {
+                epoch: 5,
+                blob_id: secret_blob_id,
+                scrubbed_chunks: Vec::new(),
+            }],
+        )
+        .unwrap();
+
+    // Assert ZERO purged blob_id bytes, identifier strings, or paths survive in kind = 3, 6, 8!
+    let remaining = daemon
+        .local_store()
+        .kv_prefix_scan(KvPartition::Derived, &[])
+        .unwrap();
+    for (k, v) in &remaining {
+        let Some((_, kind, _)) = parse_derived_key_test(k) else {
+            continue;
+        };
+        if matches!(
+            kind,
+            wot_derived::DERIVED_KIND_TRIGRAM
+                | wot_derived::DERIVED_KIND_SCIP
+                | wot_derived::DERIVED_KIND_CODE_GRAPH
+        ) {
+            assert!(
+                !k.windows(32).any(|w| w == secret_blob_id.as_bytes()),
+                "purged blob_id survived in Derived kind={kind} key"
+            );
+            assert!(
+                !v.windows(32).any(|w| w == secret_blob_id.as_bytes()),
+                "purged blob_id survived in Derived kind={kind} value"
+            );
+            let needle_ident = b"UltraSecretLocalPurgeToken";
+            assert!(
+                !v.windows(needle_ident.len()).any(|w| w == needle_ident),
+                "purged identifier survived in Derived kind={kind} value"
+            );
+            let needle_path = b"secret/vault.rs";
+            assert!(
+                !v.windows(needle_path.len()).any(|w| w == needle_path),
+                "purged path survived in Derived kind={kind} value"
+            );
+        }
+    }
+
+    // Public file remains cleanly searchable after purge.
+    let keep_search = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Search,
+        serde_json::json!({
+            "ws_id": "ws-pd",
+            "rev": "main@1",
+            "regex": "PublicKeepLocalToken",
+            "fixed_strings": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(keep_search["total_hits"], 1);
+}
+
+#[tokio::test]
+async fn sparse_offline_guard_fails_closed_and_allows_explicit_local_sparse() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_store = Arc::new(LooseStore::open(td.path().join("brain")).unwrap());
+    let alice = user_session("alice", "Alice");
+    seed_user(brain_store.as_ref(), "alice", "Alice");
+
+    let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+    let seed = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "repo-sp".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![
+                    Edit::WriteBytes {
+                        path: "crates/a/src/lib.rs".into(),
+                        content: Content::Bytes(b"pub fn mounted_api() -> u32 { 1 }\n".to_vec()),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/b/src/lib.rs".into(),
+                        content: Content::Bytes(
+                            b"pub fn unmounted_caller() -> u32 { mounted_api() }\n".to_vec(),
+                        ),
+                        executable: None,
+                    },
+                ],
+                description: "seed sparse".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let seed_cid: ChangeId = seed.change_id.parse().unwrap();
+    eng.land(&alice, "repo-sp", &seed_cid, Some(&seed.rev_id))
+        .unwrap();
+
+    let brain = Arc::new(LoopbackBrainClient::new(
+        brain_store.clone(),
+        VcsConfig::default(),
+    ));
+    brain.register_session("tok-alice", alice.clone());
+
+    let mut cfg = test_ws_config(td.path());
+    cfg.workstation.brain_addr = Some("127.0.0.1:9443".into());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg).unwrap());
+    let ws_dir = td.path().join("ws_sparse");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    let open_rep = open_workspace(
+        &daemon,
+        &alice,
+        brain.as_ref(),
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws-sp".into(),
+            repo: "repo-sp".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::Sparse(vec!["crates/a".into()]),
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!open_rep.opaque_subtrees.is_empty());
+
+    // Simulate offline brain.
+    brain.set_connected(false);
+
+    for (action, base_args) in [
+        (
+            WsCmdAction::Search,
+            serde_json::json!({"ws_id": "ws-sp", "token": "tok-alice", "regex": "mounted_api", "fixed_strings": true}),
+        ),
+        (
+            WsCmdAction::Symbols,
+            serde_json::json!({"ws_id": "ws-sp", "token": "tok-alice", "name": "mounted_api"}),
+        ),
+        (
+            WsCmdAction::Map,
+            serde_json::json!({"ws_id": "ws-sp", "token": "tok-alice", "detail": "brief"}),
+        ),
+        (
+            WsCmdAction::Impact,
+            serde_json::json!({"ws_id": "ws-sp", "token": "tok-alice", "symbols": ["mounted_api"], "direction": "callers"}),
+        ),
+    ] {
+        // Without `local_sparse`: MUST fail closed with exit 1 (`MissingObject`).
+        let err = handle_ws_cmd(&daemon, &alice, Some(brain.as_ref()), action, base_args.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), WireErrorCode::MissingObject);
+        assert_eq!(err.wire_code().exit_code().as_u8(), 1);
+
+        // With `local_sparse: true`: MUST succeed with `coverage == "partial_sparse"` & populated `unmounted_prefixes`.
+        let mut with_flag = base_args;
+        with_flag["local_sparse"] = serde_json::json!(true);
+        let ok = handle_ws_cmd(&daemon, &alice, Some(brain.as_ref()), action, with_flag)
+            .await
+            .unwrap();
+        assert_eq!(ok["coverage"], "partial_sparse");
+        assert_eq!(ok["radar_status"], "brain_offline");
+        let unmounted = ok["unmounted_prefixes"].as_array().unwrap();
+        assert!(
+            unmounted.iter().any(|u| u.as_str().is_some_and(|s| s.contains("crates/b"))),
+            "expected unmounted crates/b in {ok}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn tls_brain_roundtrip_code_queries_scip_ingest_and_sparse_at_overlay() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_store = Arc::new(LooseStore::open(td.path().join("brain")).unwrap());
+    let alice = user_session("alice", "Alice");
+    let bob = user_session("bob", "Bob");
+    seed_user(brain_store.as_ref(), "alice", "Alice");
+    seed_user(brain_store.as_ref(), "bob", "Bob");
+
+    let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
+    let seed = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "repo-tls".into(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![
+                    Edit::WriteBytes {
+                        path: "Cargo.toml".into(),
+                        content: Content::Bytes(
+                            b"[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n"
+                                .to_vec(),
+                        ),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/a/Cargo.toml".into(),
+                        content: Content::Bytes(
+                            b"[package]\nname = \"pkg_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                                .to_vec(),
+                        ),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/a/src/lib.rs".into(),
+                        content: Content::Bytes(b"pub fn shared_api() -> u32 { 1 }\n".to_vec()),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/b/Cargo.toml".into(),
+                        content: Content::Bytes(
+                            b"[package]\nname = \"pkg_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npkg_a = { path = \"../a\" }\n"
+                                .to_vec(),
+                        ),
+                        executable: None,
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/b/src/lib.rs".into(),
+                        content: Content::Bytes(
+                            b"use pkg_a::shared_api;\npub fn caller_b() -> u32 { shared_api() }\n"
+                                .to_vec(),
+                        ),
+                        executable: None,
+                    },
+                ],
+                description: "seed tls code graph".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+    let seed_cid: ChangeId = seed.change_id.parse().unwrap();
+    let landed = eng
+        .land(&alice, "repo-tls", &seed_cid, Some(&seed.rev_id))
+        .unwrap();
+    wot_derived::derive_step(brain_store.as_ref(), "repo-tls", 1).unwrap();
+    wot_derived::backfill_code_graph_checkpoint(
+        brain_store.as_ref(),
+        "repo-tls",
+        1,
+        &landed.tree_id,
+    )
+    .unwrap();
+
+    // Open change by Bob touching `crates/a/src/lib.rs` so remote `radar` fires on `--local-full`.
+    let _bob_change = eng
+        .commit(
+            &bob,
+            &CommitRequest {
+                repo: "repo-tls".into(),
+                base_rev: Some(landed.rev_id),
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![Edit::WriteBytes {
+                    path: "crates/a/src/lib.rs".into(),
+                    content: Content::Bytes(b"pub fn shared_api() -> u32 { 2 }\n".to_vec()),
+                    executable: None,
+                }],
+                description: "bob wip".into(),
+                provenance: Default::default(),
+            },
+        )
+        .unwrap();
+
+    let loopback = Arc::new(LoopbackBrainClient::new(
+        brain_store.clone(),
+        VcsConfig::default(),
+    ));
+    loopback.register_session("tok-alice", alice.clone());
+
+    let brain_key = SigningKey::from_bytes(&[42u8; 32]);
+    let srv = TlsBrainServer::start(&brain_key, loopback.clone())
+        .await
+        .unwrap();
+    let tls_client = TlsBrainClient::new(srv.addr(), srv.brain_pubkey()).unwrap();
+
+    // 1. Direct TLS 1.3 round-trips for `search`, `symbols`, `symbols_ingest`, `map`, `impact`.
+    let s_res = tls_client
+        .search(
+            "tok-alice",
+            &serde_json::json!({"repo": "repo-tls", "regex": "caller_b", "at": "main@1", "fixed_strings": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(s_res["total_hits"], 1);
+
+    let m_res = tls_client
+        .map(
+            "tok-alice",
+            &serde_json::json!({"repo": "repo-tls", "at": "main@1", "detail": "brief"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m_res["schema_version"], 1);
+
+    let scip_bytes = wot_derived::encode_scip_protobuf_ext(&[wot_derived::ScipExtProtoDoc {
+        relative_path: "crates/a/src/lib.rs".to_owned(),
+        language: "rust".to_owned(),
+        records: vec![wot_derived::ScipRecV2 {
+            record: wot_derived::SymbolRecord {
+                name: "shared_api".to_owned(),
+                symbol: "wot rust crates/a/src/lib.rs shared_api().".to_owned(),
+                role: wot_derived::SymbolRole::Definition,
+                kind: wot_derived::SymbolKind::Function,
+                path: "crates/a/src/lib.rs".to_owned(),
+                line: 1,
+                column: 8,
+                end_line: 1,
+                end_column: 18,
+                language: "rust".to_owned(),
+            },
+            enclosing_start_line: Some(1),
+            enclosing_end_line: Some(1),
+            doc_byte_len: None,
+        }],
+        relationships: Vec::new(),
+        documentation: std::collections::BTreeMap::new(),
+    }]);
+    let ing_res = tls_client
+        .symbols_ingest(
+            "tok-alice",
+            "repo-tls",
+            wot_proto::AtSelector::Main(1),
+            &scip_bytes,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ing_res["files_indexed"], 1);
+
+    let sym_res = tls_client
+        .symbols(
+            "tok-alice",
+            &serde_json::json!({"repo": "repo-tls", "name": "shared_api", "at": "main@1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sym_res["index_tier"], "ast+scip");
+
+    let imp_res = tls_client
+        .impact(
+            "tok-alice",
+            &serde_json::json!({"repo": "repo-tls", "at": "main@1", "symbols": ["shared_api"], "direction": "callers", "depth": 2}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imp_res["index_tier"], "ast+scip");
+
+    // 2. `--sparse` workstation forwarding dirty `@` overlay over TLS 1.3 to the brain!
+    let mut cfg = test_ws_config(td.path());
+    cfg.workstation.brain_addr = Some(srv.addr().to_owned());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg).unwrap());
+    let ws_sparse = td.path().join("ws_tls_sparse");
+    fs::create_dir_all(&ws_sparse).unwrap();
+    open_workspace(
+        &daemon,
+        &alice,
+        &tls_client,
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws-tls-sp".into(),
+            repo: "repo-tls".into(),
+            dir: ws_sparse.clone(),
+            mode: OpenWorkspaceMode::Sparse(vec!["crates/a".into()]),
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Uncommitted local edit on mounted `crates/a/src/lib.rs` (NOT synced to brain!).
+    fs::write(
+        ws_sparse.join("crates/a/src/lib.rs"),
+        "pub fn shared_api() -> u32 { 100 }\npub fn sparse_dirty_sym() -> u32 { 200 }\n",
+    )
+    .unwrap();
+
+    let sp_search_dirty = handle_ws_cmd(
+        &daemon,
+        &alice,
+        Some(&tls_client),
+        WsCmdAction::Search,
+        serde_json::json!({
+            "ws_id": "ws-tls-sp",
+            "token": "tok-alice",
+            "regex": "sparse_dirty_sym",
+            "fixed_strings": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sp_search_dirty["coverage"], "full");
+    assert_eq!(sp_search_dirty["total_hits"], 1);
+
+    let sp_search_unmounted = handle_ws_cmd(
+        &daemon,
+        &alice,
+        Some(&tls_client),
+        WsCmdAction::Search,
+        serde_json::json!({
+            "ws_id": "ws-tls-sp",
+            "token": "tok-alice",
+            "regex": "caller_b",
+            "fixed_strings": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sp_search_unmounted["coverage"], "full");
+    assert_eq!(sp_search_unmounted["total_hits"], 1);
+
+    let sp_impact = handle_ws_cmd(
+        &daemon,
+        &alice,
+        Some(&tls_client),
+        WsCmdAction::Impact,
+        serde_json::json!({
+            "ws_id": "ws-tls-sp",
+            "token": "tok-alice",
+            "direction": "callers",
+            "depth": 2,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sp_impact["coverage"], "full");
+    assert!(
+        sp_impact["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["path"] == "crates/b/src/lib.rs"),
+        "expected unmounted caller crates/b/src/lib.rs via sparse @ overlay forwarding: {sp_impact}"
+    );
+
+    // 3. `--local-full` workstation enriches local `impact` with live brain `radar_warnings`.
+    let ws_full = td.path().join("ws_tls_full");
+    fs::create_dir_all(&ws_full).unwrap();
+    open_workspace(
+        &daemon,
+        &alice,
+        &tls_client,
+        "tok-alice",
+        OpenWorkspaceRequest {
+            ws_id: "ws-tls-full".into(),
+            repo: "repo-tls".into(),
+            dir: ws_full.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    fs::write(
+        ws_full.join("crates/a/src/lib.rs"),
+        "pub fn shared_api() -> u32 { 300 }\n",
+    )
+    .unwrap();
+    let full_impact = handle_ws_cmd(
+        &daemon,
+        &alice,
+        Some(&tls_client),
+        WsCmdAction::Impact,
+        serde_json::json!({
+            "ws_id": "ws-tls-full",
+            "token": "tok-alice",
+            "direction": "callers",
+            "depth": 2,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(full_impact["coverage"], "local_full");
+    assert_eq!(full_impact["radar_status"], "ok");
+    assert!(
+        !full_impact["radar_warnings"].as_array().unwrap().is_empty(),
+        "expected live radar warning from Bob's open change in {full_impact}"
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn plan_affected_local_and_ws_cmd_check_dry_run_make_zero_writes() {
+    use wot_workstation::{open_workspace_plain, plan_affected_local};
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg).unwrap());
+    let alice = user_session("alice", "Alice");
+
+    let ws_dir = td.path().join("ws_check_dry");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let rep = open_workspace_plain(
+        &daemon,
+        &alice,
+        OpenWorkspaceRequest {
+            ws_id: "ws-chk".into(),
+            repo: "repo-chk".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+
+    fs::create_dir_all(ws_dir.join("crates/core/src")).unwrap();
+    fs::create_dir_all(ws_dir.join("crates/app/src")).unwrap();
+    fs::create_dir_all(ws_dir.join("crates/other/src")).unwrap();
+    fs::create_dir_all(ws_dir.join(".wot/checks")).unwrap();
+    fs::write(
+        ws_dir.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core\", \"crates/app\", \"crates/other\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"core_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws_dir.join("crates/core/src/lib.rs"), "pub fn k() -> u32 { 1 }\n").unwrap();
+    fs::write(
+        ws_dir.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"app_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ncore_pkg = { path = \"../core\" }\n",
+    )
+    .unwrap();
+    fs::write(ws_dir.join("crates/app/src/lib.rs"), "pub fn a() -> u32 { core_pkg::k() }\n").unwrap();
+    fs::write(
+        ws_dir.join("crates/other/Cargo.toml"),
+        "[package]\nname = \"other_pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(ws_dir.join("crates/other/src/lib.rs"), "pub fn o() -> u32 { 2 }\n").unwrap();
+    fs::write(
+        ws_dir.join(".wot/checks/core-test.toml"),
+        "name = \"core-test\"\nkind = \"test\"\ncmd = [\"echo\", \"core\"]\ninputs = [\"crates/core/**\", \"crates/app/**\"]\npackage_adapter = \"cargo\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_dir.join(".wot/checks/other-test.toml"),
+        "name = \"other-test\"\nkind = \"test\"\ncmd = [\"echo\", \"other\"]\ninputs = [\"crates/other/**\"]\npackage_adapter = \"cargo\"\n",
+    )
+    .unwrap();
+
+    let _ = daemon.snapshot_working_copy("ws-chk", &alice).unwrap();
+    let eng = WotVcsEngine::new(daemon.local_store().as_ref(), VcsConfig::default());
+    eng.land(&alice, "repo-chk", &rep.current_change_id, None)
+        .unwrap();
+    let _ = start_change(&daemon, &alice, "ws-chk", Some("main@1"), "touch core").unwrap();
+
+    // Edit `crates/core/src/lib.rs` on disk.
+    fs::write(ws_dir.join("crates/core/src/lib.rs"), "pub fn k() -> u32 { 42 }\n").unwrap();
+
+    let check_runs_before = daemon
+        .local_store()
+        .kv_prefix_scan(KvPartition::Derived, &[])
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| {
+            parse_derived_key_test(k)
+                .is_some_and(|(_, kind, _)| kind == wot_derived::DERIVED_KIND_CHECK_RUNS)
+        })
+        .count();
+
+    let plan_direct = plan_affected_local(&daemon, &alice, "ws-chk", None, true).unwrap();
+    let plan_cmd = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Check,
+        serde_json::json!({
+            "ws_id": "ws-chk",
+            "affected": true,
+            "dry_run": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(plan_direct, plan_cmd);
+    assert_eq!(plan_cmd["dry_run"], true);
+    assert_eq!(plan_cmd["ran"], false);
+    assert_eq!(plan_cmd["affected"], true);
+
+    let pkgs: Vec<&str> = plan_cmd["affected_packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(pkgs.iter().any(|p| p.contains("core_pkg")), "pkgs={pkgs:?}");
+    assert!(pkgs.iter().any(|p| p.contains("app_pkg")), "pkgs={pkgs:?}");
+    assert!(!pkgs.iter().any(|p| p.contains("other_pkg")), "pkgs={pkgs:?}");
+
+    let targets: Vec<&str> = plan_cmd["affected_targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(targets.contains(&"core-test"), "targets={targets:?}");
+    assert!(!targets.contains(&"other-test"), "targets={targets:?}");
+
+    let check_runs_after = daemon
+        .local_store()
+        .kv_prefix_scan(KvPartition::Derived, &[])
+        .unwrap()
+        .into_iter()
+        .filter(|(k, _)| {
+            parse_derived_key_test(k)
+                .is_some_and(|(_, kind, _)| kind == wot_derived::DERIVED_KIND_CHECK_RUNS)
+        })
+        .count();
+    assert_eq!(
+        check_runs_before, check_runs_after,
+        "dry-run check MUST write zero DERIVED_KIND_CHECK_RUNS rows"
+    );
+}

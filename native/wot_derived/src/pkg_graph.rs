@@ -576,35 +576,46 @@ fn parse_cargo_ecosystem(
         return Ok(());
     }
 
-    // Collect workspace-level `[workspace.dependencies]` path mappings (`dep_key -> resolved_dir`).
+    // Collect workspace-level `[workspace.dependencies]` path mappings (`dep_key -> resolved_dir`)
+    // and `[workspace].exclude` patterns so excluded `[package]` manifests are never re-added.
     let mut ws_dep_paths: BTreeMap<String, String> = BTreeMap::new();
     let mut ws_dep_pkg_names: BTreeMap<String, String> = BTreeMap::new();
     let mut active_manifest_paths: BTreeSet<String> = BTreeSet::new();
+    let mut excluded_manifest_paths: BTreeSet<String> = BTreeSet::new();
 
     for (manifest_path, tbl) in &cargo_tomls {
         let base_dir = parent_dir(manifest_path);
         if let Some(ws_tbl) = tbl.get("workspace").and_then(toml::Value::as_table) {
+            let exc: Vec<String> = ws_tbl
+                .get("exclude")
+                .and_then(toml::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(toml::Value::as_str)
+                        .map(|g| join_rel_path(base_dir, g))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let exc_set = build_globset(&exc)?;
+            for candidate_manifest in cargo_tomls.keys() {
+                let cand_dir = parent_dir(candidate_manifest);
+                if matches_exclude_pattern(cand_dir, &exc, &exc_set) {
+                    excluded_manifest_paths.insert(candidate_manifest.clone());
+                }
+            }
+
             if let Some(members) = ws_tbl.get("members").and_then(toml::Value::as_array) {
                 let inc: Vec<String> = members
                     .iter()
                     .filter_map(toml::Value::as_str)
                     .map(|g| join_rel_path(base_dir, g))
                     .collect();
-                let exc: Vec<String> = ws_tbl
-                    .get("exclude")
-                    .and_then(toml::Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(toml::Value::as_str)
-                            .map(|g| join_rel_path(base_dir, g))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 let inc_set = build_globset(&inc)?;
-                let exc_set = build_globset(&exc)?;
                 for candidate_manifest in cargo_tomls.keys() {
                     let cand_dir = parent_dir(candidate_manifest);
-                    if inc_set.is_match(cand_dir) && !exc_set.is_match(cand_dir) {
+                    if inc_set.is_match(cand_dir)
+                        && !excluded_manifest_paths.contains(candidate_manifest)
+                    {
                         active_manifest_paths.insert(candidate_manifest.clone());
                     }
                 }
@@ -627,10 +638,14 @@ fn parse_cargo_ecosystem(
                 }
             }
         }
-        if tbl.contains_key("package") {
+    }
+
+    for (manifest_path, tbl) in &cargo_tomls {
+        if tbl.contains_key("package") && !excluded_manifest_paths.contains(manifest_path) {
             active_manifest_paths.insert(manifest_path.clone());
         }
     }
+    active_manifest_paths.retain(|p| !excluded_manifest_paths.contains(p));
 
     // First pass: register every Cargo `[package]`.
     let mut name_to_id: BTreeMap<String, String> = BTreeMap::new();
@@ -1850,6 +1865,9 @@ fn parse_python_uv_ecosystem(
     }
 
     let mut active_manifests: BTreeSet<String> = BTreeSet::new();
+    let mut excluded_manifests: BTreeSet<String> = BTreeSet::new();
+    let mut all_uv_exclude_patterns: Vec<String> = Vec::new();
+
     for (manifest_path, tbl) in &pyprojects {
         let base = parent_dir(manifest_path);
         if let Some(uv_ws) = tbl
@@ -1884,10 +1902,19 @@ fn parse_python_uv_ecosystem(
             let exc_set = build_globset(&exc)?;
             for cand in pyprojects.keys() {
                 let cdir = parent_dir(cand);
-                if inc_set.is_match(cdir) && !exc_set.is_match(cdir) {
+                if matches_exclude_pattern(cdir, &exc, &exc_set) {
+                    excluded_manifests.insert(cand.clone());
+                } else if inc_set.is_match(cdir) {
                     active_manifests.insert(cand.clone());
                 }
             }
+            all_uv_exclude_patterns.extend(exc);
+        }
+    }
+
+    for (manifest_path, tbl) in &pyprojects {
+        if excluded_manifests.contains(manifest_path) {
+            continue;
         }
         if tbl.contains_key("project")
             || tbl
@@ -1899,6 +1926,8 @@ fn parse_python_uv_ecosystem(
             active_manifests.insert(manifest_path.clone());
         }
     }
+    active_manifests.retain(|p| !excluded_manifests.contains(p));
+    let uv_exc_set = build_globset(&all_uv_exclude_patterns)?;
 
     let mut norm_name_to_id: BTreeMap<String, String> = BTreeMap::new();
     let mut dir_to_id: BTreeMap<String, String> = BTreeMap::new();
@@ -2059,20 +2088,60 @@ fn parse_python_uv_ecosystem(
     }
 
     // Parse G5 `uv.lock` TOML lockfiles.
+    let excluded_norm_names: BTreeSet<String> = excluded_manifests
+        .iter()
+        .filter_map(|mp| {
+            let tbl = pyprojects.get(mp)?;
+            let raw = tbl
+                .get("project")
+                .and_then(toml::Value::as_table)
+                .and_then(|p| p.get("name"))
+                .and_then(toml::Value::as_str)
+                .or_else(|| {
+                    tbl.get("tool")
+                        .and_then(toml::Value::as_table)
+                        .and_then(|t| t.get("poetry"))
+                        .and_then(toml::Value::as_table)
+                        .and_then(|p| p.get("name"))
+                        .and_then(toml::Value::as_str)
+                })?;
+            Some(normalize_pep503(raw))
+        })
+        .collect();
     for (path, content) in files {
         if path == "uv.lock" || path.ends_with("/uv.lock") {
-            parse_uv_lock(content, path, &norm_name_to_id, &dir_to_id, graph)?;
+            parse_uv_lock(
+                content,
+                path,
+                &mut norm_name_to_id,
+                &mut dir_to_id,
+                &all_uv_exclude_patterns,
+                &uv_exc_set,
+                &excluded_norm_names,
+                graph,
+            )?;
         }
     }
 
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct UvDepRef {
+    norm_name: String,
+    workspace_dir: Option<String>,
+    is_workspace_flag: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn parse_uv_lock(
     content: &str,
     lock_path: &str,
-    norm_name_to_id: &BTreeMap<String, String>,
-    dir_to_id: &BTreeMap<String, String>,
+    norm_name_to_id: &mut BTreeMap<String, String>,
+    dir_to_id: &mut BTreeMap<String, String>,
+    exclude_patterns: &[String],
+    exclude_globset: &GlobSet,
+    excluded_norm_names: &BTreeSet<String>,
     graph: &mut PackageGraph,
 ) -> Result<(), DerivedError> {
     let base_dir = parent_dir(lock_path);
@@ -2082,8 +2151,64 @@ fn parse_uv_lock(
         return Ok(());
     };
 
+    // Pass 1: discover any workspace packages declared via `[package.source]`
+    // (`workspace = true | "<dir>"`, `editable = "<dir>"`, `virtual = "<dir>"`, `directory = "<dir>"`, `path = "<dir>"`)
+    // so forward/backward workspace edges in `uv.lock` always resolve regardless of `[[package]]` ordering.
+    for item in pkgs {
+        let Some(pt) = item.as_table() else {
+            continue;
+        };
+        let Some(raw_name) = pt.get("name").and_then(toml::Value::as_str) else {
+            continue;
+        };
+        let norm_name = normalize_pep503(raw_name);
+        if norm_name_to_id.contains_key(&norm_name) || excluded_norm_names.contains(&norm_name) {
+            continue;
+        }
+        let Some(src_tbl) = pt.get("source").and_then(toml::Value::as_table) else {
+            continue;
+        };
+        if src_tbl.contains_key("registry")
+            || src_tbl.contains_key("git")
+            || src_tbl.contains_key("url")
+        {
+            continue;
+        }
+        let (is_ws, opt_dir) = extract_uv_source_workspace_dir(src_tbl, base_dir);
+        if !is_ws {
+            continue;
+        }
+        let target_dir = opt_dir.unwrap_or_else(|| base_dir.to_owned());
+        if !target_dir.is_empty()
+            && matches_exclude_pattern(&target_dir, exclude_patterns, exclude_globset)
+        {
+            continue;
+        }
+        if let Some(existing_id) = dir_to_id.get(&target_dir).cloned() {
+            norm_name_to_id.insert(norm_name, existing_id);
+        } else {
+            let manifest_path = join_rel_path(&target_dir, "pyproject.toml");
+            let id = format!("uv:{norm_name}@{target_dir}");
+            norm_name_to_id.insert(norm_name.clone(), id.clone());
+            dir_to_id.insert(target_dir.clone(), id.clone());
+            graph.packages.insert(
+                id.clone(),
+                WorkspacePackage {
+                    id,
+                    adapter: PackageAdapter::Uv,
+                    name: norm_name,
+                    dir: target_dir,
+                    manifest_path,
+                    workspace_deps: BTreeSet::new(),
+                    external_deps: BTreeSet::new(),
+                },
+            );
+        }
+    }
+
     let mut ext_accum: BTreeMap<String, (Vec<String>, BTreeSet<String>)> = BTreeMap::new();
 
+    // Pass 2: wire workspace edges & external lockfile entries.
     for item in pkgs {
         let Some(pt) = item.as_table() else {
             continue;
@@ -2097,48 +2222,72 @@ fn parse_uv_lock(
             .and_then(toml::Value::as_str)
             .unwrap_or("0.0.0");
 
-        let mut dep_norms = Vec::new();
+        let mut dep_refs = Vec::new();
         if let Some(darr) = pt.get("dependencies").and_then(toml::Value::as_array) {
-            collect_uv_dep_items(darr, &mut dep_norms);
+            collect_uv_dep_items(darr, base_dir, &mut dep_refs);
         }
         for table_field in ["dev-dependencies", "optional-dependencies"] {
             if let Some(sub_tbl) = pt.get(table_field).and_then(toml::Value::as_table) {
                 for arr in sub_tbl.values().filter_map(toml::Value::as_array) {
-                    collect_uv_dep_items(arr, &mut dep_norms);
+                    collect_uv_dep_items(arr, base_dir, &mut dep_refs);
                 }
             }
         }
-
-        // Check if `source` marks an internal workspace/editable/virtual/directory package.
-        let mut ws_target_id: Option<String> = norm_name_to_id.get(&norm_name).cloned();
-        if ws_target_id.is_none()
-            && let Some(src_tbl) = pt.get("source").and_then(toml::Value::as_table)
-            && let Some(rel) = src_tbl
-                .get("editable")
-                .or_else(|| src_tbl.get("virtual"))
-                .or_else(|| src_tbl.get("directory"))
-                .and_then(toml::Value::as_str)
+        if let Some(req_dist) = pt
+            .get("metadata")
+            .and_then(toml::Value::as_table)
+            .and_then(|m| m.get("requires-dist"))
+            .and_then(toml::Value::as_array)
         {
-            let target_dir = if rel == "." {
-                base_dir.to_owned()
-            } else {
-                join_rel_path(base_dir, rel)
-            };
-            ws_target_id = dir_to_id.get(&target_dir).cloned();
+            collect_uv_dep_items(req_dist, base_dir, &mut dep_refs);
+        }
+
+        let src_tbl = pt.get("source").and_then(toml::Value::as_table);
+        let is_external_source = src_tbl.is_some_and(|s| {
+            s.contains_key("registry") || s.contains_key("git") || s.contains_key("url")
+        });
+
+        let mut ws_target_id: Option<String> = if is_external_source {
+            None
+        } else {
+            norm_name_to_id.get(&norm_name).cloned()
+        };
+        if ws_target_id.is_none()
+            && !is_external_source
+            && let Some(st) = src_tbl
+        {
+            let (is_ws, opt_dir) = extract_uv_source_workspace_dir(st, base_dir);
+            if is_ws
+                && let Some(target_dir) = opt_dir
+            {
+                ws_target_id = dir_to_id.get(&target_dir).cloned();
+            }
         }
 
         if let Some(ws_id) = ws_target_id {
             if let Some(ws_pkg) = graph.packages.get_mut(&ws_id) {
-                for dn in dep_norms {
-                    if let Some(tid) = norm_name_to_id.get(&dn) {
-                        if tid != &ws_id {
-                            ws_pkg.workspace_deps.insert(tid.clone());
+                for dref in dep_refs {
+                    let resolved_ws_dep = dref
+                        .workspace_dir
+                        .as_ref()
+                        .and_then(|d| dir_to_id.get(d))
+                        .or_else(|| norm_name_to_id.get(&dref.norm_name))
+                        .cloned();
+                    if let Some(tid) = resolved_ws_dep {
+                        if tid != ws_id {
+                            ws_pkg.workspace_deps.insert(tid);
                         }
-                    } else {
-                        ws_pkg.external_deps.insert(format!("uv:{dn}"));
+                    } else if !dref.is_workspace_flag
+                        && !excluded_norm_names.contains(&dref.norm_name)
+                    {
+                        ws_pkg.external_deps.insert(format!("uv:{}", dref.norm_name));
                     }
                 }
             }
+            continue;
+        }
+
+        if excluded_norm_names.contains(&norm_name) {
             continue;
         }
 
@@ -2151,9 +2300,11 @@ fn parse_uv_lock(
         let src_repr = pt.get("source").map_or_else(String::new, ToString::to_string);
         let acc = ext_accum.entry(norm_name).or_default();
         acc.0.push(format!("{version}|{src_repr}|{sdist_hash}"));
-        for dn in dep_norms {
-            if !norm_name_to_id.contains_key(&dn) {
-                acc.1.insert(format!("uv:{dn}"));
+        for dref in dep_refs {
+            if !norm_name_to_id.contains_key(&dref.norm_name)
+                && !excluded_norm_names.contains(&dref.norm_name)
+            {
+                acc.1.insert(format!("uv:{}", dref.norm_name));
             }
         }
     }
@@ -2176,18 +2327,80 @@ fn parse_uv_lock(
     Ok(())
 }
 
-fn collect_uv_dep_items(arr: &[toml::Value], out: &mut Vec<String>) {
+fn extract_uv_source_workspace_dir(
+    src_tbl: &toml::Table,
+    base_dir: &str,
+) -> (bool, Option<String>) {
+    if let Some(ws_val) = src_tbl.get("workspace") {
+        match ws_val {
+            toml::Value::Boolean(true) => return (true, None),
+            toml::Value::String(rel) => {
+                let dir = if rel == "." || rel.is_empty() {
+                    base_dir.to_owned()
+                } else {
+                    join_rel_path(base_dir, rel)
+                };
+                return (true, Some(dir));
+            }
+            _ => {}
+        }
+    }
+    if let Some(rel) = src_tbl
+        .get("editable")
+        .or_else(|| src_tbl.get("virtual"))
+        .or_else(|| src_tbl.get("directory"))
+        .or_else(|| src_tbl.get("path"))
+        .and_then(toml::Value::as_str)
+    {
+        let dir = if rel == "." || rel.is_empty() {
+            base_dir.to_owned()
+        } else {
+            join_rel_path(base_dir, rel)
+        };
+        return (true, Some(dir));
+    }
+    (false, None)
+}
+
+fn collect_uv_dep_items(arr: &[toml::Value], base_dir: &str, out: &mut Vec<UvDepRef>) {
     for d in arr {
-        if let Some(name) = d
-            .as_table()
-            .and_then(|t| t.get("name"))
-            .and_then(toml::Value::as_str)
-        {
-            out.push(normalize_pep503(name));
+        if let Some(dt) = d.as_table() {
+            let Some(name) = dt.get("name").and_then(toml::Value::as_str) else {
+                continue;
+            };
+            let norm_name = normalize_pep503(name);
+            let mut workspace_dir = None;
+            let mut is_workspace_flag = false;
+            if let Some(src_tbl) = dt.get("source").and_then(toml::Value::as_table) {
+                let (is_ws, opt_dir) = extract_uv_source_workspace_dir(src_tbl, base_dir);
+                is_workspace_flag = is_ws;
+                workspace_dir = opt_dir;
+            } else if let Some(rel) = dt
+                .get("editable")
+                .or_else(|| dt.get("directory"))
+                .or_else(|| dt.get("path"))
+                .and_then(toml::Value::as_str)
+            {
+                is_workspace_flag = true;
+                workspace_dir = Some(if rel == "." || rel.is_empty() {
+                    base_dir.to_owned()
+                } else {
+                    join_rel_path(base_dir, rel)
+                });
+            }
+            out.push(UvDepRef {
+                norm_name,
+                workspace_dir,
+                is_workspace_flag,
+            });
         } else if let Some(s) = d.as_str()
             && let Some(n) = extract_pep508_pkg_name(s)
         {
-            out.push(n);
+            out.push(UvDepRef {
+                norm_name: n,
+                workspace_dir: None,
+                is_workspace_flag: false,
+            });
         }
     }
 }
@@ -2522,21 +2735,16 @@ pub fn resolve_check_target_packages(
         }
     }
 
-    // 2. Overlap between `check.inputs` globs and workspace package directories / manifests.
+    // 2. Overlap between `check.inputs` globs and ecosystem-appropriate package probes.
     if !check.inputs.is_empty() {
         let globs = build_globset(&check.inputs)?;
         for pkg in graph.packages.values() {
             if !pkg.adapter.compatible_ecosystem(check.package_adapter) {
                 continue;
             }
-            let probe_file = if pkg.dir.is_empty() {
-                pkg.manifest_path.clone()
-            } else {
-                format!("{}/src/lib.rs", pkg.dir)
-            };
-            if globs.is_match(&pkg.manifest_path)
-                || (!pkg.dir.is_empty() && globs.is_match(&pkg.dir))
-                || globs.is_match(&probe_file)
+            if ecosystem_probe_paths(pkg)
+                .iter()
+                .any(|probe| globs.is_match(probe))
             {
                 matched.insert(pkg.id.clone());
             }
@@ -2544,6 +2752,74 @@ pub fn resolve_check_target_packages(
     }
 
     Ok(matched)
+}
+
+fn ecosystem_probe_paths(pkg: &WorkspacePackage) -> Vec<String> {
+    let join = |rel: &str| {
+        if pkg.dir.is_empty() {
+            rel.to_owned()
+        } else {
+            format!("{}/{rel}", pkg.dir)
+        }
+    };
+    let mut probes = Vec::with_capacity(12);
+    probes.push(pkg.manifest_path.clone());
+    if !pkg.dir.is_empty() {
+        probes.push(pkg.dir.clone());
+    }
+    match pkg.adapter {
+        PackageAdapter::Cargo => {
+            for rel in [
+                "Cargo.toml",
+                "src/lib.rs",
+                "src/main.rs",
+                "src/bin/main.rs",
+                "build.rs",
+                "tests/integration.rs",
+            ] {
+                probes.push(join(rel));
+            }
+        }
+        PackageAdapter::Pnpm | PackageAdapter::Npm | PackageAdapter::Yarn => {
+            for rel in [
+                "package.json",
+                "tsconfig.json",
+                "src/index.ts",
+                "src/index.tsx",
+                "src/index.js",
+                "src/index.jsx",
+                "index.ts",
+                "index.tsx",
+                "index.js",
+            ] {
+                probes.push(join(rel));
+            }
+        }
+        PackageAdapter::Uv => {
+            let py_mod = pkg
+                .name
+                .rsplit('/')
+                .next()
+                .unwrap_or(&pkg.name)
+                .replace('-', "_");
+            probes.push(join("pyproject.toml"));
+            probes.push(join("__init__.py"));
+            probes.push(join("main.py"));
+            probes.push(join("src/__init__.py"));
+            if !py_mod.is_empty() {
+                probes.push(join(&format!("{py_mod}/__init__.py")));
+                probes.push(join(&format!("src/{py_mod}/__init__.py")));
+            }
+            probes.push(join("tests/test_init.py"));
+        }
+        PackageAdapter::Go => {
+            for rel in ["go.mod", "main.go", "doc.go", "cmd/main.go", "pkg/pkg.go"] {
+                probes.push(join(rel));
+            }
+        }
+        PackageAdapter::None => {}
+    }
+    probes
 }
 
 /// Compute the minimal `Action.input_root` subtree `ObjectId` for `check` (§10, §22.2 item 8),
@@ -2900,6 +3176,18 @@ fn join_rel_path(base: &str, rel: &str) -> String {
         }
     }
     stack.join("/")
+}
+
+fn matches_exclude_pattern(cand_dir: &str, raw_patterns: &[String], globset: &GlobSet) -> bool {
+    if globset.is_match(cand_dir) {
+        return true;
+    }
+    raw_patterns.iter().any(|pat| {
+        let clean = pat.trim_start_matches("./").trim_matches('/');
+        !clean.is_empty()
+            && !clean.contains(['*', '?', '[', '{'])
+            && dir_contains_path(clean, cand_dir)
+    })
 }
 
 fn dir_contains_path(dir: &str, path: &str) -> bool {

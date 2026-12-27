@@ -39,15 +39,15 @@ use wot_merge::{
     read_blob_bytes, render_conflict, three_way_merge_trees,
 };
 use wot_model::{
-    ChangeId, ChangeStatus, CoAuthor, ConflictRole, ConflictSide, EntryId, EntryKind, IntKeyMap,
-    OpenChangeIndex, PrincipalKind, Provenance, RevisionObject, SessionContext, Timestamps,
-    TreeEntry, TreeObject, WotObject, check_windows_unsafe, detect_case_collisions,
+    ChangeId, ChangeStatus, ChangedOp, CoAuthor, ConflictRole, ConflictSide, EntryId, EntryKind,
+    IntKeyMap, OpenChangeIndex, PrincipalKind, Provenance, RevisionObject, SessionContext,
+    Timestamps, TreeEntry, TreeObject, WotObject, check_windows_unsafe, detect_case_collisions,
     validate_repo_path, validate_symlink_target,
 };
 use wot_proto::{
-    ConflictChoice as WireConflictChoice, Frame, FrameError, FrameLimits, MAX_STREAM_CHUNK,
-    ObjectId, WireError, WireErrorCode, WireOp, WireReply, WireRequest, WireVerdict, WsCmdAction,
-    try_decode_frame,
+    AtSelector, ConflictChoice as WireConflictChoice, Frame, FrameError, FrameLimits,
+    MAX_STREAM_CHUNK, ObjectId, WireError, WireErrorCode, WireOp, WireReply, WireRequest,
+    WireVerdict, WsCmdAction, try_decode_frame,
 };
 use wot_revset::{EvalContext, eval_revset};
 use wot_store::fjall_kv::{
@@ -171,6 +171,38 @@ pub trait RemoteBrain: Send + Sync {
         token: &'a str,
         repo: &'a str,
         change_id: ChangeId,
+    ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn search<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn symbols<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn symbols_ingest<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        at: AtSelector,
+        scip_bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn map<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    fn impact<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
 }
 
@@ -836,6 +868,178 @@ impl RemoteBrain for TlsBrainClient {
             Ok(data)
         })
     }
+
+    fn search<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let repo = req_json_str(args, "repo")?;
+            let regex = args
+                .get("regex")
+                .or_else(|| args.get("pattern"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    WorkstationError::domain(WireErrorCode::PathInvalid, "missing `regex`")
+                })?
+                .to_owned();
+            let at = parse_wire_at_selector(args)?;
+            let op = WireOp::Search {
+                repo,
+                regex,
+                at,
+                fixed_strings: opt_json_field(args, "fixed_strings")?,
+                paths: opt_json_field(args, "paths")?,
+                limit: opt_json_field(args, "limit")?,
+                cursor: opt_json_field(args, "cursor")?,
+                overlay: args.get("overlay").filter(|v| !v.is_null()).cloned(),
+            };
+            let (data, _) = self.call_op("search", token, op, Vec::new()).await?;
+            Ok(data)
+        })
+    }
+
+    fn symbols<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let repo = req_json_str(args, "repo")?;
+            let name = args
+                .get("name")
+                .or_else(|| args.get("query"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let at = parse_wire_at_selector(args)?;
+            let op = WireOp::Symbols {
+                repo,
+                name,
+                at,
+                prefix: opt_json_field(args, "prefix")?,
+                kind: opt_json_field(args, "kind")?,
+                role: opt_json_field(args, "role")?,
+                paths: opt_json_field(args, "paths")?,
+                limit: opt_json_field(args, "limit")?,
+                cursor: opt_json_field(args, "cursor")?,
+                overlay: args.get("overlay").filter(|v| !v.is_null()).cloned(),
+            };
+            let (data, _) = self.call_op("symbols", token, op, Vec::new()).await?;
+            Ok(data)
+        })
+    }
+
+    fn symbols_ingest<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        at: AtSelector,
+        scip_bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let op = WireOp::SymbolsIngest {
+                repo: repo.to_owned(),
+                at,
+                scip_b64: None,
+            };
+            let (data, _) = self
+                .call_op("symbols_ingest", token, op, scip_bytes.to_vec())
+                .await?;
+            Ok(data)
+        })
+    }
+
+    fn map<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let repo = req_json_str(args, "repo")?;
+            let at = parse_wire_at_selector(args)?;
+            let op = WireOp::Map {
+                repo,
+                at,
+                paths: opt_json_field(args, "paths")?,
+                depth: opt_json_field(args, "depth")?,
+                detail: opt_json_field(args, "detail")?,
+                budget_tokens: opt_json_field(args, "budget_tokens")?,
+                compare: opt_json_field(args, "compare")?,
+                refresh: opt_json_field(args, "refresh")?,
+                overlay: args.get("overlay").filter(|v| !v.is_null()).cloned(),
+            };
+            let (data, _) = self.call_op("map", token, op, Vec::new()).await?;
+            Ok(data)
+        })
+    }
+
+    fn impact<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            let repo = req_json_str(args, "repo")?;
+            let at = parse_wire_at_selector(args)?;
+            let op = WireOp::Impact {
+                repo,
+                at,
+                symbols: opt_json_field(args, "symbols")?,
+                paths: opt_json_field(args, "paths")?,
+                from: opt_json_field(args, "from")?,
+                to: opt_json_field(args, "to")?,
+                direction: opt_json_field(args, "direction")?,
+                depth: opt_json_field(args, "depth")?,
+                limit: opt_json_field(args, "limit")?,
+                cursor: opt_json_field(args, "cursor")?,
+                budget_tokens: opt_json_field(args, "budget_tokens")?,
+                include_heuristic: opt_json_field(args, "include_heuristic")?,
+                cold_index: opt_json_field(args, "cold_index")?,
+                overlay: args.get("overlay").filter(|v| !v.is_null()).cloned(),
+            };
+            let (data, _) = self.call_op("impact", token, op, Vec::new()).await?;
+            Ok(data)
+        })
+    }
+}
+
+fn req_json_str(args: &serde_json::Value, key: &str) -> Result<String> {
+    args.get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            WorkstationError::domain(WireErrorCode::PathInvalid, format!("missing `{key}`"))
+        })
+}
+
+fn opt_json_field<T: serde::de::DeserializeOwned>(
+    args: &serde_json::Value,
+    key: &str,
+) -> Result<Option<T>> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value(v.clone()).map(Some).map_err(|e| {
+            WorkstationError::domain(WireErrorCode::PathInvalid, format!("invalid `{key}`: {e}"))
+        }),
+    }
+}
+
+fn parse_wire_at_selector(args: &serde_json::Value) -> Result<AtSelector> {
+    match args
+        .get("at")
+        .or_else(|| args.get("rev"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("main") => Ok(AtSelector::MainTip),
+        Some(raw) => raw.parse::<AtSelector>().map_err(|e| {
+            WorkstationError::domain(WireErrorCode::PathInvalid, format!("invalid `at`: {e}"))
+        }),
+    }
 }
 
 /// Loopback in-memory / in-process brain client wrapping any [`StoreBackend`] + [`VcsConfig`],
@@ -1101,6 +1305,89 @@ impl RemoteBrain for LoopbackBrainClient {
             Ok(eng.drop_change(&caller, repo, &change_id)?)
         })
     }
+
+    fn search<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_connected("search")?;
+            let caller = self.caller(token)?;
+            let eng = self.engine().with_read_only(true);
+            let mut normalized = args.clone();
+            if let Some(obj) = normalized.as_object_mut()
+                && !obj.contains_key("regex")
+                && let Some(pat) = obj.get("pattern").cloned()
+            {
+                obj.insert("regex".to_owned(), pat);
+            }
+            Ok(eng.api_call("search", &caller, normalized, &[])?.data)
+        })
+    }
+
+    fn symbols<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_connected("symbols")?;
+            let caller = self.caller(token)?;
+            let eng = self.engine().with_read_only(true);
+            let mut normalized = args.clone();
+            if let Some(obj) = normalized.as_object_mut()
+                && !obj.contains_key("name")
+                && let Some(q) = obj.get("query").cloned()
+            {
+                obj.insert("name".to_owned(), q);
+            }
+            Ok(eng.api_call("symbols", &caller, normalized, &[])?.data)
+        })
+    }
+
+    fn symbols_ingest<'a>(
+        &'a self,
+        token: &'a str,
+        repo: &'a str,
+        at: AtSelector,
+        scip_bytes: &'a [u8],
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_connected("symbols_ingest")?;
+            let caller = self.caller(token)?;
+            let eng = self.engine();
+            let at_vcs: At = at.to_string().parse()?;
+            let rep = eng.symbols_ingest(&caller, repo, &at_vcs, scip_bytes)?;
+            Ok(serde_json::to_value(rep)?)
+        })
+    }
+
+    fn map<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_connected("map")?;
+            let caller = self.caller(token)?;
+            let eng = self.engine().with_read_only(true);
+            Ok(eng.api_call("map", &caller, args.clone(), &[])?.data)
+        })
+    }
+
+    fn impact<'a>(
+        &'a self,
+        token: &'a str,
+        args: &'a serde_json::Value,
+    ) -> BoxFuture<'a, Result<serde_json::Value>> {
+        Box::pin(async move {
+            self.require_connected("impact")?;
+            let caller = self.caller(token)?;
+            let eng = self.engine().with_read_only(true);
+            Ok(eng.api_call("impact", &caller, args.clone(), &[])?.data)
+        })
+    }
 }
 
 /// Real TLS 1.3 loopback brain server (`tokio-rustls`) serving [`LoopbackBrainClient`] for tests.
@@ -1277,6 +1564,158 @@ impl TlsBrainServer {
                                 }
                                 WireOp::WsSnapshot { ws_id } => {
                                     match b.workspace_snapshot(&tok, &ws_id).await {
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                    }
+                                }
+                                WireOp::Search {
+                                    repo,
+                                    regex,
+                                    at,
+                                    fixed_strings,
+                                    paths,
+                                    limit,
+                                    cursor,
+                                    overlay,
+                                } => {
+                                    let args = json!({
+                                        "repo": repo,
+                                        "regex": regex,
+                                        "at": at.to_string(),
+                                        "fixed_strings": fixed_strings,
+                                        "paths": paths,
+                                        "limit": limit,
+                                        "cursor": cursor,
+                                        "overlay": overlay,
+                                    });
+                                    match b.search(&tok, &args).await {
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                    }
+                                }
+                                WireOp::Symbols {
+                                    repo,
+                                    name,
+                                    at,
+                                    prefix,
+                                    kind,
+                                    role,
+                                    paths,
+                                    limit,
+                                    cursor,
+                                    overlay,
+                                } => {
+                                    let args = json!({
+                                        "repo": repo,
+                                        "name": name,
+                                        "at": at.to_string(),
+                                        "prefix": prefix,
+                                        "kind": kind,
+                                        "role": role,
+                                        "paths": paths,
+                                        "limit": limit,
+                                        "cursor": cursor,
+                                        "overlay": overlay,
+                                    });
+                                    match b.symbols(&tok, &args).await {
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                    }
+                                }
+                                WireOp::SymbolsIngest { repo, at, scip_b64 } => {
+                                    let decoded;
+                                    let bytes_res: Result<&[u8]> = if !inbound_payload.is_empty() {
+                                        Ok(inbound_payload.as_slice())
+                                    } else if let Some(b64) = scip_b64 {
+                                        use base64::Engine as _;
+                                        match base64::engine::general_purpose::STANDARD
+                                            .decode(b64.as_bytes())
+                                        {
+                                            Ok(bytes) => {
+                                                decoded = bytes;
+                                                Ok(decoded.as_slice())
+                                            }
+                                            Err(_) => Err(WorkstationError::domain(
+                                                WireErrorCode::PathInvalid,
+                                                "invalid base64 in `scip_b64`",
+                                            )),
+                                        }
+                                    } else {
+                                        Err(WorkstationError::domain(
+                                            WireErrorCode::PathInvalid,
+                                            "symbols_ingest requires payload bytes or `scip_b64`",
+                                        ))
+                                    };
+                                    match bytes_res {
+                                        Ok(bytes) => {
+                                            match b.symbols_ingest(&tok, &repo, at, bytes).await {
+                                                Ok(v) => WireReply::ok(req_id.clone(), v),
+                                                Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                            }
+                                        }
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                    }
+                                }
+                                WireOp::Map {
+                                    repo,
+                                    at,
+                                    paths,
+                                    depth,
+                                    detail,
+                                    budget_tokens,
+                                    compare,
+                                    refresh,
+                                    overlay,
+                                } => {
+                                    let args = json!({
+                                        "repo": repo,
+                                        "at": at.to_string(),
+                                        "paths": paths,
+                                        "depth": depth,
+                                        "detail": detail,
+                                        "budget_tokens": budget_tokens,
+                                        "compare": compare,
+                                        "refresh": refresh,
+                                        "overlay": overlay,
+                                    });
+                                    match b.map(&tok, &args).await {
+                                        Ok(v) => WireReply::ok(req_id.clone(), v),
+                                        Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
+                                    }
+                                }
+                                WireOp::Impact {
+                                    repo,
+                                    at,
+                                    symbols,
+                                    paths,
+                                    from,
+                                    to,
+                                    direction,
+                                    depth,
+                                    limit,
+                                    cursor,
+                                    budget_tokens,
+                                    include_heuristic,
+                                    cold_index,
+                                    overlay,
+                                } => {
+                                    let args = json!({
+                                        "repo": repo,
+                                        "at": at.to_string(),
+                                        "symbols": symbols,
+                                        "paths": paths,
+                                        "from": from,
+                                        "to": to,
+                                        "direction": direction,
+                                        "depth": depth,
+                                        "limit": limit,
+                                        "cursor": cursor,
+                                        "budget_tokens": budget_tokens,
+                                        "include_heuristic": include_heuristic,
+                                        "cold_index": cold_index,
+                                        "overlay": overlay,
+                                    });
+                                    match b.impact(&tok, &args).await {
                                         Ok(v) => WireReply::ok(req_id.clone(), v),
                                         Err(e) => WireReply::err(req_id.clone(), e.to_wire()),
                                     }
@@ -1831,6 +2270,10 @@ fn finish_open_workspace(
 
 fn local_engine(daemon: &WorkstationDaemon) -> WotVcsEngine<'_> {
     WotVcsEngine::new(daemon.local_store().as_ref(), VcsConfig::default())
+}
+
+fn local_engine_readonly(daemon: &WorkstationDaemon) -> WotVcsEngine<'_> {
+    WotVcsEngine::new(daemon.local_store().as_ref(), VcsConfig::default()).with_read_only(true)
 }
 
 fn capture_ws_snapshot(daemon: &WorkstationDaemon, ws_id: &str) -> Result<WsStateSnapshot> {
@@ -5098,6 +5541,10 @@ fn ws_cmd_cli_name(action: WsCmdAction) -> &'static str {
         | WsCmdAction::CheckpointShow
         | WsCmdAction::CheckpointRestore
         | WsCmdAction::CheckpointDelete => "checkpoint",
+        WsCmdAction::Search => "search",
+        WsCmdAction::Symbols | WsCmdAction::SymbolsIngest => "symbols",
+        WsCmdAction::Map | WsCmdAction::Impact => "inspect",
+        WsCmdAction::Check => "check",
     }
 }
 
@@ -5619,11 +6066,66 @@ pub async fn handle_ws_cmd(
             }
         }
         WsCmdAction::Inspect => {
+            if args.get("map").and_then(|v| v.as_bool()) == Some(true) {
+                return handle_ws_code_query(
+                    daemon,
+                    caller,
+                    brain,
+                    token,
+                    ws_id,
+                    WsCmdAction::Map,
+                    &args,
+                )
+                .await;
+            }
+            if args.get("impact").and_then(|v| v.as_bool()) == Some(true) {
+                return handle_ws_code_query(
+                    daemon,
+                    caller,
+                    brain,
+                    token,
+                    ws_id,
+                    WsCmdAction::Impact,
+                    &args,
+                )
+                .await;
+            }
             let target_ws = args
                 .get("target_ws_id")
                 .and_then(|v| v.as_str())
                 .unwrap_or(ws_id);
             inspect_workspace_local_or_brain(daemon, caller, brain, token, target_ws).await
+        }
+        WsCmdAction::Search
+        | WsCmdAction::Symbols
+        | WsCmdAction::Map
+        | WsCmdAction::Impact => {
+            handle_ws_code_query(daemon, caller, brain, token, ws_id, action, &args).await
+        }
+        WsCmdAction::SymbolsIngest => {
+            handle_ws_symbols_ingest(daemon, caller, brain, token, ws_id, &args).await
+        }
+        WsCmdAction::Check => {
+            let revset = args
+                .get("revset")
+                .or_else(|| args.get("rev"))
+                .and_then(|v| v.as_str());
+            let affected = args
+                .get("affected")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let dry_run = args
+                .get("dry_run")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if dry_run {
+                plan_affected_local(daemon, caller, ws_id, revset, affected)
+            } else {
+                Err(WorkstationError::brain_unreachable(
+                    "check",
+                    "live check execution requires the central brain (pass --dry-run to preview locally)",
+                ))
+            }
         }
         WsCmdAction::CheckpointCreate => {
             let name = args
@@ -5772,6 +6274,1002 @@ async fn inspect_workspace_local_or_brain(
         )
     })?;
     b.workspace_snapshot(token, target_ws).await
+}
+
+// ─────────────────────────────── Code Search, Symbols, Map, Impact & Check Dry-Run ───────────────────────────────
+
+const MAX_SPARSE_OVERLAY_FILE_BYTES: usize = 1_048_576; // 1 MiB per file cap
+const MAX_SPARSE_OVERLAY_TOTAL_BYTES: usize = 4 * 1_048_576; // 4 MiB total cap
+
+/// Preview affected packages and ratified checks locally without executing commands or writing
+/// `DERIVED_KIND_CHECK_RUNS` (works in `--plain`, `--local-full`, and `--sparse` local modes).
+pub fn plan_affected_local(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_id: &str,
+    revset: Option<&str>,
+    affected: bool,
+) -> Result<serde_json::Value> {
+    let trimmed = revset.map(str::trim).filter(|s| !s.is_empty());
+    if targets_working_copy(trimmed, ws_id) && daemon.workspace_info(ws_id).is_ok() {
+        let lock = daemon.locks().get(ws_id);
+        let _g = lock.lock();
+        let _ = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+    }
+    let info = daemon.workspace_info(ws_id)?;
+    let cid = resolve_local_change(daemon, caller, &info.repo_id, ws_id, trimmed)?;
+    let plan = local_engine_readonly(daemon).check_dry_run(caller, &info.repo_id, &cid, affected)?;
+    Ok(serde_json::to_value(plan)?)
+}
+
+fn targets_working_copy(rev_opt: Option<&str>, ws_id: &str) -> bool {
+    match rev_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("@") | Some("@-") => true,
+        Some(s) => s.strip_prefix("ws:") == Some(ws_id),
+    }
+}
+
+fn is_direct_at_working_copy(rev_opt: Option<&str>, ws_id: &str) -> bool {
+    match rev_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("@") => true,
+        Some(s) => s.strip_prefix("ws:") == Some(ws_id),
+    }
+}
+
+fn patch_v2_envelope(
+    val: &mut serde_json::Value,
+    coverage: Option<&str>,
+    unmounted_prefixes: Option<&[String]>,
+    radar_status: Option<&str>,
+    display_selector: Option<&str>,
+) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(cov) = coverage {
+        obj.insert("coverage".to_owned(), json!(cov));
+    }
+    if let Some(unmounted) = unmounted_prefixes {
+        obj.insert("unmounted_prefixes".to_owned(), json!(unmounted));
+    }
+    if let Some(rs) = radar_status {
+        obj.insert("radar_status".to_owned(), json!(rs));
+    }
+    if let Some(sel) = display_selector
+        && let Some(at_obj) = obj.get_mut("at").and_then(serde_json::Value::as_object_mut)
+    {
+        at_obj.insert("selector".to_owned(), json!(sel));
+    }
+    if obj.contains_key("bytes_returned") {
+        obj.insert("bytes_returned".to_owned(), json!(0u64));
+        let mut len = serde_json::to_string(&serde_json::Value::Object(obj.clone()))
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
+        for _ in 0..3 {
+            obj.insert("bytes_returned".to_owned(), json!(len));
+            let next = serde_json::to_string(&serde_json::Value::Object(obj.clone()))
+                .map(|s| s.len() as u64)
+                .unwrap_or(len);
+            if next == len {
+                break;
+            }
+            len = next;
+        }
+    }
+}
+
+fn resolve_local_query_at(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    repo: &str,
+    ws_id: &str,
+    rev_opt: Option<&str>,
+    snap_rev_id: Option<ObjectId>,
+    has_ws: bool,
+) -> Result<(At, String)> {
+    let store = daemon.local_store().as_ref();
+    let trimmed = rev_opt.map(str::trim).filter(|s| !s.is_empty());
+    if has_ws && is_direct_at_working_copy(trimmed, ws_id) {
+        let rev_id = match snap_rev_id {
+            Some(r) => r,
+            None => resolve_local_revision(daemon, caller, repo, ws_id, "@")?,
+        };
+        return Ok((At::Rev(rev_id), trimmed.unwrap_or("@").to_owned()));
+    }
+    let raw = trimmed.unwrap_or("main@tip");
+    if raw == "main" || raw == "main@tip" {
+        let (seq, _) = main_tip(store, repo)?.ok_or_else(|| {
+            WorkstationError::domain(WireErrorCode::NotFound, "repository has no main@N entries")
+        })?;
+        return Ok((At::MainSeq(seq), raw.to_owned()));
+    }
+    if let Some(seq_str) = raw.strip_prefix("main@")
+        && let Ok(seq) = seq_str.parse::<u64>()
+    {
+        if seq == 0 {
+            return Ok((At::MainSeq(0), raw.to_owned()));
+        }
+        if wot_vcs::main_entry(store, repo, seq)?.is_some() {
+            return Ok((At::MainSeq(seq), raw.to_owned()));
+        }
+        return Err(WorkstationError::domain(
+            WireErrorCode::NotFound,
+            format!("main@{seq} is not present in local_store"),
+        ));
+    }
+    let rev_id = resolve_local_revision(daemon, caller, repo, ws_id, raw)?;
+    Ok((At::Rev(rev_id), raw.to_owned()))
+}
+
+fn build_sparse_at_overlay(
+    daemon: &WorkstationDaemon,
+    info: &crate::daemon::WorkspaceInfo,
+    ws_id: &str,
+    tip_rev_id: ObjectId,
+) -> Result<(AtSelector, Option<serde_json::Value>)> {
+    let store = daemon.local_store().as_ref();
+    let (_, ws_base_rev) = crate::daemon::read_ws_change_and_base(store, ws_id)?;
+
+    // Prefer `AtSelector::Main(seq)` when `ws_base_rev` matches a main entry so brain `impact_v2`
+    // sees `r.change_id.is_none()` and diffs `(base + overlay)` directly against `base`.
+    let mut brain_at: Option<AtSelector> = None;
+    let mut base_tree: Option<ObjectId> = None;
+
+    if ws_base_rev != ObjectId::ZERO {
+        if info.main_seq > 0
+            && let Some(e) = wot_vcs::main_entry(store, &info.repo_id, info.main_seq)?
+            && e.revision == ws_base_rev
+        {
+            brain_at = Some(AtSelector::Main(info.main_seq));
+            base_tree = Some(e.tree);
+        }
+        if brain_at.is_none()
+            && let Ok(entries) = wot_vcs::traits::main_entries_since(store, &info.repo_id, 0)
+            && let Some((seq, e)) = entries
+                .into_iter()
+                .rev()
+                .find(|(_, e)| e.revision == ws_base_rev)
+        {
+            brain_at = Some(AtSelector::Main(seq));
+            base_tree = Some(e.tree);
+        }
+        if brain_at.is_none()
+            && let Ok(rev) = load_revision(store, &ws_base_rev)
+        {
+            brain_at = Some(AtSelector::Rev(ws_base_rev));
+            base_tree = Some(rev.tree);
+        }
+    }
+    if brain_at.is_none()
+        && info.main_seq > 0
+        && let Some(e) = wot_vcs::main_entry(store, &info.repo_id, info.main_seq)?
+    {
+        brain_at = Some(AtSelector::Main(info.main_seq));
+        base_tree = Some(e.tree);
+    }
+    if brain_at.is_none()
+        && let Some((seq, e)) = main_tip(store, &info.repo_id)?
+    {
+        brain_at = Some(AtSelector::Main(seq));
+        base_tree = Some(e.tree);
+    }
+
+    let resolved_at = brain_at.unwrap_or(AtSelector::MainTip);
+    let tip_rev = load_revision(store, &tip_rev_id)?;
+    let changed = match base_tree {
+        Some(bt) => match compute_changed_entries(store, bt, tip_rev.tree) {
+            Ok(list) => list,
+            Err(_) => tip_rev.changed.clone(),
+        },
+        None => tip_rev.changed.clone(),
+    };
+
+    let mut overlay_map = serde_json::Map::new();
+    let mut total_bytes = 0usize;
+    for ch in &changed {
+        let path = String::from_utf8_lossy(&ch.path).into_owned();
+        if ch.op == ChangedOp::Del {
+            overlay_map.insert(path, json!({ "deleted": true }));
+            continue;
+        }
+        if ch.op == ChangedOp::Rename
+            && let Some(old_p) = &ch.old_path
+        {
+            overlay_map.insert(
+                String::from_utf8_lossy(old_p).into_owned(),
+                json!({ "deleted": true }),
+            );
+        }
+        let is_exec = match ch.new_kind {
+            Some(EntryKind::File) => false,
+            Some(EntryKind::Exec) => true,
+            _ => continue,
+        };
+        let Some(EntryId::Wot(blob_id)) = ch.new_id else {
+            continue;
+        };
+        let Ok(bytes) = read_blob_bytes(store, &blob_id) else {
+            continue;
+        };
+        if bytes.len() > MAX_SPARSE_OVERLAY_FILE_BYTES
+            || bytes.contains(&0)
+            || total_bytes.saturating_add(bytes.len()) > MAX_SPARSE_OVERLAY_TOTAL_BYTES
+        {
+            continue;
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            overlay_map.insert(
+                path,
+                json!({
+                    "content": text,
+                    "executable": is_exec,
+                }),
+            );
+        }
+    }
+
+    let overlay_opt = (!overlay_map.is_empty()).then_some(serde_json::Value::Object(overlay_map));
+    Ok((resolved_at, overlay_opt))
+}
+
+fn resolve_brain_at_selector(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    repo: &str,
+    ws_id: &str,
+    rev_opt: Option<&str>,
+) -> Result<AtSelector> {
+    let trimmed = rev_opt.map(str::trim).filter(|s| !s.is_empty());
+    let Some(raw) = trimmed else {
+        return Ok(AtSelector::MainTip);
+    };
+    if raw == "main" || raw == "main@tip" {
+        return Ok(AtSelector::MainTip);
+    }
+    if let Ok(sel) = raw.parse::<AtSelector>() {
+        return Ok(sel);
+    }
+    if let Ok(cid) = raw.parse::<ChangeId>() {
+        return Ok(AtSelector::Change(cid.as_uuid()));
+    }
+    if !raw.is_empty()
+        && raw.len() <= 32
+        && raw.bytes().all(|b| (b'k'..=b'z').contains(&b))
+    {
+        return Ok(AtSelector::KToZ(raw.to_owned()));
+    }
+    if let Ok(rev_id) = resolve_local_revision(daemon, caller, repo, ws_id, raw) {
+        if let Ok(entries) =
+            wot_vcs::traits::main_entries_since(daemon.local_store().as_ref(), repo, 0)
+            && let Some((seq, _)) = entries.into_iter().rev().find(|(_, e)| e.revision == rev_id)
+        {
+            return Ok(AtSelector::Main(seq));
+        }
+        return Ok(AtSelector::Rev(rev_id));
+    }
+    Err(WorkstationError::domain(
+        WireErrorCode::PathInvalid,
+        format!("cannot resolve revision selector `{raw}` for remote brain"),
+    ))
+}
+
+fn build_code_query_api_args(
+    action: WsCmdAction,
+    repo: &str,
+    at_str: &str,
+    raw_args: &serde_json::Value,
+    resolved_compare: Option<String>,
+    overlay_override: Option<serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let mut obj = serde_json::Map::new();
+    obj.insert("repo".to_owned(), json!(repo));
+    obj.insert("at".to_owned(), json!(at_str));
+
+    if let Some(ov) =
+        overlay_override.or_else(|| raw_args.get("overlay").filter(|v| !v.is_null()).cloned())
+    {
+        obj.insert("overlay".to_owned(), ov);
+    }
+    if let Some(bb) = raw_args.get("byte_budget").filter(|v| !v.is_null()) {
+        obj.insert("byte_budget".to_owned(), bb.clone());
+    }
+
+    match action {
+        WsCmdAction::Search => {
+            let regex = raw_args
+                .get("regex")
+                .or_else(|| raw_args.get("pattern"))
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| {
+                    WorkstationError::domain(WireErrorCode::PathInvalid, "missing `regex`")
+                })?;
+            obj.insert("regex".to_owned(), json!(regex));
+            for key in ["fixed_strings", "paths", "limit", "cursor"] {
+                if let Some(v) = raw_args.get(key).filter(|v| !v.is_null()) {
+                    obj.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+        WsCmdAction::Symbols => {
+            let name = raw_args
+                .get("name")
+                .or_else(|| raw_args.get("query"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            obj.insert("name".to_owned(), json!(name));
+            for key in ["prefix", "kind", "role", "paths", "limit", "cursor"] {
+                if let Some(v) = raw_args.get(key).filter(|v| !v.is_null()) {
+                    obj.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+        WsCmdAction::Map => {
+            for key in ["paths", "depth", "detail", "budget_tokens", "refresh"] {
+                if let Some(v) = raw_args.get(key).filter(|v| !v.is_null()) {
+                    obj.insert(key.to_owned(), v.clone());
+                }
+            }
+            if let Some(cmp) = resolved_compare {
+                obj.insert("compare".to_owned(), json!(cmp));
+            } else if let Some(v) = raw_args.get("compare").filter(|v| !v.is_null()) {
+                obj.insert("compare".to_owned(), v.clone());
+            }
+        }
+        WsCmdAction::Impact => {
+            for key in [
+                "symbols",
+                "paths",
+                "from",
+                "to",
+                "direction",
+                "depth",
+                "limit",
+                "cursor",
+                "budget_tokens",
+                "include_heuristic",
+                "cold_index",
+            ] {
+                if let Some(v) = raw_args.get(key).filter(|v| !v.is_null()) {
+                    obj.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+        _ => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                "unsupported code query action",
+            ));
+        }
+    }
+    Ok(serde_json::Value::Object(obj))
+}
+
+fn run_local_code_query(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    action: WsCmdAction,
+    api_args: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let method = match action {
+        WsCmdAction::Search => "search",
+        WsCmdAction::Symbols => "symbols",
+        WsCmdAction::Map => "map",
+        WsCmdAction::Impact => "impact",
+        _ => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                "unsupported code query action",
+            ));
+        }
+    };
+    let needs_write = action == WsCmdAction::Map
+        && api_args
+            .get("refresh")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    let eng = if needs_write {
+        local_engine(daemon)
+    } else {
+        local_engine_readonly(daemon)
+    };
+    Ok(eng.api_call(method, caller, api_args, &[])?.data)
+}
+
+async fn forward_code_query_to_brain(
+    brain: &dyn RemoteBrain,
+    token: &str,
+    action: WsCmdAction,
+    brain_args: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    match action {
+        WsCmdAction::Search => brain.search(token, brain_args).await,
+        WsCmdAction::Symbols => brain.symbols(token, brain_args).await,
+        WsCmdAction::Map => brain.map(token, brain_args).await,
+        WsCmdAction::Impact => brain.impact(token, brain_args).await,
+        _ => Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            "unsupported code query action",
+        )),
+    }
+}
+
+fn merge_radar_warnings_into_impact(
+    impact_val: &mut serde_json::Value,
+    remote_warnings: Vec<serde_json::Value>,
+) {
+    let Some(obj) = impact_val.as_object_mut() else {
+        return;
+    };
+    let mut merged = obj
+        .get("radar_warnings")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for w in remote_warnings {
+        if !merged.contains(&w) {
+            merged.push(w);
+        }
+    }
+    obj.insert("radar_warnings".to_owned(), serde_json::Value::Array(merged));
+}
+
+fn collect_impacted_paths(impact_val: &serde_json::Value) -> Vec<String> {
+    let Some(nodes) = impact_val.get("nodes").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut paths = BTreeSet::new();
+    for n in nodes {
+        if let Some(p) = n.get("path").and_then(serde_json::Value::as_str)
+            && !p.is_empty()
+        {
+            paths.insert(p.to_owned());
+        }
+    }
+    paths.into_iter().collect()
+}
+
+async fn handle_ws_code_query(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    brain: Option<&dyn RemoteBrain>,
+    token: &str,
+    ws_id: &str,
+    action: WsCmdAction,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let ws_info = daemon.workspace_info(ws_id).ok();
+    let repo = match (&ws_info, args.get("repo").and_then(serde_json::Value::as_str)) {
+        (Some(info), _) => info.repo_id.clone(),
+        (None, Some(r)) if !r.is_empty() => r.to_owned(),
+        _ => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::NotFound,
+                "not inside a registered Wot workspace (pass --repo or open a workspace)\nRun: wot open --plain <repo> .",
+            ));
+        }
+    };
+
+    let rev_opt = args
+        .get("rev")
+        .or_else(|| args.get("at"))
+        .or_else(|| args.get("revset"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let compare_opt = if action == WsCmdAction::Map {
+        args.get("compare")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    // 1. Lock & auto-snapshot working copy when targeting `@` (drop lock before any `.await`).
+    let mut snap_rev_id: Option<ObjectId> = None;
+    if ws_info.is_some()
+        && (targets_working_copy(rev_opt, ws_id)
+            || compare_opt.is_some_and(|c| targets_working_copy(Some(c), ws_id)))
+    {
+        let lock = daemon.locks().get(ws_id);
+        let _g = lock.lock();
+        let snap = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+        snap_rev_id = Some(snap.rev_id);
+    }
+
+    // 2. Determine workspace mode (`--sparse`, `--plain`, `--local-full`).
+    let unmounted = ws_info
+        .as_ref()
+        .map(|i| i.unmounted_prefixes.clone())
+        .unwrap_or_default();
+    let is_sparse = !unmounted.is_empty();
+    let ws_mode = ws_info
+        .as_ref()
+        .map(|i| {
+            detect_workspace_mode_str(
+                &i.ws_root,
+                is_sparse || i.sparse_paths.is_some(),
+                daemon.config().workstation.brain_addr.is_none(),
+            )
+        })
+        .unwrap_or_else(|| {
+            if brain.is_none() && daemon.config().workstation.brain_addr.is_none() {
+                "plain".to_owned()
+            } else {
+                "local_full".to_owned()
+            }
+        });
+    let is_plain = !is_sparse
+        && (ws_mode == "plain"
+            || (brain.is_none() && daemon.config().workstation.brain_addr.is_none()));
+    let local_sparse = args
+        .get("local_sparse")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let brain_only = args
+        .get("brain_only")
+        .or_else(|| args.get("remote"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let cli_name = ws_cmd_cli_name(action);
+
+    // 3. Enforce §7.3 Mode Matrix.
+    if is_sparse {
+        if let Some(b) = brain {
+            let (brain_at, overlay_opt, display_sel) = if let Some(ref info) = ws_info
+                && is_direct_at_working_copy(rev_opt, ws_id)
+            {
+                let tip_rev = match snap_rev_id {
+                    Some(r) => r,
+                    None => resolve_local_revision(daemon, caller, &repo, ws_id, "@")?,
+                };
+                let (at_sel, ov) = build_sparse_at_overlay(daemon, info, ws_id, tip_rev)?;
+                (at_sel, ov, Some(rev_opt.unwrap_or("@")))
+            } else {
+                let at_sel = resolve_brain_at_selector(daemon, caller, &repo, ws_id, rev_opt)?;
+                (at_sel, None, rev_opt)
+            };
+            let brain_compare = match compare_opt {
+                Some(cmp) => Some(
+                    resolve_brain_at_selector(daemon, caller, &repo, ws_id, Some(cmp))?
+                        .to_string(),
+                ),
+                None => None,
+            };
+            let brain_args = build_code_query_api_args(
+                action,
+                &repo,
+                &brain_at.to_string(),
+                args,
+                brain_compare,
+                overlay_opt,
+            )?;
+            match forward_code_query_to_brain(b, token, action, &brain_args).await {
+                Ok(mut val) => {
+                    patch_v2_envelope(&mut val, Some("full"), Some(&[]), None, display_sel);
+                    return Ok(val);
+                }
+                Err(e) if e.wire_code() == WireErrorCode::BrainUnreachable => {
+                    // Fall through to sparse offline guard below.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        if local_sparse {
+            let (local_at, display_sel) = resolve_local_query_at(
+                daemon,
+                caller,
+                &repo,
+                ws_id,
+                rev_opt,
+                snap_rev_id,
+                ws_info.is_some(),
+            )?;
+            let local_compare = match compare_opt {
+                Some(cmp) => Some(
+                    resolve_local_query_at(
+                        daemon,
+                        caller,
+                        &repo,
+                        ws_id,
+                        Some(cmp),
+                        snap_rev_id,
+                        ws_info.is_some(),
+                    )?
+                    .0
+                    .to_string(),
+                ),
+                None => None,
+            };
+            let local_args = build_code_query_api_args(
+                action,
+                &repo,
+                &local_at.to_string(),
+                args,
+                local_compare,
+                None,
+            )?;
+            let mut val = run_local_code_query(daemon, caller, action, local_args)?;
+            patch_v2_envelope(
+                &mut val,
+                Some("partial_sparse"),
+                Some(&unmounted),
+                Some("brain_offline"),
+                Some(&display_sel),
+            );
+            return Ok(val);
+        }
+
+        return Err(WorkstationError::domain(
+            WireErrorCode::MissingObject,
+            format!(
+                "Sparse workspace has {} unmounted subtree(s) while the brain is unreachable (pass --local-sparse to query mounted paths only)\n  unmounted: {}\nRun: wot sync",
+                unmounted.len(),
+                unmounted.join(", "),
+            ),
+        ));
+    }
+
+    if is_plain {
+        if brain_only {
+            return Err(WorkstationError::brain_unreachable(
+                cli_name,
+                "workspace is in --plain offline mode without a configured brain",
+            ));
+        }
+        let (local_at, display_sel) = match resolve_local_query_at(
+            daemon,
+            caller,
+            &repo,
+            ws_id,
+            rev_opt,
+            snap_rev_id,
+            ws_info.is_some(),
+        ) {
+            Ok(pair) => pair,
+            Err(e) if e.wire_code() == WireErrorCode::NotFound => {
+                return Err(WorkstationError::brain_unreachable(
+                    cli_name,
+                    &format!(
+                        "revision `{}` is not present in local_store and no brain is configured",
+                        rev_opt.unwrap_or("@")
+                    ),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let local_compare = match compare_opt {
+            Some(cmp) => match resolve_local_query_at(
+                daemon,
+                caller,
+                &repo,
+                ws_id,
+                Some(cmp),
+                snap_rev_id,
+                ws_info.is_some(),
+            ) {
+                Ok((at, _)) => Some(at.to_string()),
+                Err(e) if e.wire_code() == WireErrorCode::NotFound => {
+                    return Err(WorkstationError::brain_unreachable(
+                        cli_name,
+                        &format!(
+                            "compare revision `{cmp}` is not present in local_store and no brain is configured"
+                        ),
+                    ));
+                }
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        let local_args = build_code_query_api_args(
+            action,
+            &repo,
+            &local_at.to_string(),
+            args,
+            local_compare,
+            None,
+        )?;
+        let mut val = run_local_code_query(daemon, caller, action, local_args)?;
+        patch_v2_envelope(
+            &mut val,
+            Some("local_full"),
+            Some(&[]),
+            Some("offline_plain"),
+            Some(&display_sel),
+        );
+        return Ok(val);
+    }
+
+    // `--local-full` mode (brain configured or connected, zero unmounted prefixes).
+    if brain_only {
+        let Some(b) = brain else {
+            return Err(WorkstationError::brain_unreachable(
+                cli_name,
+                "remote brain query requested while offline",
+            ));
+        };
+        let brain_at = resolve_brain_at_selector(daemon, caller, &repo, ws_id, rev_opt)?;
+        let brain_compare = match compare_opt {
+            Some(cmp) => Some(
+                resolve_brain_at_selector(daemon, caller, &repo, ws_id, Some(cmp))?.to_string(),
+            ),
+            None => None,
+        };
+        let brain_args = build_code_query_api_args(
+            action,
+            &repo,
+            &brain_at.to_string(),
+            args,
+            brain_compare,
+            None,
+        )?;
+        let mut val = forward_code_query_to_brain(b, token, action, &brain_args).await?;
+        patch_v2_envelope(&mut val, Some("full"), Some(&[]), None, rev_opt);
+        return Ok(val);
+    }
+
+    let local_resolution = (|| -> Result<(At, String, Option<String>)> {
+        let (local_at, display_sel) = resolve_local_query_at(
+            daemon,
+            caller,
+            &repo,
+            ws_id,
+            rev_opt,
+            snap_rev_id,
+            ws_info.is_some(),
+        )?;
+        let local_compare = match compare_opt {
+            Some(cmp) => Some(
+                resolve_local_query_at(
+                    daemon,
+                    caller,
+                    &repo,
+                    ws_id,
+                    Some(cmp),
+                    snap_rev_id,
+                    ws_info.is_some(),
+                )?
+                .0
+                .to_string(),
+            ),
+            None => None,
+        };
+        Ok((local_at, display_sel, local_compare))
+    })();
+
+    match local_resolution {
+        Ok((local_at, display_sel, local_compare)) => {
+            let local_args = build_code_query_api_args(
+                action,
+                &repo,
+                &local_at.to_string(),
+                args,
+                local_compare,
+                None,
+            )?;
+            let mut val = run_local_code_query(daemon, caller, action, local_args)?;
+            let radar_status = if action == WsCmdAction::Impact {
+                match brain {
+                    Some(b) if !token.is_empty() => {
+                        let impacted_paths = collect_impacted_paths(&val);
+                        if impacted_paths.is_empty() {
+                            "ok"
+                        } else {
+                            match b.radar(token, &repo, &impacted_paths).await {
+                                Ok(warnings) => {
+                                    merge_radar_warnings_into_impact(&mut val, warnings);
+                                    "ok"
+                                }
+                                Err(_) => "brain_offline",
+                            }
+                        }
+                    }
+                    _ => "brain_offline",
+                }
+            } else if brain.is_some() {
+                "ok"
+            } else {
+                "brain_offline"
+            };
+            patch_v2_envelope(
+                &mut val,
+                Some("local_full"),
+                Some(&[]),
+                Some(radar_status),
+                Some(&display_sel),
+            );
+            Ok(val)
+        }
+        Err(e) if e.wire_code() == WireErrorCode::NotFound => {
+            let Some(b) = brain else {
+                return Err(WorkstationError::brain_unreachable(
+                    cli_name,
+                    &format!(
+                        "revision `{}` is missing from local_store and brain is offline",
+                        rev_opt.unwrap_or("@")
+                    ),
+                ));
+            };
+            let brain_at = resolve_brain_at_selector(daemon, caller, &repo, ws_id, rev_opt)?;
+            let brain_compare = match compare_opt {
+                Some(cmp) => Some(
+                    resolve_brain_at_selector(daemon, caller, &repo, ws_id, Some(cmp))?
+                        .to_string(),
+                ),
+                None => None,
+            };
+            let brain_args = build_code_query_api_args(
+                action,
+                &repo,
+                &brain_at.to_string(),
+                args,
+                brain_compare,
+                None,
+            )?;
+            let mut val = forward_code_query_to_brain(b, token, action, &brain_args).await?;
+            patch_v2_envelope(&mut val, Some("full"), Some(&[]), None, rev_opt);
+            Ok(val)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn handle_ws_symbols_ingest(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    brain: Option<&dyn RemoteBrain>,
+    token: &str,
+    ws_id: &str,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let ws_info = daemon.workspace_info(ws_id).ok();
+    let repo = match (&ws_info, args.get("repo").and_then(serde_json::Value::as_str)) {
+        (Some(info), _) => info.repo_id.clone(),
+        (None, Some(r)) if !r.is_empty() => r.to_owned(),
+        _ => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::NotFound,
+                "not inside a registered Wot workspace (pass --repo or open a workspace)\nRun: wot open --plain <repo> .",
+            ));
+        }
+    };
+
+    let scip_bytes: Vec<u8> =
+        if let Some(b64) = args.get("scip_b64").and_then(serde_json::Value::as_str) {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(b64.as_bytes())
+                .map_err(|_| {
+                    WorkstationError::domain(
+                        WireErrorCode::PathInvalid,
+                        "invalid base64 in `scip_b64`",
+                    )
+                })?
+        } else if let Some(path) = args
+            .get("path")
+            .or_else(|| args.get("ingest"))
+            .or_else(|| args.get("file"))
+            .and_then(serde_json::Value::as_str)
+        {
+            fs::read(path)?
+        } else {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                "symbols_ingest requires `scip_b64` or `path`",
+            ));
+        };
+
+    let rev_opt = args
+        .get("rev")
+        .or_else(|| args.get("at"))
+        .or_else(|| args.get("revset"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut snap_rev_id: Option<ObjectId> = None;
+    if ws_info.is_some() && targets_working_copy(rev_opt, ws_id) {
+        let lock = daemon.locks().get(ws_id);
+        let _g = lock.lock();
+        let snap = daemon.snapshot_working_copy_locked(ws_id, caller)?;
+        snap_rev_id = Some(snap.rev_id);
+    }
+
+    let unmounted = ws_info
+        .as_ref()
+        .map(|i| i.unmounted_prefixes.clone())
+        .unwrap_or_default();
+    let is_sparse = !unmounted.is_empty();
+    let ws_mode = ws_info
+        .as_ref()
+        .map(|i| {
+            detect_workspace_mode_str(
+                &i.ws_root,
+                is_sparse || i.sparse_paths.is_some(),
+                daemon.config().workstation.brain_addr.is_none(),
+            )
+        })
+        .unwrap_or_else(|| {
+            if brain.is_none() && daemon.config().workstation.brain_addr.is_none() {
+                "plain".to_owned()
+            } else {
+                "local_full".to_owned()
+            }
+        });
+    let is_plain = !is_sparse
+        && (ws_mode == "plain"
+            || (brain.is_none() && daemon.config().workstation.brain_addr.is_none()));
+    let local_sparse = args
+        .get("local_sparse")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    if is_sparse {
+        if let Some(b) = brain {
+            let brain_at = if is_direct_at_working_copy(rev_opt, ws_id) {
+                if let Some(ref info) = ws_info
+                    && info.main_seq > 0
+                {
+                    AtSelector::Main(info.main_seq)
+                } else {
+                    AtSelector::MainTip
+                }
+            } else {
+                resolve_brain_at_selector(daemon, caller, &repo, ws_id, rev_opt)?
+            };
+            match b.symbols_ingest(token, &repo, brain_at, &scip_bytes).await {
+                Ok(v) => return Ok(v),
+                Err(e) if e.wire_code() == WireErrorCode::BrainUnreachable => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !local_sparse {
+            return Err(WorkstationError::domain(
+                WireErrorCode::MissingObject,
+                format!(
+                    "Sparse workspace has {} unmounted subtree(s) while the brain is unreachable (pass --local-sparse to ingest locally)\n  unmounted: {}\nRun: wot sync",
+                    unmounted.len(),
+                    unmounted.join(", "),
+                ),
+            ));
+        }
+    }
+
+    if !is_plain
+        && let Some(b) = brain
+        && !token.is_empty()
+        && !is_direct_at_working_copy(rev_opt, ws_id)
+    {
+        let brain_at = resolve_brain_at_selector(daemon, caller, &repo, ws_id, rev_opt)?;
+        let remote_res = b.symbols_ingest(token, &repo, brain_at, &scip_bytes).await?;
+        // Best-effort mirror locally if the target revision also exists in `local_store`.
+        if let Ok((local_at, _)) = resolve_local_query_at(
+            daemon,
+            caller,
+            &repo,
+            ws_id,
+            rev_opt,
+            snap_rev_id,
+            ws_info.is_some(),
+        ) {
+            let _ = local_engine(daemon).symbols_ingest(caller, &repo, &local_at, &scip_bytes);
+        }
+        return Ok(remote_res);
+    }
+
+    let (local_at, _) = resolve_local_query_at(
+        daemon,
+        caller,
+        &repo,
+        ws_id,
+        rev_opt,
+        snap_rev_id,
+        ws_info.is_some(),
+    )?;
+    let rep = local_engine(daemon).symbols_ingest(caller, &repo, &local_at, &scip_bytes)?;
+    Ok(serde_json::to_value(rep)?)
 }
 
 // ─────────────────────────────── tree/disk/pull helpers ───────────────────────────────

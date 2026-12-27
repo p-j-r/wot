@@ -5,8 +5,8 @@
 ## Agent Entrypoints
 
 - [Agent Contract](AGENTS.md): Root AI agent rules for operating inside Wot repositories and contributing to the Wot codebase.
-- [Agent Skill](SKILL.md): Step-by-step `wot-vcs` workflow skill with non-interactive `--json` commands and exit-code recovery.
-- [Agent Guide](docs/agent-guide.md): Full CLI/JSON contract, `wot schema` / `wot guide`, exit codes `0..=5`, `wot-git-shim`, `WOT_AGENT_TOKEN` boundaries, and `apps/wot_cli_bridge` grant/event APIs.
+- [Agent Skill](SKILL.md): Step-by-step `wot-vcs` workflow skill (`inspect --map`/`--impact`, `search`, `symbols`, `check --affected --dry-run`, stacked changes, and exit-code recovery).
+- [Agent Guide](docs/agent-guide.md): Full CLI/JSON contract, `wot schema` / `wot guide`, `--fields` / `--raw-fields`, exit codes `0..=5`, `wot-git-shim`, `WOT_AGENT_TOKEN` boundaries, and `apps/wot_cli_bridge` grant/event APIs.
 
 ## Documentation
 

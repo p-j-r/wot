@@ -15,7 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -39,7 +39,7 @@ use wot_store::fjall_kv::{
     sccache_lru_key,
 };
 use wot_store::{
-    BaoObject, CacheEntry, FjallPackStore, GcConfig, KvPartition, LeaseEntry, LeaseKind,
+    BaoObject, CacheEntry, FjallPackStore, GcConfig, KvEntry, KvPartition, LeaseEntry, LeaseKind,
     MainSeqEntry, SHARD_COUNT, StoreBackend, StoreError, WriteBatch, shard_for_ref, shard_of,
 };
 use wot_vcs::{
@@ -56,7 +56,10 @@ const MAX_CONCURRENT_UPLOADS: usize = 64;
 const MAX_CONCURRENT_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// Header keys of the request envelope (stripped before handing a header to `wot_vcs`).
-const ENVELOPE_KEYS: [&str; 4] = ["v", "req_id", "op", "token"];
+const ENVELOPE_KEYS: [&str; 5] = ["v", "req_id", "op", "token", "agent_token"];
+
+/// Shared wall-clock execution budget across all sub-operations inside one `batch_read` request (`5 s`).
+pub const BATCH_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 // ─────────────────────────────── wotd.toml parsing ─────────────────────────
 
@@ -435,6 +438,93 @@ impl RefCommitter for DurableCommitter {
     }
 }
 
+struct RejectWriteCommitter;
+
+impl RefCommitter for RejectWriteCommitter {
+    fn commit(&self, _store: &dyn StoreBackend, _batch: WriteBatch) -> VcsResult<()> {
+        Err(VcsError::new(
+            WireErrorCode::GrantDenied,
+            "ref mutations are forbidden on the read plane",
+        ))
+    }
+}
+
+struct StrictReadOnlyStore(Arc<FjallPackStore>);
+
+impl StoreBackend for StrictReadOnlyStore {
+    fn put_obj(&self, _bytes: &[u8]) -> Result<ObjectId, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "put_obj is forbidden on the read plane",
+        )))
+    }
+
+    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
+        self.0.get_obj(id)
+    }
+
+    fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        self.0.has_obj(id)
+    }
+
+    fn delete_obj(&self, _id: &ObjectId) -> Result<bool, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "delete_obj is forbidden on the read plane",
+        )))
+    }
+
+    fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
+        self.0.list_ids()
+    }
+
+    fn kv_get(&self, partition: KvPartition, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.kv_get(partition, key)
+    }
+
+    fn kv_put(&self, _partition: KvPartition, _key: &[u8], _value: &[u8]) -> Result<(), StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "kv_put is forbidden on the read plane",
+        )))
+    }
+
+    fn kv_delete(&self, _partition: KvPartition, _key: &[u8]) -> Result<bool, StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "kv_delete is forbidden on the read plane",
+        )))
+    }
+
+    fn kv_cas(
+        &self,
+        _partition: KvPartition,
+        _key: &[u8],
+        _expected: Option<&[u8]>,
+        _new_value: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "kv_cas is forbidden on the read plane",
+        )))
+    }
+
+    fn kv_prefix_scan(
+        &self,
+        partition: KvPartition,
+        prefix: &[u8],
+    ) -> Result<Vec<KvEntry>, StoreError> {
+        self.0.kv_prefix_scan(partition, prefix)
+    }
+
+    fn kv_write_batch(&self, _batch: WriteBatch) -> Result<(), StoreError> {
+        Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "kv_write_batch is forbidden on the read plane",
+        )))
+    }
+}
+
 // ─────────────────────────────── dispatcher ───────────────────────────────
 
 type UploadKey = (Option<String>, ObjectId);
@@ -474,6 +564,7 @@ fn optional_caller_principal(header: &Value) -> OpResult<Option<Option<String>>>
 /// Dispatches `wotd → wot-engine` frames against one `FjallPackStore`.
 pub struct EngineDispatcher {
     store: Arc<FjallPackStore>,
+    read_only_store: StrictReadOnlyStore,
     cfg: RwLock<VcsConfig>,
     acls_path: RwLock<Option<PathBuf>>,
     audit_sink: RwLock<Arc<dyn AuditEventSink>>,
@@ -486,8 +577,10 @@ impl EngineDispatcher {
     #[must_use]
     pub fn new(store: Arc<FjallPackStore>, cfg: VcsConfig) -> Self {
         let default_audit_dir = store.root().join("audit");
+        let read_only_store = StrictReadOnlyStore(Arc::clone(&store));
         Self {
             store,
+            read_only_store,
             cfg: RwLock::new(cfg),
             acls_path: RwLock::new(None),
             audit_sink: RwLock::new(Arc::new(FileAuditSink::new(default_audit_dir))),
@@ -550,10 +643,25 @@ impl EngineDispatcher {
     }
 
     fn vcs(&self) -> WotVcsEngine<'_> {
+        self.vcs_for_mode(false)
+    }
+
+    fn vcs_for_mode(&self, read_only: bool) -> WotVcsEngine<'_> {
         let audit = Arc::clone(&*rw_read(&self.audit_sink));
-        WotVcsEngine::new(self.backend(), self.cfg_snapshot())
-            .with_committer(Arc::new(DurableCommitter(self.store.clone())))
-            .with_audit(audit)
+        if read_only {
+            WotVcsEngine::new(&self.read_only_store, self.cfg_snapshot())
+                .with_committer(Arc::new(RejectWriteCommitter))
+                .with_audit(audit)
+                .with_read_only(true)
+        } else {
+            WotVcsEngine::new(self.backend(), self.cfg_snapshot())
+                .with_committer(Arc::new(DurableCommitter(self.store.clone())))
+                .with_audit(audit)
+        }
+    }
+
+    fn effective_agent_token(req: &WireRequest) -> Option<&str> {
+        req.agent_token.as_deref().filter(|s| !s.is_empty())
     }
 
     /// Handle one request frame on the concurrent `--read-sock` plane, rejecting all mutations.
@@ -662,19 +770,32 @@ impl EngineDispatcher {
 
     fn dispatch(&self, req: &WireRequest, header: &Value, frame: &Frame) -> OpResult<Vec<Frame>> {
         let rid = req.req_id.as_str();
+        let agent_tok = Self::effective_agent_token(req);
         let one = |v: OpResult<Value>| v.and_then(|d| try_ok_frame(rid, d).map(|f| vec![f]));
         match &req.op {
             WireOp::PutObjStart {
                 id,
                 total_len,
                 caller_principal,
-            } => one(self.put_obj_start(*id, *total_len, caller_principal.clone())),
+            } => {
+                let effective_caller = match agent_tok {
+                    Some(tok) => Some(format!("token:{tok}")),
+                    None => caller_principal.clone(),
+                };
+                one(self.put_obj_start(*id, *total_len, effective_caller))
+            }
             WireOp::PutObjChunk { id, chunk_idx } => {
-                let caller = optional_caller_principal(header)?;
+                let caller = match agent_tok {
+                    Some(tok) => Some(Some(format!("token:{tok}"))),
+                    None => optional_caller_principal(header)?,
+                };
                 one(self.put_obj_chunk(*id, *chunk_idx, caller, &frame.raw_payload))
             }
             WireOp::PutObjEnd { id } => {
-                let caller = optional_caller_principal(header)?;
+                let caller = match agent_tok {
+                    Some(tok) => Some(Some(format!("token:{tok}"))),
+                    None => optional_caller_principal(header)?,
+                };
                 one(self.put_obj_end(*id, caller))
             }
             WireOp::GetObjStart { id } => one(self.get_obj_start(*id)),
@@ -692,7 +813,24 @@ impl EngineDispatcher {
                 method,
                 caller_principal,
                 args,
-            } => self.api_call(rid, method, caller_principal, args.clone(), &frame.raw_payload),
+            } => {
+                let agent_principal;
+                let effective_principal = match agent_tok {
+                    Some(tok) => {
+                        agent_principal = format!("token:{tok}");
+                        agent_principal.as_str()
+                    }
+                    None => caller_principal.as_str(),
+                };
+                self.api_call_with_mode(
+                    rid,
+                    method,
+                    effective_principal,
+                    args.clone(),
+                    &frame.raw_payload,
+                    false,
+                )
+            }
             WireOp::MergeRebase { .. } => {
                 let mut args = header.clone();
                 if let Some(repo) = args.get("repo").and_then(Value::as_str) {
@@ -755,7 +893,14 @@ impl EngineDispatcher {
                 limit,
                 cursor_b64,
             } => one(self.kv_scan(part, prefix_b64, *limit, cursor_b64.as_deref())),
-            WireOp::BatchRead { ops } => one(self.batch_read(header, req.token.as_deref(), ops)),
+            WireOp::BatchRead { ops } => one(self.batch_read_with_budget(
+                header,
+                req.token.as_deref(),
+                agent_tok,
+                ops,
+                BATCH_READ_DEADLINE,
+                false,
+            )),
             WireOp::StreamBlob {
                 repo,
                 id,
@@ -766,6 +911,7 @@ impl EngineDispatcher {
                 rid,
                 header,
                 req.token.as_deref(),
+                agent_tok,
                 repo.as_deref(),
                 *id,
                 *offset,
@@ -794,6 +940,11 @@ impl EngineDispatcher {
                 key_hex,
                 input_root,
             } => self.sccache_get(rid, header, key_hex, *input_root),
+            WireOp::Search { .. }
+            | WireOp::Symbols { .. }
+            | WireOp::SymbolsIngest { .. }
+            | WireOp::Map { .. }
+            | WireOp::Impact { .. } => self.dispatch_code_query_op(req, header, &frame.raw_payload, false),
             other => {
                 let name = serde_json::to_value(other)
                     .ok()
@@ -1195,18 +1346,19 @@ impl EngineDispatcher {
         Ok(frames)
     }
 
-    fn api_call(
+    fn api_call_with_mode(
         &self,
         rid: &str,
         method: &str,
         caller_principal: &str,
         args: Value,
         payload: &[u8],
+        read_only: bool,
     ) -> OpResult<Vec<Frame>> {
         if let Some(repo) = args.get("repo").and_then(Value::as_str) {
             check_repo_id(repo)?;
         }
-        let vcs = self.vcs();
+        let vcs = self.vcs_for_mode(read_only);
         let ctx = vcs.resolve_caller(caller_principal)?;
         let reply = vcs.api_call(method, &ctx, args, payload)?;
         Self::frame_api_reply(rid, reply)
@@ -1661,6 +1813,17 @@ impl EngineDispatcher {
         let gone_set: HashSet<ObjectId> = gone.iter().copied().collect();
 
         let repos = self.collect_all_repos(repo)?;
+        let mut derived_rows = 0usize;
+        let repo_vec: Vec<String> = repos.iter().cloned().collect();
+        let cg_rep = wot_derived::purge_code_graph_and_scip_for_blobs(
+            self.backend(),
+            &repo_vec,
+            &gone_set,
+        )
+        .map_err(VcsError::from)?;
+        derived_rows +=
+            cg_rep.kind3_dropped + cg_rep.kind6_dropped + cg_rep.kind8_dropped + cg_rep.kind8_rewritten;
+
         let mut blame_rows = 0usize;
         for r in &repos {
             wot_search::purge_trigram_blob(self.backend(), r, &blob_id).map_err(VcsError::from)?;
@@ -1668,7 +1831,6 @@ impl EngineDispatcher {
                 .map_err(VcsError::from)?;
         }
 
-        let mut derived_rows = 0usize;
         let mut batch = WriteBatch::new();
         let mut repo_tainted_cache: HashMap<String, bool> = HashMap::new();
         for (k, _) in self.store.kv_prefix_scan(KvPartition::Derived, &[])? {
@@ -1683,7 +1845,7 @@ impl EngineDispatcher {
                 wot_derived::DERIVED_KIND_SCIP => {
                     let rev_bytes = if subkey.len() == 32 {
                         Some(subkey)
-                    } else if subkey.len() >= 33 && matches!(subkey[0], 0..=2) {
+                    } else if subkey.len() >= 33 && matches!(subkey[0], 0..=3) {
                         Some(&subkey[1..33])
                     } else {
                         None
@@ -2023,6 +2185,7 @@ impl EngineDispatcher {
 
     fn dispatch_read_only(&self, req: &WireRequest, header: &Value) -> OpResult<Vec<Frame>> {
         let rid = req.req_id.as_str();
+        let agent_tok = Self::effective_agent_token(req);
         let one = |v: OpResult<Value>| v.and_then(|d| try_ok_frame(rid, d).map(|f| vec![f]));
         match &req.op {
             WireOp::GetObjStart { id } => one(self.get_obj_start(*id)),
@@ -2042,9 +2205,24 @@ impl EngineDispatcher {
                         format!("method `{method}` is forbidden on the read plane"),
                     ));
                 }
-                self.api_call(rid, method, caller_principal, args.clone(), &[])
+                let agent_principal;
+                let effective_principal = match agent_tok {
+                    Some(tok) => {
+                        agent_principal = format!("token:{tok}");
+                        agent_principal.as_str()
+                    }
+                    None => caller_principal.as_str(),
+                };
+                self.api_call_with_mode(rid, method, effective_principal, args.clone(), &[], true)
             }
-            WireOp::BatchRead { ops } => one(self.batch_read(header, req.token.as_deref(), ops)),
+            WireOp::BatchRead { ops } => one(self.batch_read_with_budget(
+                header,
+                req.token.as_deref(),
+                agent_tok,
+                ops,
+                BATCH_READ_DEADLINE,
+                true,
+            )),
             WireOp::StreamBlob {
                 repo,
                 id,
@@ -2055,11 +2233,20 @@ impl EngineDispatcher {
                 rid,
                 header,
                 req.token.as_deref(),
+                agent_tok,
                 repo.as_deref(),
                 *id,
                 *offset,
                 *len,
             ),
+            WireOp::Search { .. }
+            | WireOp::Symbols { .. }
+            | WireOp::Map { .. }
+            | WireOp::Impact { .. } => self.dispatch_code_query_op(req, header, &[], true),
+            WireOp::SymbolsIngest { .. } => Err(OpError::new(
+                WireErrorCode::GrantDenied,
+                "op `symbols_ingest` is forbidden on the read plane",
+            )),
             other => {
                 let name = serde_json::to_value(other)
                     .ok()
@@ -2073,7 +2260,189 @@ impl EngineDispatcher {
         }
     }
 
-    fn resolve_optional_principal(&self, header: &Value, token: Option<&str>) -> Option<String> {
+    fn authenticate_request_caller(
+        &self,
+        header: &Value,
+        req: &WireRequest,
+        read_only: bool,
+    ) -> OpResult<(WotVcsEngine<'_>, wot_model::SessionContext)> {
+        let agent_tok = Self::effective_agent_token(req);
+        let Some(principal) =
+            self.resolve_optional_principal(header, req.token.as_deref(), agent_tok)
+        else {
+            return Err(OpError::new(
+                WireErrorCode::Unauthenticated,
+                "request requires caller_principal, token, or agent_token",
+            ));
+        };
+        let vcs = self.vcs_for_mode(read_only);
+        let ctx = vcs.resolve_caller(&principal)?;
+        Ok((vcs, ctx))
+    }
+
+    fn dispatch_code_query_op(
+        &self,
+        req: &WireRequest,
+        header: &Value,
+        payload: &[u8],
+        read_only: bool,
+    ) -> OpResult<Vec<Frame>> {
+        let rid = req.req_id.as_str();
+        let (method, repo, mut args, op_overlay) = match &req.op {
+            WireOp::Search {
+                repo,
+                regex,
+                at,
+                fixed_strings,
+                paths,
+                limit,
+                cursor,
+                overlay,
+            } => (
+                "search",
+                repo.as_str(),
+                json!({
+                    "repo": repo,
+                    "regex": regex,
+                    "at": at.to_string(),
+                    "fixed_strings": fixed_strings,
+                    "paths": paths,
+                    "limit": limit,
+                    "cursor": cursor,
+                }),
+                overlay.as_ref(),
+            ),
+            WireOp::Symbols {
+                repo,
+                name,
+                at,
+                prefix,
+                kind,
+                role,
+                paths,
+                limit,
+                cursor,
+                overlay,
+            } => (
+                "symbols",
+                repo.as_str(),
+                json!({
+                    "repo": repo,
+                    "name": name,
+                    "at": at.to_string(),
+                    "prefix": prefix,
+                    "kind": kind,
+                    "role": role,
+                    "paths": paths,
+                    "limit": limit,
+                    "cursor": cursor,
+                }),
+                overlay.as_ref(),
+            ),
+            WireOp::SymbolsIngest { repo, at, scip_b64 } => {
+                if read_only {
+                    return Err(OpError::new(
+                        WireErrorCode::GrantDenied,
+                        "op `symbols_ingest` is forbidden on the read plane",
+                    ));
+                }
+                (
+                    "symbols_ingest",
+                    repo.as_str(),
+                    json!({
+                        "repo": repo,
+                        "at": at.to_string(),
+                        "scip_b64": scip_b64,
+                    }),
+                    None,
+                )
+            }
+            WireOp::Map {
+                repo,
+                at,
+                paths,
+                depth,
+                detail,
+                budget_tokens,
+                compare,
+                refresh,
+                overlay,
+            } => (
+                "map",
+                repo.as_str(),
+                json!({
+                    "repo": repo,
+                    "at": at.to_string(),
+                    "paths": paths,
+                    "depth": depth,
+                    "detail": detail,
+                    "budget_tokens": budget_tokens,
+                    "compare": compare,
+                    "refresh": refresh,
+                }),
+                overlay.as_ref(),
+            ),
+            WireOp::Impact {
+                repo,
+                at,
+                symbols,
+                paths,
+                from,
+                to,
+                direction,
+                depth,
+                limit,
+                cursor,
+                budget_tokens,
+                include_heuristic,
+                cold_index,
+                overlay,
+            } => (
+                "impact",
+                repo.as_str(),
+                json!({
+                    "repo": repo,
+                    "at": at.to_string(),
+                    "symbols": symbols,
+                    "paths": paths,
+                    "from": from,
+                    "to": to,
+                    "direction": direction,
+                    "depth": depth,
+                    "limit": limit,
+                    "cursor": cursor,
+                    "budget_tokens": budget_tokens,
+                    "include_heuristic": include_heuristic,
+                    "cold_index": cold_index,
+                }),
+                overlay.as_ref(),
+            ),
+            _ => unreachable!("dispatch_code_query_op called with unexpected op"),
+        };
+
+        check_repo_id(repo)?;
+        if let Some(obj) = args.as_object_mut() {
+            if let Some(ov) = op_overlay.or_else(|| header.get("overlay")) {
+                obj.insert("overlay".to_owned(), ov.clone());
+            }
+            if let Some(bb) = header.get("byte_budget") {
+                obj.insert("byte_budget".to_owned(), bb.clone());
+            }
+        }
+        let (vcs, ctx) = self.authenticate_request_caller(header, req, read_only)?;
+        let reply = vcs.api_call(method, &ctx, args, payload)?;
+        Self::frame_api_reply(rid, reply)
+    }
+
+    fn resolve_optional_principal(
+        &self,
+        header: &Value,
+        token: Option<&str>,
+        agent_token: Option<&str>,
+    ) -> Option<String> {
+        if let Some(tok) = agent_token.filter(|s| !s.is_empty()) {
+            return Some(format!("token:{tok}"));
+        }
         header
             .get("caller_principal")
             .and_then(Value::as_str)
@@ -2081,16 +2450,19 @@ impl EngineDispatcher {
             .or_else(|| token.map(|t| format!("token:{t}")))
     }
 
-    fn batch_read(
+    fn batch_read_with_budget(
         &self,
         header: &Value,
         token: Option<&str>,
+        agent_token: Option<&str>,
         ops: &[BatchReadItem],
+        budget: Duration,
+        read_only: bool,
     ) -> OpResult<Value> {
-        let Some(principal) = self.resolve_optional_principal(header, token) else {
+        let Some(principal) = self.resolve_optional_principal(header, token, agent_token) else {
             return Err(OpError::new(
                 WireErrorCode::Unauthenticated,
-                "batch_read requires caller_principal or token",
+                "batch_read requires caller_principal, token, or agent_token",
             ));
         };
         let ir = build_api_schema_ir();
@@ -2106,16 +2478,32 @@ impl EngineDispatcher {
             };
             return Err(OpError::new(code, msg));
         }
-
-        let vcs = self.vcs();
-        let ctx = vcs.resolve_caller(&principal)?;
-        let mut results = Vec::with_capacity(ops.len());
         for item in ops {
             if !is_read_plane_method(&item.method) {
                 return Err(OpError::new(
                     WireErrorCode::GrantDenied,
                     format!("method `{}` is forbidden inside batch_read", item.method),
                 ));
+            }
+        }
+
+        let vcs = self.vcs_for_mode(read_only);
+        let ctx = vcs.resolve_caller(&principal)?;
+        let deadline = Instant::now() + budget;
+        let mut results = Vec::with_capacity(ops.len());
+        for (idx, item) in ops.iter().enumerate() {
+            if Instant::now() >= deadline {
+                for skipped in &ops[idx..] {
+                    results.push(json!({
+                        "id": skipped.id,
+                        "ok": false,
+                        "err": {
+                            "code": WireErrorCode::BrainUnreachable,
+                            "msg": "batch_read shared deadline exceeded",
+                        },
+                    }));
+                }
+                break;
             }
             if let Some(repo) = item.args.get("repo").and_then(Value::as_str)
                 && let Err(e) = check_repo_id(repo)
@@ -2193,22 +2581,38 @@ impl EngineDispatcher {
         rid: &str,
         header: &Value,
         token: Option<&str>,
+        agent_token: Option<&str>,
         repo: Option<&str>,
         id: ObjectId,
         offset: Option<u64>,
         len: Option<u64>,
     ) -> OpResult<Vec<Frame>> {
+        let resolved_agent_ctx = match agent_token.filter(|s| !s.is_empty()) {
+            Some(tok) => Some(self.vcs_for_mode(true).resolve_caller(&format!("token:{tok}"))?),
+            None => None,
+        };
         if let Some(r) = repo {
             check_repo_id(r)?;
-            let Some(principal) = self.resolve_optional_principal(header, token) else {
-                return Err(OpError::new(
-                    WireErrorCode::Unauthenticated,
-                    "repo-scoped stream_blob requires caller_principal or token",
-                ));
+            let vcs = self.vcs_for_mode(true);
+            let ctx = match resolved_agent_ctx {
+                Some(c) => c,
+                None => {
+                    let Some(principal) = self.resolve_optional_principal(header, token, None)
+                    else {
+                        return Err(OpError::new(
+                            WireErrorCode::Unauthenticated,
+                            "repo-scoped stream_blob requires caller_principal, token, or agent_token",
+                        ));
+                    };
+                    vcs.resolve_caller(&principal)?
+                }
             };
-            let vcs = self.vcs();
-            let ctx = vcs.resolve_caller(&principal)?;
             vcs.check_repo(&ctx, r)?;
+        } else if resolved_agent_ctx.is_some() {
+            return Err(OpError::new(
+                WireErrorCode::GrantDenied,
+                "agent_token stream_blob requires explicit `repo` scope",
+            ));
         }
 
         let (epoch, obj) = self
@@ -2634,6 +3038,19 @@ fn write_wire_error<W: Write>(w: &mut W, err: WireError, limits: FrameLimits) ->
     err_frame("", &err.into()).write_to(w, limits)?;
     w.flush()?;
     Ok(())
+}
+
+/// Write a single framed `WireErrorCode::BrainUnreachable` reply when the `--read-sock` bounded
+/// worker queue is saturated.
+pub(crate) fn write_read_plane_overload<W: Write>(w: &mut W) -> Result<(), FrameError> {
+    write_wire_error(
+        w,
+        WireError {
+            code: WireErrorCode::BrainUnreachable,
+            msg: "read plane worker queue saturated; retry".to_owned(),
+        },
+        FrameLimits::default(),
+    )
 }
 
 /// Serve frames from `r` until clean EOF (`Ok`) or a fatal framing error (`Err`, after writing
@@ -4501,8 +4918,10 @@ rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
         assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::scip_index_key("repo2", &rev_secret2)).unwrap().is_none());
         assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::scip_index_key("repo2", &rev_clean2)).unwrap().is_some());
         assert!(d.backend().kv_get(KvPartition::Derived, &wot_derived::blame_cache_key("repo2", "other.rs", 1)).unwrap().is_none());
-        let delta_after = d.backend().kv_get(KvPartition::Derived, &trigram_delta_key).unwrap().unwrap();
-        assert!(!delta_after.windows(32).any(|w| w == secret.as_bytes()), "trigram delta still contained purged blob id");
+        assert!(
+            d.backend().kv_get(KvPartition::Derived, &trigram_delta_key).unwrap().is_none(),
+            "tainted trigram delta must be dropped completely on purge"
+        );
 
         // Tainted SccacheCache + LRU deleted; clean SccacheCache preserved.
         assert!(d.backend().kv_get(KvPartition::SccacheCache, &sk_secret).unwrap().is_none());
@@ -5116,6 +5535,816 @@ rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
                 }))).0,
                 "grant_denied"
             );
+        }
+    }
+
+    #[test]
+    fn agent_token_authenticates_fail_closed_and_prevents_escalation() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+
+        // Seed narrow read-only agent session (`public/` only) + revoked agent session.
+        let dir = KvPrincipalDirectory::new(d.backend());
+        let ro_grant = wot_model::DelegationGrant {
+            repos: wot_model::RepoScope::Allow(BTreeSet::from(["r".to_owned()])),
+            ro_prefixes: BTreeSet::from(["public".to_owned()]),
+            rw_prefixes: BTreeSet::new(),
+            cli_allow: Some(BTreeSet::from(["read".to_owned(), "stat".to_owned(), "list".to_owned()])),
+            allow_owners_approval: false,
+            ..wot_model::DelegationGrant::full_user_grant()
+        };
+        dir.put_session(
+            "tok-agent-ro",
+            &SessionRecord {
+                principal_kind: wot_model::PrincipalKind::AgentSession,
+                user_id: "alice".into(),
+                via: vec![wot_model::ViaEntry {
+                    kind: wot_model::PrincipalKind::AgentSession,
+                    id: "sess-ro".into(),
+                }],
+                grant: Some(ro_grant.clone()),
+                expires_ns: now_ns() + 3_600_000_000_000,
+                revoked: false,
+                login_key_fp: login_key_fingerprint(b"user-key"),
+                login_ns: now_ns(),
+                hw_flags: 0,
+                auth_method_u8: 0,
+                channel_u8: 0,
+            },
+        )
+        .unwrap();
+        dir.put_session(
+            "tok-agent-revoked",
+            &SessionRecord {
+                principal_kind: wot_model::PrincipalKind::AgentSession,
+                user_id: "alice".into(),
+                via: vec![wot_model::ViaEntry {
+                    kind: wot_model::PrincipalKind::AgentSession,
+                    id: "sess-rev".into(),
+                }],
+                grant: Some(ro_grant),
+                expires_ns: now_ns() + 3_600_000_000_000,
+                revoked: true,
+                login_key_fp: login_key_fingerprint(b"user-key"),
+                login_ns: now_ns(),
+                hw_flags: 0,
+                auth_method_u8: 0,
+                channel_u8: 0,
+            },
+        )
+        .unwrap();
+
+        // Seed `public/ok.txt` and `secret/no.txt` via `alice` (when `agent_token` is omitted).
+        let t1 = ok(&upload(&d, b"public-bytes", json!({"caller_principal": "token:tok-alice"})));
+        let t2 = ok(&upload(&d, b"secret-bytes", json!({"caller_principal": "token:tok-alice"})));
+        let committed = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "commit",
+                "caller_principal": "token:tok-alice",
+                "args": {
+                    "repo": "r",
+                    "edits": [
+                        {"kind": "write_bytes", "path": "public/ok.txt", "upload_id": t1["upload_id"]},
+                        {"kind": "write_bytes", "path": "secret/no.txt", "upload_id": t2["upload_id"]}
+                    ],
+                    "description": "seed",
+                }
+            }),
+        ));
+        ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "land",
+                "caller_principal": "token:tok-alice",
+                "args": {"repo": "r", "change_id": committed["change_id"]},
+            }),
+        ));
+        let (pub_blob_id, _) = put_blob(&d, b"streamable");
+
+        // 1. Invalid or revoked `agent_token` MUST fail closed with `unauthenticated` across
+        //    `api_call`, `batch_read`, and `stream_blob`, NEVER falling back to `tok-alice`!
+        for bad_tok in ["nonexistent-agent-tok", "tok-agent-revoked"] {
+            assert_eq!(
+                err(&call(
+                    &d,
+                    "api_call",
+                    json!({
+                        "token": "tok-alice",
+                        "agent_token": bad_tok,
+                        "method": "stat",
+                        "caller_principal": "token:tok-alice",
+                        "args": {"repo": "r", "path": "public/ok.txt", "at": "main@1"},
+                    }),
+                ))
+                .0,
+                "unauthenticated"
+            );
+            assert_eq!(
+                err(&call(
+                    &d,
+                    "batch_read",
+                    json!({
+                        "token": "tok-alice",
+                        "agent_token": bad_tok,
+                        "caller_principal": "token:tok-alice",
+                        "ops": [{"id": "s1", "method": "stat", "args": {"repo": "r", "path": "public/ok.txt", "at": "main@1"}}],
+                    }),
+                ))
+                .0,
+                "unauthenticated"
+            );
+            assert_eq!(
+                err(&call(
+                    &d,
+                    "stream_blob",
+                    json!({
+                        "token": "tok-alice",
+                        "agent_token": bad_tok,
+                        "caller_principal": "token:tok-alice",
+                        "repo": "r",
+                        "id": pub_blob_id,
+                    }),
+                ))
+                .0,
+                "unauthenticated"
+            );
+        }
+
+        // 2. Valid `agent_token` enforces narrow grant (`public/` allowed with `id` stripped; `secret/` & `commit` denied).
+        let stat_ok = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "agent_token": "tok-agent-ro",
+                "method": "stat",
+                "caller_principal": "token:tok-alice",
+                "args": {"repo": "r", "path": "public/ok.txt", "at": "main@1"},
+            }),
+        ));
+        assert_eq!(stat_ok["size"], 12);
+        assert!(stat_ok.get("id").is_none(), "agent session must omit raw object ID");
+
+        assert_eq!(
+            err(&call(
+                &d,
+                "api_call",
+                json!({
+                    "agent_token": "tok-agent-ro",
+                    "method": "stat",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r", "path": "secret/no.txt", "at": "main@1"},
+                }),
+            ))
+            .0,
+            "grant_denied"
+        );
+        assert_eq!(
+            err(&call(
+                &d,
+                "api_call",
+                json!({
+                    "agent_token": "tok-agent-ro",
+                    "method": "commit",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r", "edits": [], "description": "blocked"},
+                }),
+            ))
+            .0,
+            "grant_denied"
+        );
+
+        let batch_ro = ok(&call(
+            &d,
+            "batch_read",
+            json!({
+                "token": "tok-alice",
+                "agent_token": "tok-agent-ro",
+                "ops": [
+                    {"id": "ok1", "method": "read", "args": {"repo": "r", "path": "public/ok.txt", "at": "main@1"}},
+                    {"id": "no1", "method": "read", "args": {"repo": "r", "path": "secret/no.txt", "at": "main@1"}}
+                ]
+            }),
+        ));
+        assert_eq!(batch_ro["results"][0]["ok"], true);
+        assert_eq!(batch_ro["results"][1]["ok"], false);
+        assert_eq!(batch_ro["results"][1]["err"]["code"], "grant_denied");
+    }
+
+    #[test]
+    fn read_plane_performs_zero_kv_or_obj_writes_and_batch_read_enforces_shared_deadline() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+
+        let src_bytes = b"pub struct PlaneSymbol {}\n".to_vec();
+        let ticket = ok(&upload(&d, &src_bytes, json!({"caller_principal": "token:tok-alice"})));
+        let c = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "commit",
+                "caller_principal": "token:tok-alice",
+                "args": {
+                    "repo": "r",
+                    "edits": [{"kind": "write_bytes", "path": "src/lib.rs", "upload_id": ticket["upload_id"]}],
+                    "description": "init",
+                }
+            }),
+        ));
+        let landed = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "land",
+                "caller_principal": "token:tok-alice",
+                "args": {"repo": "r", "change_id": c["change_id"]},
+            }),
+        ));
+        let rev_id: ObjectId = serde_json::from_value(landed["rev_id"].clone()).unwrap();
+
+        // Seed dirty `WsRec` key `5` overlay.
+        let mut ov = IntKeyMap::new();
+        ov.insert(0, CborValue::uint(0));
+        ov.insert(
+            1,
+            CborValue::bytes(b"pub struct DirtyPlaneSymbol {}\n".to_vec()),
+        );
+        let mut ws = IntKeyMap::new();
+        ws.insert(0, CborValue::text("r"));
+        ws.insert(1, CborValue::uint(0));
+        ws.insert(3, CborValue::bytes(rev_id.as_bytes().to_vec()));
+        ws.insert(
+            5,
+            CborValue::Map(vec![(CborValue::text("src/dirty.rs"), ov.into_value())]),
+        );
+        d.store
+            .kv_put(KvPartition::WsRec, b"ws-plane", &ws.encode().unwrap())
+            .unwrap();
+
+        let objs_before = d.store.list_ids().unwrap();
+        let derived_before = d.store.kv_prefix_scan(KvPartition::Derived, &[]).unwrap();
+
+        // Execute cold `symbols`, `blame`, `read`, `list`, `diff`, `search` strictly through `handle_read_only_frame`.
+        for hdr in [
+            header(
+                "api_call",
+                json!({
+                    "method": "symbols",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r", "name": "PlaneSymbol", "at": "main@1"},
+                }),
+            ),
+            header(
+                "api_call",
+                json!({
+                    "method": "symbols",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r", "name": "DirtyPlaneSymbol", "at": "ws:ws-plane"},
+                }),
+            ),
+            header(
+                "api_call",
+                json!({
+                    "method": "blame",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r", "path": "src/lib.rs", "at": "main@1"},
+                }),
+            ),
+            header(
+                "api_call",
+                json!({
+                    "method": "read",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r", "path": "src/dirty.rs", "at": "ws:ws-plane"},
+                }),
+            ),
+            header(
+                "api_call",
+                json!({
+                    "method": "diff",
+                    "caller_principal": "token:tok-alice",
+                    "args": {"repo": "r", "a": "main@1", "b": "ws:ws-plane"},
+                }),
+            ),
+        ] {
+            let req_frame = Frame::from_header(&hdr, Vec::new(), FrameLimits::default()).unwrap();
+            let replies = d.handle_read_only_frame(&req_frame);
+            let first = replies[0].header_value().unwrap();
+            assert_eq!(first["ok"], true, "read-plane call failed: {first}");
+        }
+
+        assert_eq!(
+            d.store.list_ids().unwrap(),
+            objs_before,
+            "read-plane execution must write zero objects to FjallPackStore"
+        );
+        assert_eq!(
+            d.store.kv_prefix_scan(KvPartition::Derived, &[]).unwrap(),
+            derived_before,
+            "read-plane execution must write zero rows to KvPartition::Derived"
+        );
+
+        // Shared `Instant` deadline across `batch_read` sub-ops stops immediately on budget expiry.
+        let ops = vec![
+            BatchReadItem {
+                id: "op1".into(),
+                method: "list".into(),
+                args: json!({"repo": "r", "dir": "", "at": "main@1"}),
+                fields: None,
+            },
+            BatchReadItem {
+                id: "op2".into(),
+                method: "stat".into(),
+                args: json!({"repo": "r", "path": "src/lib.rs", "at": "main@1"}),
+                fields: None,
+            },
+        ];
+        let expired = d
+            .batch_read_with_budget(&json!({}), Some("tok-alice"), None, &ops, Duration::ZERO, true)
+            .unwrap();
+        let results = expired["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["id"], "op1");
+        assert_eq!(results[0]["ok"], false);
+        assert_eq!(results[0]["err"]["code"], "brain_unreachable");
+        assert_eq!(results[1]["id"], "op2");
+        assert_eq!(results[1]["ok"], false);
+        assert_eq!(results[1]["err"]["code"], "brain_unreachable");
+    }
+
+    #[test]
+    fn bounded_read_plane_worker_pool_sheds_overload_cleanly() {
+        use interprocess::local_socket::traits::Stream as _;
+        #[cfg(unix)]
+        use interprocess::local_socket::{GenericFilePath, ToFsName};
+        #[cfg(windows)]
+        use interprocess::local_socket::{GenericNamespaced, ToNsName};
+
+        let (dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+        let d_arc = Arc::new(d);
+        #[cfg(unix)]
+        let sock_path = dir.path().join("bounded-read.sock");
+        #[cfg(windows)]
+        let sock_path = PathBuf::from(format!(
+            r"\\.\pipe\wot-bounded-read-{}-{}",
+            std::process::id(),
+            dir.path().file_name().unwrap().to_string_lossy()
+        ));
+
+        let cfg = crate::read_plane::ReadPlaneConfig {
+            worker_threads: 2,
+            queue_capacity: 1,
+            enqueue_timeout: Duration::from_millis(15),
+        };
+        let _guard =
+            crate::read_plane::spawn_read_plane_with_config(sock_path.clone(), Arc::clone(&d_arc), cfg)
+                .unwrap();
+
+        let connect_sock = || {
+            #[cfg(unix)]
+            {
+                let name = sock_path.as_path().to_fs_name::<GenericFilePath>().unwrap();
+                interprocess::local_socket::Stream::connect(name).unwrap()
+            }
+            #[cfg(windows)]
+            {
+                let raw = sock_path.to_string_lossy();
+                let pipe = raw.strip_prefix(r"\\.\pipe\").unwrap_or(&raw);
+                let name = pipe.to_ns_name::<GenericNamespaced>().unwrap();
+                interprocess::local_socket::Stream::connect(name).unwrap()
+            }
+        };
+
+        // Hold 2 active worker threads + 1 queued slot open (idle streams awaiting frame prefix).
+        let held1 = connect_sock();
+        let held2 = connect_sock();
+        let held3 = connect_sock();
+        std::thread::sleep(Duration::from_millis(30));
+
+        // 4th connection saturates the bounded queue and receives a framed `brain_unreachable` error!
+        let excess = connect_sock();
+        let mut excess_reader = std::io::BufReader::new(&excess);
+        let overload_reply = read_frame(&mut excess_reader, FrameLimits::default())
+            .unwrap()
+            .expect("expected framed overload error")
+            .header_value()
+            .unwrap();
+        assert_eq!(overload_reply["ok"], false);
+        assert_eq!(overload_reply["err"]["code"], "brain_unreachable");
+
+        // Drop held streams so workers drain and recover immediately.
+        drop(held1);
+        drop(held2);
+        drop(held3);
+        std::thread::sleep(Duration::from_millis(30));
+
+        let recovered = connect_sock();
+        let mut writer = std::io::BufWriter::new(&recovered);
+        let mut reader = std::io::BufReader::new(&recovered);
+        let req_hdr = header(
+            "batch_read",
+            json!({
+                "token": "tok-alice",
+                "ops": [{"id": "l1", "method": "list", "args": {"repo": "r", "dir": "", "at": "main@0"}}]
+            }),
+        );
+        Frame::from_header(&req_hdr, Vec::new(), FrameLimits::default())
+            .unwrap()
+            .write_to(&mut writer, FrameLimits::default())
+            .unwrap();
+        std::io::Write::flush(&mut writer).unwrap();
+        let ok_reply = read_frame(&mut reader, FrameLimits::default())
+            .unwrap()
+            .unwrap()
+            .header_value()
+            .unwrap();
+        assert_eq!(ok_reply["ok"], true);
+    }
+
+    #[test]
+    fn wire_op_code_graph_ops_on_write_and_read_plane_with_zero_writes() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+
+        let root_cargo = b"[workspace]\nmembers = [\"crates/a\"]\n";
+        let a_cargo = b"[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+        let a_lib = b"pub fn leaf_fn() -> u32 { 1 }\npub fn caller_fn() -> u32 { leaf_fn() }\n";
+
+        let t1 = ok(&upload(&d, root_cargo, json!({"caller_principal": "token:tok-alice"})));
+        let t2 = ok(&upload(&d, a_cargo, json!({"caller_principal": "token:tok-alice"})));
+        let t3 = ok(&upload(&d, a_lib, json!({"caller_principal": "token:tok-alice"})));
+
+        let c = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "commit",
+                "caller_principal": "token:tok-alice",
+                "args": {
+                    "repo": "r",
+                    "edits": [
+                        {"kind": "write_bytes", "path": "Cargo.toml", "upload_id": t1["upload_id"]},
+                        {"kind": "write_bytes", "path": "crates/a/Cargo.toml", "upload_id": t2["upload_id"]},
+                        {"kind": "write_bytes", "path": "crates/a/src/lib.rs", "upload_id": t3["upload_id"]}
+                    ],
+                    "description": "seed"
+                }
+            }),
+        ));
+        ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "land",
+                "caller_principal": "token:tok-alice",
+                "args": {"repo": "r", "change_id": c["change_id"]}
+            }),
+        ));
+
+        let scip_bytes = wot_derived::encode_scip_protobuf_ext(&[wot_derived::ScipExtProtoDoc {
+            relative_path: "crates/a/src/lib.rs".to_owned(),
+            language: "rust".to_owned(),
+            records: vec![wot_derived::ScipRecV2 {
+                record: wot_derived::SymbolRecord {
+                    name: "leaf_fn".to_owned(),
+                    symbol: "wot rust crates/a/src/lib.rs leaf_fn().".to_owned(),
+                    role: wot_derived::SymbolRole::Definition,
+                    kind: wot_derived::SymbolKind::Function,
+                    path: "crates/a/src/lib.rs".to_owned(),
+                    line: 1,
+                    column: 8,
+                    end_line: 1,
+                    end_column: 15,
+                    language: "rust".to_owned(),
+                },
+                enclosing_start_line: Some(1),
+                enclosing_end_line: Some(1),
+                doc_byte_len: None,
+            }],
+            relationships: Vec::new(),
+            documentation: std::collections::BTreeMap::new(),
+        }]);
+        let scip_b64 = B64.encode(&scip_bytes);
+
+        // 1. `WireOp::SymbolsIngest` MUST be denied on the read plane (`handle_read_only_frame`).
+        let ingest_hdr = header(
+            "symbols_ingest",
+            json!({
+                "token": "tok-alice",
+                "repo": "r",
+                "at": "main@1",
+                "scip_b64": scip_b64
+            }),
+        );
+        let ingest_frame = Frame::from_header(&ingest_hdr, Vec::new(), FrameLimits::default()).unwrap();
+        let ro_ingest = d.handle_read_only_frame(&ingest_frame)[0].header_value().unwrap();
+        assert_eq!(ro_ingest["ok"], false);
+        assert_eq!(ro_ingest["err"]["code"], "grant_denied");
+
+        // 2. Direct `WireOp::{Search, Symbols, Map, Impact}` on `--read-sock` write ZERO KV/blob bytes.
+        let objs_before = d.store.list_ids().unwrap();
+        let derived_before = d.store.kv_prefix_scan(KvPartition::Derived, &[]).unwrap();
+
+        for (op, body) in [
+            (
+                "search",
+                json!({"token": "tok-alice", "repo": "r", "regex": "leaf_fn", "at": "main@1", "fixed_strings": true, "limit": 10}),
+            ),
+            (
+                "symbols",
+                json!({"token": "tok-alice", "repo": "r", "name": "leaf", "at": "main@1", "prefix": true, "kind": "function", "role": "def"}),
+            ),
+            (
+                "map",
+                json!({"token": "tok-alice", "repo": "r", "at": "main@1", "depth": 2, "detail": "brief"}),
+            ),
+            (
+                "impact",
+                json!({"token": "tok-alice", "repo": "r", "at": "main@1", "symbols": ["leaf_fn"], "direction": "callers", "depth": 2}),
+            ),
+        ] {
+            let hdr = header(op, body);
+            let f = Frame::from_header(&hdr, Vec::new(), FrameLimits::default()).unwrap();
+            let rep = d.handle_read_only_frame(&f)[0].header_value().unwrap();
+            assert_eq!(rep["ok"], true, "read-plane WireOp `{op}` failed: {rep}");
+            assert_eq!(rep["data"]["schema_version"], 1);
+        }
+
+        assert_eq!(
+            d.store.list_ids().unwrap(),
+            objs_before,
+            "direct WireOp reads on read plane must write zero objects"
+        );
+        assert_eq!(
+            d.store.kv_prefix_scan(KvPartition::Derived, &[]).unwrap(),
+            derived_before,
+            "direct WireOp reads on read plane must write zero KV rows"
+        );
+
+        // 3. `WireOp::SymbolsIngest` succeeds on write plane (`handle_frame`) and fails closed on bad `agent_token`.
+        let bad_agent_hdr = header(
+            "search",
+            json!({
+                "token": "tok-alice",
+                "agent_token": "bogus-agent-tok",
+                "repo": "r",
+                "regex": "leaf_fn",
+                "at": "main@1"
+            }),
+        );
+        let bad_agent_frame = Frame::from_header(&bad_agent_hdr, Vec::new(), FrameLimits::default()).unwrap();
+        let bad_rep = d.handle_frame(&bad_agent_frame)[0].header_value().unwrap();
+        assert_eq!(bad_rep["ok"], false);
+        assert_eq!(bad_rep["err"]["code"], "unauthenticated");
+
+        let ok_ingest_rep = d.handle_frame(&ingest_frame)[0].header_value().unwrap();
+        assert_eq!(ok_ingest_rep["ok"], true, "write-plane symbols_ingest failed: {ok_ingest_rep}");
+        let ok_ingest = &ok_ingest_rep["data"];
+        assert_eq!(ok_ingest["files_indexed"], 1);
+        assert_eq!(ok_ingest["records_ingested"], 1);
+
+        // Direct `WireOp::Impact` on write plane now sees `ast+scip`!
+        let impact_w = ok(&call(
+            &d,
+            "impact",
+            json!({"token": "tok-alice", "repo": "r", "at": "main@1", "symbols": ["leaf_fn"], "direction": "callers", "depth": 2}),
+        ));
+        assert_eq!(impact_w["index_tier"], "ast+scip");
+
+        // 4. Direct `WireOp::{Search, Symbols, Map, Impact}` with inline `overlay` on read plane
+        // sees dirty edits & deletions while writing ZERO KV/object bytes.
+        let objs_before_ov = d.store.list_ids().unwrap();
+        let derived_before_ov = d.store.kv_prefix_scan(KvPartition::Derived, &[]).unwrap();
+        let ov_payload = json!({
+            "crates/a/src/lib.rs": {
+                "content": "pub fn leaf_fn() -> u32 { 42 }\npub fn overlay_only_fn() -> u32 { 99 }\n",
+                "executable": false
+            }
+        });
+        let ov_search_f = Frame::from_header(
+            &header(
+                "search",
+                json!({
+                    "token": "tok-alice",
+                    "repo": "r",
+                    "regex": "overlay_only_fn",
+                    "at": "main@1",
+                    "fixed_strings": true,
+                    "overlay": ov_payload.clone(),
+                }),
+            ),
+            Vec::new(),
+            FrameLimits::default(),
+        )
+        .unwrap();
+        let ov_search_rep = d.handle_read_only_frame(&ov_search_f)[0].header_value().unwrap();
+        assert_eq!(ov_search_rep["ok"], true, "overlay search failed: {ov_search_rep}");
+        assert_eq!(ov_search_rep["data"]["total_hits"], 1);
+
+        let ov_sym_f = Frame::from_header(
+            &header(
+                "symbols",
+                json!({
+                    "token": "tok-alice",
+                    "repo": "r",
+                    "name": "overlay_only_fn",
+                    "at": "main@1",
+                    "role": "def",
+                    "overlay": ov_payload.clone(),
+                }),
+            ),
+            Vec::new(),
+            FrameLimits::default(),
+        )
+        .unwrap();
+        let ov_sym_rep = d.handle_read_only_frame(&ov_sym_f)[0].header_value().unwrap();
+        assert_eq!(ov_sym_rep["ok"], true, "overlay symbols failed: {ov_sym_rep}");
+        assert!(
+            ov_sym_rep["data"]["symbols"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|s| s["name"] == "overlay_only_fn")),
+            "expected overlay_only_fn symbol in {ov_sym_rep}"
+        );
+
+        let ov_imp_f = Frame::from_header(
+            &header(
+                "impact",
+                json!({
+                    "token": "tok-alice",
+                    "repo": "r",
+                    "at": "main@1",
+                    "direction": "callers",
+                    "depth": 2,
+                    "overlay": ov_payload,
+                }),
+            ),
+            Vec::new(),
+            FrameLimits::default(),
+        )
+        .unwrap();
+        let ov_imp_rep = d.handle_read_only_frame(&ov_imp_f)[0].header_value().unwrap();
+        assert_eq!(ov_imp_rep["ok"], true, "overlay impact failed: {ov_imp_rep}");
+        assert_eq!(d.store.list_ids().unwrap(), objs_before_ov);
+        assert_eq!(
+            d.store.kv_prefix_scan(KvPartition::Derived, &[]).unwrap(),
+            derived_before_ov
+        );
+    }
+
+    #[test]
+    fn purge_blob_scrubs_derived_kinds_3_6_and_8_completely() {
+        let (_dir, d) = setup();
+        seed_user_session(&d, "tok-alice");
+
+        let secret_src = b"pub fn UltraSecretPurgeToken() -> u32 { 777 }\n";
+        let public_src = b"pub fn PublicKeepToken() -> u32 { 1 }\n";
+        let t_sec = ok(&upload(&d, secret_src, json!({"caller_principal": "token:tok-alice"})));
+        let t_pub = ok(&upload(&d, public_src, json!({"caller_principal": "token:tok-alice"})));
+
+        let c = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "commit",
+                "caller_principal": "token:tok-alice",
+                "args": {
+                    "repo": "r",
+                    "edits": [
+                        {"kind": "write_bytes", "path": "secret/vault.rs", "upload_id": t_sec["upload_id"]},
+                        {"kind": "write_bytes", "path": "public/keep.rs", "upload_id": t_pub["upload_id"]}
+                    ],
+                    "description": "seed purge test"
+                }
+            }),
+        ));
+        let landed = ok(&call(
+            &d,
+            "api_call",
+            json!({
+                "method": "land",
+                "caller_principal": "token:tok-alice",
+                "args": {"repo": "r", "change_id": c["change_id"]}
+            }),
+        ));
+        let rev_id: ObjectId = serde_json::from_value(landed["rev_id"].clone()).unwrap();
+        let tree_id: ObjectId = serde_json::from_value(landed["tree_id"].clone()).unwrap();
+
+        // Populate `kind = 3` (trigram) + `kind = 8` (`0x01`, `0x04`, `0x05`) via `derive_step`,
+        // plus checkpoint `0x02`/`0x03`/`0x07` via `backfill_code_graph_checkpoint`.
+        ok(&call(&d, "derive_step", json!({"repo": "r", "main_seq": 1})));
+        wot_derived::backfill_code_graph_checkpoint(d.backend(), "r", 1, &tree_id).unwrap();
+
+        // Populate `kind = 6` + `kind = 8 / 0x06` (`ScipExtShard`) via `WireOp::SymbolsIngest`.
+        let scip_bytes = wot_derived::encode_scip_protobuf_ext(&[wot_derived::ScipExtProtoDoc {
+            relative_path: "secret/vault.rs".to_owned(),
+            language: "rust".to_owned(),
+            records: vec![wot_derived::ScipRecV2 {
+                record: wot_derived::SymbolRecord {
+                    name: "UltraSecretPurgeToken".to_owned(),
+                    symbol: "wot rust secret/vault.rs UltraSecretPurgeToken().".to_owned(),
+                    role: wot_derived::SymbolRole::Definition,
+                    kind: wot_derived::SymbolKind::Function,
+                    path: "secret/vault.rs".to_owned(),
+                    line: 1,
+                    column: 8,
+                    end_line: 1,
+                    end_column: 29,
+                    language: "rust".to_owned(),
+                },
+                enclosing_start_line: Some(1),
+                enclosing_end_line: Some(1),
+                doc_byte_len: None,
+            }],
+            relationships: Vec::new(),
+            documentation: std::collections::BTreeMap::new(),
+        }]);
+        ok(&call(
+            &d,
+            "symbols_ingest",
+            json!({
+                "token": "tok-alice",
+                "repo": "r",
+                "at": "main@1",
+                "scip_b64": B64.encode(&scip_bytes)
+            }),
+        ));
+
+        // Also seed a `kind = 6 / 0x03 | rev_id | path_id` row to verify subkey `0x03` scrubbing.
+        let mut sub_03 = Vec::with_capacity(41);
+        sub_03.push(0x03);
+        sub_03.extend_from_slice(rev_id.as_bytes());
+        sub_03.extend_from_slice(&wot_derived::blake3_trunc8(b"secret/vault.rs"));
+        d.store
+            .kv_put(
+                KvPartition::Derived,
+                &wot_derived::derived_key("r", wot_derived::DERIVED_KIND_SCIP, &sub_03),
+                b"UltraSecretPurgeToken",
+            )
+            .unwrap();
+
+        // Locate `secret/vault.rs` blob ObjectId and purge it.
+        let secret_blob_id = {
+            let WotObject::Tree(rt) = d.store.get_model_object(&tree_id).unwrap() else { panic!() };
+            let sec_dir = match rt.entries.iter().find(|e| e.name == b"secret").unwrap().id {
+                wot_model::EntryId::Wot(id) => id,
+                _ => panic!(),
+            };
+            let WotObject::Tree(st) = d.store.get_model_object(&sec_dir).unwrap() else { panic!() };
+            match st.entries.iter().find(|e| e.name == b"vault.rs").unwrap().id {
+                wot_model::EntryId::Wot(id) => id,
+                _ => panic!(),
+            }
+        };
+
+        let purge_rep = ok(&call(
+            &d,
+            "purge_blob",
+            json!({
+                "repo": "r",
+                "blob_id": secret_blob_id,
+                "epoch": 0,
+                "purged_ns": 123456
+            }),
+        ));
+        assert!(
+            purge_rep["derived_rows_dropped"].as_u64().unwrap() > 0,
+            "expected derived rows dropped during purge: {purge_rep}"
+        );
+
+        // Verify ZERO purged identifiers, paths, or blob_id bytes survive in `kind = 3, 6, 8`!
+        let remaining = d.store.kv_prefix_scan(KvPartition::Derived, &[]).unwrap();
+        for (k, v) in &remaining {
+            let Some((_, kind, _)) = parse_len_prefixed_repo(k, 0) else {
+                continue;
+            };
+            if matches!(
+                kind,
+                wot_derived::DERIVED_KIND_TRIGRAM
+                    | wot_derived::DERIVED_KIND_SCIP
+                    | wot_derived::DERIVED_KIND_CODE_GRAPH
+            ) {
+                assert!(
+                    !k.windows(32).any(|w| w == secret_blob_id.as_bytes()),
+                    "purged blob_id survived in Derived kind={kind} key"
+                );
+                assert!(
+                    !v.windows(32).any(|w| w == secret_blob_id.as_bytes()),
+                    "purged blob_id survived in Derived kind={kind} value"
+                );
+                let needle_ident = b"UltraSecretPurgeToken";
+                assert!(
+                    !v.windows(needle_ident.len()).any(|w| w == needle_ident),
+                    "purged identifier survived in Derived kind={kind} value"
+                );
+                let needle_path = b"secret/vault.rs";
+                assert!(
+                    !v.windows(needle_path.len()).any(|w| w == needle_path),
+                    "purged path survived in Derived kind={kind} value"
+                );
+            }
         }
     }
 }

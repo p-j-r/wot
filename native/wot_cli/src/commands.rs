@@ -92,6 +92,10 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "MASK")]
     pub fields: Option<String>,
 
+    /// Omit preserved envelope metadata when projecting JSON with --fields.
+    #[arg(long, global = true)]
+    pub raw_fields: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -117,7 +121,7 @@ pub enum Commands {
     /// Show unified diffs for a change.
     Diff(DiffArgs),
 
-    /// Show compact stack and `main@N` graph.
+    /// Show compact change-stack and `main@N` revision graph.
     #[command(visible_alias = "log")]
     Graph(GraphArgs),
 
@@ -187,8 +191,14 @@ pub enum Commands {
     /// Hand off a change to another user or agent principal.
     Handoff(HandoffArgs),
 
-    /// Inspect a workspace snapshot read-only.
+    /// Inspect a workspace snapshot, architecture map (`--map`), or blast radius (`--impact`).
     Inspect(InspectArgs),
+
+    /// Search ACL-visible code with trigram index and `@` overlay (exits 0 on empty).
+    Search(SearchArgs),
+
+    /// Query or ingest SCIP/structural symbols across files and `@`.
+    Symbols(SymbolsArgs),
 
     /// Create or import offline `GRVBNDL1` bundles.
     Bundle(BundleCmd),
@@ -570,6 +580,9 @@ pub struct CheckArgs {
     /// Run only checks affected by the change's modified inputs.
     #[arg(long)]
     pub affected: bool,
+    /// Preview affected packages and checks without executing builds.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -905,6 +918,117 @@ pub struct HandoffArgs {
 pub struct InspectArgs {
     /// Workspace ID to inspect read-only (defaults to current workspace).
     pub ws_id: Option<String>,
+    /// Show repository architecture map (packages, directories, hubs, owners, checks).
+    #[arg(long, conflicts_with = "impact")]
+    pub map: bool,
+    /// Show blast-radius or shortest-path impact analysis.
+    #[arg(long, conflicts_with = "map")]
+    pub impact: bool,
+    /// Filter map or impact analysis to paths or globs (repeatable).
+    #[arg(short = 'p', long = "path", value_name = "PATH")]
+    pub paths: Vec<String>,
+    /// Target symbol(s) for impact analysis (repeatable).
+    #[arg(short = 's', long = "symbol", value_name = "SYM")]
+    pub symbols: Vec<String>,
+    /// Start target for shortest-path impact query (requires --to).
+    #[arg(long, value_name = "TARGET")]
+    pub from: Option<String>,
+    /// Destination target for shortest-path impact query (requires --from).
+    #[arg(long, value_name = "TARGET")]
+    pub to: Option<String>,
+    /// Impact traversal direction (`callers`, `callees`, or `both`).
+    #[arg(long, value_name = "DIR")]
+    pub direction: Option<String>,
+    /// Maximum traversal depth (`1..=6`).
+    #[arg(long, value_name = "N")]
+    pub depth: Option<u8>,
+    /// Map detail level (`brief`, `standard`, or `full`).
+    #[arg(long, value_name = "DETAIL")]
+    pub detail: Option<String>,
+    /// Maximum nodes to return in impact results.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor from a previous truncated response.
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+    /// Approximate token budget for map or impact responses.
+    #[arg(long = "budget-tokens", value_name = "N")]
+    pub budget_tokens: Option<usize>,
+    /// Compare architecture map against another revision or revset.
+    #[arg(long, value_name = "REVSET")]
+    pub compare: Option<String>,
+    /// Refresh cached map index data before returning.
+    #[arg(long)]
+    pub refresh: bool,
+    /// Include lower-confidence heuristic edges in impact traversal.
+    #[arg(long = "include-heuristic")]
+    pub include_heuristic: bool,
+    /// Allow a cold full-tree index pass during impact traversal.
+    #[arg(long = "cold-index")]
+    pub cold_index: bool,
+    /// Target revision or revset (defaults to `@`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET")]
+    pub rev: Option<String>,
+    /// Allow querying mounted paths locally when a sparse workspace is offline.
+    #[arg(long)]
+    pub local_sparse: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SearchArgs {
+    /// Regex pattern (or literal string with -F/--fixed-strings).
+    pub pattern: String,
+    /// Treat pattern as a fixed literal string rather than a regex.
+    #[arg(short = 'F', long = "fixed-strings")]
+    pub fixed_strings: bool,
+    /// Filter search to paths or globs (repeatable).
+    #[arg(short = 'p', long = "path", value_name = "GLOB")]
+    pub paths: Vec<String>,
+    /// Maximum number of matching lines to return.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor from a previous truncated response.
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+    /// Target revision or revset (defaults to `@`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET")]
+    pub rev: Option<String>,
+    /// Allow querying mounted paths locally when a sparse workspace is offline.
+    #[arg(long)]
+    pub local_sparse: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SymbolsArgs {
+    /// Symbol name or prefix to query (optional with --ingest, --prefix, --kind, or --path).
+    pub query: Option<String>,
+    /// Match symbol names by prefix instead of exact match.
+    #[arg(long)]
+    pub prefix: bool,
+    /// Filter symbols by kind (e.g. function, struct, class, method, trait, module).
+    #[arg(long, value_name = "KIND")]
+    pub kind: Option<String>,
+    /// Filter symbol occurrences by role (`def`, `ref`, or `all`).
+    #[arg(long, value_name = "ROLE")]
+    pub role: Option<String>,
+    /// Filter symbols to paths or globs (repeatable).
+    #[arg(short = 'p', long = "path", value_name = "GLOB")]
+    pub paths: Vec<String>,
+    /// Maximum number of symbols to return.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Pagination cursor from a previous truncated response.
+    #[arg(long, value_name = "CURSOR")]
+    pub cursor: Option<String>,
+    /// Ingest a compiler-generated `.scip` file onto the target revision.
+    #[arg(long, value_name = "SCIP_PATH")]
+    pub ingest: Option<PathBuf>,
+    /// Target revision or revset (defaults to `@`).
+    #[arg(short = 'r', long = "rev", alias = "revset", value_name = "REVSET")]
+    pub rev: Option<String>,
+    /// Allow querying mounted paths locally when a sparse workspace is offline.
+    #[arg(long)]
+    pub local_sparse: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1232,9 +1356,19 @@ pub struct GuideArgs {
     pub topic: GuideTopic,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct JsonFieldsOpts<'a> {
+    fields: Option<&'a str>,
+    raw_fields: bool,
+}
+
 /// Top-level synchronous dispatch: keeps fast-path commands (`prompt`, `completions`,
 /// `manpages`, `schema`, `guide`) free of Tokio runtime startup overhead.
 pub fn dispatch(cli: Cli) -> Result<(), CliError> {
+    let field_opts = JsonFieldsOpts {
+        fields: cli.fields.as_deref(),
+        raw_fields: cli.raw_fields,
+    };
     match &cli.command {
         Some(Commands::Prompt(args)) => {
             let ws_arg = args.ws.as_deref().or(cli.ws.as_deref());
@@ -1255,7 +1389,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                         "line": "",
                     }),
                 };
-                print_json_value(&payload, cli.fields.as_deref());
+                print_json_value(&payload, field_opts)?;
             } else {
                 let line = run_prompt(ws_arg, cli.config.as_deref())?;
                 if !line.is_empty() {
@@ -1273,7 +1407,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
             let files = generate_manpages(args.out.as_deref())?;
             if cli.json {
                 let val = serde_json::to_value(&files).unwrap_or_else(|_| serde_json::json!([]));
-                print_json_value(&val, cli.fields.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if let Some(dir) = &args.out {
                 println!("Generated {} manpage(s) in {}", files.len(), dir.display());
             }
@@ -1290,7 +1424,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                     cli.plain,
                 )
             };
-            print_json_value(&payload, cli.fields.as_deref());
+            print_json_value(&payload, field_opts)?;
             return Ok(());
         }
         Some(Commands::Guide(args)) => {
@@ -1299,7 +1433,7 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
                 && cli.fields.as_deref().is_some_and(|s| !s.trim().is_empty())
                 && let Ok(val) = serde_json::from_str::<serde_json::Value>(&rendered)
             {
-                print_json_value(&val, cli.fields.as_deref());
+                print_json_value(&val, field_opts)?;
             } else {
                 println!("{rendered}");
             }
@@ -1328,6 +1462,11 @@ pub fn dispatch(cli: Cli) -> Result<(), CliError> {
 async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliError> {
     let json_out = cli.json;
     let fields_mask = cli.fields.clone();
+    let raw_fields = cli.raw_fields;
+    let field_opts = JsonFieldsOpts {
+        fields: fields_mask.as_deref(),
+        raw_fields,
+    };
     let plain_flag = cli.plain;
     let config_path = cli.config.clone();
     let ws_override = cli.ws.clone();
@@ -1349,8 +1488,8 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                         "status": st_val,
                         "graph": gr_val,
                     }),
-                    fields_mask.as_deref(),
-                );
+                    field_opts,
+                )?;
             } else {
                 let status: WorkstationStatusReport = serde_json::from_value(st_val).map_err(|e| {
                     CliError::domain(format!("Invalid status payload: {e}"), Vec::new(), "wot st")
@@ -1363,9 +1502,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             }
             Ok(())
         }
-        Some(Commands::Auth(cmd)) => handle_auth(&cfg, cmd, json_out, fields_mask.as_deref()).await,
+        Some(Commands::Auth(cmd)) => handle_auth(&cfg, cmd, json_out, field_opts).await,
         Some(Commands::Open(args)) => {
-            handle_open(&mut cfg, config_path.as_deref(), args, plain_flag, json_out, fields_mask.as_deref()).await
+            handle_open(&mut cfg, config_path.as_deref(), args, plain_flag, json_out, field_opts).await
         }
         Some(Commands::Start(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1380,10 +1519,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, fields_mask.as_deref(), |v| {
+            print_value_or_msg(&val, json_out, field_opts, |v| {
                 format!("Started change {}", v["change_id"].as_str().unwrap_or(""))
-            });
-            Ok(())
+            })
         }
         Some(Commands::Switch(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1398,17 +1536,16 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 serde_json::json!({ "revset": target }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, fields_mask.as_deref(), |v| {
+            print_value_or_msg(&val, json_out, field_opts, |v| {
                 format!("Switched @ to {}", v["change_id"].as_str().unwrap_or(""))
-            });
-            Ok(())
+            })
         }
         Some(Commands::St) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::St, serde_json::json!({})).await?;
             emit_status_warnings_to_stderr(&val);
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else {
                 let status: WorkstationStatusReport = serde_json::from_value(val).map_err(|e| {
                     CliError::domain(format!("Invalid status payload: {e}"), Vec::new(), "wot st")
@@ -1444,12 +1581,12 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             if args.stat {
                 let stat = summarize_diff_stat(changes);
                 if json_out {
-                    print_json_value(&stat, fields_mask.as_deref());
+                    print_json_value(&stat, field_opts)?;
                 } else {
                     print_diff_stat(&stat);
                 }
             } else if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else {
                 print_diff_changes(changes);
             }
@@ -1467,7 +1604,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else {
                 let entries: Vec<GraphEntryView> = val
                     .get("entries")
@@ -1625,10 +1762,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_value_or_msg(&val, json_out, fields_mask.as_deref(), |v| {
+            print_value_or_msg(&val, json_out, field_opts, |v| {
                 format!("Updated description on {}", v["change_id"].as_str().unwrap_or("@"))
-            });
-            Ok(())
+            })
         }
         Some(Commands::Split(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1659,8 +1795,8 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                         if json_out {
                             print_json_value(
                                 &serde_json::json!({ "cancelled": true }),
-                                fields_mask.as_deref(),
-                            );
+                                field_opts,
+                            )?;
                         } else {
                             println!("Split cancelled.");
                         }
@@ -1689,7 +1825,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot split")
@@ -1730,7 +1866,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot fold")
@@ -1759,7 +1895,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot move")
@@ -1792,7 +1928,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val["dry_run"].clone()).map_err(|e| {
                     CliError::domain(format!("Invalid dry-run payload: {e}"), Vec::new(), "wot drop")
@@ -1805,7 +1941,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Resolve(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_resolve(&cfg, config_path.as_deref(), &ctx, args, json_out, fields_mask.as_deref()).await
+            handle_resolve(&cfg, config_path.as_deref(), &ctx, args, json_out, field_opts).await
         }
         Some(Commands::Undo(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1818,9 +1954,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if args.dry_run {
-                print_undo_redo_dry_run(&val, json_out, fields_mask.as_deref())
+                print_undo_redo_dry_run(&val, json_out, field_opts)
             } else {
-                print_restore_outcome(&val, "Undid", json_out, fields_mask.as_deref())
+                print_restore_outcome(&val, "Undid", json_out, field_opts)
             }
         }
         Some(Commands::Redo(args)) => {
@@ -1834,9 +1970,9 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if args.dry_run {
-                print_undo_redo_dry_run(&val, json_out, fields_mask.as_deref())
+                print_undo_redo_dry_run(&val, json_out, field_opts)
             } else {
-                print_restore_outcome(&val, "Redid", json_out, fields_mask.as_deref())
+                print_restore_outcome(&val, "Redid", json_out, field_opts)
             }
         }
         Some(Commands::Recover(args)) => {
@@ -1855,7 +1991,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_recover_result(&val, list_only, json_out, fields_mask.as_deref())
+            print_recover_result(&val, list_only, json_out, field_opts)
         }
         Some(Commands::History(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1868,11 +2004,11 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     serde_json::json!({ "restore": op_id }),
                 )
                 .await?;
-                return print_restore_outcome(&val, "Restored", json_out, fields_mask.as_deref());
+                return print_restore_outcome(&val, "Restored", json_out, field_opts);
             }
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::History, serde_json::json!({})).await?;
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if let Some(entries) = val.get("entries").and_then(|v| v.as_array()) {
                 if entries.is_empty() {
                     println!("No operations recorded in this workspace yet.");
@@ -1896,7 +2032,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
         }
         Some(Commands::Checkpoint(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_checkpoint(&cfg, config_path.as_deref(), &ctx, cmd, json_out, fields_mask.as_deref()).await
+            handle_checkpoint(&cfg, config_path.as_deref(), &ctx, cmd, json_out, field_opts).await
         }
         Some(Commands::Sync(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1918,7 +2054,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if args.dry_run {
                 let rep: SyncDryRunReport = serde_json::from_value(val).map_err(|e| {
                     CliError::domain(format!("Invalid sync dry-run payload: {e}"), Vec::new(), "wot sync")
@@ -1953,13 +2089,129 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Check(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "check")?;
             let target = args.revset.or(args.rev);
+            if args.dry_run {
+                let is_sparse_ws = ctx
+                    .marker
+                    .as_ref()
+                    .is_some_and(|m| m.mode == WorkspaceMarkerMode::Sparse);
+                let val = if is_sparse_ws {
+                    match require_brain_and_token(&cfg, &ctx, "check") {
+                        Ok((addr, pk, tok)) => {
+                            if let Ok(cid) = resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, target.as_deref()).await {
+                                match call_brain_op(
+                                    &addr,
+                                    pk,
+                                    Some(&tok),
+                                    "check",
+                                    WireOp::Check {
+                                        repo: ctx.repo_id.clone(),
+                                        change_id: cid.as_uuid(),
+                                        affected: args.affected,
+                                        dry_run: Some(true),
+                                    },
+                                    Vec::new(),
+                                )
+                                .await
+                                {
+                                    Ok((data, _)) => data,
+                                    Err(_) => {
+                                        exec_ws_cmd(
+                                            &cfg,
+                                            config_path.as_deref(),
+                                            &ctx,
+                                            WsCmdAction::Check,
+                                            serde_json::json!({
+                                                "revset": target,
+                                                "affected": args.affected,
+                                                "dry_run": true,
+                                                "token": ctx.token,
+                                            }),
+                                        )
+                                        .await?
+                                    }
+                                }
+                            } else {
+                                exec_ws_cmd(
+                                    &cfg,
+                                    config_path.as_deref(),
+                                    &ctx,
+                                    WsCmdAction::Check,
+                                    serde_json::json!({
+                                        "revset": target,
+                                        "affected": args.affected,
+                                        "dry_run": true,
+                                        "token": ctx.token,
+                                    }),
+                                )
+                                .await?
+                            }
+                        }
+                        Err(_) => {
+                            exec_ws_cmd(
+                                &cfg,
+                                config_path.as_deref(),
+                                &ctx,
+                                WsCmdAction::Check,
+                                serde_json::json!({
+                                    "revset": target,
+                                    "affected": args.affected,
+                                    "dry_run": true,
+                                    "token": ctx.token,
+                                }),
+                            )
+                            .await?
+                        }
+                    }
+                } else {
+                    match exec_ws_cmd(
+                        &cfg,
+                        config_path.as_deref(),
+                        &ctx,
+                        WsCmdAction::Check,
+                        serde_json::json!({
+                            "revset": target,
+                            "affected": args.affected,
+                            "dry_run": true,
+                            "token": ctx.token,
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(e) if !ctx.is_plain() && e.wire_code == Some(WireErrorCode::NotFound) => {
+                            if let Ok((addr, pk, tok)) = require_brain_and_token(&cfg, &ctx, "check")
+                                && let Ok(cid) = resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, target.as_deref()).await
+                            {
+                                call_brain_op(
+                                    &addr,
+                                    pk,
+                                    Some(&tok),
+                                    "check",
+                                    WireOp::Check {
+                                        repo: ctx.repo_id.clone(),
+                                        change_id: cid.as_uuid(),
+                                        affected: args.affected,
+                                        dry_run: Some(true),
+                                    },
+                                    Vec::new(),
+                                )
+                                .await?
+                                .0
+                            } else {
+                                return Err(e);
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                return print_check_dry_run_report(&val, json_out, field_opts);
+            }
+            let (addr, pk, tok) = require_brain_and_token(&cfg, &ctx, "check")?;
             let cid = resolve_change_uuid(&cfg, config_path.as_deref(), &ctx, target.as_deref()).await?;
             let (data, _) = call_brain_op(
                 &addr,
@@ -1970,12 +2222,12 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                     repo: ctx.repo_id.clone(),
                     change_id: cid.as_uuid(),
                     affected: args.affected,
+                    dry_run: None,
                 },
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Submit(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1984,8 +2236,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let (cid, tip) = resolve_change_and_tip(&cfg, config_path.as_deref(), &ctx, target.as_deref()).await?;
             let brain = TlsBrainClient::new(&addr, pk)?;
             let data = brain.submit(&tok, &ctx.repo_id, cid, tip, args.stack).await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Review(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -1994,7 +2245,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 rev: None,
                 summary: args.summary,
             };
-            handle_review(&cfg, config_path.as_deref(), &ctx, norm, json_out, fields_mask.as_deref()).await
+            handle_review(&cfg, config_path.as_deref(), &ctx, norm, json_out, field_opts).await
         }
         Some(Commands::Comment(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -2032,20 +2283,19 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty(&apply_json_fields(data, fields_mask.as_deref()), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Issue(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_issue(&cfg, config_path.as_deref(), &ctx, cmd, fields_mask.as_deref(), json_out).await
+            handle_issue(&cfg, config_path.as_deref(), &ctx, cmd, field_opts, json_out).await
         }
         Some(Commands::Discuss(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_discuss(&ctx, &cfg, cmd, fields_mask.as_deref(), json_out).await
+            handle_discuss(&ctx, &cfg, cmd, field_opts, json_out).await
         }
         Some(Commands::Attach(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
-            handle_attach(&ctx, &cfg, cmd, fields_mask.as_deref(), json_out).await
+            handle_attach(&ctx, &cfg, cmd, field_opts, json_out).await
         }
         Some(Commands::ExportName(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -2068,8 +2318,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 },
             };
             let (data, _) = call_brain_op(&addr, pk, Some(&tok), "export-name", op, Vec::new()).await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Handoff(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -2082,12 +2331,81 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let data = brain
                 .handoff(&tok, &ctx.repo_id, cid, &args.to, args.note.as_deref())
                 .await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Inspect(args)) => {
+            validate_inspect_args(&args)?;
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
             let target_ws = args.ws_id.clone().unwrap_or_else(|| ctx.ws_id.clone());
+            if args.map {
+                let norm_paths: Vec<String> = args
+                    .paths
+                    .iter()
+                    .map(|p| normalize_cli_repo_path(p))
+                    .collect();
+                let detail_str = args
+                    .detail
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_else(|| "brief".to_owned());
+                let val = exec_ws_cmd(
+                    &cfg,
+                    config_path.as_deref(),
+                    &ctx,
+                    WsCmdAction::Map,
+                    serde_json::json!({
+                        "ws_id": target_ws,
+                        "repo": ctx.repo_id,
+                        "rev": args.rev,
+                        "paths": (!norm_paths.is_empty()).then_some(norm_paths),
+                        "depth": args.depth,
+                        "detail": detail_str,
+                        "budget_tokens": args.budget_tokens,
+                        "compare": args.compare,
+                        "refresh": args.refresh,
+                        "local_sparse": args.local_sparse,
+                        "token": ctx.token,
+                    }),
+                )
+                .await?;
+                emit_partial_sparse_warning_stderr(&val);
+                return print_map_report(&val, &detail_str, json_out, field_opts);
+            }
+            if args.impact {
+                let norm_paths: Vec<String> = args
+                    .paths
+                    .iter()
+                    .map(|p| normalize_cli_repo_path(p))
+                    .collect();
+                let direction = args.direction.as_deref().map(str::to_ascii_lowercase);
+                let val = exec_ws_cmd(
+                    &cfg,
+                    config_path.as_deref(),
+                    &ctx,
+                    WsCmdAction::Impact,
+                    serde_json::json!({
+                        "ws_id": target_ws,
+                        "repo": ctx.repo_id,
+                        "rev": args.rev,
+                        "symbols": (!args.symbols.is_empty()).then_some(args.symbols),
+                        "paths": (!norm_paths.is_empty()).then_some(norm_paths),
+                        "from": args.from,
+                        "to": args.to,
+                        "direction": direction,
+                        "depth": args.depth,
+                        "limit": args.limit,
+                        "cursor": args.cursor,
+                        "budget_tokens": args.budget_tokens,
+                        "include_heuristic": args.include_heuristic,
+                        "cold_index": args.cold_index,
+                        "local_sparse": args.local_sparse,
+                        "token": ctx.token,
+                    }),
+                )
+                .await?;
+                emit_partial_sparse_warning_stderr(&val);
+                return print_impact_report(&val, json_out, field_opts);
+            }
             if ctx.is_plain() {
                 let is_known_local = target_ws == ctx.ws_id
                     || load_workspace_registry(&cfg)
@@ -2108,8 +2426,92 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 }),
             )
             .await?;
-            print_inspect_report(&val, json_out, fields_mask.as_deref());
-            Ok(())
+            print_inspect_report(&val, json_out, field_opts)
+        }
+        Some(Commands::Search(args)) => {
+            let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            let norm_paths: Vec<String> = args
+                .paths
+                .iter()
+                .map(|p| normalize_cli_repo_path(p))
+                .collect();
+            let val = exec_ws_cmd(
+                &cfg,
+                config_path.as_deref(),
+                &ctx,
+                WsCmdAction::Search,
+                serde_json::json!({
+                    "repo": ctx.repo_id,
+                    "regex": args.pattern,
+                    "fixed_strings": args.fixed_strings,
+                    "paths": (!norm_paths.is_empty()).then_some(norm_paths),
+                    "limit": args.limit,
+                    "cursor": args.cursor,
+                    "rev": args.rev,
+                    "local_sparse": args.local_sparse,
+                    "token": ctx.token,
+                }),
+            )
+            .await?;
+            emit_partial_sparse_warning_stderr(&val);
+            print_search_report(&val, &args.pattern, json_out, field_opts)
+        }
+        Some(Commands::Symbols(args)) => {
+            validate_symbols_args(&args)?;
+            let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
+            if let Some(scip_path) = &args.ingest {
+                let bytes = fs::read(scip_path).map_err(|e| {
+                    CliError::domain(
+                        format!("Failed to read SCIP file '{}': {e}", scip_path.display()),
+                        vec![format!("path: {}", scip_path.display())],
+                        "wot symbols --ingest <path.scip>",
+                    )
+                })?;
+                let scip_b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                let val = exec_ws_cmd(
+                    &cfg,
+                    config_path.as_deref(),
+                    &ctx,
+                    WsCmdAction::SymbolsIngest,
+                    serde_json::json!({
+                        "repo": ctx.repo_id,
+                        "scip_b64": scip_b64,
+                        "rev": args.rev,
+                        "local_sparse": args.local_sparse,
+                        "token": ctx.token,
+                    }),
+                )
+                .await?;
+                return print_symbols_ingest_report(&val, json_out, field_opts);
+            }
+            let query_str = args.query.clone().unwrap_or_default();
+            let norm_paths: Vec<String> = args
+                .paths
+                .iter()
+                .map(|p| normalize_cli_repo_path(p))
+                .collect();
+            let val = exec_ws_cmd(
+                &cfg,
+                config_path.as_deref(),
+                &ctx,
+                WsCmdAction::Symbols,
+                serde_json::json!({
+                    "repo": ctx.repo_id,
+                    "name": query_str,
+                    "prefix": args.prefix || query_str.is_empty(),
+                    "kind": args.kind,
+                    "role": args.role.as_deref().map(str::to_ascii_lowercase),
+                    "paths": (!norm_paths.is_empty()).then_some(norm_paths),
+                    "limit": args.limit,
+                    "cursor": args.cursor,
+                    "rev": args.rev,
+                    "local_sparse": args.local_sparse,
+                    "token": ctx.token,
+                }),
+            )
+            .await?;
+            emit_partial_sparse_warning_stderr(&val);
+            print_symbols_report(&val, &query_str, json_out, field_opts)
         }
         Some(Commands::Bundle(cmd)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -2143,8 +2545,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 ),
             };
             let val = exec_ws_cmd(&cfg, config_path.as_deref(), &ctx, WsCmdAction::Bundle, args).await?;
-            print_bundle_report(&val, is_import, json_out, fields_mask.as_deref());
-            Ok(())
+            print_bundle_report(&val, is_import, json_out, field_opts)
         }
         Some(Commands::Approve(args)) => {
             ensure_not_agent_token("wot approve")?;
@@ -2156,19 +2557,18 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             let data = brain
                 .approve(&tok, &ctx.repo_id, cid, rev_id, args.verdict.into())
                 .await?;
-            print_approve_report(&data, &cid, &rev_id, json_out, fields_mask.as_deref());
-            Ok(())
+            print_approve_report(&data, &cid, &rev_id, json_out, field_opts)
         }
         Some(Commands::Admin(cmd)) => match cmd.sub {
-            AdminSub::Machine(sub) => handle_machine(&cfg, sub, json_out, fields_mask.as_deref()).await,
-            AdminSub::User(sub) => handle_user(&cfg, sub, json_out, fields_mask.as_deref()).await,
-            AdminSub::Purge(sub) => handle_purge(&cfg, sub, json_out, fields_mask.as_deref()).await,
-            AdminSub::Kek(sub) => handle_kek(&cfg, sub, json_out, fields_mask.as_deref()).await,
-            AdminSub::Flaky(sub) => handle_flaky(&cfg, sub, json_out, fields_mask.as_deref()).await,
-            AdminSub::Release(sub) => handle_release(&cfg, sub, json_out, fields_mask.as_deref()).await,
-            AdminSub::Git(sub) => handle_git_bridge(&cfg, sub, json_out, fields_mask.as_deref()).await,
+            AdminSub::Machine(sub) => handle_machine(&cfg, sub, json_out, field_opts).await,
+            AdminSub::User(sub) => handle_user(&cfg, sub, json_out, field_opts).await,
+            AdminSub::Purge(sub) => handle_purge(&cfg, sub, json_out, field_opts).await,
+            AdminSub::Kek(sub) => handle_kek(&cfg, sub, json_out, field_opts).await,
+            AdminSub::Flaky(sub) => handle_flaky(&cfg, sub, json_out, field_opts).await,
+            AdminSub::Release(sub) => handle_release(&cfg, sub, json_out, field_opts).await,
+            AdminSub::Git(sub) => handle_git_bridge(&cfg, sub, json_out, field_opts).await,
         },
-        Some(Commands::Flaky(cmd)) => handle_flaky(&cfg, cmd, json_out, fields_mask.as_deref()).await,
+        Some(Commands::Flaky(cmd)) => handle_flaky(&cfg, cmd, json_out, field_opts).await,
         Some(Commands::Pin(args)) => {
             if is_plain_invocation(ws_override.as_deref(), plain_flag) {
                 return Err(plain_brain_unreachable_err("pin"));
@@ -2195,8 +2595,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Unpin(args)) => {
             if is_plain_invocation(ws_override.as_deref(), plain_flag) {
@@ -2214,15 +2613,14 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
-        Some(Commands::Release(cmd)) => handle_release(&cfg, cmd, json_out, fields_mask.as_deref()).await,
-        Some(Commands::Git(cmd)) => handle_git_bridge(&cfg, cmd, json_out, fields_mask.as_deref()).await,
-        Some(Commands::Purge(args)) => handle_purge(&cfg, args, json_out, fields_mask.as_deref()).await,
-        Some(Commands::Kek(cmd)) => handle_kek(&cfg, cmd, json_out, fields_mask.as_deref()).await,
-        Some(Commands::Machine(cmd)) => handle_machine(&cfg, cmd, json_out, fields_mask.as_deref()).await,
-        Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out, fields_mask.as_deref()).await,
+        Some(Commands::Release(cmd)) => handle_release(&cfg, cmd, json_out, field_opts).await,
+        Some(Commands::Git(cmd)) => handle_git_bridge(&cfg, cmd, json_out, field_opts).await,
+        Some(Commands::Purge(args)) => handle_purge(&cfg, args, json_out, field_opts).await,
+        Some(Commands::Kek(cmd)) => handle_kek(&cfg, cmd, json_out, field_opts).await,
+        Some(Commands::Machine(cmd)) => handle_machine(&cfg, cmd, json_out, field_opts).await,
+        Some(Commands::User(cmd)) => handle_user(&cfg, cmd, json_out, field_opts).await,
         Some(Commands::Token(cmd)) => {
             ensure_not_agent_token("wot token create")?;
             let (addr, pk, tok) = require_brain_only(&cfg, "token create")?;
@@ -2245,8 +2643,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty_fields(&data, fields_mask.as_deref(), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&data, field_opts, json_out)
         }
         Some(Commands::Radar(args)) => {
             let ctx = resolve_workspace_context(&cfg, ws_override.as_deref(), repo_override.as_deref(), plain_flag)?;
@@ -2275,7 +2672,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
             }
             if json_out {
                 let val = serde_json::to_value(&warnings).unwrap_or_else(|_| serde_json::json!([]));
-                print_json_value(&val, fields_mask.as_deref());
+                print_json_value(&val, field_opts)?;
             } else if warnings.is_empty() {
                 println!("No nearby conflicting edits reported by wot_radar.");
             } else {
@@ -2305,7 +2702,7 @@ async fn dispatch_async(cli: Cli, mut cfg: WorkstationConfig) -> Result<(), CliE
                 plain_flag,
                 args,
                 json_out,
-                fields_mask.as_deref(),
+                field_opts,
             )
             .await
         }
@@ -2326,7 +2723,7 @@ async fn handle_flaky(
     cfg: &WorkstationConfig,
     cmd: FlakyCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin flaky clear")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin flaky")?;
@@ -2340,15 +2737,14 @@ async fn handle_flaky(
         Vec::new(),
     )
     .await?;
-    print_json_or_pretty_fields(&data, fields, json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 async fn handle_release(
     cfg: &WorkstationConfig,
     cmd: ReleaseCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin release cherry-pick")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin release cherry-pick")?;
@@ -2377,15 +2773,14 @@ async fn handle_release(
         Vec::new(),
     )
     .await?;
-    print_json_or_pretty_fields(&data, fields, json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 async fn handle_git_bridge(
     cfg: &WorkstationConfig,
     cmd: GitBridgeCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin git")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin git")?;
@@ -2412,15 +2807,14 @@ async fn handle_git_bridge(
         },
     };
     let (data, _) = call_brain_op(&addr, pk, Some(&tok), "git", op, Vec::new()).await?;
-    print_json_or_pretty_fields(&data, fields, json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 async fn handle_purge(
     cfg: &WorkstationConfig,
     args: PurgeArgs,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin purge")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin purge")?;
@@ -2448,15 +2842,14 @@ async fn handle_purge(
         Vec::new(),
     )
     .await?;
-    print_json_or_pretty_fields(&data, fields, json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 async fn handle_machine(
     cfg: &WorkstationConfig,
     cmd: MachineCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin machine")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin machine")?;
@@ -2489,15 +2882,14 @@ async fn handle_machine(
         MachineSub::List => WireOp::MachineList {},
     };
     let (data, _) = call_brain_op(&addr, pk, Some(&tok), "machine", op, Vec::new()).await?;
-    print_json_or_pretty_fields(&data, fields, json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 async fn handle_user(
     cfg: &WorkstationConfig,
     cmd: UserCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     ensure_not_agent_token("wot admin user")?;
     let (addr, pk, tok) = require_brain_only(cfg, "admin user")?;
@@ -2526,8 +2918,7 @@ async fn handle_user(
         UserSub::Disable { user_id } => WireOp::UserDisable { user_id },
     };
     let (data, _) = call_brain_op(&addr, pk, Some(&tok), "user", op, Vec::new()).await?;
-    print_json_or_pretty_fields(&data, fields, json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 // ─────────────────────────────── Workspace Context & Helpers ───────────────────────────────
@@ -2600,9 +2991,9 @@ fn resolve_workspace_context(
                 .or_else(|| env::var("WOT_WS_ID").ok().filter(|s| !s.is_empty()))
                 .ok_or_else(|| {
                     let hint = if cfg.workstation.brain_addr.is_none() {
-                        "wot open --plain <repo> [dir]"
+                        "wot open --plain <repo> ."
                     } else {
-                        "wot open <repo> [dir] --local-full"
+                        "wot open --local-full <repo> ."
                     };
                     CliError::domain(
                         "Not inside a Wot workspace (no .wot-ws/workspace.toml found).",
@@ -2705,7 +3096,7 @@ async fn handle_checkpoint(
     ctx: &WorkspaceContext,
     cmd: CheckpointCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     match cmd.sub {
         CheckpointSub::Create { name, desc, force } => {
@@ -2727,7 +3118,7 @@ async fn handle_checkpoint(
                     v["name"].as_str().unwrap_or(""),
                     v["entry_count"].as_u64().unwrap_or(0)
                 )
-            });
+            })?;
         }
         CheckpointSub::List { prefix } => {
             let val = exec_ws_cmd(
@@ -2739,7 +3130,7 @@ async fn handle_checkpoint(
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields);
+                print_json_value(&val, fields)?;
             } else if let Some(items) = val.get("checkpoints").and_then(|v| v.as_array()) {
                 if items.is_empty() {
                     println!("No checkpoints recorded.");
@@ -2767,7 +3158,7 @@ async fn handle_checkpoint(
             )
             .await?;
             if json_out {
-                print_json_value(&val, fields);
+                print_json_value(&val, fields)?;
             } else {
                 let meta = &val["meta"];
                 println!(
@@ -2810,7 +3201,7 @@ async fn handle_checkpoint(
                     "{verb} checkpoint '{}': {written} written, {deleted} deleted, {preserved} ignored preserved",
                     v["name"].as_str().unwrap_or("")
                 )
-            });
+            })?;
         }
         CheckpointSub::Delete { name } => {
             let val = exec_ws_cmd(
@@ -2828,7 +3219,7 @@ async fn handle_checkpoint(
                 } else {
                     format!("Checkpoint '{}' not found", v["name"].as_str().unwrap_or(""))
                 }
-            });
+            })?;
         }
     }
     Ok(())
@@ -2916,7 +3307,7 @@ async fn handle_auth(
     cfg: &WorkstationConfig,
     cmd: AuthCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     match cmd.sub {
         AuthSub::Login {
@@ -2926,7 +3317,7 @@ async fn handle_auth(
         } => {
             let sess = login(cfg, ssh_key.as_deref(), user.as_deref(), brain.as_deref()).await?;
             if json_out {
-                print_json_serializable(&sess, fields);
+                print_json_serializable(&sess, fields)?;
             } else {
                 println!(
                     "Signed in as '{}' ({}, hw_flags=0x{:02x}, brain_spki={}).",
@@ -2949,7 +3340,7 @@ async fn handle_auth(
                             "agent_token": true,
                         }),
                         fields,
-                    );
+                    )?;
                 } else {
                     println!("Active credential: agent session (WOT_AGENT_TOKEN); owner commands require a user session.");
                 }
@@ -2958,7 +3349,7 @@ async fn handle_auth(
             match load_stored_session(cfg)? {
                 Some(sess) => {
                     if json_out {
-                        print_json_serializable(&sess, fields);
+                        print_json_serializable(&sess, fields)?;
                     } else {
                         println!(
                             "Signed in as '{}' ({}, hw_up={}, hw_uv={}, brain_spki={}).",
@@ -2972,7 +3363,7 @@ async fn handle_auth(
                 }
                 None => {
                     if json_out {
-                        print_json_value(&serde_json::json!({ "authenticated": false }), fields);
+                        print_json_value(&serde_json::json!({ "authenticated": false }), fields)?;
                     } else {
                         println!("Not signed in. Run: wot auth login");
                     }
@@ -2984,7 +3375,7 @@ async fn handle_auth(
             ensure_not_agent_token("wot auth logout")?;
             let removed = logout(cfg)?;
             if json_out {
-                print_json_value(&serde_json::json!({ "logged_out": removed }), fields);
+                print_json_value(&serde_json::json!({ "logged_out": removed }), fields)?;
             } else if removed {
                 println!("Signed out and cleared local session.");
             } else {
@@ -3028,7 +3419,7 @@ async fn handle_auth(
                         "redeem_url": redeem_url,
                     }),
                     fields,
-                );
+                )?;
             } else {
                 println!("One-time web login code (valid for 60s; single-use):");
                 println!("  {}", resp.code);
@@ -3118,7 +3509,7 @@ async fn handle_open(
     args: OpenArgs,
     plain_flag: bool,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     if plain_flag && (args.local_full || args.sparse) {
         return Err(CliError::syntax(
@@ -3167,7 +3558,7 @@ async fn handle_open(
         let mut rep = init_plain_workspace(cfg, &dir, &repo_id, &ws_id, &caller).await?;
         rep.fallback_to_plain = fallback_to_plain;
         if json_out {
-            print_json_serializable(&rep, fields);
+            print_json_serializable(&rep, fields)?;
         } else {
             println!(
                 "Opened plain local workspace '{}' for repo '{}' at {} (@ = {}, mode: plain).",
@@ -3291,7 +3682,7 @@ async fn handle_open(
     )?;
 
     if json_out {
-        print_json_serializable(&rep, fields);
+        print_json_serializable(&rep, fields)?;
     } else {
         let mode_label = if args.sparse { "sparse" } else { "local_full" };
         println!(
@@ -3317,7 +3708,7 @@ async fn handle_resolve(
     ctx: &WorkspaceContext,
     args: ResolveArgs,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     let norm_path = args.path.as_deref().map(normalize_cli_repo_path);
     if args.keep_mine || args.keep_incoming || args.keep_base || args.file.is_some() {
@@ -3350,7 +3741,7 @@ async fn handle_resolve(
         .await?;
         print_value_or_msg(&val, json_out, fields, |v| {
             format!("Resolved '{path}' in {}", v["change_id"].as_str().unwrap_or("@"))
-        });
+        })?;
         return Ok(());
     }
 
@@ -3380,7 +3771,7 @@ async fn handle_resolve(
     }
     if items.is_empty() {
         if json_out {
-            print_json_value(&serde_json::json!({ "resolved": [], "conflicts": [] }), fields);
+            print_json_value(&serde_json::json!({ "resolved": [], "conflicts": [] }), fields)?;
         } else {
             println!("No unresolved conflicts in @.");
         }
@@ -3406,7 +3797,7 @@ async fn handle_resolve(
             resolved_paths.push(item.path.clone());
         }
         if json_out {
-            print_json_value(&serde_json::json!({ "resolved": resolved_paths }), fields);
+            print_json_value(&serde_json::json!({ "resolved": resolved_paths }), fields)?;
         } else {
             println!("Resolved {} conflicted path(s) via '{tool}'.", items.len());
         }
@@ -3575,7 +3966,7 @@ async fn handle_review(
     ctx: &WorkspaceContext,
     args: ReviewArgs,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     let target = args.revset.or(args.rev);
     let snapshot_first = target.as_deref().is_none_or(|s| s.trim() == "@");
@@ -3650,7 +4041,7 @@ async fn handle_review(
             "changed_count": diff_arr.len(),
             "approvals": approvals_count,
         });
-        print_json_or_pretty_fields(&summary, fields, json_out);
+        print_json_or_pretty_fields(&summary, fields, json_out)?;
         return Ok(());
     }
 
@@ -4037,7 +4428,7 @@ async fn handle_verify(
     plain_flag: bool,
     args: VerifyArgs,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     if args.brain && (args.local || args.store.is_some()) {
         return Err(CliError::syntax(
@@ -4164,7 +4555,7 @@ async fn handle_verify(
     };
 
     if json_out {
-        print_json_serializable(&report, fields);
+        print_json_serializable(&report, fields)?;
     } else {
         println!(
             "Verified {} store: {} objects, {} pack segments, {} bao records, {} refs ({} ref-log entries), {} purge tombstones",
@@ -4511,7 +4902,7 @@ async fn handle_issue(
     config_path: Option<&Path>,
     ctx: &WorkspaceContext,
     cmd: IssueCmd,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
     json_out: bool,
 ) -> Result<(), CliError> {
     let (addr, pk, tok) = require_brain_and_token(cfg, ctx, "issue")?;
@@ -4683,15 +5074,14 @@ async fn handle_issue(
             .0
         }
     };
-    print_json_or_pretty(&apply_json_fields(data, fields), json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 async fn handle_discuss(
     ctx: &WorkspaceContext,
     cfg: &WorkstationConfig,
     cmd: DiscussCmd,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
     json_out: bool,
 ) -> Result<(), CliError> {
     let (addr, pk, tok) = require_brain_and_token(cfg, ctx, "discuss")?;
@@ -4829,23 +5219,21 @@ async fn handle_discuss(
             .0
         }
     };
-    print_json_or_pretty(&apply_json_fields(data, fields), json_out);
-    Ok(())
+    print_json_or_pretty_fields(&data, fields, json_out)
 }
 
 async fn handle_attach(
     ctx: &WorkspaceContext,
     cfg: &WorkstationConfig,
     cmd: AttachCmd,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
     json_out: bool,
 ) -> Result<(), CliError> {
     let (addr, pk, tok) = require_brain_and_token(cfg, ctx, "attach")?;
     match cmd.sub {
         AttachSub::Upload { file, filename } => {
             let val = upload_one_cli_attachment(&addr, pk, &tok, &ctx.repo_id, &file, filename.as_deref()).await?;
-            print_json_or_pretty(&apply_json_fields(val, fields), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&val, fields, json_out)
         }
         AttachSub::Info { attachment_id } => {
             let (val, _) = call_brain_op(
@@ -4860,8 +5248,7 @@ async fn handle_attach(
                 Vec::new(),
             )
             .await?;
-            print_json_or_pretty(&apply_json_fields(val, fields), json_out);
-            Ok(())
+            print_json_or_pretty_fields(&val, fields, json_out)
         }
         AttachSub::Download { attachment_id, out } => {
             let (info, _) = call_brain_op(
@@ -4943,7 +5330,7 @@ async fn handle_attach(
                     "blob_id": blob_str,
                 });
                 if json_out {
-                    print_json_or_pretty(&apply_json_fields(meta, fields), true);
+                    print_json_value(&meta, fields)?;
                 } else {
                     println!("Downloaded {} ({} bytes) -> {}", attachment_id, all_bytes.len(), dest.display());
                 }
@@ -4957,7 +5344,7 @@ async fn handle_kek(
     cfg: &WorkstationConfig,
     cmd: KekCmd,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     use base64::Engine as _;
     use wot_model::kek::SealedKekFile;
@@ -4979,8 +5366,7 @@ async fn handle_kek(
                 "active_kek_id": kek.active_kek_id,
                 "initialized": true,
             });
-            print_json_or_pretty_fields(&out, fields, json_out);
-            Ok(())
+            print_json_or_pretty_fields(&out, fields, json_out)
         }
         KekSub::Rotate { path } => {
             let mut kek = SealedKekFile::load_checked(&path).map_err(map_kek_err)?;
@@ -4992,8 +5378,7 @@ async fn handle_kek(
                 "key_count": kek.keys.len(),
                 "rotated": true,
             });
-            print_json_or_pretty_fields(&out, fields, json_out);
-            Ok(())
+            print_json_or_pretty_fields(&out, fields, json_out)
         }
         KekSub::Rewrap { path, old_kek_id } => {
             ensure_not_agent_token("wot kek rewrap")?;
@@ -5068,15 +5453,350 @@ async fn handle_kek(
                 "rewrapped_count": rewrapped_count,
                 "skipped_count": skipped_count,
             });
-            print_json_or_pretty_fields(&out, fields, json_out);
-            Ok(())
+            print_json_or_pretty_fields(&out, fields, json_out)
         }
     }
 }
 
-fn apply_json_fields(val: serde_json::Value, mask: Option<&str>) -> serde_json::Value {
+fn validate_inspect_args(args: &InspectArgs) -> Result<(), CliError> {
+    let has_code_flag = !args.paths.is_empty()
+        || !args.symbols.is_empty()
+        || args.from.is_some()
+        || args.to.is_some()
+        || args.direction.is_some()
+        || args.depth.is_some()
+        || args.detail.is_some()
+        || args.limit.is_some()
+        || args.cursor.is_some()
+        || args.budget_tokens.is_some()
+        || args.compare.is_some()
+        || args.refresh
+        || args.include_heuristic
+        || args.cold_index
+        || args.rev.is_some()
+        || args.local_sparse;
+
+    if !args.map && !args.impact {
+        if has_code_flag {
+            return Err(CliError::new(
+                wot_proto::ExitCode::CliSyntax,
+                "Code graph flags on 'wot inspect' require either --map or --impact.",
+                vec![
+                    "Use --map for repository architecture or --impact for blast-radius analysis."
+                        .to_owned(),
+                ],
+                "wot inspect --map",
+            ));
+        }
+        return Ok(());
+    }
+
+    if args.map {
+        if !args.symbols.is_empty()
+            || args.from.is_some()
+            || args.to.is_some()
+            || args.direction.is_some()
+            || args.include_heuristic
+            || args.cold_index
+        {
+            return Err(CliError::new(
+                wot_proto::ExitCode::CliSyntax,
+                "Impact-only flags (--symbol, --from, --to, --direction, --include-heuristic, --cold-index) cannot be combined with --map.",
+                Vec::new(),
+                "wot inspect --impact",
+            ));
+        }
+        if let Some(d) = args.depth
+            && (d == 0 || d > 6)
+        {
+            return Err(CliError::new(
+                wot_proto::ExitCode::CliSyntax,
+                format!("Invalid --depth {d}: out of bounds (allowed 1..=6)."),
+                vec!["Map depth is capped at 6 levels.".to_owned()],
+                "wot inspect --map --depth 6",
+            ));
+        }
+        if let Some(ref detail) = args.detail {
+            let lower = detail.trim().to_ascii_lowercase();
+            if !matches!(lower.as_str(), "brief" | "standard" | "full") {
+                return Err(CliError::new(
+                    wot_proto::ExitCode::CliSyntax,
+                    format!("Invalid --detail '{detail}': expected 'brief', 'standard', or 'full'."),
+                    Vec::new(),
+                    "wot inspect --map --detail brief",
+                ));
+            }
+        }
+        return Ok(());
+    }
+
+    // args.impact == true
+    if args.detail.is_some() || args.compare.is_some() || args.refresh {
+        return Err(CliError::new(
+            wot_proto::ExitCode::CliSyntax,
+            "Map-only flags (--detail, --compare, --refresh) cannot be combined with --impact.",
+            Vec::new(),
+            "wot inspect --map",
+        ));
+    }
+    if args.from.is_some() != args.to.is_some() {
+        return Err(CliError::new(
+            wot_proto::ExitCode::CliSyntax,
+            "Both --from and --to must be specified for shortest-path impact queries.",
+            vec!["Provide both start and destination targets.".to_owned()],
+            "wot inspect --impact --from <TARGET> --to <TARGET>",
+        ));
+    }
+    if let Some(d) = args.depth
+        && (d == 0 || d > 6)
+    {
+        return Err(CliError::new(
+            wot_proto::ExitCode::CliSyntax,
+            format!("Invalid --depth {d}: out of bounds (allowed 1..=6)."),
+            vec!["Impact traversal depth is capped at 6 hops.".to_owned()],
+            "wot inspect --impact --depth 6",
+        ));
+    }
+    if let Some(ref dir) = args.direction {
+        let lower = dir.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "callers" | "callees" | "both") {
+            return Err(CliError::new(
+                wot_proto::ExitCode::CliSyntax,
+                format!("Invalid --direction '{dir}': expected 'callers', 'callees', or 'both'."),
+                Vec::new(),
+                "wot inspect --impact --direction callers",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_symbols_args(args: &SymbolsArgs) -> Result<(), CliError> {
+    if let Some(ref role) = args.role {
+        let lower = role.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "def" | "ref" | "all" | "definition" | "reference") {
+            return Err(CliError::new(
+                wot_proto::ExitCode::CliSyntax,
+                format!("Invalid --role '{role}': expected 'def', 'ref', or 'all'."),
+                Vec::new(),
+                "wot symbols --prefix --role def",
+            ));
+        }
+    }
+    if args.ingest.is_none()
+        && args.query.as_deref().is_none_or(|s| s.trim().is_empty())
+        && !args.prefix
+        && args.kind.is_none()
+        && args.paths.is_empty()
+        && args.cursor.is_none()
+    {
+        return Err(CliError::new(
+            wot_proto::ExitCode::CliSyntax,
+            "Specify a symbol query (or pass --prefix, --kind, --path, or --ingest <SCIP_PATH>).",
+            Vec::new(),
+            "wot symbols --prefix",
+        ));
+    }
+    Ok(())
+}
+
+const PRESERVED_ENVELOPE_KEYS: &[&str] = &[
+    "truncated",
+    "truncation_reason",
+    "next_cursor",
+    "coverage",
+];
+
+fn is_known_empty_row_field(container: &str, field: &str) -> bool {
+    match container {
+        "hits" => matches!(field, "path" | "line_no" | "line_text" | "text"),
+        "symbols" => matches!(
+            field,
+            "name"
+                | "symbol"
+                | "role"
+                | "kind"
+                | "path"
+                | "line"
+                | "column"
+                | "end_line"
+                | "end_column"
+                | "language"
+                | "signature"
+                | "enclosing_start_line"
+                | "enclosing_end_line"
+                | "doc_byte_len"
+        ),
+        "nodes" => matches!(
+            field,
+            "idx"
+                | "kind"
+                | "path"
+                | "pkg_id"
+                | "qname"
+                | "symbol_kind"
+                | "line"
+                | "depth"
+                | "hub_dampened"
+                | "is_test"
+        ),
+        "edges" => matches!(field, "from" | "to" | "edge_kind" | "confidence" | "line" | "cycle"),
+        "paths_found" => matches!(field, "node_indices" | "edge_indices"),
+        "packages" => matches!(
+            field,
+            "id"
+                | "name"
+                | "adapter"
+                | "dir"
+                | "manifest_path"
+                | "workspace_deps"
+                | "reverse_dep_count"
+                | "file_count"
+                | "exports"
+        ),
+        "directories" => matches!(field, "dir" | "primary_lang" | "file_count" | "lang_counts"),
+        "hubs" => matches!(field, "path" | "name" | "kind" | "line" | "in_degree" | "signature"),
+        "owners" => matches!(field, "dir" | "owners" | "inherit"),
+        "checks" => matches!(
+            field,
+            "name"
+                | "kind"
+                | "cmd"
+                | "inputs"
+                | "package_adapter"
+                | "outputs"
+                | "env_allow"
+                | "timeout_secs"
+                | "passed"
+                | "exit_code"
+                | "cached"
+        ),
+        "files" => matches!(
+            field,
+            "path"
+                | "op"
+                | "hash"
+                | "is_conflict"
+                | "symlink_fallback"
+                | "insertions"
+                | "deletions"
+        ),
+        "entries" => matches!(
+            field,
+            "seq"
+                | "change_id"
+                | "by"
+                | "desc"
+                | "rev"
+                | "change_prefix"
+                | "parents"
+                | "parent_change_ids"
+                | "is_current"
+                | "has_conflicts"
+                | "unsynced"
+                | "by_name"
+                | "by_email"
+                | "status"
+                | "op_seq"
+                | "op_id"
+                | "cmd"
+                | "active"
+        ),
+        "changes" => matches!(field, "path" | "op" | "unified" | "old_path" | "new_kind"),
+        _ => false,
+    }
+}
+
+fn single_path_matches(
+    val: &serde_json::Value,
+    path: &[&str],
+    container_hint: Option<&str>,
+) -> bool {
+    if path.is_empty() {
+        return true;
+    }
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(v) = map.get(path[0]) {
+                if path.len() == 1 {
+                    return true;
+                }
+                return single_path_matches(v, &path[1..], Some(path[0]));
+            }
+            if container_hint.is_none() {
+                for (k, v) in map {
+                    if let serde_json::Value::Array(arr) = v {
+                        if arr.is_empty() {
+                            if path.len() == 1 && is_known_empty_row_field(k, path[0]) {
+                                return true;
+                            }
+                        } else if arr.iter().any(|item| {
+                            matches!(item, serde_json::Value::Object(_) | serde_json::Value::Array(_))
+                                && single_path_matches(item, path, Some(k))
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        serde_json::Value::Array(arr) => {
+            if arr.is_empty() {
+                if let Some(container) = container_hint {
+                    return path.len() == 1 && is_known_empty_row_field(container, path[0]);
+                }
+                return true;
+            }
+            arr.iter()
+                .any(|item| single_path_matches(item, path, container_hint))
+        }
+        _ => false,
+    }
+}
+
+fn describe_allowed_fields(val: &serde_json::Value) -> Vec<String> {
+    let mut ctx = Vec::new();
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut top: Vec<&str> = map.keys().map(String::as_str).collect();
+            top.sort_unstable();
+            if !top.is_empty() {
+                ctx.push(format!("allowed top-level fields: {}", top.join(", ")));
+            }
+            for (k, v) in map {
+                if let serde_json::Value::Array(arr) = v
+                    && let Some(serde_json::Value::Object(first)) = arr.first()
+                {
+                    let mut row_keys: Vec<&str> = first.keys().map(String::as_str).collect();
+                    row_keys.sort_unstable();
+                    if !row_keys.is_empty() {
+                        ctx.push(format!("allowed {k}.* fields: {}", row_keys.join(", ")));
+                    }
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if let Some(serde_json::Value::Object(first)) = arr.first() {
+                let mut row_keys: Vec<&str> = first.keys().map(String::as_str).collect();
+                row_keys.sort_unstable();
+                if !row_keys.is_empty() {
+                    ctx.push(format!("allowed item fields: {}", row_keys.join(", ")));
+                }
+            }
+        }
+        _ => {}
+    }
+    ctx
+}
+
+fn try_apply_json_fields(
+    val: serde_json::Value,
+    mask: Option<&str>,
+    raw_fields: bool,
+) -> Result<serde_json::Value, CliError> {
     let Some(raw_mask) = mask.map(str::trim).filter(|s| !s.is_empty()) else {
-        return val;
+        return Ok(val);
     };
     let paths: Vec<Vec<&str>> = raw_mask
         .split(',')
@@ -5090,9 +5810,37 @@ fn apply_json_fields(val: serde_json::Value, mask: Option<&str>) -> serde_json::
         .filter(|p| !p.is_empty())
         .collect();
     if paths.is_empty() {
-        return val;
+        return Ok(val);
     }
-    project_value_with_paths(&val, &paths).0
+
+    let unknown: Vec<String> = paths
+        .iter()
+        .filter(|p| !single_path_matches(&val, p, None))
+        .map(|p| p.join("."))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(CliError::new(
+            wot_proto::ExitCode::CliSyntax,
+            format!("Unknown --fields projection key(s): {}", unknown.join(", ")),
+            describe_allowed_fields(&val),
+            "wot schema --json",
+        ));
+    }
+
+    let (mut projected, _) = project_value_with_paths(&val, &paths);
+    if !raw_fields
+        && let (serde_json::Value::Object(src_map), serde_json::Value::Object(out_map)) =
+            (&val, &mut projected)
+    {
+        for &meta_key in PRESERVED_ENVELOPE_KEYS {
+            if let Some(meta_val) = src_map.get(meta_key) {
+                out_map
+                    .entry(meta_key.to_owned())
+                    .or_insert_with(|| meta_val.clone());
+            }
+        }
+    }
+    Ok(projected)
 }
 
 fn project_value_with_paths(val: &serde_json::Value, paths: &[Vec<&str>]) -> (serde_json::Value, bool) {
@@ -5125,6 +5873,15 @@ fn project_value_with_paths(val: &serde_json::Value, paths: &[Vec<&str>]) -> (se
             let mut env_out = serde_json::Map::new();
             for (k, v) in map {
                 if let serde_json::Value::Array(arr) = v {
+                    if arr.is_empty() {
+                        if paths
+                            .iter()
+                            .any(|p| p.len() == 1 && is_known_empty_row_field(k, p[0]))
+                        {
+                            env_out.insert(k.clone(), serde_json::Value::Array(Vec::new()));
+                        }
+                        continue;
+                    }
                     let mut proj_items = Vec::with_capacity(arr.len());
                     let mut any_row_matched = false;
                     for item in arr {
@@ -5165,36 +5922,753 @@ fn project_value_with_paths(val: &serde_json::Value, paths: &[Vec<&str>]) -> (se
 
 // ─────────────────────────────── Output Formatters ───────────────────────────────
 
-fn print_json_value(val: &serde_json::Value, fields: Option<&str>) {
-    if fields.is_some_and(|s| !s.trim().is_empty()) {
-        let filtered = apply_json_fields(val.clone(), fields);
+fn print_json_value(val: &serde_json::Value, opts: JsonFieldsOpts<'_>) -> Result<(), CliError> {
+    if opts.fields.is_some_and(|s| !s.trim().is_empty()) {
+        let filtered = try_apply_json_fields(val.clone(), opts.fields, opts.raw_fields)?;
         println!("{}", serde_json::to_string_pretty(&filtered).unwrap_or_default());
     } else {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
     }
+    Ok(())
 }
 
-fn print_json_serializable<T: serde::Serialize>(val: &T, fields: Option<&str>) {
-    if fields.is_some_and(|s| !s.trim().is_empty()) {
+fn print_json_serializable<T: serde::Serialize>(
+    val: &T,
+    opts: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
+    if opts.fields.is_some_and(|s| !s.trim().is_empty()) {
         let j = serde_json::to_value(val).unwrap_or(serde_json::Value::Null);
-        print_json_value(&j, fields);
+        print_json_value(&j, opts)
     } else {
         println!("{}", serde_json::to_string_pretty(val).unwrap_or_default());
+        Ok(())
     }
 }
 
-fn print_json_or_pretty_fields(val: &serde_json::Value, fields: Option<&str>, json_out: bool) {
+fn print_json_or_pretty_fields(
+    val: &serde_json::Value,
+    opts: JsonFieldsOpts<'_>,
+    json_out: bool,
+) -> Result<(), CliError> {
     if json_out {
-        print_json_value(val, fields);
+        print_json_value(val, opts)
     } else {
         let mut out = String::new();
         format_pretty_json_value(val, 0, &mut out);
         print!("{out}");
+        Ok(())
     }
 }
 
 fn print_json_or_pretty(val: &serde_json::Value, json_out: bool) {
-    print_json_or_pretty_fields(val, None, json_out);
+    let _ = print_json_or_pretty_fields(val, JsonFieldsOpts::default(), json_out);
+}
+
+fn emit_partial_sparse_warning_stderr(val: &serde_json::Value) {
+    if val.get("coverage").and_then(serde_json::Value::as_str) == Some("partial_sparse") {
+        let unmounted: Vec<&str> = val
+            .get("unmounted_prefixes")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| arr.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        if unmounted.is_empty() {
+            eprintln!(
+                "Warning: partial sparse coverage (mounted paths only; run `wot sync` when online)"
+            );
+        } else {
+            eprintln!(
+                "Warning: partial sparse coverage (unmounted: {}; results reflect mounted paths only)",
+                unmounted.join(", ")
+            );
+        }
+    }
+}
+
+fn print_search_report(
+    val: &serde_json::Value,
+    pattern: &str,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
+    if json_out {
+        return print_json_value(val, fields);
+    }
+    let hits = val
+        .get("hits")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if hits.is_empty() {
+        println!("No matches found for '{pattern}'.");
+        return Ok(());
+    }
+    for hit in hits {
+        let path = hit.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+        let line_no = hit.get("line_no").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let text = hit
+            .get("line_text")
+            .or_else(|| hit.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        println!("{path}:{line_no}: {text}");
+    }
+    let total = val
+        .get("total_hits")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(hits.len() as u64);
+    let coverage = val
+        .get("coverage")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("local_full");
+    let indexed = val
+        .get("indexed")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    println!(
+        "({} hit(s), total={total}, coverage={coverage}, indexed={indexed})",
+        hits.len()
+    );
+    if val.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+        let reason = val
+            .get("truncation_reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("limit");
+        if let Some(next_cmd) = val.get("next_cmd").and_then(serde_json::Value::as_str) {
+            println!("Truncated ({reason}). Next: {next_cmd}");
+        } else {
+            println!("Truncated ({reason}).");
+        }
+    }
+    Ok(())
+}
+
+fn print_symbols_report(
+    val: &serde_json::Value,
+    query: &str,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
+    if json_out {
+        return print_json_value(val, fields);
+    }
+    let syms = val
+        .get("symbols")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if syms.is_empty() {
+        if query.is_empty() {
+            println!("No symbols found.");
+        } else {
+            println!("No symbols found for '{query}'.");
+        }
+        return Ok(());
+    }
+    for s in syms {
+        let kind = s.get("kind").and_then(serde_json::Value::as_str).unwrap_or("symbol");
+        let role = s.get("role").and_then(serde_json::Value::as_str).unwrap_or("def");
+        let name = s.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+        let path = s.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+        let line = s.get("line").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        let sig = s
+            .get("signature")
+            .and_then(serde_json::Value::as_str)
+            .filter(|t| !t.trim().is_empty());
+        if let Some(sig) = sig {
+            println!("{kind:<10} {role:<4} {name}  {path}:{line}  | {sig}");
+        } else {
+            println!("{kind:<10} {role:<4} {name}  {path}:{line}");
+        }
+    }
+    let tier = val
+        .get("index_tier")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ast");
+    let coverage = val
+        .get("coverage")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("local_full");
+    println!("({} symbol(s), tier={tier}, coverage={coverage})", syms.len());
+    if val.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+        let reason = val
+            .get("truncation_reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("limit");
+        if let Some(next_cmd) = val.get("next_cmd").and_then(serde_json::Value::as_str) {
+            println!("Truncated ({reason}). Next: {next_cmd}");
+        } else {
+            println!("Truncated ({reason}).");
+        }
+    }
+    Ok(())
+}
+
+fn print_symbols_ingest_report(
+    val: &serde_json::Value,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
+    if json_out {
+        return print_json_value(val, fields);
+    }
+    let repo = val.get("repo").and_then(serde_json::Value::as_str).unwrap_or("-");
+    let recs = val
+        .get("records_ingested")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let files = val
+        .get("files_indexed")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    println!("Ingested {recs} SCIP symbol record(s) across {files} file(s) in repo '{repo}'.");
+    Ok(())
+}
+
+fn print_map_report(
+    val: &serde_json::Value,
+    detail: &str,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
+    if json_out {
+        return print_json_value(val, fields);
+    }
+    let repo = val.get("repo").and_then(serde_json::Value::as_str).unwrap_or("-");
+    let coverage = val
+        .get("coverage")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("local_full");
+    let tier = val
+        .get("index_tier")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("pkg_graph");
+    let total_files = val
+        .get("total_files")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let indexed = val
+        .get("graph_indexed")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let selector = val
+        .pointer("/at/selector")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("@");
+
+    println!(
+        "Repo {repo} ({coverage}, tier={tier}, at={selector}, files={total_files}, graph_indexed={indexed})"
+    );
+    if coverage == "partial_sparse"
+        && let Some(unmounted) = val.get("unmounted_prefixes").and_then(serde_json::Value::as_array)
+        && !unmounted.is_empty()
+    {
+        let list: Vec<&str> = unmounted.iter().filter_map(serde_json::Value::as_str).collect();
+        println!("  [partial_sparse] unmounted: {}", list.join(", "));
+    }
+
+    let pkgs = val
+        .get("packages")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let dirs = val
+        .get("directories")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let show_expanded = detail == "standard" || detail == "full";
+
+    println!("\nLayout & Packages:");
+    if pkgs.is_empty() && dirs.is_empty() {
+        println!("  (no visible packages or directories)");
+    } else {
+        for p in pkgs {
+            let name = p.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let adapter = p
+                .get("adapter")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pkg");
+            let dir = p.get("dir").and_then(serde_json::Value::as_str).unwrap_or(".");
+            let fcount = p
+                .get("file_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let rev_deps = p
+                .get("reverse_dep_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            println!("  pkg {name} [{adapter}]  {dir}  (files={fcount}, rev_deps={rev_deps})");
+            if show_expanded
+                && let Some(exports) = p.get("exports").and_then(serde_json::Value::as_array)
+                && !exports.is_empty()
+            {
+                let ex: Vec<&str> = exports.iter().filter_map(serde_json::Value::as_str).collect();
+                println!("      exports: {}", ex.join(", "));
+            }
+        }
+        for d in dirs {
+            let dir = d.get("dir").and_then(serde_json::Value::as_str).unwrap_or(".");
+            let lang = d
+                .get("primary_lang")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("text");
+            let fcount = d
+                .get("file_count")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            println!("  dir {dir}  [{lang}]  ({fcount} file(s))");
+        }
+    }
+
+    let hubs = val
+        .get("hubs")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    println!("\nArchitecture Hubs:");
+    if hubs.is_empty() {
+        println!("  (none)");
+    } else {
+        for h in hubs {
+            let name = h.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let kind = h.get("kind").and_then(serde_json::Value::as_str).unwrap_or("sym");
+            let path = h.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+            let line = h.get("line").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let in_deg = h
+                .get("in_degree")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if show_expanded
+                && let Some(sig) = h.get("signature").and_then(serde_json::Value::as_str)
+                && !sig.is_empty()
+            {
+                println!("  {name} [{kind}]  {path}:{line} (in={in_deg})  | {sig}");
+            } else {
+                println!("  {name} [{kind}]  {path}:{line} (in={in_deg})");
+            }
+        }
+    }
+
+    let owners = val
+        .get("owners")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let checks = val
+        .get("checks")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    println!("\nOwnership & Checks:");
+    if owners.is_empty() && checks.is_empty() {
+        println!("  (no OWNERS or .wot/checks configured)");
+    } else {
+        for o in owners {
+            let dir = o.get("dir").and_then(serde_json::Value::as_str).unwrap_or(".");
+            let list: Vec<&str> = o
+                .get("owners")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            println!("  owner {dir} -> {}", list.join(", "));
+        }
+        for c in checks {
+            let name = c.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let kind = c.get("kind").and_then(serde_json::Value::as_str).unwrap_or("check");
+            let adapter = c
+                .get("package_adapter")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            println!("  check {name} [{kind}, {adapter}]");
+        }
+    }
+
+    if let Some(cmp) = val.get("compare_diff").and_then(serde_json::Value::as_object) {
+        println!("\nStructural Diff (--compare):");
+        let mut any_diff = false;
+        for (label, key) in [
+            ("added packages", "added_packages"),
+            ("removed packages", "removed_packages"),
+            ("changed packages", "changed_packages"),
+            ("added dirs", "added_dirs"),
+            ("removed dirs", "removed_dirs"),
+            ("added owners", "added_owners"),
+            ("removed owners", "removed_owners"),
+            ("added checks", "added_checks"),
+            ("removed checks", "removed_checks"),
+            ("added hubs", "added_hubs"),
+            ("removed hubs", "removed_hubs"),
+        ] {
+            if let Some(arr) = cmp.get(key).and_then(serde_json::Value::as_array)
+                && !arr.is_empty()
+            {
+                let items: Vec<&str> = arr.iter().filter_map(serde_json::Value::as_str).collect();
+                println!("  {label}: {}", items.join(", "));
+                any_diff = true;
+            }
+        }
+        if !any_diff {
+            println!("  (no structural changes)");
+        }
+    }
+
+    if val.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+        let reason = val
+            .get("truncation_reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("budget");
+        if let Some(nc) = val.get("next_cmd").and_then(serde_json::Value::as_str) {
+            println!("\nTruncated ({reason}). Next: {nc}");
+        }
+    } else if detail == "brief" {
+        println!("\nHint: run 'wot inspect --map --detail standard' or 'wot inspect --impact' to drill down.");
+    }
+    Ok(())
+}
+
+fn short_confidence_tag(raw: &str) -> String {
+    match raw.to_ascii_lowercase().as_str() {
+        "scip_exact" | "scipexact" => "[scip]".to_owned(),
+        "ast_scoped" | "astscoped" => "[ast]".to_owned(),
+        "same_pkg" | "samepkg" => "[pkg]".to_owned(),
+        "ambiguous" => "[ambig]".to_owned(),
+        other => format!("[{other}]"),
+    }
+}
+
+fn format_impact_node_label(node: &serde_json::Value) -> String {
+    let path = node.get("path").and_then(serde_json::Value::as_str).unwrap_or("");
+    let qname = node
+        .get("qname")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty());
+    let line = node.get("line").and_then(serde_json::Value::as_u64);
+    let mut base = match (qname, line) {
+        (Some(q), Some(l)) if l > 0 => format!("{q} ({path}:{l})"),
+        (Some(q), _) => format!("{q} ({path})"),
+        (None, Some(l)) if l > 0 => format!("{path}:{l}"),
+        (None, _) => path.to_owned(),
+    };
+    if node.get("hub_dampened").and_then(serde_json::Value::as_bool) == Some(true) {
+        base.push_str(" [hub-dampened]");
+    }
+    if node.get("is_test").and_then(serde_json::Value::as_bool) == Some(true) {
+        base.push_str(" [test]");
+    }
+    base
+}
+
+fn print_impact_report(
+    val: &serde_json::Value,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
+    if json_out {
+        return print_json_value(val, fields);
+    }
+    let repo = val.get("repo").and_then(serde_json::Value::as_str).unwrap_or("-");
+    let coverage = val
+        .get("coverage")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("local_full");
+    let tier = val
+        .get("index_tier")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ast");
+    let radar_status = val
+        .get("radar_status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ok");
+    let radar = val
+        .get("radar_warnings")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let pkgs = val
+        .get("affected_packages")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let checks = val
+        .get("affected_checks")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let owners_map = val.get("owners").and_then(serde_json::Value::as_object);
+    let nodes = val
+        .get("nodes")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let edges = val
+        .get("edges")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let paths_found = val
+        .get("paths_found")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // 1. Risk Header (1-line)
+    println!(
+        "Impact [{repo}] coverage={coverage} tier={tier} radar={} packages={} checks={} owners={} nodes={}",
+        radar.len(),
+        pkgs.len(),
+        checks.len(),
+        owners_map.map_or(0, serde_json::Map::len),
+        nodes.len()
+    );
+
+    // 2. Radar collisions FIRST
+    if radar.is_empty() {
+        println!("\nRadar: no overlapping active edits ({radar_status})");
+    } else {
+        println!("\nRadar ({} active collision(s)):", radar.len());
+        for w in radar {
+            let who = w
+                .get("by")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown");
+            let cid = w
+                .get("prefix")
+                .or_else(|| w.get("change_id"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?");
+            let wpaths: Vec<&str> = w
+                .get("paths")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            println!("  ! {cid} ({who}): {}", wpaths.join(", "));
+        }
+    }
+
+    // 3. Governance & Checks
+    println!("\nGovernance & Checks:");
+    if checks.is_empty() {
+        println!("  checks: (none)");
+    } else {
+        let list: Vec<&str> = checks.iter().filter_map(serde_json::Value::as_str).collect();
+        println!("  checks ({}): {}", list.len(), list.join(", "));
+    }
+    if let Some(om) = owners_map
+        && !om.is_empty()
+    {
+        for (path, owners) in om {
+            let list: Vec<&str> = owners
+                .as_array()
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            println!("  owner {path}: {}", list.join(", "));
+        }
+    } else {
+        println!("  owners: (none)");
+    }
+
+    // 4. Affected Packages
+    println!("\nAffected Packages:");
+    if pkgs.is_empty() {
+        println!("  (none)");
+    } else {
+        let list: Vec<&str> = pkgs.iter().filter_map(serde_json::Value::as_str).collect();
+        println!("  {}", list.join(", "));
+    }
+
+    // 5. Shortest Paths OR Callers / Callees Tree
+    if !paths_found.is_empty() {
+        println!("\nShortest Paths ({}):", paths_found.len());
+        for (p_idx, p) in paths_found.iter().enumerate() {
+            let n_indices: Vec<usize> = p
+                .get("node_indices")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_u64().and_then(|u| usize::try_from(u).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let e_indices: Vec<usize> = p
+                .get("edge_indices")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_u64().and_then(|u| usize::try_from(u).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut chain = String::new();
+            for (i, &ni) in n_indices.iter().enumerate() {
+                if i > 0 {
+                    let tag = e_indices
+                        .get(i - 1)
+                        .and_then(|&ei| edges.get(ei))
+                        .and_then(|e| e.get("confidence"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(short_confidence_tag)
+                        .unwrap_or_else(|| "[ast]".to_owned());
+                    chain.push_str(&format!(" --{tag}--> "));
+                }
+                if let Some(node) = nodes.get(ni) {
+                    chain.push_str(&format_impact_node_label(node));
+                } else {
+                    chain.push_str(&format!("#{ni}"));
+                }
+            }
+            println!("  {}. {chain}", p_idx + 1);
+        }
+    } else {
+        println!(
+            "\nCallers / Callees ({} node(s), {} edge(s)):",
+            nodes.len(),
+            edges.len()
+        );
+        if nodes.is_empty() {
+            println!("  (no impacted symbols or files)");
+        } else {
+            for node in nodes.iter().take(40) {
+                let depth = node
+                    .get("depth")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                let indent = "  ".repeat((depth as usize).min(6) + 1);
+                let marker = if depth == 0 { "*" } else { "-" };
+                println!("{indent}{marker} {}", format_impact_node_label(node));
+            }
+            if !edges.is_empty() {
+                println!("  Edges:");
+                for e in edges.iter().take(40) {
+                    let from = e
+                        .get("from")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|u| usize::try_from(u).ok())
+                        .and_then(|i| nodes.get(i))
+                        .map(format_impact_node_label)
+                        .unwrap_or_else(|| "?".to_owned());
+                    let to = e
+                        .get("to")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|u| usize::try_from(u).ok())
+                        .and_then(|i| nodes.get(i))
+                        .map(format_impact_node_label)
+                        .unwrap_or_else(|| "?".to_owned());
+                    let conf = e
+                        .get("confidence")
+                        .and_then(serde_json::Value::as_str)
+                        .map(short_confidence_tag)
+                        .unwrap_or_else(|| "[ast]".to_owned());
+                    let ek = e
+                        .get("edge_kind")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("refs");
+                    let cyc = if e.get("cycle").and_then(serde_json::Value::as_bool) == Some(true) {
+                        " [cycle]"
+                    } else {
+                        ""
+                    };
+                    println!("    {conf} {from} -({ek})-> {to}{cyc}");
+                }
+            }
+        }
+    }
+
+    let suppressed = val
+        .get("suppressed_ambiguous_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    if suppressed > 0 {
+        println!(
+            "\nNote: {suppressed} ambiguous edge(s) suppressed (pass --include-heuristic to inspect)."
+        );
+    }
+    if val.get("truncated").and_then(serde_json::Value::as_bool) == Some(true) {
+        let reason = val
+            .get("truncation_reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("limit");
+        if let Some(nc) = val.get("next_cmd").and_then(serde_json::Value::as_str) {
+            println!("Truncated ({reason}). Next: {nc}");
+        } else {
+            println!("Truncated ({reason}).");
+        }
+    }
+    Ok(())
+}
+
+fn print_check_dry_run_report(
+    val: &serde_json::Value,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
+    if json_out {
+        return print_json_value(val, fields);
+    }
+    let cid = val
+        .get("change_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("@");
+    let seq = val
+        .get("ratified_at_main_seq")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let affected = val
+        .get("affected")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    println!("Check dry-run plan (change: {cid}, main@{seq}, affected: {affected})");
+
+    let changed = val
+        .get("changed_paths")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if !changed.is_empty() {
+        let list: Vec<&str> = changed.iter().filter_map(serde_json::Value::as_str).collect();
+        println!("  changed paths ({}): {}", list.len(), list.join(", "));
+    }
+
+    let pkgs = val
+        .get("affected_packages")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if pkgs.is_empty() {
+        println!("  affected packages: (none)");
+    } else {
+        let list: Vec<&str> = pkgs.iter().filter_map(serde_json::Value::as_str).collect();
+        println!("  affected packages ({}): {}", list.len(), list.join(", "));
+    }
+
+    let checks = val
+        .get("checks")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if checks.is_empty() {
+        println!("  selected checks: (none)");
+    } else {
+        println!("  selected checks ({}):", checks.len());
+        for c in checks {
+            let name = c.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+            let kind = c.get("kind").and_then(serde_json::Value::as_str).unwrap_or("check");
+            let adapter = c
+                .get("package_adapter")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("none");
+            let cmd_str: Vec<&str> = c
+                .get("cmd")
+                .and_then(serde_json::Value::as_array)
+                .map(|a| a.iter().filter_map(serde_json::Value::as_str).collect())
+                .unwrap_or_default();
+            if cmd_str.is_empty() {
+                println!("    - {name} [{kind}, {adapter}]");
+            } else {
+                println!("    - {name} [{kind}, {adapter}]: {}", cmd_str.join(" "));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn format_pretty_json_value(val: &serde_json::Value, indent: usize, out: &mut String) {
@@ -5257,10 +6731,13 @@ fn format_pretty_json_value(val: &serde_json::Value, indent: usize, out: &mut St
     }
 }
 
-fn print_inspect_report(val: &serde_json::Value, json_out: bool, fields: Option<&str>) {
+fn print_inspect_report(
+    val: &serde_json::Value,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
     if json_out {
-        print_json_value(val, fields);
-        return;
+        return print_json_value(val, fields);
     }
     let ws = val.get("ws_id").and_then(|v| v.as_str()).unwrap_or("(unknown)");
     let repo = val.get("repo").and_then(|v| v.as_str()).unwrap_or("-");
@@ -5299,12 +6776,17 @@ fn print_inspect_report(val: &serde_json::Value, json_out: bool, fields: Option<
             println!("    {:>8}  {path}", op);
         }
     }
+    Ok(())
 }
 
-fn print_bundle_report(val: &serde_json::Value, is_import: bool, json_out: bool, fields: Option<&str>) {
+fn print_bundle_report(
+    val: &serde_json::Value,
+    is_import: bool,
+    json_out: bool,
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
     if json_out {
-        print_json_value(val, fields);
-        return;
+        return print_json_value(val, fields);
     }
     if is_import {
         if let Ok(rep) = serde_json::from_value::<BundleImportReport>(val.clone()) {
@@ -5323,7 +6805,7 @@ fn print_bundle_report(val: &serde_json::Value, is_import: bool, json_out: bool,
                     ch.by.to_principal_string()
                 );
             }
-            return;
+            return Ok(());
         }
     } else if let Ok(rep) = serde_json::from_value::<BundleCreateReport>(val.clone()) {
         println!(
@@ -5338,9 +6820,10 @@ fn print_bundle_report(val: &serde_json::Value, is_import: bool, json_out: bool,
                 "Hint: pass `--shallow` or `--base main` for a smaller delta bundle when the recipient already shares `main`."
             );
         }
-        return;
+        return Ok(());
     }
     print_json_or_pretty(val, false);
+    Ok(())
 }
 
 fn print_approve_report(
@@ -5348,11 +6831,10 @@ fn print_approve_report(
     cid: &ChangeId,
     rev_id: &ObjectId,
     json_out: bool,
-    fields: Option<&str>,
-) {
+    fields: JsonFieldsOpts<'_>,
+) -> Result<(), CliError> {
     if json_out {
-        print_json_value(val, fields);
-        return;
+        return print_json_value(val, fields);
     }
     let verdict = val
         .pointer("/approval/verdict")
@@ -5373,16 +6855,16 @@ fn print_approve_report(
             &cid.to_k_to_z()[..8]
         ),
     }
+    Ok(())
 }
 
 fn print_undo_redo_dry_run(
     val: &serde_json::Value,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     if json_out {
-        print_json_value(val, fields);
-        return Ok(());
+        return print_json_value(val, fields);
     }
     let rep: UndoRedoDryRunReport = serde_json::from_value(val.clone()).map_err(|e| {
         CliError::domain(format!("Invalid undo/redo dry-run payload: {e}"), Vec::new(), "wot history")
@@ -5416,11 +6898,10 @@ fn print_recover_result(
     val: &serde_json::Value,
     list_only: bool,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     if json_out {
-        print_json_value(val, fields);
-        return Ok(());
+        return print_json_value(val, fields);
     }
     if list_only {
         let candidates: Vec<RecoverCandidate> = val
@@ -5483,16 +6964,17 @@ fn print_recover_result(
 fn print_value_or_msg<F>(
     val: &serde_json::Value,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
     msg_fn: F,
-)
+) -> Result<(), CliError>
 where
     F: FnOnce(&serde_json::Value) -> String,
 {
     if json_out {
-        print_json_value(val, fields);
+        print_json_value(val, fields)
     } else {
         println!("{}", msg_fn(val));
+        Ok(())
     }
 }
 
@@ -5689,11 +7171,10 @@ fn print_restore_outcome(
     val: &serde_json::Value,
     verb: &str,
     json_out: bool,
-    fields: Option<&str>,
+    fields: JsonFieldsOpts<'_>,
 ) -> Result<(), CliError> {
     if json_out {
-        print_json_value(val, fields);
-        return Ok(());
+        return print_json_value(val, fields);
     }
     let out: LocalRestoreOutcome = serde_json::from_value(val.clone()).map_err(|e| {
         CliError::domain(format!("Invalid restore payload: {e}"), Vec::new(), "wot history")
@@ -5775,10 +7256,38 @@ mod tests {
         assert!(Cli::try_parse_from(["wot", "bundle", "create", "--exclude-main", "-o", "b.wotbundle"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "bundle", "create", "-r", "@", "--base", "main", "-o", "b.wotbundle"]).is_ok());
         assert!(Cli::try_parse_from(["wot", "bundle", "import", "b.wotbundle", "--allow-unrelated"]).is_ok());
+
+        // Code exploration, map, impact, check --dry-run, --raw-fields
+        assert!(Cli::try_parse_from(["wot", "search", "needle", "-F", "-p", "src/*.rs", "--limit", "10", "--cursor", "0", "-r", "@", "--local-sparse"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "symbols", "foo", "--prefix", "--kind", "function", "--role", "def", "-p", "src/**", "--limit", "20"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "symbols", "--ingest", "index.scip", "-r", "@"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "inspect", "--map", "--detail", "standard", "--compare", "main@1", "--depth", "3", "--refresh"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "inspect", "--impact", "-s", "foo", "-p", "src/lib.rs", "--direction", "callers", "--depth", "4", "--include-heuristic", "--cold-index"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "inspect", "--impact", "--from", "a", "--to", "b", "--depth", "6"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "check", "--affected", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["wot", "--json", "--fields", "hits.path", "--raw-fields", "search", "foo"]).is_ok());
+
+        // Validation guards (exit 2 CliSyntax)
+        let bad_depth = Cli::try_parse_from(["wot", "inspect", "--impact", "--depth", "7"]).unwrap();
+        let Commands::Inspect(iargs) = bad_depth.command.unwrap() else { panic!() };
+        let err = validate_inspect_args(&iargs).expect_err("depth > 6 must fail");
+        assert_eq!(err.exit_code, wot_proto::ExitCode::CliSyntax);
+        assert!(err.next_cmd.contains("--depth 6"));
+
+        let half_path = Cli::try_parse_from(["wot", "inspect", "--impact", "--from", "a"]).unwrap();
+        let Commands::Inspect(iargs) = half_path.command.unwrap() else { panic!() };
+        let err = validate_inspect_args(&iargs).expect_err("--from without --to must fail");
+        assert_eq!(err.exit_code, wot_proto::ExitCode::CliSyntax);
+        assert!(err.next_cmd.contains("--from") && err.next_cmd.contains("--to"));
+
+        let missing_mode = Cli::try_parse_from(["wot", "inspect", "--depth", "2"]).unwrap();
+        let Commands::Inspect(iargs) = missing_mode.command.unwrap() else { panic!() };
+        let err = validate_inspect_args(&iargs).expect_err("code graph flag without --map/--impact must fail");
+        assert_eq!(err.exit_code, wot_proto::ExitCode::CliSyntax);
     }
 
     #[test]
-    fn apply_json_fields_projects_flat_envelope_nested_and_empty_masks() {
+    fn try_apply_json_fields_projects_preserves_metadata_and_rejects_unknown_keys() {
         let st_payload = serde_json::json!({
             "current_change_id": "kmqw",
             "repo": "nyx",
@@ -5790,7 +7299,7 @@ mod tests {
             "conflicts": []
         });
 
-        let flat = apply_json_fields(st_payload.clone(), Some("current_change_id,files"));
+        let flat = try_apply_json_fields(st_payload.clone(), Some("current_change_id,files"), false).unwrap();
         assert_eq!(
             flat,
             serde_json::json!({
@@ -5802,7 +7311,7 @@ mod tests {
             })
         );
 
-        let dotted = apply_json_fields(st_payload.clone(), Some("current_change_id,files.path"));
+        let dotted = try_apply_json_fields(st_payload.clone(), Some("current_change_id,files.path"), false).unwrap();
         assert_eq!(
             dotted,
             serde_json::json!({
@@ -5814,8 +7323,10 @@ mod tests {
             })
         );
 
-        let no_match = apply_json_fields(st_payload, Some("nonexistent_key"));
-        assert_eq!(no_match, serde_json::json!({}));
+        let err = try_apply_json_fields(st_payload, Some("nonexistent_key"), false)
+            .expect_err("unknown field must fail with CliSyntax");
+        assert_eq!(err.exit_code, wot_proto::ExitCode::CliSyntax);
+        assert_eq!(err.next_cmd, "wot schema --json");
 
         let graph_payload = serde_json::json!({
             "entries": [
@@ -5823,7 +7334,7 @@ mod tests {
                 { "change_id": "yoxv", "desc": "base", "rev": "blake3:bb", "seq": 2 }
             ]
         });
-        let graph_proj = apply_json_fields(graph_payload, Some("change_id,desc"));
+        let graph_proj = try_apply_json_fields(graph_payload, Some("change_id,desc"), false).unwrap();
         assert_eq!(
             graph_proj,
             serde_json::json!({
@@ -5833,5 +7344,55 @@ mod tests {
                 ]
             })
         );
+
+        // Search envelope preserves truncated/truncation_reason/next_cursor/coverage unless --raw-fields
+        let search_payload = serde_json::json!({
+            "schema_version": 1,
+            "repo": "wot",
+            "coverage": "local_full",
+            "truncated": true,
+            "truncation_reason": "limit",
+            "next_cursor": "10",
+            "hits": [
+                { "path": "src/lib.rs", "line_no": 42, "line_text": "pub fn foo()" }
+            ]
+        });
+        let preserved = try_apply_json_fields(search_payload.clone(), Some("hits.path"), false).unwrap();
+        assert_eq!(
+            preserved,
+            serde_json::json!({
+                "hits": [{ "path": "src/lib.rs" }],
+                "truncated": true,
+                "truncation_reason": "limit",
+                "next_cursor": "10",
+                "coverage": "local_full"
+            })
+        );
+
+        let raw = try_apply_json_fields(search_payload, Some("hits.path"), true).unwrap();
+        assert_eq!(
+            raw,
+            serde_json::json!({
+                "hits": [{ "path": "src/lib.rs" }]
+            })
+        );
+
+        // Empty array envelope projection succeeds for known row fields and rejects bogus fields
+        let empty_search = serde_json::json!({
+            "coverage": "local_full",
+            "truncated": false,
+            "truncation_reason": null,
+            "next_cursor": null,
+            "hits": []
+        });
+        let empty_proj = try_apply_json_fields(empty_search.clone(), Some("hits.path"), false).unwrap();
+        assert_eq!(empty_proj["hits"], serde_json::json!([]));
+        assert_eq!(empty_proj["truncated"], serde_json::json!(false));
+        assert_eq!(empty_proj["coverage"], serde_json::json!("local_full"));
+
+        let empty_bad = try_apply_json_fields(empty_search, Some("hits.totally_bogus"), false)
+            .expect_err("bogus nested key on empty array must fail");
+        assert_eq!(empty_bad.exit_code, wot_proto::ExitCode::CliSyntax);
+        assert_eq!(empty_bad.next_cmd, "wot schema --json");
     }
 }

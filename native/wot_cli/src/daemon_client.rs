@@ -18,7 +18,8 @@ use wot_workstation::{
 };
 
 use crate::{
-    CliError, build_caller_session, load_workspace_registry, suggested_next_command,
+    CliError, build_caller_session, load_workspace_registry, split_embedded_three_part,
+    suggested_next_command,
     auth::load_stored_session,
     local_mode::plain_config_for_workspace,
 };
@@ -162,13 +163,10 @@ impl DaemonClient {
                     "daemon returned an unknown error",
                 )
             });
-            let next = suggested_next_command(err.code, &err.msg);
-            return Err(CliError::from_wire(
-                err.code,
-                err.msg,
-                vec![format!("daemon: {}", describe_endpoint(&self.endpoint))],
-                next,
-            ));
+            let (reason, mut context, embedded_next) = split_embedded_three_part(&err.msg);
+            context.push(format!("daemon: {}", describe_endpoint(&self.endpoint)));
+            let next = embedded_next.unwrap_or_else(|| suggested_next_command(err.code, &err.msg));
+            return Err(CliError::from_wire(err.code, reason, context, next));
         }
         Ok(reply.data.unwrap_or(serde_json::Value::Null))
     }
@@ -192,13 +190,10 @@ impl DaemonClient {
                     "daemon api_call returned an unknown error",
                 )
             });
-            let next = suggested_next_command(err.code, &err.msg);
-            return Err(CliError::from_wire(
-                err.code,
-                err.msg,
-                vec![format!("daemon: {}", describe_endpoint(&self.endpoint))],
-                next,
-            ));
+            let (reason, mut context, embedded_next) = split_embedded_three_part(&err.msg);
+            context.push(format!("daemon: {}", describe_endpoint(&self.endpoint)));
+            let next = embedded_next.unwrap_or_else(|| suggested_next_command(err.code, &err.msg));
+            return Err(CliError::from_wire(err.code, reason, context, next));
         }
         Ok(resp)
     }
@@ -219,13 +214,10 @@ impl DaemonClient {
                     "daemon store_verify returned an unknown error",
                 )
             });
-            let next = suggested_next_command(err.code, &err.msg);
-            return Err(CliError::from_wire(
-                err.code,
-                err.msg,
-                vec![format!("daemon: {}", describe_endpoint(&self.endpoint))],
-                next,
-            ));
+            let (reason, mut context, embedded_next) = split_embedded_three_part(&err.msg);
+            context.push(format!("daemon: {}", describe_endpoint(&self.endpoint)));
+            let next = embedded_next.unwrap_or_else(|| suggested_next_command(err.code, &err.msg));
+            return Err(CliError::from_wire(err.code, reason, context, next));
         }
         Ok(reply.data.unwrap_or(serde_json::Value::Null))
     }

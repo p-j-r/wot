@@ -1644,3 +1644,480 @@ scratch_paths = [".wot/"]"#,
         );
     }
 }
+
+#[test]
+fn centralized_derived_kind_constants_and_read_only_scip_no_writes() {
+    assert_eq!(wot_derived::DERIVED_KIND_CHECK_RUNS, 7);
+    assert_eq!(wot_derived::DERIVED_KIND_CODE_GRAPH, 8);
+
+    let tmp = tempdir().unwrap();
+    let store = LooseStore::open(tmp.path()).unwrap();
+    let repo = "ro_scip_repo";
+    let by = ByChain::user("alice", "Alice", "alice@example.com");
+    let tree_id = store_tree(
+        &store,
+        &BTreeMap::from([(
+            "src/lib.rs".to_owned(),
+            b"pub struct ReadOnlyStruct {}\n".to_vec(),
+        )]),
+    );
+    let rev_id = store_rev(&store, tree_id, vec![], vec![], by, "init");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 100).unwrap();
+
+    let ro_idx =
+        wot_derived::load_or_build_scip_index_with_mode(&store, repo, &rev_id, true).unwrap();
+    assert_eq!(ro_idx.query("ReadOnlyStruct").len(), 1);
+    assert!(
+        store
+            .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))
+            .unwrap()
+            .is_none(),
+        "read_only SCIP build must never persist manifest or shards to Derived"
+    );
+    assert!(
+        store
+            .kv_prefix_scan(KvPartition::Derived, &wot_derived::derived_key(repo, 6, &[]))
+            .unwrap()
+            .is_empty(),
+        "read_only SCIP evaluation must leave zero kind=6 KV entries"
+    );
+
+    let ro_hits = wot_derived::symbols_with_filter(
+        &store,
+        repo,
+        "ReadOnlyStruct",
+        &AtSelector::Main(1),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(ro_hits.len(), 1);
+    assert!(
+        store
+            .kv_prefix_scan(KvPartition::Derived, &wot_derived::derived_key(repo, 6, &[]))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn scip_pre_counting_acl_zero_leak_and_multi_def_disambiguation() {
+    let tmp = tempdir().unwrap();
+    let store = LooseStore::open(tmp.path()).unwrap();
+    let repo = "acl_zero_leak";
+    let by = ByChain::user("alice", "Alice", "alice@example.com");
+
+    let tree_id = store_tree(
+        &store,
+        &BTreeMap::from([
+            (
+                "secret/b.rs".to_owned(),
+                b"pub struct HiddenOnlyVault {}\npub fn secret_call() {}\n".to_vec(),
+            ),
+            (
+                "public/a.rs".to_owned(),
+                b"pub fn entry() {\n    let _x: HiddenOnlyVault;\n    secret_call();\n}\n"
+                    .to_vec(),
+            ),
+            (
+                "crates/alpha/src/lib.rs".to_owned(),
+                b"pub fn parse() -> u32 { 1 }\npub fn local_alpha() -> u32 { parse() }\n".to_vec(),
+            ),
+            (
+                "crates/beta/src/lib.rs".to_owned(),
+                b"pub fn parse() -> u32 { 2 }\npub fn local_beta() -> u32 { parse() }\n".to_vec(),
+            ),
+            (
+                "crates/gamma/src/lib.rs".to_owned(),
+                b"pub fn run_all() -> u32 { beta::parse() + parse() }\n".to_vec(),
+            ),
+        ]),
+    );
+    let rev_id = store_rev(&store, tree_id, vec![], vec![], by, "acl + multi-def");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 100).unwrap();
+
+    let acls = AclConfig::parse_toml(
+        r#"
+[[repos.acl_zero_leak.rules]]
+path_prefix = "public/"
+read = ["bob", "alice"]
+write = ["alice"]
+
+[[repos.acl_zero_leak.rules]]
+path_prefix = "crates/"
+read = ["bob", "alice"]
+write = ["alice"]
+
+[[repos.acl_zero_leak.rules]]
+path_prefix = "secret/"
+read = ["alice"]
+write = ["alice"]
+"#,
+    )
+    .unwrap();
+
+    // 1. Cold query by restricted user `bob` BEFORE `alice`:
+    //    - `HiddenOnlyVault` type annotation in `public/a.rs` must NOT resolve to `secret/b.rs`
+    //      (0 hits because `HiddenOnlyVault` is not a call/import external token).
+    //    - `secret_call()` in `public/a.rs` remains an unresolved external call (`wot rust external ...`,
+    //      `SymbolKind::Unknown`), leaking neither `secret/b.rs`'s path nor its `SymbolId`/`SymbolKind`.
+    //    - Restricted build must NOT poison the shared revision cache!
+    let bob_vault_cold = symbols_with_acl(
+        &store,
+        Some(&acls),
+        "bob",
+        repo,
+        "HiddenOnlyVault",
+        &AtSelector::Main(1),
+    )
+    .unwrap();
+    assert!(bob_vault_cold.is_empty(), "got {bob_vault_cold:?}");
+
+    let bob_call_cold = symbols_with_acl(
+        &store,
+        Some(&acls),
+        "bob",
+        repo,
+        "secret_call",
+        &AtSelector::Main(1),
+    )
+    .unwrap();
+    assert_eq!(bob_call_cold.len(), 1);
+    assert_eq!(bob_call_cold[0].path, "public/a.rs");
+    assert_eq!(bob_call_cold[0].symbol, "wot rust external secret_call#");
+    assert_eq!(bob_call_cold[0].kind, SymbolKind::Unknown);
+    assert!(
+        store
+            .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))
+            .unwrap()
+            .is_none(),
+        "restricted caller must not persist a partial SCIP cache"
+    );
+
+    // 2. Unrestricted query populates full cache; `alice` sees `secret/b.rs` definition + linked reference.
+    let alice_vault =
+        symbols_with_acl(&store, Some(&acls), "alice", repo, "HiddenOnlyVault", &AtSelector::Main(1))
+            .unwrap();
+    assert_eq!(alice_vault.len(), 2);
+    assert!(alice_vault.iter().any(|r| r.path == "secret/b.rs" && r.role == SymbolRole::Definition));
+    assert!(
+        store
+            .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Warm query by `bob` AFTER cache is populated STILL leaks zero `secret/b.rs` metadata!
+    let bob_vault_warm = symbols_with_acl(
+        &store,
+        Some(&acls),
+        "bob",
+        repo,
+        "HiddenOnlyVault",
+        &AtSelector::Main(1),
+    )
+    .unwrap();
+    assert!(bob_vault_warm.is_empty(), "warm cache leaked: {bob_vault_warm:?}");
+
+    let bob_call_warm = symbols_with_acl(
+        &store,
+        Some(&acls),
+        "bob",
+        repo,
+        "secret_call",
+        &AtSelector::Main(1),
+    )
+    .unwrap();
+    assert_eq!(bob_call_warm.len(), 1);
+    assert_eq!(bob_call_warm[0].symbol, "wot rust external secret_call#");
+    assert_eq!(bob_call_warm[0].kind, SymbolKind::Unknown);
+    assert!(!bob_call_warm[0].symbol.contains("secret/b.rs"));
+
+    // 4. Multi-definition disambiguation (`parse` in alpha vs beta vs gamma):
+    let parse_hits = symbols(&store, repo, "parse", &AtSelector::Main(1)).unwrap();
+    let beta_self_ref = parse_hits
+        .iter()
+        .find(|r| r.role == SymbolRole::Reference && r.path == "crates/beta/src/lib.rs")
+        .expect("beta self ref");
+    assert_eq!(
+        beta_self_ref.symbol,
+        "wot rust crates/beta/src/lib.rs parse().",
+        "same-file call in beta must resolve to beta, not first-wins alpha"
+    );
+
+    let gamma_refs: Vec<&SymbolRecord> = parse_hits
+        .iter()
+        .filter(|r| r.role == SymbolRole::Reference && r.path == "crates/gamma/src/lib.rs")
+        .collect();
+    assert_eq!(gamma_refs.len(), 2);
+    assert!(
+        gamma_refs
+            .iter()
+            .any(|r| r.symbol == "wot rust crates/beta/src/lib.rs parse()."),
+        "qualified beta::parse() must resolve to beta: {gamma_refs:?}"
+    );
+    assert!(
+        gamma_refs
+            .iter()
+            .any(|r| r.symbol == "wot rust ambiguous parse#"),
+        "unqualified parse() across two modules must remain ambiguous, not pick alpha: {gamma_refs:?}"
+    );
+}
+
+#[test]
+fn scip_ws_rec_dirty_overlay_resolves_live_edits_and_deletions_without_store_writes() {
+    use wot_model::{CborValue, IntKeyMap};
+
+    let tmp = tempdir().unwrap();
+    let store = LooseStore::open(tmp.path()).unwrap();
+    let repo = "ws_overlay_scip";
+    let by = ByChain::user("alice", "Alice", "alice@example.com");
+
+    let tree_id = store_tree(
+        &store,
+        &BTreeMap::from([
+            ("src/lib.rs".to_owned(), b"pub fn committed_old_fn() {}\n".to_vec()),
+            ("src/gone.rs".to_owned(), b"pub struct DeletedBaseStruct {}\n".to_vec()),
+        ]),
+    );
+    let rev_id = store_rev(&store, tree_id, vec![], vec![], by, "base");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 100).unwrap();
+
+    let mut mod_entry = IntKeyMap::new();
+    mod_entry.insert(0, CborValue::uint(0));
+    mod_entry.insert(
+        1,
+        CborValue::bytes(b"pub fn dirty_live_fn() {}\n".to_vec()),
+    );
+    let mut del_entry = IntKeyMap::new();
+    del_entry.insert(0, CborValue::uint(255));
+    let mut add_ts = IntKeyMap::new();
+    add_ts.insert(0, CborValue::uint(0));
+    add_ts.insert(
+        1,
+        CborValue::bytes(b"export interface DirtyTsWidget { run(): void; }\n".to_vec()),
+    );
+
+    let mut ws_rec = IntKeyMap::new();
+    ws_rec.insert(0, CborValue::text(repo));
+    ws_rec.insert(1, CborValue::uint(0));
+    ws_rec.insert(3, CborValue::bytes(rev_id.as_bytes().to_vec()));
+    ws_rec.insert(
+        5,
+        CborValue::Map(vec![
+            (CborValue::text("src/lib.rs"), mod_entry.into_value()),
+            (CborValue::text("src/gone.rs"), del_entry.into_value()),
+            (CborValue::text("web/widget.ts"), add_ts.into_value()),
+        ]),
+    );
+    store
+        .kv_put(KvPartition::WsRec, b"ws-dirty", &ws_rec.encode().unwrap())
+        .unwrap();
+
+    let obj_count_before = store.list_ids().unwrap().len();
+    let at_ws = AtSelector::Ws("ws-dirty".to_owned());
+
+    assert_eq!(symbols(&store, repo, "dirty_live_fn", &at_ws).unwrap().len(), 1);
+    assert_eq!(symbols(&store, repo, "DirtyTsWidget", &at_ws).unwrap().len(), 1);
+    assert!(symbols(&store, repo, "committed_old_fn", &at_ws).unwrap().is_empty());
+    assert!(symbols(&store, repo, "DeletedBaseStruct", &at_ws).unwrap().is_empty());
+    assert_eq!(
+        store.list_ids().unwrap().len(),
+        obj_count_before,
+        "AtSelector::Ws symbol evaluation must write zero objects to store"
+    );
+    assert!(
+        store
+            .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))
+            .unwrap()
+            .is_none(),
+        "dirty WsRec overlay must never overwrite base revision SCIP cache"
+    );
+}
+
+#[test]
+fn pkg_graph_excludes_uv_lock_workspace_sources_and_ecosystem_check_probes() {
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+
+    // 1. Cargo workspace with `exclude` (both direct dir and glob/parent dir) + bin-only member.
+    files.insert(
+        "Cargo.toml".into(),
+        r#"
+[workspace]
+members = ["crates/*"]
+exclude = ["crates/ignored-crate", "fuzz"]
+"#
+        .into(),
+    );
+    files.insert(
+        "crates/bin-only/Cargo.toml".into(),
+        "[package]\nname = \"bin-only\"\nversion = \"0.1.0\"\n".into(),
+    );
+    files.insert(
+        "crates/ignored-crate/Cargo.toml".into(),
+        "[package]\nname = \"ignored-crate\"\nversion = \"0.1.0\"\n".into(),
+    );
+    files.insert(
+        "fuzz/sub_fuzz/Cargo.toml".into(),
+        "[package]\nname = \"sub-fuzz\"\nversion = \"0.1.0\"\n".into(),
+    );
+
+    // 2. Python `uv` workspace with `exclude` + `uv.lock` `[package.source]` `workspace = true` & `editable`.
+    files.insert(
+        "pyproject.toml".into(),
+        r#"
+[tool.uv.workspace]
+members = ["pkgs/*"]
+exclude = ["pkgs/excluded_py", "scratch"]
+"#
+        .into(),
+    );
+    files.insert(
+        "pkgs/py_app/pyproject.toml".into(),
+        "[project]\nname = \"py-app\"\nversion = \"0.1.0\"\n".into(),
+    );
+    files.insert(
+        "pkgs/py_core/pyproject.toml".into(),
+        "[project]\nname = \"py-core\"\nversion = \"0.1.0\"\n".into(),
+    );
+    files.insert(
+        "pkgs/excluded_py/pyproject.toml".into(),
+        "[project]\nname = \"excluded-py\"\nversion = \"0.1.0\"\n".into(),
+    );
+    files.insert(
+        "scratch/exp/pyproject.toml".into(),
+        "[tool.poetry]\nname = \"scratch-exp\"\nversion = \"0.1.0\"\n".into(),
+    );
+    files.insert(
+        "uv.lock".into(),
+        r#"
+version = 1
+
+[[package]]
+name = "py-app"
+version = "0.1.0"
+source = { editable = "pkgs/py_app" }
+dependencies = [
+    { name = "py-core", source = { workspace = true } },
+    { name = "httpx" },
+]
+
+[[package]]
+name = "py-core"
+version = "0.1.0"
+
+[package.source]
+workspace = true
+
+[[package]]
+name = "httpx"
+version = "0.27.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { hash = "sha256:httpx123" }
+"#
+        .into(),
+    );
+
+    // 3. TypeScript/pnpm package & Go module for ecosystem-aware check probe verification.
+    files.insert(
+        "pnpm-workspace.yaml".into(),
+        "packages:\n  - 'packages/*'\n".into(),
+    );
+    files.insert(
+        "packages/web/package.json".into(),
+        r#"{"name": "@acme/web", "version": "1.0.0"}"#.into(),
+    );
+    files.insert(
+        "go.work".into(),
+        "go 1.22\nuse ./services/api\n".into(),
+    );
+    files.insert(
+        "services/api/go.mod".into(),
+        "module example.com/api\ngo 1.22\n".into(),
+    );
+
+    let graph = PackageGraph::build_from_file_map(&files).unwrap();
+
+    // Excluded Cargo and Python manifests must NOT appear in `graph.packages`.
+    assert!(graph.packages.contains_key("cargo:bin-only@crates/bin-only"));
+    assert!(!graph.packages.contains_key("cargo:ignored-crate@crates/ignored-crate"));
+    assert!(!graph.packages.contains_key("cargo:sub-fuzz@fuzz/sub_fuzz"));
+
+    assert!(graph.packages.contains_key("uv:py-app@pkgs/py_app"));
+    assert!(graph.packages.contains_key("uv:py-core@pkgs/py_core"));
+    assert!(!graph.packages.contains_key("uv:excluded-py@pkgs/excluded_py"));
+    assert!(!graph.packages.contains_key("uv:scratch-exp@scratch/exp"));
+
+    // `uv.lock` workspace edge (`py-app -> py-core`) captured cleanly from `source = { workspace = true }`.
+    assert!(
+        graph.packages["uv:py-app@pkgs/py_app"]
+            .workspace_deps
+            .contains("uv:py-core@pkgs/py_core")
+    );
+    assert!(
+        graph.packages["uv:py-app@pkgs/py_app"]
+            .external_deps
+            .contains("uv:httpx")
+    );
+
+    // Ecosystem-aware `resolve_check_target_packages` probes (`src/main.rs`, `**/*.ts`, `**/*.py`, `**/*.go`).
+    let cargo_bin_check = parse_check_toml(
+        r#"
+name = "bin-check"
+kind = "build"
+package_adapter = "cargo"
+cmd = ["cargo", "build"]
+inputs = ["crates/bin-only/src/main.rs"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        wot_derived::resolve_check_target_packages(&graph, &cargo_bin_check).unwrap(),
+        BTreeSet::from(["cargo:bin-only@crates/bin-only".to_owned()])
+    );
+
+    let ts_check = parse_check_toml(
+        r#"
+name = "web-ts-check"
+kind = "lint"
+package_adapter = "pnpm"
+cmd = ["tsc", "--noEmit"]
+inputs = ["packages/web/**/*.ts"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        wot_derived::resolve_check_target_packages(&graph, &ts_check).unwrap(),
+        BTreeSet::from(["js:@acme/web@packages/web".to_owned()])
+    );
+
+    let py_check = parse_check_toml(
+        r#"
+name = "py-app-test"
+kind = "test"
+package_adapter = "uv"
+cmd = ["pytest"]
+inputs = ["pkgs/py_app/**/*.py"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        wot_derived::resolve_check_target_packages(&graph, &py_check).unwrap(),
+        BTreeSet::from(["uv:py-app@pkgs/py_app".to_owned()])
+    );
+
+    let go_check = parse_check_toml(
+        r#"
+name = "go-api-test"
+kind = "test"
+package_adapter = "go"
+cmd = ["go", "test"]
+inputs = ["services/api/**/*.go"]
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        wot_derived::resolve_check_target_packages(&graph, &go_check).unwrap(),
+        BTreeSet::from(["go:example.com/api@services/api".to_owned()])
+    );
+}

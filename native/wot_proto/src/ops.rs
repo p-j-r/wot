@@ -319,6 +319,12 @@ pub enum WsCmdAction {
     CheckpointShow,
     CheckpointRestore,
     CheckpointDelete,
+    Search,
+    Symbols,
+    SymbolsIngest,
+    Map,
+    Impact,
+    Check,
 }
 
 const fn default_true() -> bool {
@@ -759,7 +765,15 @@ pub enum WireOp {
         regex: String,
         at: AtSelector,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        fixed_strings: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<serde_json::Value>,
     },
     Findings {
         repo: String,
@@ -771,6 +785,72 @@ pub enum WireOp {
         repo: String,
         name: String,
         at: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<serde_json::Value>,
+    },
+    SymbolsIngest {
+        repo: String,
+        at: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scip_b64: Option<String>,
+    },
+    Map {
+        repo: String,
+        at: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compare: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<serde_json::Value>,
+    },
+    Impact {
+        repo: String,
+        at: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symbols: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_heuristic: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cold_index: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        overlay: Option<serde_json::Value>,
     },
     Commit {
         repo: String,
@@ -845,6 +925,8 @@ pub enum WireOp {
         repo: String,
         change_id: Uuid,
         affected: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dry_run: Option<bool>,
     },
     Submit {
         repo: String,
@@ -1408,6 +1490,201 @@ mod tests {
         ];
         for op in new_ops {
             let req = WireRequest::new("req-new", None, op);
+            let encoded = serde_json::to_string(&req).unwrap();
+            let decoded: WireRequest = serde_json::from_str(&encoded).unwrap();
+            decoded.validate().unwrap();
+            assert_eq!(decoded, req);
+        }
+    }
+
+    #[test]
+    fn code_graph_wire_ops_and_ws_cmd_actions_roundtrip_and_preserve_backcompat() {
+        let ws_actions = [
+            (WsCmdAction::Search, "\"search\""),
+            (WsCmdAction::Symbols, "\"symbols\""),
+            (WsCmdAction::SymbolsIngest, "\"symbols_ingest\""),
+            (WsCmdAction::Map, "\"map\""),
+            (WsCmdAction::Impact, "\"impact\""),
+            (WsCmdAction::Check, "\"check\""),
+        ];
+        for (action, expected_json) in ws_actions {
+            let encoded = serde_json::to_string(&action).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded: WsCmdAction = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, action);
+
+            let ws_req = WireRequest::new(
+                "req-ws",
+                None,
+                WireOp::WsCmd {
+                    action,
+                    args: serde_json::json!({"repo": "wot"}),
+                },
+            );
+            let ws_str = serde_json::to_string(&ws_req).unwrap();
+            let ws_back: WireRequest = serde_json::from_str(&ws_str).unwrap();
+            assert_eq!(ws_back, ws_req);
+        }
+
+        // Legacy JSON fixtures without optional v0.5.0 fields deserialize cleanly and omit Nones.
+        let legacy_search: WireRequest = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "req_id": "legacy-s1",
+            "op": "search",
+            "repo": "wot",
+            "regex": "fn main",
+            "at": "main@tip"
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_search.op,
+            WireOp::Search {
+                repo: "wot".to_owned(),
+                regex: "fn main".to_owned(),
+                at: AtSelector::MainTip,
+                fixed_strings: None,
+                paths: None,
+                limit: None,
+                cursor: None,
+                overlay: None,
+            }
+        );
+        let legacy_search_val = serde_json::to_value(&legacy_search).unwrap();
+        assert!(legacy_search_val.get("fixed_strings").is_none());
+        assert!(legacy_search_val.get("limit").is_none());
+        assert!(legacy_search_val.get("cursor").is_none());
+        assert!(legacy_search_val.get("overlay").is_none());
+
+        let legacy_symbols: WireRequest = serde_json::from_value(serde_json::json!({
+            "v": 1,
+            "req_id": "legacy-sym1",
+            "op": "symbols",
+            "repo": "wot",
+            "name": "WotVcsEngine",
+            "at": "main@10"
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_symbols.op,
+            WireOp::Symbols {
+                repo: "wot".to_owned(),
+                name: "WotVcsEngine".to_owned(),
+                at: AtSelector::Main(10),
+                prefix: None,
+                kind: None,
+                role: None,
+                paths: None,
+                limit: None,
+                cursor: None,
+                overlay: None,
+            }
+        );
+        let legacy_symbols_val = serde_json::to_value(&legacy_symbols).unwrap();
+        assert!(legacy_symbols_val.get("prefix").is_none());
+        assert!(legacy_symbols_val.get("kind").is_none());
+        assert!(legacy_symbols_val.get("role").is_none());
+        assert!(legacy_symbols_val.get("paths").is_none());
+        assert!(legacy_symbols_val.get("overlay").is_none());
+
+        let sample_overlay = serde_json::json!({
+            "src/lib.rs": {"content": "pub fn overlaid() {}\n", "executable": false},
+            "src/deleted.rs": {"deleted": true},
+        });
+        let check_uuid = Uuid::parse_str("0193a8b2-1111-7222-8333-444455556666").unwrap();
+
+        let v05_ops = [
+            (
+                "search",
+                WireOp::Search {
+                    repo: "wot".to_owned(),
+                    regex: "WireOp::Map".to_owned(),
+                    at: AtSelector::Ws("ws-1".to_owned()),
+                    fixed_strings: Some(true),
+                    paths: Some(vec!["native/**/*.rs".to_owned()]),
+                    limit: Some(50),
+                    cursor: Some("cur_s1".to_owned()),
+                    overlay: Some(sample_overlay.clone()),
+                },
+            ),
+            (
+                "symbols",
+                WireOp::Symbols {
+                    repo: "wot".to_owned(),
+                    name: "WireOp".to_owned(),
+                    at: AtSelector::MainTip,
+                    prefix: Some(true),
+                    kind: Some("enum".to_owned()),
+                    role: Some("def".to_owned()),
+                    paths: Some(vec!["native/wot_proto/**".to_owned()]),
+                    limit: Some(25),
+                    cursor: Some("cur_sym1".to_owned()),
+                    overlay: Some(sample_overlay.clone()),
+                },
+            ),
+            (
+                "symbols_ingest",
+                WireOp::SymbolsIngest {
+                    repo: "wot".to_owned(),
+                    at: AtSelector::Main(42),
+                    scip_b64: Some("Cg==".to_owned()),
+                },
+            ),
+            (
+                "symbols_ingest",
+                WireOp::SymbolsIngest {
+                    repo: "wot".to_owned(),
+                    at: AtSelector::MainTip,
+                    scip_b64: None,
+                },
+            ),
+            (
+                "map",
+                WireOp::Map {
+                    repo: "wot".to_owned(),
+                    at: AtSelector::Ws("ws-1".to_owned()),
+                    paths: Some(vec!["native".to_owned()]),
+                    depth: Some(2),
+                    detail: Some("brief".to_owned()),
+                    budget_tokens: Some(1500),
+                    compare: Some("main@tip".to_owned()),
+                    refresh: Some(false),
+                    overlay: Some(sample_overlay.clone()),
+                },
+            ),
+            (
+                "impact",
+                WireOp::Impact {
+                    repo: "wot".to_owned(),
+                    at: AtSelector::Ws("ws-1".to_owned()),
+                    symbols: Some(vec!["build_api_schema_ir".to_owned()]),
+                    paths: Some(vec!["native/wot_proto/src/schema.rs".to_owned()]),
+                    from: Some("native/wot_proto/src/schema.rs".to_owned()),
+                    to: Some("native/wot_web/src/routes.rs".to_owned()),
+                    direction: Some("callers".to_owned()),
+                    depth: Some(3),
+                    limit: Some(200),
+                    cursor: Some("cur_imp1".to_owned()),
+                    budget_tokens: Some(1500),
+                    include_heuristic: Some(false),
+                    cold_index: Some(false),
+                    overlay: Some(sample_overlay),
+                },
+            ),
+            (
+                "check",
+                WireOp::Check {
+                    repo: "wot".to_owned(),
+                    change_id: check_uuid,
+                    affected: true,
+                    dry_run: Some(true),
+                },
+            ),
+        ];
+
+        for (expected_tag, op) in v05_ops {
+            let req = WireRequest::new("req-050", None, op);
+            let val = serde_json::to_value(&req).unwrap();
+            assert_eq!(val["op"], expected_tag);
             let encoded = serde_json::to_string(&req).unwrap();
             let decoded: WireRequest = serde_json::from_str(&encoded).unwrap();
             decoded.validate().unwrap();

@@ -14,10 +14,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::io;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
+use globset::{Glob, GlobBuilder, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -34,11 +36,13 @@ use wot_model::{
     ByChain, ChangeId, ChangeStatus, ChangedEntry, ChangedOp, CoAuthor, EntryId, EntryKind,
     OpenChangeIndex, PrincipalKind, ProtectedPathMatcher, Provenance, RESERVED_BRAIN_USER_ID,
     RevisionObject, SessionContext, Timestamps, TreeEntry, TreeObject, Verdict, WotObject,
-    check_owner_action, parse_diagnostics_json, validate_repo_path, validate_strict_api_path,
+    check_owner_action, chunk_blob_bytes, is_forbidden_git_component,
+    is_forbidden_wot_ws_component, parse_diagnostics_json, validate_repo_path,
+    validate_strict_api_path,
 };
 use wot_proto::{AtSelector, ObjectId, WireErrorCode};
 use wot_store::fjall_kv::{MainSeqEntry, export_names_key, review_comments_key};
-use wot_store::{KvPartition, StoreBackend, WriteBatch};
+use wot_store::{KvEntry, KvPartition, StoreBackend, StoreError, WriteBatch};
 
 use crate::traits::{
     Approval, AuditEvent, AuditEventSink, ChangeMeta, CheckExecutor, CheckOutcome,
@@ -52,9 +56,9 @@ use crate::traits::{
 /// per-ref `wot_ref` processes serialize them again on the Erlang side).
 static WRITE_LOCK: Mutex<()> = Mutex::new(());
 
-/// `derived` partition kind used for stored check runs (`subkey = change_id(16) | rev(32)`).
-/// Kinds `0..=6` and `255` are taken by `wot_derived` (§20.1); see DECISIONS.
-pub const DERIVED_KIND_CHECK_RUNS: u8 = 7;
+/// `derived` partition kind used for stored check runs (`subkey = change_id(16) | rev(32)`),
+/// centralized in and re-exported from [`wot_derived`].
+pub use wot_derived::DERIVED_KIND_CHECK_RUNS;
 
 // ─────────────────────────────── selectors ───────────────────────────────
 
@@ -121,15 +125,60 @@ impl<'de> Deserialize<'de> for At {
     }
 }
 
+/// Uncommitted workspace overlay entry payload (`WsRec` key `5`) evaluated purely in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayPayload {
+    /// Existing non-purged CAS blob `ObjectId` with its byte length.
+    StoredBlob { id: ObjectId, size: u64 },
+    /// Raw inline file bytes kept in memory without writing to `store`.
+    InlineBytes(Vec<u8>),
+}
+
+/// File or executable overlay entry inside [`ReadOnlyOverlay`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayEntry {
+    pub kind: EntryKind,
+    pub payload: OverlayPayload,
+}
+
+/// Strictly non-mutating in-memory overlay view over a base `TreeObject` (or empty root).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadOnlyOverlay {
+    /// Base root `TreeObject` ID (`None` when the base is the empty root tree).
+    pub base_tree: Option<ObjectId>,
+    /// Dirty overlay entries (`norm_path -> Some(OverlayEntry)` upsert, or `None` tombstone).
+    pub entries: BTreeMap<String, Option<OverlayEntry>>,
+    /// Ephemeral content-addressed CBOR objects materialized only in memory.
+    ephemeral_objs: BTreeMap<ObjectId, Vec<u8>>,
+}
+
+impl ReadOnlyOverlay {
+    #[must_use]
+    pub fn from_base_tree(base_tree: ObjectId) -> Self {
+        Self {
+            base_tree: Some(base_tree),
+            entries: BTreeMap::new(),
+            ephemeral_objs: BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.ephemeral_objs.is_empty()
+    }
+}
+
 /// A resolved `at` selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     /// Revision (absent for `main@tip` of an empty repository; for `ws:` it is the base revision).
     pub rev: Option<ObjectId>,
-    /// Root tree to read from (for `ws:` the overlay is applied).
+    /// Root tree to read from (for `ws:` the overlay is applied in memory via `overlay`).
     pub tree: ObjectId,
     pub main_seq: Option<u64>,
     pub change_id: Option<ChangeId>,
+    /// Write-free in-memory overlay holding any uncommitted `WsRec` key `5` edits or empty root tree.
+    pub overlay: ReadOnlyOverlay,
 }
 
 // ─────────────────────────────── public views ───────────────────────────────
@@ -325,6 +374,92 @@ pub struct CheckRunView {
     pub ratified_at_main_seq: u64,
     pub checks: Vec<CheckOutcome>,
     pub action_result_ids: Vec<ObjectId>,
+}
+
+/// Dry-run preview of affected packages and ratified checks (`wot check --affected --dry-run`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffectedCheckPlan {
+    pub change_id: String,
+    pub rev_id: ObjectId,
+    pub ratified_at_main_seq: u64,
+    pub affected: bool,
+    pub dry_run: bool,
+    pub changed_paths: Vec<String>,
+    pub affected_packages: Vec<String>,
+    pub affected_targets: Vec<String>,
+    pub checks: Vec<CheckSpec>,
+    pub passed: bool,
+    pub ran: bool,
+}
+
+/// Default deterministic JSON response byte budget (`16 KiB`, §7.2).
+pub const DEFAULT_V2_BYTE_BUDGET: usize = 16_384;
+
+/// Hard maximum JSON response byte budget (`256 KiB`, §7.2).
+pub const MAX_V2_BYTE_BUDGET: usize = 262_144;
+
+/// Extended v2 options for [`WotVcsEngine::search_v2`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchV2Options {
+    pub fixed_strings: bool,
+    pub paths: Option<Vec<String>>,
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+    pub byte_budget: Option<usize>,
+    pub overlay: Option<BTreeMap<String, Option<wot_derived::WsOverlayFile>>>,
+}
+
+/// Extended v2 options for [`WotVcsEngine::symbols_v2`].
+#[derive(Debug, Clone, Default)]
+pub struct SymbolsV2Options {
+    pub prefix: bool,
+    pub kind: Option<String>,
+    pub role: Option<String>,
+    pub paths: Option<Vec<String>>,
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+    pub byte_budget: Option<usize>,
+    pub overlay: Option<BTreeMap<String, Option<wot_derived::WsOverlayFile>>>,
+}
+
+/// Options for [`WotVcsEngine::map_v2`].
+#[derive(Debug, Clone, Default)]
+pub struct MapV2Options {
+    pub paths: Option<Vec<String>>,
+    pub depth: Option<usize>,
+    pub detail: Option<String>,
+    pub budget_tokens: Option<usize>,
+    pub byte_budget: Option<usize>,
+    pub compare: Option<String>,
+    pub refresh: bool,
+    pub overlay: Option<BTreeMap<String, Option<wot_derived::WsOverlayFile>>>,
+}
+
+/// Options for [`WotVcsEngine::impact_v2`].
+#[derive(Debug, Clone, Default)]
+pub struct ImpactV2Options {
+    pub symbols: Vec<String>,
+    pub paths: Vec<String>,
+    pub from: Option<String>,
+    pub to: Option<String>,
+    pub direction: Option<String>,
+    pub depth: Option<usize>,
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+    pub budget_tokens: Option<usize>,
+    pub byte_budget: Option<usize>,
+    pub include_heuristic: bool,
+    pub cold_index: bool,
+    pub overlay: Option<BTreeMap<String, Option<wot_derived::WsOverlayFile>>>,
+}
+
+/// Result of [`WotVcsEngine::symbols_ingest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SymbolsIngestReport {
+    pub repo: String,
+    pub rev_id: ObjectId,
+    pub records_ingested: usize,
+    pub files_indexed: usize,
 }
 
 /// `land` result.
@@ -722,6 +857,366 @@ impl<'a> TreeEditor<'a> {
 
 // ─────────────────────────────── engine ───────────────────────────────
 
+struct EphemeralOverlayBuilder<'a> {
+    inner: &'a dyn StoreBackend,
+    ephemeral: Mutex<BTreeMap<ObjectId, Vec<u8>>>,
+}
+
+impl<'a> EphemeralOverlayBuilder<'a> {
+    fn new(inner: &'a dyn StoreBackend) -> Self {
+        Self {
+            inner,
+            ephemeral: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn into_ephemeral_map(self) -> BTreeMap<ObjectId, Vec<u8>> {
+        self.ephemeral
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn stage_inline_blob(&self, data: &[u8]) -> VcsResult<(ObjectId, u64)> {
+        let chunked = chunk_blob_bytes(data).map_err(wot_merge::MergeError::from)?;
+        for chunk in chunked.chunks {
+            self.put_model_object(&WotObject::Chunk(chunk))?;
+        }
+        let id = self.put_model_object(&WotObject::Blob(chunked.blob))?;
+        Ok((id, data.len() as u64))
+    }
+}
+
+impl StoreBackend for EphemeralOverlayBuilder<'_> {
+    fn put_obj(&self, bytes: &[u8]) -> Result<ObjectId, StoreError> {
+        let id = ObjectId::hash_bytes(bytes);
+        if self.inner.is_purged(&id)? {
+            return Err(StoreError::Purged(id));
+        }
+        self.ephemeral
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, bytes.to_vec());
+        Ok(id)
+    }
+
+    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
+        if self.inner.is_purged(id)? {
+            return Err(StoreError::Purged(*id));
+        }
+        if let Some(b) = self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+        {
+            return Ok(b.clone());
+        }
+        self.inner.get_obj(id)
+    }
+
+    fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        if self.inner.is_purged(id)? {
+            return Ok(false);
+        }
+        if self
+            .ephemeral
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(id)
+        {
+            return Ok(true);
+        }
+        self.inner.has_obj(id)
+    }
+
+    fn delete_obj(&self, _id: &ObjectId) -> Result<bool, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ephemeral read-only overlay forbids delete_obj",
+        )))
+    }
+
+    fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
+        self.inner.list_ids()
+    }
+
+    fn kv_get(&self, partition: KvPartition, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.kv_get(partition, key)
+    }
+
+    fn kv_put(&self, _partition: KvPartition, _key: &[u8], _value: &[u8]) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ephemeral read-only overlay forbids kv_put",
+        )))
+    }
+
+    fn kv_delete(&self, _partition: KvPartition, _key: &[u8]) -> Result<bool, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ephemeral read-only overlay forbids kv_delete",
+        )))
+    }
+
+    fn kv_cas(
+        &self,
+        _partition: KvPartition,
+        _key: &[u8],
+        _expected: Option<&[u8]>,
+        _new_value: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ephemeral read-only overlay forbids kv_cas",
+        )))
+    }
+
+    fn kv_prefix_scan(
+        &self,
+        partition: KvPartition,
+        prefix: &[u8],
+    ) -> Result<Vec<KvEntry>, StoreError> {
+        self.inner.kv_prefix_scan(partition, prefix)
+    }
+
+    fn kv_write_batch(&self, _batch: WriteBatch) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "ephemeral read-only overlay forbids kv_write_batch",
+        )))
+    }
+}
+
+struct OverlayReadStore<'a> {
+    inner: &'a dyn StoreBackend,
+    overlays: &'a [&'a ReadOnlyOverlay],
+}
+
+impl<'a> OverlayReadStore<'a> {
+    fn new(inner: &'a dyn StoreBackend, overlays: &'a [&'a ReadOnlyOverlay]) -> Self {
+        Self { inner, overlays }
+    }
+}
+
+impl StoreBackend for OverlayReadStore<'_> {
+    fn put_obj(&self, _bytes: &[u8]) -> Result<ObjectId, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only overlay view forbids put_obj",
+        )))
+    }
+
+    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
+        if self.inner.is_purged(id)? {
+            return Err(StoreError::Purged(*id));
+        }
+        for ov in self.overlays {
+            if let Some(bytes) = ov.ephemeral_objs.get(id) {
+                return Ok(bytes.clone());
+            }
+        }
+        self.inner.get_obj(id)
+    }
+
+    fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        if self.inner.is_purged(id)? {
+            return Ok(false);
+        }
+        for ov in self.overlays {
+            if ov.ephemeral_objs.contains_key(id) {
+                return Ok(true);
+            }
+        }
+        self.inner.has_obj(id)
+    }
+
+    fn delete_obj(&self, _id: &ObjectId) -> Result<bool, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only overlay view forbids delete_obj",
+        )))
+    }
+
+    fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
+        self.inner.list_ids()
+    }
+
+    fn kv_get(&self, partition: KvPartition, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.kv_get(partition, key)
+    }
+
+    fn kv_put(&self, _partition: KvPartition, _key: &[u8], _value: &[u8]) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only overlay view forbids kv_put",
+        )))
+    }
+
+    fn kv_delete(&self, _partition: KvPartition, _key: &[u8]) -> Result<bool, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only overlay view forbids kv_delete",
+        )))
+    }
+
+    fn kv_cas(
+        &self,
+        _partition: KvPartition,
+        _key: &[u8],
+        _expected: Option<&[u8]>,
+        _new_value: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only overlay view forbids kv_cas",
+        )))
+    }
+
+    fn kv_prefix_scan(
+        &self,
+        partition: KvPartition,
+        prefix: &[u8],
+    ) -> Result<Vec<KvEntry>, StoreError> {
+        self.inner.kv_prefix_scan(partition, prefix)
+    }
+
+    fn kv_write_batch(&self, _batch: WriteBatch) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "read-only overlay view forbids kv_write_batch",
+        )))
+    }
+}
+
+/// Read-only `StoreBackend` wrapper injecting one synthetic `WsRec` entry in memory
+/// (used when sparse callers forward inline `@` overlays to `query_symbols_extended`).
+struct SyntheticWsOverlayStore<'a> {
+    inner: &'a dyn StoreBackend,
+    ws_key: Vec<u8>,
+    ws_val: Vec<u8>,
+}
+
+impl<'a> SyntheticWsOverlayStore<'a> {
+    fn new(
+        inner: &'a dyn StoreBackend,
+        ws_id: &str,
+        repo: &str,
+        base_rev: Option<ObjectId>,
+        overlay: &BTreeMap<String, Option<wot_derived::WsOverlayFile>>,
+    ) -> VcsResult<Self> {
+        let mut entries = Vec::with_capacity(overlay.len());
+        for (path, ov) in overlay {
+            let mut em = wot_model::IntKeyMap::new();
+            match ov {
+                None => {
+                    em.insert(0, wot_model::CborValue::uint(2));
+                }
+                Some(wot_derived::WsOverlayFile::Blob { kind, blob_id }) => {
+                    let k = u64::from(*kind == EntryKind::Exec);
+                    em.insert(0, wot_model::CborValue::uint(k));
+                    em.insert(1, wot_model::CborValue::bytes(blob_id.as_bytes().to_vec()));
+                }
+                Some(wot_derived::WsOverlayFile::Inline { kind, bytes }) => {
+                    let k = u64::from(*kind == EntryKind::Exec);
+                    em.insert(0, wot_model::CborValue::uint(k));
+                    em.insert(1, wot_model::CborValue::bytes(bytes.clone()));
+                }
+            }
+            entries.push((wot_model::CborValue::text(path.as_str()), em.into_value()));
+        }
+        let mut ws = wot_model::IntKeyMap::new();
+        ws.insert(0, wot_model::CborValue::text(repo));
+        ws.insert(1, wot_model::CborValue::uint(0));
+        ws.insert(
+            3,
+            wot_model::CborValue::bytes(base_rev.unwrap_or(ObjectId::ZERO).as_bytes().to_vec()),
+        );
+        ws.insert(5, wot_model::CborValue::Map(entries));
+        Ok(Self {
+            inner,
+            ws_key: ws_id.as_bytes().to_vec(),
+            ws_val: ws.encode()?,
+        })
+    }
+}
+
+impl StoreBackend for SyntheticWsOverlayStore<'_> {
+    fn put_obj(&self, _bytes: &[u8]) -> Result<ObjectId, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic ws overlay forbids put_obj",
+        )))
+    }
+
+    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
+        self.inner.get_obj(id)
+    }
+
+    fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
+        self.inner.has_obj(id)
+    }
+
+    fn delete_obj(&self, _id: &ObjectId) -> Result<bool, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic ws overlay forbids delete_obj",
+        )))
+    }
+
+    fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
+        self.inner.list_ids()
+    }
+
+    fn kv_get(&self, partition: KvPartition, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if partition == KvPartition::WsRec && key == self.ws_key.as_slice() {
+            return Ok(Some(self.ws_val.clone()));
+        }
+        self.inner.kv_get(partition, key)
+    }
+
+    fn kv_put(&self, _partition: KvPartition, _key: &[u8], _value: &[u8]) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic ws overlay forbids kv_put",
+        )))
+    }
+
+    fn kv_delete(&self, _partition: KvPartition, _key: &[u8]) -> Result<bool, StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic ws overlay forbids kv_delete",
+        )))
+    }
+
+    fn kv_cas(
+        &self,
+        _partition: KvPartition,
+        _key: &[u8],
+        _expected: Option<&[u8]>,
+        _new_value: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic ws overlay forbids kv_cas",
+        )))
+    }
+
+    fn kv_prefix_scan(
+        &self,
+        partition: KvPartition,
+        prefix: &[u8],
+    ) -> Result<Vec<KvEntry>, StoreError> {
+        self.inner.kv_prefix_scan(partition, prefix)
+    }
+
+    fn kv_write_batch(&self, _batch: WriteBatch) -> Result<(), StoreError> {
+        Err(StoreError::Io(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic ws overlay forbids kv_write_batch",
+        )))
+    }
+}
+
 /// The shared VCS engine over any `StoreBackend` (brain `wot-engine` and offline workstation).
 pub struct WotVcsEngine<'s> {
     pub store: &'s dyn StoreBackend,
@@ -730,6 +1225,9 @@ pub struct WotVcsEngine<'s> {
     pub audit: Arc<dyn AuditEventSink>,
     pub committer: Arc<dyn RefCommitter>,
     pub checks: Option<Arc<dyn CheckExecutor>>,
+    /// When `true` (e.g. `--read-sock` read plane), derived fences and lazy caches (`scip`, `blame`)
+    /// evaluate strictly in memory without writing to `store`.
+    pub read_only: bool,
 }
 
 /// Owner/config snapshot read from `main@tip` (never from candidate changes).
@@ -749,7 +1247,14 @@ impl<'s> WotVcsEngine<'s> {
             audit: Arc::new(NullAuditSink),
             committer: Arc::new(PlainCommitter),
             checks: None,
+            read_only: false,
         }
+    }
+
+    #[must_use]
+    pub fn with_read_only(mut self, read_only: bool) -> Self {
+        self.read_only = read_only;
+        self
     }
 
     #[must_use]
@@ -982,6 +1487,24 @@ impl<'s> WotVcsEngine<'s> {
             .put_model_object(&WotObject::Tree(TreeObject::new(Vec::new(), None)?))?)
     }
 
+    fn empty_tree_readonly(&self) -> VcsResult<(ObjectId, ReadOnlyOverlay)> {
+        let empty_obj = WotObject::Tree(TreeObject::new(Vec::new(), None)?);
+        let bytes = empty_obj.to_cbor_bytes()?;
+        let id = ObjectId::hash_bytes(&bytes);
+        let mut ephemeral_objs = BTreeMap::new();
+        if !self.store.has_obj(&id)? {
+            ephemeral_objs.insert(id, bytes);
+        }
+        Ok((
+            id,
+            ReadOnlyOverlay {
+                base_tree: None,
+                entries: BTreeMap::new(),
+                ephemeral_objs,
+            },
+        ))
+    }
+
     pub(crate) fn rev(&self, id: &ObjectId) -> VcsResult<RevisionObject> {
         Ok(load_revision(self.store, id)?)
     }
@@ -990,6 +1513,14 @@ impl<'s> WotVcsEngine<'s> {
         match rev.parents.first() {
             Some(p) => Ok(self.rev(p)?.tree),
             None => self.empty_tree(),
+        }
+    }
+
+    /// Write-free parent tree lookup (`None` for root revisions, avoiding `empty_tree()` writes).
+    pub(crate) fn parent_tree_opt(&self, rev: &RevisionObject) -> VcsResult<Option<ObjectId>> {
+        match rev.parents.first() {
+            Some(p) => Ok(Some(self.rev(p)?.tree)),
+            None => Ok(None),
         }
     }
 
@@ -1075,7 +1606,8 @@ impl<'s> WotVcsEngine<'s> {
         Ok((meta, tip))
     }
 
-    /// Resolve `main@<N>`, `main@tip`, `rev:`, `change:`, `k_to_z:` and `ws:` selectors (§21.2).
+    /// Resolve `main@<N>`, `main@tip`, `rev:`, `change:`, `k_to_z:` and `ws:` selectors (§21.2)
+    /// strictly without writing any objects or KV entries to `self.store`.
     pub fn resolve_at(&self, repo: &str, at: &At, caller: &SessionContext) -> VcsResult<Resolved> {
         self.check_repo(caller, repo)?;
         match at {
@@ -1085,20 +1617,29 @@ impl<'s> WotVcsEngine<'s> {
                     tree: e.tree,
                     main_seq: Some(seq),
                     change_id: None,
+                    overlay: ReadOnlyOverlay::from_base_tree(e.tree),
                 }),
-                None => Ok(Resolved {
+                None => {
+                    let (tree, overlay) = self.empty_tree_readonly()?;
+                    Ok(Resolved {
+                        rev: None,
+                        tree,
+                        main_seq: Some(0),
+                        change_id: None,
+                        overlay,
+                    })
+                }
+            },
+            At::MainSeq(0) => {
+                let (tree, overlay) = self.empty_tree_readonly()?;
+                Ok(Resolved {
                     rev: None,
-                    tree: self.empty_tree()?,
+                    tree,
                     main_seq: Some(0),
                     change_id: None,
-                }),
-            },
-            At::MainSeq(0) => Ok(Resolved {
-                rev: None,
-                tree: self.empty_tree()?,
-                main_seq: Some(0),
-                change_id: None,
-            }),
+                    overlay,
+                })
+            }
             At::MainSeq(n) => {
                 let e = main_entry(self.store, repo, *n)?
                     .ok_or_else(|| VcsError::not_found(format!("main@{n} does not exist yet")))?;
@@ -1107,6 +1648,7 @@ impl<'s> WotVcsEngine<'s> {
                     tree: e.tree,
                     main_seq: Some(*n),
                     change_id: None,
+                    overlay: ReadOnlyOverlay::from_base_tree(e.tree),
                 })
             }
             At::Rev(id) => {
@@ -1117,6 +1659,7 @@ impl<'s> WotVcsEngine<'s> {
                     tree: r.tree,
                     main_seq: None,
                     change_id: Some(r.change_id),
+                    overlay: ReadOnlyOverlay::from_base_tree(r.tree),
                 })
             }
             At::Change(cid) => self.resolve_change_at(repo, cid),
@@ -1124,22 +1667,63 @@ impl<'s> WotVcsEngine<'s> {
                 let cid = self.resolve_k_to_z(repo, p)?;
                 self.resolve_change_at(repo, &cid)
             }
-            At::Ws(ws) => self.resolve_ws(repo, ws),
+            At::Ws(ws) => self.resolve_ws_readonly(repo, ws),
+        }
+    }
+
+    /// Materializing variant of [`Self::resolve_at`] used only by mutating operations
+    /// (`change_create`) that persist a new `RevisionObject` referencing `Resolved.tree` in `store`.
+    fn resolve_at_mut(&self, repo: &str, at: &At, caller: &SessionContext) -> VcsResult<Resolved> {
+        self.check_repo(caller, repo)?;
+        match at {
+            At::MainTip => match main_tip(self.store, repo)? {
+                Some((seq, e)) => Ok(Resolved {
+                    rev: Some(e.revision),
+                    tree: e.tree,
+                    main_seq: Some(seq),
+                    change_id: None,
+                    overlay: ReadOnlyOverlay::from_base_tree(e.tree),
+                }),
+                None => {
+                    let tree = self.empty_tree()?;
+                    Ok(Resolved {
+                        rev: None,
+                        tree,
+                        main_seq: Some(0),
+                        change_id: None,
+                        overlay: ReadOnlyOverlay::from_base_tree(tree),
+                    })
+                }
+            },
+            At::MainSeq(0) => {
+                let tree = self.empty_tree()?;
+                Ok(Resolved {
+                    rev: None,
+                    tree,
+                    main_seq: Some(0),
+                    change_id: None,
+                    overlay: ReadOnlyOverlay::from_base_tree(tree),
+                })
+            }
+            At::Ws(ws) => self.resolve_ws_mut(repo, ws),
+            other => self.resolve_at(repo, other, caller),
         }
     }
 
     fn resolve_change_at(&self, repo: &str, cid: &ChangeId) -> VcsResult<Resolved> {
         let (_, tip) = self.change_tip(repo, cid)?;
+        let tree = self.rev(&tip)?.tree;
         Ok(Resolved {
             rev: Some(tip),
-            tree: self.rev(&tip)?.tree,
+            tree,
             main_seq: None,
             change_id: Some(*cid),
+            overlay: ReadOnlyOverlay::from_base_tree(tree),
         })
     }
 
-    /// `ws:<ws_id>`: the base revision with the workspace overlay applied (§20.1 `ws_rec`).
-    fn resolve_ws(&self, repo: &str, ws: &str) -> VcsResult<Resolved> {
+    /// Strictly write-free `ws:<ws_id>` resolution using [`ReadOnlyOverlay`] in memory.
+    fn resolve_ws_readonly(&self, repo: &str, ws: &str) -> VcsResult<Resolved> {
         use crate::traits::{bytes, oid, reader, req, text};
         let raw = self
             .store
@@ -1148,7 +1732,136 @@ impl<'s> WotVcsEngine<'s> {
         let v = wot_model::CborValue::decode(&raw)?;
         let mut r = reader(&v)?;
         if text(req(&mut r, 0)?)? != repo {
-            return Err(VcsError::not_found(format!("workspace `{ws}` belongs to another repository")));
+            return Err(VcsError::not_found(format!(
+                "workspace `{ws}` belongs to another repository"
+            )));
+        }
+        let change_id = r
+            .take_opt(2)
+            .and_then(|x| bytes(x).ok())
+            .and_then(|b| ChangeId::from_slice(&b).ok());
+        let base = oid(req(&mut r, 3)?)?;
+
+        let builder = EphemeralOverlayBuilder::new(self.store);
+        let (base_tree, base_tree_opt) = if base == ObjectId::ZERO {
+            let empty_id =
+                builder.put_model_object(&WotObject::Tree(TreeObject::new(Vec::new(), None)?))?;
+            (empty_id, None)
+        } else {
+            let t = self.rev(&base)?.tree;
+            (t, Some(t))
+        };
+
+        let mut overlay_entries: BTreeMap<String, Option<OverlayEntry>> = BTreeMap::new();
+        let mut tree = base_tree;
+        if let Some(wot_model::CborValue::Map(entries)) = r.take_opt(5)
+            && !entries.is_empty()
+        {
+            let mut ed = TreeEditor::new(&builder, &base_tree)?;
+            for (k, val) in entries {
+                let wot_model::CborValue::Text(path) = k else {
+                    continue;
+                };
+                let path = norm_path(path)?;
+                let mut er = reader(val)?;
+                let kind = req(&mut er, 0)?.as_u8()?;
+                match (kind, er.take_opt(1)) {
+                    (0 | 1, Some(wot_model::CborValue::Bytes(b))) => {
+                        let ek = if kind == 1 {
+                            EntryKind::Exec
+                        } else {
+                            EntryKind::File
+                        };
+                        let (id, size, payload) = if b.len() == 32
+                            && let Ok(id) = ObjectId::from_slice(b)
+                        {
+                            if self.store.is_purged(&id)? {
+                                (id, 0, OverlayPayload::StoredBlob { id, size: 0 })
+                            } else if self.store.has_obj(&id)? {
+                                let sz =
+                                    wot_merge::compute_entry_size(self.store, ek, EntryId::Wot(id))?;
+                                (id, sz, OverlayPayload::StoredBlob { id, size: sz })
+                            } else {
+                                let (staged_id, staged_sz) = builder.stage_inline_blob(b)?;
+                                (staged_id, staged_sz, OverlayPayload::InlineBytes(b.clone()))
+                            }
+                        } else {
+                            let (staged_id, staged_sz) = builder.stage_inline_blob(b)?;
+                            (staged_id, staged_sz, OverlayPayload::InlineBytes(b.clone()))
+                        };
+                        overlay_entries
+                            .insert(path.clone(), Some(OverlayEntry { kind: ek, payload }));
+                        ed.set(
+                            &path,
+                            TreeEntry {
+                                name: Vec::new(),
+                                kind: ek,
+                                id: EntryId::Wot(id),
+                                size,
+                            },
+                        )?;
+                    }
+                    (0 | 1, Some(wot_model::CborValue::Text(t))) => {
+                        let ek = if kind == 1 {
+                            EntryKind::Exec
+                        } else {
+                            EntryKind::File
+                        };
+                        let raw_bytes = t.as_bytes().to_vec();
+                        let (staged_id, staged_sz) = builder.stage_inline_blob(&raw_bytes)?;
+                        overlay_entries.insert(
+                            path.clone(),
+                            Some(OverlayEntry {
+                                kind: ek,
+                                payload: OverlayPayload::InlineBytes(raw_bytes),
+                            }),
+                        );
+                        ed.set(
+                            &path,
+                            TreeEntry {
+                                name: Vec::new(),
+                                kind: ek,
+                                id: EntryId::Wot(staged_id),
+                                size: staged_sz,
+                            },
+                        )?;
+                    }
+                    _ => {
+                        overlay_entries.insert(path.clone(), None);
+                        ed.remove(&path)?;
+                    }
+                }
+            }
+            tree = ed.write()?;
+        }
+
+        let ephemeral_objs = builder.into_ephemeral_map();
+        Ok(Resolved {
+            rev: (base != ObjectId::ZERO).then_some(base),
+            tree,
+            main_seq: None,
+            change_id,
+            overlay: ReadOnlyOverlay {
+                base_tree: base_tree_opt,
+                entries: overlay_entries,
+                ephemeral_objs,
+            },
+        })
+    }
+
+    /// Mutating `ws:<ws_id>` materializer used ONLY by [`Self::change_amend`] and [`Self::change_create`].
+    fn resolve_ws_mut(&self, repo: &str, ws: &str) -> VcsResult<Resolved> {
+        use crate::traits::{bytes, oid, reader, req, text};
+        let raw = self
+            .store
+            .kv_get(KvPartition::WsRec, &wot_store::fjall_kv::ws_rec_key(ws))?
+            .ok_or_else(|| VcsError::not_found(format!("workspace `{ws}` not found")))?;
+        let v = wot_model::CborValue::decode(&raw)?;
+        let mut r = reader(&v)?;
+        if text(req(&mut r, 0)?)? != repo {
+            return Err(VcsError::not_found(format!(
+                "workspace `{ws}` belongs to another repository"
+            )));
         }
         let change_id = r
             .take_opt(2)
@@ -1166,22 +1879,56 @@ impl<'s> WotVcsEngine<'s> {
         {
             let mut ed = TreeEditor::new(self.store, &base_tree)?;
             for (k, val) in entries {
-                let wot_model::CborValue::Text(path) = k else { continue };
+                let wot_model::CborValue::Text(path) = k else {
+                    continue;
+                };
                 let path = norm_path(path)?;
                 let mut er = reader(val)?;
                 let kind = req(&mut er, 0)?.as_u8()?;
                 match (kind, er.take_opt(1)) {
                     (0 | 1, Some(wot_model::CborValue::Bytes(b))) => {
-                        let ek = if kind == 1 { EntryKind::Exec } else { EntryKind::File };
+                        let ek = if kind == 1 {
+                            EntryKind::Exec
+                        } else {
+                            EntryKind::File
+                        };
                         let (id, size) = if b.len() == 32
                             && let Ok(id) = ObjectId::from_slice(b)
                             && self.store.has_obj(&id)?
                         {
-                            (id, wot_merge::compute_entry_size(self.store, ek, EntryId::Wot(id))?)
+                            (
+                                id,
+                                wot_merge::compute_entry_size(self.store, ek, EntryId::Wot(id))?,
+                            )
                         } else {
                             write_blob_bytes(self.store, b)?
                         };
-                        ed.set(&path, TreeEntry { name: Vec::new(), kind: ek, id: EntryId::Wot(id), size })?;
+                        ed.set(
+                            &path,
+                            TreeEntry {
+                                name: Vec::new(),
+                                kind: ek,
+                                id: EntryId::Wot(id),
+                                size,
+                            },
+                        )?;
+                    }
+                    (0 | 1, Some(wot_model::CborValue::Text(t))) => {
+                        let ek = if kind == 1 {
+                            EntryKind::Exec
+                        } else {
+                            EntryKind::File
+                        };
+                        let (id, size) = write_blob_bytes(self.store, t.as_bytes())?;
+                        ed.set(
+                            &path,
+                            TreeEntry {
+                                name: Vec::new(),
+                                kind: ek,
+                                id: EntryId::Wot(id),
+                                size,
+                            },
+                        )?;
                     }
                     _ => {
                         ed.remove(&path)?;
@@ -1195,13 +1942,29 @@ impl<'s> WotVcsEngine<'s> {
             tree,
             main_seq: None,
             change_id,
+            overlay: ReadOnlyOverlay::from_base_tree(tree),
         })
     }
 
-    /// Wait up to `derive_fence_timeout_ms` for `derived_seq >= N`, then derive synchronously (§6).
+    /// Wait up to `derive_fence_timeout_ms` for `derived_seq >= N`, deriving synchronously only when
+    /// `!self.read_only` (§6).
     fn fence(&self, repo: &str, seq: u64) -> VcsResult<()> {
         if seq > 0 {
-            wot_derived::wait_or_derive_up_to(self.store, repo, seq, self.cfg.derive_fence_timeout_ms)?;
+            if self.read_only {
+                let _ = wot_derived::wait_for_derived_seq(
+                    self.store,
+                    repo,
+                    seq,
+                    self.cfg.derive_fence_timeout_ms,
+                )?;
+            } else {
+                wot_derived::wait_or_derive_up_to(
+                    self.store,
+                    repo,
+                    seq,
+                    self.cfg.derive_fence_timeout_ms,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1247,12 +2010,12 @@ fn unified_diff(old: &[u8], new: &[u8], path: &str) -> Option<String> {
 // ─────────────────────────────── read APIs ───────────────────────────────
 
 impl WotVcsEngine<'_> {
-    fn blob_at(&self, tree: &ObjectId, path: &str) -> VcsResult<Option<Vec<u8>>> {
+    fn blob_at_in(store: &dyn StoreBackend, tree: &ObjectId, path: &str) -> VcsResult<Option<Vec<u8>>> {
         let comps = split_path(path)?;
-        match lookup_entry(self.store, tree, &comps)? {
+        match lookup_entry(store, tree, &comps)? {
             Some(e) if matches!(e.kind, EntryKind::File | EntryKind::Exec | EntryKind::Symlink) => {
                 match entry_oid(&e) {
-                    Some(id) => Ok(Some(read_blob_bytes(self.store, &id)?)),
+                    Some(id) => Ok(Some(read_blob_bytes(store, &id)?)),
                     None => Ok(None),
                 }
             }
@@ -1267,7 +2030,9 @@ impl WotVcsEngine<'_> {
         let comps: Vec<&str> = norm.split('/').collect();
         self.check_read(c, repo, &norm)?;
         let r = self.resolve_at(repo, at, c)?;
-        let e = lookup_entry(self.store, &r.tree, &comps)?
+        let overlays = [&r.overlay];
+        let view_store = OverlayReadStore::new(self.store, &overlays);
+        let e = lookup_entry(&view_store, &r.tree, &comps)?
             .ok_or_else(|| VcsError::not_found(format!("`{norm}` does not exist at {at}")))?;
         let mut view = ReadView {
             path: norm.clone(),
@@ -1282,10 +2047,10 @@ impl WotVcsEngine<'_> {
                 return Err(VcsError::invalid(format!("`{norm}` is a directory; use `list`")));
             }
             (EntryKind::File | EntryKind::Exec | EntryKind::Symlink, Some(id)) => {
-                view.bytes = read_blob_bytes(self.store, &id)?;
+                view.bytes = read_blob_bytes(&view_store, &id)?;
             }
             (EntryKind::Conflict, Some(id)) => {
-                let conflict = wot_merge::load_conflict(self.store, &id)?;
+                let conflict = wot_merge::load_conflict(&view_store, &id)?;
                 let idx = self.open_index(repo)?;
                 let ctx = wot_merge::ViewerContext {
                     viewer_change_id: r.change_id,
@@ -1303,7 +2068,7 @@ impl WotVcsEngine<'_> {
                     .chain(conflict.adds.iter())
                     .map(|s| wot_merge::format_conflict_side_label(s, &ctx))
                     .collect();
-                match wot_merge::render_conflict(self.store, norm.as_bytes(), &conflict, &ctx)? {
+                match wot_merge::render_conflict(&view_store, norm.as_bytes(), &conflict, &ctx)? {
                     wot_merge::RenderedConflict::InlineMarkers { content, executable } => {
                         view.bytes = content;
                         view.executable = executable;
@@ -1353,12 +2118,14 @@ impl WotVcsEngine<'_> {
             self.check_read(c, repo, &norm)?;
         }
         let r = self.resolve_at(repo, at, c)?;
-        let e = lookup_entry(self.store, &r.tree, &comps)?
+        let overlays = [&r.overlay];
+        let view_store = OverlayReadStore::new(self.store, &overlays);
+        let e = lookup_entry(&view_store, &r.tree, &comps)?
             .ok_or_else(|| VcsError::not_found(format!("`{norm}` does not exist at {at}")))?;
         if e.kind != EntryKind::Tree {
             return Err(VcsError::invalid(format!("`{norm}` is not a directory")));
         }
-        let tree = load_tree(self.store, &entry_oid(&e).unwrap_or(r.tree))?;
+        let tree = load_tree(&view_store, &entry_oid(&e).unwrap_or(r.tree))?;
         let agent = is_agent(c);
         let mut out = Vec::new();
         for ent in tree.entries {
@@ -1387,7 +2154,9 @@ impl WotVcsEngine<'_> {
             self.check_read(c, repo, &norm)?;
         }
         let r = self.resolve_at(repo, at, c)?;
-        let e = lookup_entry(self.store, &r.tree, &comps)?
+        let overlays = [&r.overlay];
+        let view_store = OverlayReadStore::new(self.store, &overlays);
+        let e = lookup_entry(&view_store, &r.tree, &comps)?
             .ok_or_else(|| VcsError::not_found(format!("`{norm}` does not exist at {at}")))?;
         Ok(StatView {
             path: norm,
@@ -1405,7 +2174,9 @@ impl WotVcsEngine<'_> {
         let norm_filters = paths
             .map(|ps| ps.iter().map(|f| norm_filter_path(f)).collect::<VcsResult<Vec<String>>>())
             .transpose()?;
-        let changed = compute_changed_entries(self.store, ra.tree, rb.tree)?;
+        let overlays = [&ra.overlay, &rb.overlay];
+        let view_store = OverlayReadStore::new(self.store, &overlays);
+        let changed = compute_changed_entries(&view_store, ra.tree, rb.tree)?;
         let selected = |p: &str| {
             norm_filters.as_ref().is_none_or(|ps| {
                 ps.iter().any(|f| {
@@ -1419,8 +2190,8 @@ impl WotVcsEngine<'_> {
                 continue;
             }
             let old_path = v.old_path.clone().unwrap_or_else(|| v.path.clone());
-            let old = self.blob_at(&ra.tree, &old_path)?.unwrap_or_default();
-            let new = self.blob_at(&rb.tree, &v.path)?.unwrap_or_default();
+            let old = Self::blob_at_in(&view_store, &ra.tree, &old_path)?.unwrap_or_default();
+            let new = Self::blob_at_in(&view_store, &rb.tree, &v.path)?.unwrap_or_default();
             v.unified = unified_diff(&old, &new, &v.path);
             out.push(v);
         }
@@ -1622,12 +2393,27 @@ impl WotVcsEngine<'_> {
         let norm = norm_path(path)?;
         self.check_read(c, repo, &norm)?;
         let r = self.resolve_at(repo, at, c)?;
+        if matches!(r.overlay.entries.get(&norm), Some(None)) {
+            return Err(VcsError::not_found(format!("`{norm}` does not exist at {at}")));
+        }
         let lines = match (r.main_seq, r.rev) {
             (Some(n), Some(_)) if n > 0 => {
                 self.fence(repo, n)?;
-                wot_derived::blame_at_main_seq(self.store, repo, &norm, n)?
+                wot_derived::blame_at_main_seq_with_mode(
+                    self.store,
+                    repo,
+                    &norm,
+                    n,
+                    self.read_only,
+                )?
             }
-            (_, Some(rev)) => wot_derived::blame_at_revision(self.store, repo, &norm, rev)?,
+            (_, Some(rev)) => wot_derived::blame_at_revision_with_mode(
+                self.store,
+                repo,
+                &norm,
+                rev,
+                self.read_only,
+            )?,
             _ => return Err(VcsError::not_found(format!("`{norm}` has no history at {at}"))),
         };
         Ok(wot_derived::slice_blame_lines(lines, start_line, end_line)?)
@@ -1703,13 +2489,52 @@ impl WotVcsEngine<'_> {
         c: &SessionContext,
     ) -> VcsResult<wot_search::SearchOutput> {
         let norm_paths = paths
-            .map(|ps| ps.iter().map(|p| norm_filter_path(p)).collect::<VcsResult<Vec<String>>>())
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| norm_filter_glob(p))
+                    .collect::<VcsResult<Vec<String>>>()
+            })
             .transpose()?;
         let r = self.resolve_at(repo, at, c)?;
         if let Some(n) = r.main_seq {
             self.fence(repo, n)?;
         }
         let sel = self.at_selector(repo, at, &r);
+        let needs_globset_post = norm_paths
+            .as_ref()
+            .is_some_and(|ps| ps.iter().any(|p| p.contains(['[', '{'])));
+        if needs_globset_post && let Some(ref pats) = norm_paths {
+            let matcher = FilterGlobMatcher::compile(pats)?;
+            let raw = wot_search::search_with_options(
+                self.store,
+                &AclAdapter(&self.cfg.acls),
+                c,
+                repo,
+                regex,
+                &sel,
+                None,
+                None,
+                None,
+            )?;
+            let filtered: Vec<wot_search::SearchHit> = raw
+                .hits
+                .into_iter()
+                .filter(|hit| matcher.matches(&hit.path))
+                .collect();
+            let total_hits = filtered.len();
+            let cap = limit
+                .unwrap_or(wot_search::MAX_SEARCH_LIMIT)
+                .min(wot_search::MAX_SEARCH_LIMIT);
+            let truncated = total_hits > cap;
+            let mut hits = filtered;
+            hits.truncate(cap);
+            return Ok(wot_search::SearchOutput {
+                hits,
+                total_hits,
+                truncated,
+                used_trigram_index: raw.used_trigram_index,
+            });
+        }
         Ok(wot_search::search_bounded(
             self.store,
             &AclAdapter(&self.cfg.acls),
@@ -1762,11 +2587,942 @@ impl WotVcsEngine<'_> {
             self.fence(repo, n)?;
         }
         let sel = self.at_selector(repo, at, &r);
-        let recs = wot_derived::symbols_with_acl(self.store, Some(&self.cfg.acls), &c.user_id, repo, name, &sel)?;
-        Ok(recs
+        let can_see = |p: &str| self.can_read(c, repo, p);
+        Ok(wot_derived::symbols_with_filter(
+            self.store,
+            repo,
+            name,
+            &sel,
+            Some(&can_see),
+            self.read_only,
+        )?)
+    }
+
+    // ── v2 Code Search, Symbols, Architecture Map & Blast-Radius Impact ───
+
+    /// Extended v2 code search returning the §7.2 deterministic JSON envelope.
+    pub fn search_v2(
+        &self,
+        repo: &str,
+        pattern: &str,
+        at: &At,
+        opts: &SearchV2Options,
+        c: &SessionContext,
+    ) -> VcsResult<Value> {
+        let norm_paths = opts
+            .paths
+            .as_ref()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| norm_filter_glob(p))
+                    .collect::<VcsResult<Vec<String>>>()
+            })
+            .transpose()?;
+        let offset = parse_offset_cursor(opts.cursor.as_deref())?;
+        let eff_limit = opts
+            .limit
+            .unwrap_or(wot_search::MAX_SEARCH_LIMIT)
+            .clamp(1, wot_search::MAX_SEARCH_LIMIT);
+        let byte_budget = resolve_v2_byte_budget(opts.byte_budget);
+        let effective_regex = if opts.fixed_strings {
+            regex::escape(pattern)
+        } else {
+            pattern.to_owned()
+        };
+
+        let r = self.resolve_at(repo, at, c)?;
+        if let Some(n) = r.main_seq {
+            self.fence(repo, n)?;
+        }
+
+        let ws_overlay = resolve_overlay_map(&r.overlay, opts.overlay.as_ref());
+        let search_overlay = if ws_overlay.is_empty() {
+            None
+        } else {
+            Some(overlay_map_to_search_delta(self.store, &ws_overlay)?)
+        };
+        let base_sel = match at {
+            At::Ws(_) => match r.rev {
+                Some(rev) => AtSelector::Rev(rev),
+                None => AtSelector::Main(0),
+            },
+            _ => self.at_selector(repo, at, &r),
+        };
+
+        let needs_globset_post = norm_paths
+            .as_ref()
+            .is_some_and(|ps| ps.iter().any(|p| p.contains(['[', '{'])));
+
+        let (mut page_hits, total_hits, indexed) = if needs_globset_post
+            && let Some(ref pats) = norm_paths
+        {
+            let matcher = FilterGlobMatcher::compile(pats)?;
+            let raw = wot_search::search_with_options(
+                self.store,
+                &AclAdapter(&self.cfg.acls),
+                c,
+                repo,
+                &effective_regex,
+                &base_sel,
+                None,
+                None,
+                search_overlay.as_ref(),
+            )?;
+            let filtered: Vec<wot_search::SearchHit> = raw
+                .hits
+                .into_iter()
+                .filter(|hit| matcher.matches(&hit.path))
+                .collect();
+            let total = filtered.len();
+            let page: Vec<wot_search::SearchHit> = filtered
+                .into_iter()
+                .skip(offset)
+                .take(eff_limit)
+                .collect();
+            (page, total, raw.used_trigram_index)
+        } else {
+            let fetch_cap = offset.saturating_add(eff_limit);
+            let raw = wot_search::search_with_options(
+                self.store,
+                &AclAdapter(&self.cfg.acls),
+                c,
+                repo,
+                &effective_regex,
+                &base_sel,
+                norm_paths.as_deref(),
+                Some(fetch_cap),
+                search_overlay.as_ref(),
+            )?;
+            let page: Vec<wot_search::SearchHit> = raw
+                .hits
+                .into_iter()
+                .skip(offset)
+                .take(eff_limit)
+                .collect();
+            (page, raw.total_hits, raw.used_trigram_index)
+        };
+
+        let mut truncated = offset.saturating_add(page_hits.len()) < total_hits;
+        let mut truncation_reason: Option<String> = truncated.then(|| "limit".to_owned());
+
+        let mut env = build_v2_envelope_base(
+            repo,
+            at,
+            r.rev,
+            "trigram",
+            "ok",
+            byte_budget,
+            truncated,
+            truncation_reason.clone(),
+            None,
+            None,
+        );
+        env.insert("hits".to_owned(), serde_json::to_value(&page_hits)?);
+        env.insert("total_hits".to_owned(), json!(total_hits));
+        env.insert("indexed".to_owned(), json!(indexed));
+
+        // Enforce deterministic `byte_budget` without cutting JSON mid-object.
+        loop {
+            let next_cursor = truncated.then(|| (offset + page_hits.len()).to_string());
+            let next_cmd = next_cursor
+                .as_ref()
+                .map(|cur| format!("wot search {} --cursor {cur}", quote_cmd_hint(pattern)));
+            env.insert("truncated".to_owned(), json!(truncated));
+            env.insert("truncation_reason".to_owned(), json!(truncation_reason));
+            env.insert("next_cursor".to_owned(), json!(next_cursor));
+            env.insert("next_cmd".to_owned(), json!(next_cmd));
+            env.insert("hits".to_owned(), serde_json::to_value(&page_hits)?);
+            finalize_v2_envelope(&mut env);
+            let bytes_ret = env
+                .get("bytes_returned")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if bytes_ret <= byte_budget || page_hits.is_empty() {
+                break;
+            }
+            let new_len = if page_hits.len() > 8 {
+                page_hits.len() / 2
+            } else {
+                page_hits.len() - 1
+            };
+            page_hits.truncate(new_len);
+            truncated = true;
+            truncation_reason = Some("budget".to_owned());
+        }
+
+        Ok(Value::Object(env))
+    }
+
+    /// Extended v2 symbols query returning the §7.2 deterministic JSON envelope.
+    pub fn symbols_v2(
+        &self,
+        repo: &str,
+        name: &str,
+        at: &At,
+        opts: &SymbolsV2Options,
+        c: &SessionContext,
+    ) -> VcsResult<Value> {
+        let norm_paths = opts
+            .paths
+            .as_ref()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| norm_filter_glob(p))
+                    .collect::<VcsResult<Vec<String>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let offset = parse_offset_cursor(opts.cursor.as_deref())?;
+        let kind = opts
+            .kind
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(wot_derived::SymbolKind::parse_str)
+            .transpose()?;
+        let role = match opts.role.as_deref().map(str::trim) {
+            None | Some("") | Some("all") | Some("ALL") => None,
+            Some(other) => Some(wot_derived::SymbolRole::parse_str(other)?),
+        };
+        let eff_limit = opts.limit.unwrap_or(100).clamp(1, 1000);
+        let byte_budget = resolve_v2_byte_budget(opts.byte_budget);
+
+        let r = self.resolve_at(repo, at, c)?;
+        if let Some(n) = r.main_seq {
+            self.fence(repo, n)?;
+        }
+
+        let query_opts = wot_derived::SymbolQueryOptions {
+            query: name.to_owned(),
+            prefix: opts.prefix,
+            kind,
+            role,
+            paths: norm_paths,
+            cursor: opts.cursor.clone(),
+            limit: eff_limit,
+            include_signatures: true,
+        };
+        let can_see = |p: &str| self.can_read(c, repo, p);
+
+        let res = if let Some(ref extra_ov) = opts.overlay
+            && !extra_ov.is_empty()
+        {
+            let merged_ov = resolve_overlay_map(&r.overlay, Some(extra_ov));
+            let synth_id = "__wot_sparse_overlay__";
+            let ov_store =
+                SyntheticWsOverlayStore::new(self.store, synth_id, repo, r.rev, &merged_ov)?;
+            wot_derived::query_symbols_extended(
+                &ov_store,
+                repo,
+                &AtSelector::Ws(synth_id.to_owned()),
+                &query_opts,
+                Some(&can_see),
+                true,
+            )?
+        } else {
+            let sel = self.at_selector(repo, at, &r);
+            wot_derived::query_symbols_extended(
+                self.store,
+                repo,
+                &sel,
+                &query_opts,
+                Some(&can_see),
+                self.read_only,
+            )?
+        };
+
+        let mut symbols = res.symbols;
+        let mut truncated = res.truncated;
+        let mut truncation_reason: Option<String> = truncated.then(|| "limit".to_owned());
+
+        let mut env = build_v2_envelope_base(
+            repo,
+            at,
+            r.rev,
+            &res.index_tier,
+            "ok",
+            byte_budget,
+            truncated,
+            truncation_reason.clone(),
+            res.next_cursor.clone(),
+            None,
+        );
+
+        loop {
+            let next_cursor = truncated.then(|| (offset + symbols.len()).to_string());
+            let next_cmd = next_cursor.as_ref().map(|cur| {
+                if name.is_empty() {
+                    format!("wot symbols --cursor {cur}")
+                } else {
+                    format!("wot symbols {} --cursor {cur}", quote_cmd_hint(name))
+                }
+            });
+            env.insert("truncated".to_owned(), json!(truncated));
+            env.insert("truncation_reason".to_owned(), json!(truncation_reason));
+            env.insert("next_cursor".to_owned(), json!(next_cursor));
+            env.insert("next_cmd".to_owned(), json!(next_cmd));
+            env.insert("symbols".to_owned(), serde_json::to_value(&symbols)?);
+            finalize_v2_envelope(&mut env);
+            let bytes_ret = env
+                .get("bytes_returned")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if bytes_ret <= byte_budget || symbols.is_empty() {
+                break;
+            }
+            let new_len = if symbols.len() > 8 {
+                symbols.len() / 2
+            } else {
+                symbols.len() - 1
+            };
+            symbols.truncate(new_len);
+            truncated = true;
+            truncation_reason = Some("budget".to_owned());
+        }
+
+        Ok(Value::Object(env))
+    }
+
+    /// Ingest compiler-exact `.scip` binary protobuf metadata onto a target revision (mutating op).
+    pub fn symbols_ingest(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        at: &At,
+        scip_bytes: &[u8],
+    ) -> VcsResult<SymbolsIngestReport> {
+        if self.read_only {
+            return Err(VcsError::new(
+                WireErrorCode::GrantDenied,
+                "symbols_ingest is forbidden on a read-only engine",
+            ));
+        }
+        self.check_repo(c, repo)?;
+        if c.grant.rw_prefixes.is_empty() {
+            return Err(VcsError::new(
+                WireErrorCode::GrantDenied,
+                "read-only session grant cannot ingest SCIP symbols",
+            ));
+        }
+        if scip_bytes.is_empty() {
+            return Err(VcsError::invalid(
+                "symbols_ingest requires non-empty SCIP protobuf bytes",
+            ));
+        }
+
+        // Pre-parse and enforce ACL + grant read/write checks on every path BEFORE mutating KV.
+        let parsed = wot_derived::parse_scip_protobuf_ext(scip_bytes)
+            .map_err(|e| VcsError::invalid(format!("invalid SCIP protobuf payload: {e}")))?;
+        let tc = self.tip_config(repo)?;
+        for raw_path in parsed.by_path.keys() {
+            let norm = norm_path(raw_path)?;
+            self.check_read(c, repo, &norm)?;
+            self.check_write(c, repo, &norm, &tc.protected)?;
+        }
+
+        let r = self.resolve_at(repo, at, c)?;
+        let rev_id = r.rev.ok_or_else(|| {
+            VcsError::not_found(format!(
+                "cannot ingest SCIP symbols into empty revision `{at}`"
+            ))
+        })?;
+
+        let _g = self.lock();
+        let rep = wot_derived::ingest_scip_ext_for_rev(self.store, repo, &rev_id, scip_bytes)?;
+        self.audit(
+            "symbols_ingested",
+            Some(repo),
+            c,
+            json!({
+                "rev_id": rev_id,
+                "records_ingested": rep.records_ingested,
+                "files_indexed": rep.files_ingested,
+            }),
+        )?;
+        Ok(SymbolsIngestReport {
+            repo: repo.to_owned(),
+            rev_id,
+            records_ingested: rep.records_ingested,
+            files_indexed: rep.files_ingested,
+        })
+    }
+
+    /// Repository architecture map (`wot inspect --map`) returning the §7.2 deterministic JSON envelope.
+    pub fn map_v2(
+        &self,
+        repo: &str,
+        at: &At,
+        opts: &MapV2Options,
+        c: &SessionContext,
+    ) -> VcsResult<Value> {
+        let norm_paths = opts
+            .paths
+            .as_ref()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| norm_filter_glob(p))
+                    .collect::<VcsResult<Vec<String>>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let depth = opts.depth.unwrap_or(wot_derived::DEFAULT_MAP_DEPTH);
+        if depth == 0 || depth > wot_derived::MAX_TRAVERSAL_DEPTH {
+            return Err(VcsError::new(
+                WireErrorCode::PathInvalid,
+                format!(
+                    "depth {depth} out of bounds (allowed 1..={})\n  Map depth is capped at {} levels.\nRun: wot inspect --map --depth {}",
+                    wot_derived::MAX_TRAVERSAL_DEPTH,
+                    wot_derived::MAX_TRAVERSAL_DEPTH,
+                    wot_derived::MAX_TRAVERSAL_DEPTH
+                ),
+            ));
+        }
+        let detail = opts
+            .detail
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(wot_derived::MapDetail::parse_str)
+            .transpose()?
+            .unwrap_or_default();
+        let budget_tokens = opts
+            .budget_tokens
+            .unwrap_or(wot_derived::DEFAULT_BUDGET_TOKENS)
+            .clamp(128, wot_derived::HARD_MAX_BUDGET_TOKENS);
+        let byte_budget = resolve_v2_byte_budget(opts.byte_budget);
+
+        let r = self.resolve_at(repo, at, c)?;
+        if let Some(n) = r.main_seq {
+            self.fence(repo, n)?;
+        }
+
+        let compare_tree = match opts.compare.as_deref().filter(|s| !s.is_empty()) {
+            Some(cmp_raw) => {
+                let cmp_at: At = cmp_raw.parse()?;
+                let cmp_res = self.resolve_at(repo, &cmp_at, c)?;
+                if let Some(n) = cmp_res.main_seq {
+                    self.fence(repo, n)?;
+                }
+                cmp_res.overlay.base_tree
+            }
+            None => None,
+        };
+
+        let ws_overlay = resolve_overlay_map(&r.overlay, opts.overlay.as_ref());
+        let map_opts = wot_derived::RepoMapOptions {
+            paths: norm_paths,
+            depth,
+            detail,
+            budget_tokens,
+            compare_tree,
+            refresh: !self.read_only && opts.refresh,
+        };
+        let can_see = |p: &str| self.can_read(c, repo, p);
+        let mut res = wot_derived::build_repo_map(
+            self.store,
+            repo,
+            r.overlay.base_tree.as_ref(),
+            &ws_overlay,
+            Some(&can_see),
+            self.read_only,
+            &map_opts,
+        )
+        .map_err(map_depth_or_derived_err_for_map)?;
+
+        let mut env = build_v2_envelope_base(
+            repo,
+            at,
+            r.rev,
+            &res.index_tier,
+            "ok",
+            byte_budget,
+            res.truncated,
+            res.truncation_reason.clone(),
+            None,
+            None,
+        );
+
+        loop {
+            let next_cmd = res
+                .truncated
+                .then(|| "wot inspect --map --detail brief".to_owned());
+            env.insert("truncated".to_owned(), json!(res.truncated));
+            env.insert("truncation_reason".to_owned(), json!(res.truncation_reason));
+            env.insert("next_cmd".to_owned(), json!(next_cmd));
+            env.insert("graph_indexed".to_owned(), json!(res.graph_indexed));
+            env.insert("total_files".to_owned(), json!(res.total_files));
+            env.insert("packages".to_owned(), serde_json::to_value(&res.packages)?);
+            env.insert(
+                "directories".to_owned(),
+                serde_json::to_value(&res.directories)?,
+            );
+            env.insert("hubs".to_owned(), serde_json::to_value(&res.hubs)?);
+            env.insert("owners".to_owned(), serde_json::to_value(&res.owners)?);
+            env.insert("checks".to_owned(), serde_json::to_value(&res.checks)?);
+            env.insert(
+                "compare_diff".to_owned(),
+                serde_json::to_value(&res.compare)?,
+            );
+            env.insert("tokens_approx".to_owned(), json!(res.tokens_approx));
+            finalize_v2_envelope(&mut env);
+
+            let bytes_ret = env
+                .get("bytes_returned")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if bytes_ret <= byte_budget {
+                break;
+            }
+            res.truncated = true;
+            res.truncation_reason = Some("budget".to_owned());
+            if !res.hubs.is_empty() {
+                res.hubs.truncate(res.hubs.len() / 2);
+            } else if !res.directories.is_empty() {
+                res.directories.truncate(res.directories.len() / 2);
+            } else if !res.packages.is_empty() {
+                res.packages.truncate(res.packages.len() / 2);
+            } else if !res.owners.is_empty() {
+                res.owners.truncate(res.owners.len() / 2);
+            } else if !res.checks.is_empty() {
+                res.checks.truncate(res.checks.len() / 2);
+            } else {
+                break;
+            }
+        }
+
+        Ok(Value::Object(env))
+    }
+
+    /// Blast-radius and shortest-path traversal (`wot inspect --impact`) returning the §7.2 JSON envelope.
+    pub fn impact_v2(
+        &self,
+        repo: &str,
+        at: &At,
+        opts: &ImpactV2Options,
+        c: &SessionContext,
+    ) -> VcsResult<Value> {
+        let norm_paths: Vec<String> = opts
+            .paths
+            .iter()
+            .map(|p| norm_filter_glob(p))
+            .collect::<VcsResult<Vec<String>>>()?;
+        if opts.from.is_some() != opts.to.is_some() {
+            return Err(VcsError::new(
+                WireErrorCode::PathInvalid,
+                "both `from` and `to` must be specified for shortest-path impact queries\n  Provide both start and destination targets.\nRun: wot inspect --impact --from <TARGET> --to <TARGET>",
+            ));
+        }
+        let depth = opts.depth.unwrap_or(wot_derived::DEFAULT_IMPACT_DEPTH);
+        if depth == 0 || depth > wot_derived::MAX_TRAVERSAL_DEPTH {
+            return Err(VcsError::new(
+                WireErrorCode::PathInvalid,
+                format!(
+                    "depth {depth} out of bounds (allowed 1..={})\n  Impact traversal depth is capped at {} hops.\nRun: wot inspect --impact --depth {}",
+                    wot_derived::MAX_TRAVERSAL_DEPTH,
+                    wot_derived::MAX_TRAVERSAL_DEPTH,
+                    wot_derived::MAX_TRAVERSAL_DEPTH
+                ),
+            ));
+        }
+        let direction = opts
+            .direction
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(wot_derived::ImpactDirection::parse_str)
+            .transpose()?
+            .unwrap_or_default();
+        let max_nodes = opts
+            .limit
+            .unwrap_or(wot_derived::DEFAULT_MAX_NODES)
+            .clamp(1, wot_derived::HARD_MAX_NODES);
+        let budget_tokens = opts
+            .budget_tokens
+            .unwrap_or(wot_derived::DEFAULT_BUDGET_TOKENS)
+            .clamp(128, wot_derived::HARD_MAX_BUDGET_TOKENS);
+        let byte_budget = resolve_v2_byte_budget(opts.byte_budget);
+
+        let r = self.resolve_at(repo, at, c)?;
+        if let Some(n) = r.main_seq {
+            self.fence(repo, n)?;
+        }
+
+        let ws_overlay = resolve_overlay_map(&r.overlay, opts.overlay.as_ref());
+
+        // Resolve parent tree for default diff targeting without ever mutating `self.store`:
+        // - Dirty `@`/workspace with no open change compares `(base_tree + overlay)` against `base_tree`.
+        // - `main@seq` (with `seq > 1`) compares against `main@(seq-1)`.
+        // - Open changes / revs / workspaces attached to a change compare against first parent's tree.
+        let parent_tree = if !ws_overlay.is_empty() && r.change_id.is_none() {
+            r.overlay.base_tree
+        } else if let Some(seq) = r.main_seq
+            && seq > 1
+        {
+            main_entry(self.store, repo, seq - 1)?.map(|e| e.tree)
+        } else if let Some(rev_id) = r.rev {
+            self.parent_tree_opt(&self.rev(&rev_id)?)?
+        } else {
+            None
+        };
+
+        let impact_opts = wot_derived::ImpactOptions {
+            symbols: opts.symbols.clone(),
+            paths: norm_paths,
+            from: opts.from.clone(),
+            to: opts.to.clone(),
+            direction,
+            depth,
+            max_nodes,
+            budget_tokens,
+            include_heuristic: opts.include_heuristic,
+            cold_index: opts.cold_index,
+            deadline_ms: None,
+            cursor: opts.cursor.clone(),
+            parent_tree,
+        };
+        let can_see = |p: &str| self.can_read(c, repo, p);
+        let mut res = wot_derived::compute_impact(
+            self.store,
+            repo,
+            r.rev.as_ref(),
+            r.overlay.base_tree.as_ref(),
+            &ws_overlay,
+            Some(&can_see),
+            self.read_only,
+            &impact_opts,
+        )
+        .map_err(map_depth_or_derived_err_for_impact)?;
+
+        // Fuse ACL-filtered open-change radar warnings for unique visible impacted paths.
+        let impacted_paths: Vec<String> = res
+            .nodes
+            .iter()
+            .map(|n| n.path.as_str())
+            .filter(|p| !p.is_empty() && self.can_read(c, repo, p))
+            .collect::<BTreeSet<_>>()
             .into_iter()
-            .filter(|s| c.grant.allows_read(repo, &s.path))
-            .collect())
+            .map(str::to_owned)
+            .collect();
+        let radar_warnings = if impacted_paths.is_empty() {
+            Vec::new()
+        } else {
+            self.radar(c, repo, &impacted_paths).unwrap_or_default()
+        };
+
+        let mut env = build_v2_envelope_base(
+            repo,
+            at,
+            r.rev,
+            &res.index_tier,
+            "ok",
+            byte_budget,
+            res.truncated,
+            res.truncation_reason.clone(),
+            res.next_cursor.clone(),
+            None,
+        );
+
+        loop {
+            let next_cmd = res.truncated.then(|| {
+                if let Some(ref cur) = res.next_cursor {
+                    format!("wot inspect --impact --depth {} --cursor {cur}", depth.min(2))
+                } else {
+                    format!("wot inspect --impact --depth {}", depth.min(2))
+                }
+            });
+            env.insert("truncated".to_owned(), json!(res.truncated));
+            env.insert("truncation_reason".to_owned(), json!(res.truncation_reason));
+            env.insert("next_cursor".to_owned(), json!(res.next_cursor));
+            env.insert("next_cmd".to_owned(), json!(next_cmd));
+            env.insert("seeds".to_owned(), serde_json::to_value(&res.seeds)?);
+            env.insert("nodes".to_owned(), serde_json::to_value(&res.nodes)?);
+            env.insert("edges".to_owned(), serde_json::to_value(&res.edges)?);
+            env.insert("paths_found".to_owned(), serde_json::to_value(&res.paths)?);
+            env.insert(
+                "affected_packages".to_owned(),
+                serde_json::to_value(&res.affected_packages)?,
+            );
+            env.insert(
+                "affected_checks".to_owned(),
+                serde_json::to_value(&res.affected_checks)?,
+            );
+            env.insert("owners".to_owned(), serde_json::to_value(&res.affected_owners)?);
+            env.insert(
+                "radar_warnings".to_owned(),
+                serde_json::to_value(&radar_warnings)?,
+            );
+            env.insert(
+                "suppressed_ambiguous_count".to_owned(),
+                json!(res.suppressed_ambiguous_count),
+            );
+            env.insert("hub_dampened".to_owned(), json!(res.hub_dampened_nodes > 0));
+            env.insert("hub_dampened_nodes".to_owned(), json!(res.hub_dampened_nodes));
+            env.insert("tokens_approx".to_owned(), json!(res.tokens_approx));
+            finalize_v2_envelope(&mut env);
+
+            let bytes_ret = env
+                .get("bytes_returned")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            if bytes_ret <= byte_budget {
+                break;
+            }
+            res.truncated = true;
+            res.truncation_reason = Some("budget".to_owned());
+            let min_keep = res.seeds.len().max(1);
+            if res.nodes.len() > min_keep {
+                let target = (res.nodes.len() / 2).max(min_keep);
+                res.nodes.truncate(target);
+                let kept = res.nodes.len();
+                res.edges.retain(|e| e.from < kept && e.to < kept);
+                res.paths
+                    .retain(|p| p.node_indices.iter().all(|&ni| ni < kept));
+                res.next_cursor = Some(format!("nodes:{kept}"));
+            } else if !res.edges.is_empty() {
+                res.edges.truncate(res.edges.len() / 2);
+            } else {
+                break;
+            }
+        }
+
+        Ok(Value::Object(env))
+    }
+}
+
+fn resolve_v2_byte_budget(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(DEFAULT_V2_BYTE_BUDGET)
+        .clamp(1, MAX_V2_BYTE_BUDGET)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_v2_envelope_base(
+    repo: &str,
+    at: &At,
+    rev_id: Option<ObjectId>,
+    index_tier: &str,
+    radar_status: &str,
+    byte_budget: usize,
+    truncated: bool,
+    truncation_reason: Option<String>,
+    next_cursor: Option<String>,
+    next_cmd: Option<String>,
+) -> serde_json::Map<String, Value> {
+    let mut m = serde_json::Map::new();
+    m.insert("schema_version".to_owned(), json!(1u32));
+    m.insert("repo".to_owned(), json!(repo));
+    m.insert(
+        "at".to_owned(),
+        json!({
+            "selector": at.to_string(),
+            "rev_id": rev_id,
+        }),
+    );
+    m.insert("coverage".to_owned(), json!("full"));
+    m.insert("unmounted_prefixes".to_owned(), json!([]));
+    m.insert("index_tier".to_owned(), json!(index_tier));
+    m.insert("radar_status".to_owned(), json!(radar_status));
+    m.insert("byte_budget".to_owned(), json!(byte_budget));
+    m.insert("bytes_returned".to_owned(), json!(0u64));
+    m.insert("truncated".to_owned(), json!(truncated));
+    m.insert("truncation_reason".to_owned(), json!(truncation_reason));
+    m.insert("next_cursor".to_owned(), json!(next_cursor));
+    m.insert("next_cmd".to_owned(), json!(next_cmd));
+    m
+}
+
+fn finalize_v2_envelope(obj: &mut serde_json::Map<String, Value>) {
+    obj.insert("bytes_returned".to_owned(), json!(0u64));
+    let mut len = serde_json::to_string(&Value::Object(obj.clone()))
+        .map(|s| s.len() as u64)
+        .unwrap_or(0);
+    for _ in 0..3 {
+        obj.insert("bytes_returned".to_owned(), json!(len));
+        let next = serde_json::to_string(&Value::Object(obj.clone()))
+            .map(|s| s.len() as u64)
+            .unwrap_or(len);
+        if next == len {
+            break;
+        }
+        len = next;
+    }
+}
+
+fn parse_offset_cursor(cursor: Option<&str>) -> VcsResult<usize> {
+    match cursor.map(str::trim) {
+        None | Some("") => Ok(0),
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| VcsError::invalid(format!("invalid pagination cursor `{raw}`"))),
+    }
+}
+
+fn quote_cmd_hint(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':'))
+        && !s.is_empty()
+    {
+        s.to_owned()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn map_depth_or_derived_err_for_map(err: wot_derived::DerivedError) -> VcsError {
+    match err {
+        wot_derived::DerivedError::LimitExceeded(msg) => VcsError::new(
+            WireErrorCode::PathInvalid,
+            format!(
+                "{msg}\n  Map depth is capped at {} levels.\nRun: wot inspect --map --depth {}",
+                wot_derived::MAX_TRAVERSAL_DEPTH,
+                wot_derived::MAX_TRAVERSAL_DEPTH
+            ),
+        ),
+        other => VcsError::from(other),
+    }
+}
+
+fn map_depth_or_derived_err_for_impact(err: wot_derived::DerivedError) -> VcsError {
+    match err {
+        wot_derived::DerivedError::LimitExceeded(msg) => VcsError::new(
+            WireErrorCode::PathInvalid,
+            format!(
+                "{msg}\n  Impact traversal depth is capped at {} hops.\nRun: wot inspect --impact --depth {}",
+                wot_derived::MAX_TRAVERSAL_DEPTH,
+                wot_derived::MAX_TRAVERSAL_DEPTH
+            ),
+        ),
+        other => VcsError::from(other),
+    }
+}
+
+fn resolve_overlay_map(
+    ro: &ReadOnlyOverlay,
+    extra: Option<&BTreeMap<String, Option<wot_derived::WsOverlayFile>>>,
+) -> BTreeMap<String, Option<wot_derived::WsOverlayFile>> {
+    let mut out = BTreeMap::new();
+    for (path, entry_opt) in &ro.entries {
+        let converted = entry_opt.as_ref().map(|entry| match &entry.payload {
+            OverlayPayload::StoredBlob { id, .. } => wot_derived::WsOverlayFile::Blob {
+                kind: entry.kind,
+                blob_id: *id,
+            },
+            OverlayPayload::InlineBytes(bytes) => wot_derived::WsOverlayFile::Inline {
+                kind: entry.kind,
+                bytes: bytes.clone(),
+            },
+        });
+        out.insert(path.clone(), converted);
+    }
+    if let Some(ext) = extra {
+        for (path, entry_opt) in ext {
+            out.insert(path.clone(), entry_opt.clone());
+        }
+    }
+    out
+}
+
+fn overlay_map_to_search_delta(
+    store: &dyn StoreBackend,
+    overlay: &BTreeMap<String, Option<wot_derived::WsOverlayFile>>,
+) -> VcsResult<wot_search::OverlayDelta> {
+    let mut delta = wot_search::OverlayDelta::new();
+    for (path, entry_opt) in overlay {
+        match entry_opt {
+            None => {
+                delta.remove(path.clone());
+            }
+            Some(wot_derived::WsOverlayFile::Blob { blob_id, .. }) => {
+                if store.is_purged(blob_id)? {
+                    delta.remove(path.clone());
+                } else {
+                    delta.upsert_blob(store, path.clone(), *blob_id)?;
+                }
+            }
+            Some(wot_derived::WsOverlayFile::Inline { bytes, .. }) => {
+                delta.upsert_bytes(path.clone(), bytes);
+            }
+        }
+    }
+    Ok(delta)
+}
+
+fn parse_inline_overlay_arg(
+    args: &Value,
+) -> VcsResult<Option<BTreeMap<String, Option<wot_derived::WsOverlayFile>>>> {
+    let Some(raw) = args.get("overlay") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let mut out = BTreeMap::new();
+    match raw {
+        Value::Object(map) => {
+            for (raw_path, val) in map {
+                let path = norm_path(raw_path)?;
+                out.insert(path, parse_overlay_value(val)?);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let raw_path = item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| VcsError::invalid("overlay array item missing `path`"))?;
+                let path = norm_path(raw_path)?;
+                out.insert(path, parse_overlay_value(item)?);
+            }
+        }
+        _ => {
+            return Err(VcsError::invalid(
+                "`overlay` must be a JSON object or array",
+            ));
+        }
+    }
+    Ok(Some(out))
+}
+
+fn parse_overlay_value(val: &Value) -> VcsResult<Option<wot_derived::WsOverlayFile>> {
+    match val {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(wot_derived::WsOverlayFile::Inline {
+            kind: EntryKind::File,
+            bytes: text.as_bytes().to_vec(),
+        })),
+        Value::Object(obj) => {
+            if obj.get("deleted").and_then(Value::as_bool) == Some(true) {
+                return Ok(None);
+            }
+            let kind = if obj.get("executable").and_then(Value::as_bool) == Some(true) {
+                EntryKind::Exec
+            } else {
+                EntryKind::File
+            };
+            if let Some(b64) = obj.get("content_b64").and_then(Value::as_str) {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|_| VcsError::invalid("invalid base64 in overlay `content_b64`"))?;
+                return Ok(Some(wot_derived::WsOverlayFile::Inline { kind, bytes }));
+            }
+            if let Some(text) = obj
+                .get("content")
+                .or_else(|| obj.get("text"))
+                .and_then(Value::as_str)
+            {
+                return Ok(Some(wot_derived::WsOverlayFile::Inline {
+                    kind,
+                    bytes: text.as_bytes().to_vec(),
+                }));
+            }
+            if let Some(bid_val) = obj.get("blob_id") {
+                let blob_id: ObjectId = serde_json::from_value(bid_val.clone())?;
+                return Ok(Some(wot_derived::WsOverlayFile::Blob { kind, blob_id }));
+            }
+            Err(VcsError::invalid(
+                "overlay entry requires `deleted: true`, `content`, `content_b64`, or `blob_id`",
+            ))
+        }
+        _ => Err(VcsError::invalid(
+            "overlay entry must be null, string, or object",
+        )),
     }
 }
 
@@ -1790,6 +3546,125 @@ fn norm_filter_path(path: &str) -> VcsResult<String> {
         path
     };
     Ok(validate_strict_api_path(trimmed, false)?)
+}
+
+/// Validate a repository-relative filter glob or literal prefix (`search.paths`), keeping strict
+/// rejection of leading `/`, `\`, Windows drive prefixes, NUL/control characters, `.` / `..`
+/// traversal segments, `.git`/`.wot-ws` sentinels, and malformed `globset` syntax (`PathInvalid`).
+pub fn norm_filter_glob(pattern: &str) -> VcsResult<String> {
+    if pattern.contains('\0')
+        || pattern
+            .chars()
+            .any(|ch| (ch as u32) < 0x20 || ch == '\x7f')
+    {
+        return Err(VcsError::invalid(
+            "control characters and NUL bytes are forbidden in path filters",
+        ));
+    }
+    let bytes = pattern.as_bytes();
+    if pattern.starts_with('/')
+        || pattern.contains('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return Err(VcsError::invalid(format!(
+            "invalid path filter `{pattern}`: leading `/`, backslashes, and drive prefixes are forbidden"
+        )));
+    }
+    if pattern.is_empty() {
+        return Ok(String::new());
+    }
+    let trimmed = if pattern.len() > 1 && pattern.ends_with('/') {
+        &pattern[..pattern.len() - 1]
+    } else {
+        pattern
+    };
+    if trimmed.is_empty() || trimmed.ends_with('/') || trimmed.contains("//") {
+        return Err(VcsError::invalid(format!(
+            "invalid path filter `{pattern}`: empty path segments are forbidden"
+        )));
+    }
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(VcsError::invalid(format!(
+                "invalid path filter `{pattern}`: `.` and `..` segments are forbidden"
+            )));
+        }
+        if seg
+            .split(['{', '}', ','])
+            .any(|sub| sub == ".." || sub == ".")
+        {
+            return Err(VcsError::invalid(format!(
+                "invalid path filter `{pattern}`: `.` and `..` traversal in brace groups is forbidden"
+            )));
+        }
+        if is_forbidden_git_component(seg) || is_forbidden_wot_ws_component(seg) {
+            return Err(VcsError::invalid(format!(
+                "invalid path filter `{pattern}`: forbidden sentinel component `{seg}`"
+            )));
+        }
+    }
+    let _ = Glob::new(trimmed)
+        .and_then(|_| GlobBuilder::new(trimmed).literal_separator(true).build())
+        .map_err(|e| VcsError::invalid(format!("invalid path filter glob `{pattern}`: {e}")))?;
+    Ok(trimmed.to_owned())
+}
+
+struct FilterGlobMatcher {
+    match_all: bool,
+    prefixes: Vec<String>,
+    globset: Option<globset::GlobSet>,
+}
+
+impl FilterGlobMatcher {
+    fn compile(patterns: &[String]) -> VcsResult<Self> {
+        let mut match_all = false;
+        let mut prefixes = Vec::new();
+        let mut glob_builder = GlobSetBuilder::new();
+        let mut has_globs = false;
+        for pat in patterns {
+            if pat.is_empty() {
+                match_all = true;
+            } else if pat.contains(['*', '?', '[', '{']) {
+                let g = GlobBuilder::new(pat)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|e| {
+                        VcsError::invalid(format!("invalid path filter glob `{pat}`: {e}"))
+                    })?;
+                glob_builder.add(g);
+                has_globs = true;
+            } else {
+                prefixes.push(pat.clone());
+            }
+        }
+        let globset = if has_globs {
+            Some(
+                glob_builder
+                    .build()
+                    .map_err(|e| VcsError::invalid(format!("globset build failed: {e}")))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            match_all,
+            prefixes,
+            globset,
+        })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        if self.match_all {
+            return true;
+        }
+        let norm = path.trim_matches('/');
+        self.prefixes.iter().any(|pfx| {
+            norm == pfx
+                || (norm.len() > pfx.len()
+                    && norm.starts_with(pfx.as_str())
+                    && norm.as_bytes()[pfx.len()] == b'/')
+        }) || self.globset.as_ref().is_some_and(|gs| gs.is_match(norm))
+    }
 }
 
 fn count_overlapping(hay: &[u8], needle: &[u8]) -> usize {
@@ -2230,7 +4105,7 @@ impl WotVcsEngine<'_> {
     pub fn change_create(&self, c: &SessionContext, repo: &str, ws_id: &str, description: &str, base: Option<&At>) -> VcsResult<ChangeWrite> {
         self.check_repo(c, repo)?;
         let _g = self.lock();
-        let r = self.resolve_at(repo, base.unwrap_or(&At::MainTip), c)?;
+        let r = self.resolve_at_mut(repo, base.unwrap_or(&At::MainTip), c)?;
         let cid = ChangeId::new_v7();
         let rev = self.build_rev(
             r.tree,
@@ -2312,7 +4187,7 @@ impl WotVcsEngine<'_> {
                 format!("change moved: expected {expected_rev}, it is now at {tip}"),
             ));
         }
-        let ws = self.resolve_ws(repo, ws_id)?;
+        let ws = self.resolve_ws_mut(repo, ws_id)?;
         let delta = compute_changed_entries(self.store, tip_rev.tree, ws.tree)?;
         self.check_changed_writable(c, repo, &delta, &tc.protected)?;
         if delta.is_empty() {
@@ -3407,35 +5282,123 @@ impl WotVcsEngine<'_> {
         }
     }
 
-    /// `check(repo, change_id, affected=true)`.
-    pub fn check(&self, c: &SessionContext, repo: &str, cid: &ChangeId, affected: bool) -> VcsResult<CheckRunView> {
+    fn plan_affected_internal(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        cid: &ChangeId,
+        affected: bool,
+    ) -> VcsResult<(AffectedCheckPlan, Option<PackageGraph>, ObjectId, ObjectId)> {
         self.check_repo(c, repo)?;
         let (_, tip) = self.change_tip(repo, cid)?;
         let tip_rev = self.rev(&tip)?;
         let (tip_seq, checks) = self.ratified_checks(repo)?;
-        let main_tree = match main_tip(self.store, repo)? {
-            Some((_, e)) => e.tree,
-            None => self.empty_tree()?,
-        };
-        let parent_tree = self.parent_tree(&tip_rev)?;
-        let changed = changed_paths(&compute_changed_entries(self.store, parent_tree, tip_rev.tree)?);
-        let target_graph = PackageGraph::build_from_tree(self.store, &tip_rev.tree).ok();
-        let selected: Vec<CheckSpec> = match (&target_graph, affected) {
-            (Some(tg), true) => {
-                let base_graph = PackageGraph::build_from_tree(self.store, &main_tree).ok();
-                compute_affected_checks(base_graph.as_ref(), tg, &checks, &changed)
-                    .map(|p| p.affected_checks)
-                    .unwrap_or_else(|_| checks.clone())
+        let main_tree = main_tip(self.store, repo)?.map(|(_, e)| e.tree);
+
+        let changed = match self.parent_tree_opt(&tip_rev)? {
+            Some(parent_tree) => {
+                changed_paths(&compute_changed_entries(self.store, parent_tree, tip_rev.tree)?)
             }
-            _ => checks.clone(),
+            None => {
+                let (empty_id, empty_ov) = self.empty_tree_readonly()?;
+                let overlays = [&empty_ov];
+                let view_store = OverlayReadStore::new(self.store, &overlays);
+                changed_paths(&compute_changed_entries(&view_store, empty_id, tip_rev.tree)?)
+            }
         };
+
+        let target_graph = PackageGraph::build_from_tree(self.store, &tip_rev.tree).ok();
+        let (selected, raw_affected_packages): (Vec<CheckSpec>, Vec<String>) =
+            match (&target_graph, affected) {
+                (Some(tg), true) => {
+                    let base_graph = main_tree
+                        .as_ref()
+                        .and_then(|mt| PackageGraph::build_from_tree(self.store, mt).ok());
+                    match compute_affected_checks(base_graph.as_ref(), tg, &checks, &changed) {
+                        Ok(plan) => (
+                            plan.affected_checks,
+                            plan.affected_package_ids.into_iter().collect(),
+                        ),
+                        Err(_) => (
+                            checks.clone(),
+                            tg.packages.keys().cloned().collect(),
+                        ),
+                    }
+                }
+                (Some(tg), false) => (checks.clone(), tg.packages.keys().cloned().collect()),
+                (None, _) => (checks.clone(), Vec::new()),
+            };
+
+        let visible_changed_paths: Vec<String> = changed
+            .into_iter()
+            .filter(|p| self.can_read(c, repo, p))
+            .collect();
+        let visible_packages: Vec<String> = raw_affected_packages
+            .into_iter()
+            .filter(|pid| {
+                target_graph
+                    .as_ref()
+                    .and_then(|tg| tg.packages.get(pid))
+                    .is_none_or(|pkg| self.can_read(c, repo, &pkg.manifest_path))
+            })
+            .collect();
+        let visible_checks: Vec<CheckSpec> = selected
+            .iter()
+            .filter(|ch| self.can_read(c, repo, &format!(".wot/checks/{}.toml", ch.name)))
+            .cloned()
+            .collect();
+        let affected_targets: Vec<String> = visible_checks.iter().map(|ch| ch.name.clone()).collect();
+
+        let plan = AffectedCheckPlan {
+            change_id: cid_str(cid),
+            rev_id: tip,
+            ratified_at_main_seq: tip_seq,
+            affected,
+            dry_run: true,
+            changed_paths: visible_changed_paths,
+            affected_packages: visible_packages,
+            affected_targets,
+            checks: visible_checks,
+            passed: true,
+            ran: false,
+        };
+        Ok((plan, target_graph, tip_rev.tree, tip))
+    }
+
+    /// Preview affected packages and ratified checks without executing commands or mutating `store`.
+    pub fn plan_affected(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        cid: &ChangeId,
+        affected: bool,
+    ) -> VcsResult<AffectedCheckPlan> {
+        Ok(self.plan_affected_internal(c, repo, cid, affected)?.0)
+    }
+
+    /// Strictly non-mutating dry-run variant of [`Self::check`].
+    pub fn check_dry_run(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        cid: &ChangeId,
+        affected: bool,
+    ) -> VcsResult<AffectedCheckPlan> {
+        self.plan_affected(c, repo, cid, affected)
+    }
+
+    /// `check(repo, change_id, affected=true)`.
+    pub fn check(&self, c: &SessionContext, repo: &str, cid: &ChangeId, affected: bool) -> VcsResult<CheckRunView> {
+        let (plan, target_graph, tip_tree, tip) = self.plan_affected_internal(c, repo, cid, affected)?;
+        let selected = &plan.checks;
+        let tip_seq = plan.ratified_at_main_seq;
         let mut outcomes = Vec::new();
         let mut ran = self.checks.is_some();
-        for check in &selected {
+        for check in selected {
             let input_root = target_graph
                 .as_ref()
-                .and_then(|g| compute_minimal_input_root(self.store, &tip_rev.tree, g, check).ok())
-                .unwrap_or(tip_rev.tree);
+                .and_then(|g| compute_minimal_input_root(self.store, &tip_tree, g, check).ok())
+                .unwrap_or(tip_tree);
             match &self.checks {
                 Some(exec) => outcomes.push(exec.run_check(repo, check, &input_root, &tip)?),
                 None => {
@@ -4123,14 +6086,16 @@ impl WotVcsEngine<'_> {
             "search" => {
                 let repo = req_str(&args, "repo")?;
                 let regex = req_str(&args, "regex")?;
-                let at: At = req_from(&args, "at")?;
-                let paths: Option<Vec<String>> = opt_from(&args, "paths")?;
-                let limit: Option<usize> = opt_from(&args, "limit")?;
-                let out = self.search_bounded(repo, regex, &at, paths.as_deref(), limit, c)?;
-                Ok(ApiReply::json(json!({
-                    "hits": out.hits,
-                    "truncated": out.truncated,
-                })))
+                let at: At = opt_from(&args, "at")?.unwrap_or(At::MainTip);
+                let opts = SearchV2Options {
+                    fixed_strings: opt_from(&args, "fixed_strings")?.unwrap_or(false),
+                    paths: opt_from(&args, "paths")?,
+                    limit: opt_from(&args, "limit")?,
+                    cursor: opt_from(&args, "cursor")?,
+                    byte_budget: opt_from(&args, "byte_budget")?,
+                    overlay: parse_inline_overlay_arg(&args)?,
+                };
+                Ok(ApiReply::json(self.search_v2(repo, regex, &at, &opts, c)?))
             }
             "findings" => {
                 let repo = req_str(&args, "repo")?;
@@ -4140,9 +6105,74 @@ impl WotVcsEngine<'_> {
             }
             "symbols" => {
                 let repo = req_str(&args, "repo")?;
-                let name = req_str(&args, "name")?;
-                let at: At = req_from(&args, "at")?;
-                Ok(ApiReply::json(json!({"symbols": self.symbols(repo, name, &at, c)?})))
+                let name = opt_str(&args, "name").unwrap_or("");
+                let at: At = opt_from(&args, "at")?.unwrap_or(At::MainTip);
+                let opts = SymbolsV2Options {
+                    prefix: opt_from(&args, "prefix")?.unwrap_or(false),
+                    kind: opt_from(&args, "kind")?,
+                    role: opt_from(&args, "role")?,
+                    paths: opt_from(&args, "paths")?,
+                    limit: opt_from(&args, "limit")?,
+                    cursor: opt_from(&args, "cursor")?,
+                    byte_budget: opt_from(&args, "byte_budget")?,
+                    overlay: parse_inline_overlay_arg(&args)?,
+                };
+                Ok(ApiReply::json(self.symbols_v2(repo, name, &at, &opts, c)?))
+            }
+            "symbols_ingest" => {
+                let repo = req_str(&args, "repo")?;
+                let at: At = opt_from(&args, "at")?.unwrap_or(At::MainTip);
+                let decoded;
+                let scip_bytes = if !payload.is_empty() {
+                    payload
+                } else if let Some(b64) = opt_from::<String>(&args, "scip_b64")? {
+                    decoded = base64::engine::general_purpose::STANDARD
+                        .decode(b64.as_bytes())
+                        .map_err(|_| VcsError::invalid("invalid base64 in `scip_b64`"))?;
+                    decoded.as_slice()
+                } else {
+                    return Err(VcsError::invalid(
+                        "symbols_ingest requires raw payload bytes or `scip_b64`",
+                    ));
+                };
+                Ok(ApiReply::json(serde_json::to_value(
+                    self.symbols_ingest(c, repo, &at, scip_bytes)?,
+                )?))
+            }
+            "map" => {
+                let repo = req_str(&args, "repo")?;
+                let at: At = opt_from(&args, "at")?.unwrap_or(At::MainTip);
+                let opts = MapV2Options {
+                    paths: opt_from(&args, "paths")?,
+                    depth: opt_from(&args, "depth")?,
+                    detail: opt_from(&args, "detail")?,
+                    budget_tokens: opt_from(&args, "budget_tokens")?,
+                    byte_budget: opt_from(&args, "byte_budget")?,
+                    compare: opt_from(&args, "compare")?,
+                    refresh: opt_from(&args, "refresh")?.unwrap_or(false),
+                    overlay: parse_inline_overlay_arg(&args)?,
+                };
+                Ok(ApiReply::json(self.map_v2(repo, &at, &opts, c)?))
+            }
+            "impact" => {
+                let repo = req_str(&args, "repo")?;
+                let at: At = opt_from(&args, "at")?.unwrap_or(At::MainTip);
+                let opts = ImpactV2Options {
+                    symbols: opt_from(&args, "symbols")?.unwrap_or_default(),
+                    paths: opt_from(&args, "paths")?.unwrap_or_default(),
+                    from: opt_from(&args, "from")?,
+                    to: opt_from(&args, "to")?,
+                    direction: opt_from(&args, "direction")?,
+                    depth: opt_from(&args, "depth")?,
+                    limit: opt_from(&args, "limit")?,
+                    cursor: opt_from(&args, "cursor")?,
+                    budget_tokens: opt_from(&args, "budget_tokens")?,
+                    byte_budget: opt_from(&args, "byte_budget")?,
+                    include_heuristic: opt_from(&args, "include_heuristic")?.unwrap_or(false),
+                    cold_index: opt_from(&args, "cold_index")?.unwrap_or(false),
+                    overlay: parse_inline_overlay_arg(&args)?,
+                };
+                Ok(ApiReply::json(self.impact_v2(repo, &at, &opts, c)?))
             }
             "commit" => {
                 let repo = req_str(&args, "repo")?.to_owned();
@@ -4352,9 +6382,16 @@ impl WotVcsEngine<'_> {
                 let repo = req_str(&args, "repo")?;
                 let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
                 let affected = opt_from(&args, "affected")?.unwrap_or(true);
-                Ok(ApiReply::json(serde_json::to_value(
-                    self.check(c, repo, &cid, affected)?,
-                )?))
+                let dry_run = opt_from(&args, "dry_run")?.unwrap_or(false);
+                if dry_run {
+                    Ok(ApiReply::json(serde_json::to_value(
+                        self.check_dry_run(c, repo, &cid, affected)?,
+                    )?))
+                } else {
+                    Ok(ApiReply::json(serde_json::to_value(
+                        self.check(c, repo, &cid, affected)?,
+                    )?))
+                }
             }
             "submit" => {
                 let repo = req_str(&args, "repo")?;

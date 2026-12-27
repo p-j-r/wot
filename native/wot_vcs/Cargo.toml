@@ -16,6 +16,7 @@ wot_derived.workspace = true
 base64.workspace = true
 blake3.workspace = true
 ed25519-dalek.workspace = true
+globset.workspace = true
 hex.workspace = true
 rand.workspace = true
 regex.workspace = true

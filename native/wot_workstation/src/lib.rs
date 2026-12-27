@@ -82,8 +82,9 @@ pub use ws_sync::{
     RecoverApplyReport, RecoverCandidate, RemoteBrain, StatusFileEntry, SyncDryRunReport,
     SyncReport, SyncRequest, TlsBrainClient, TlsBrainServer, WorkstationStatusReport,
     drop_change_with_brain, drop_change_with_opts, list_conflict_items, list_split_items,
-    open_workspace_plain, preview_redo_workspace, preview_undo_workspace, recover_list,
-    recover_revision, resolve_ref_for_ws, split_change_with_contents, sync_workspace_with_opts,
+    open_workspace_plain, plan_affected_local, preview_redo_workspace, preview_undo_workspace,
+    recover_list, recover_revision, resolve_ref_for_ws, split_change_with_contents,
+    sync_workspace_with_opts,
 };
 
 /// Boxed `Send` future for async [`RemoteBrain`] trait methods.

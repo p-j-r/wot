@@ -9,7 +9,7 @@ use crate::errors::WireErrorCode;
 use crate::ops::WIRE_PROTOCOL_VERSION;
 
 /// Schema release version tag embedded in IR, JSON Schema, and TypeScript SDK.
-pub const API_SCHEMA_VERSION: &str = "wot-api-0.4.0";
+pub const API_SCHEMA_VERSION: &str = "wot-api-0.5.0";
 
 /// Hard upper bound on sub-requests inside one `POST /api/v1/batch`.
 pub const MAX_BATCH_ITEMS: usize = 16;
@@ -371,12 +371,47 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::Shared,
-            &["hits", "truncated", "next_cursor"],
-            &["hits", "truncated", "next_cursor", "indexed"],
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "hits",
+                "total_hits",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+                "indexed",
+            ],
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "hits",
+                "total_hits",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+                "indexed",
+            ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
-                p("regex", true, RpcParamKind::String, "Bounded regex pattern"),
+                p("regex", true, RpcParamKind::String, "Bounded regex or literal search pattern"),
                 p("at", true, RpcParamKind::AtSelector, "Target selector"),
+                p("fixed_strings", false, RpcParamKind::Boolean, "Treat pattern as a literal fixed string"),
                 p("paths", false, RpcParamKind::StringArray, "Optional path globs"),
                 p("cursor", false, RpcParamKind::String, "Opaque hit cursor"),
                 p("limit", false, RpcParamKind::Integer, "Max matches returned"),
@@ -389,17 +424,183 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::Shared,
-            &["symbols", "next_cursor"],
-            &["symbols", "next_cursor"],
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "symbols",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+            ],
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "symbols",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+            ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
-                p("name", true, RpcParamKind::String, "Symbol prefix/query"),
+                p("name", true, RpcParamKind::String, "Symbol exact name or prefix query"),
                 p("at", true, RpcParamKind::AtSelector, "Target selector"),
+                p("prefix", false, RpcParamKind::Boolean, "Match symbols by prefix instead of exact name"),
                 p("kind", false, RpcParamKind::String, "Optional symbol kind filter"),
+                p("role", false, RpcParamKind::String, "Optional occurrence role filter: def | ref | all"),
+                p("paths", false, RpcParamKind::StringArray, "Optional path globs"),
                 p("cursor", false, RpcParamKind::String, "Opaque cursor"),
                 p("limit", false, RpcParamKind::Integer, "Max hits"),
             ],
-            "Query derived SCIP symbol definitions with strict path ACL filtering.",
+            "Query derived SCIP and structural symbol records with strict path ACL filtering.",
+        ),
+        read_op(
+            "map",
+            8,
+            true,
+            false,
+            RpcChannel::Shared,
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+                "packages",
+                "directories",
+                "hubs",
+                "owners",
+                "checks",
+                "compare_diff",
+                "graph_indexed",
+            ],
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+                "packages",
+                "directories",
+                "hubs",
+                "owners",
+                "checks",
+                "compare_diff",
+                "graph_indexed",
+            ],
+            vec![
+                p("repo", true, RpcParamKind::String, "Repository identifier"),
+                p("at", true, RpcParamKind::AtSelector, "Target selector"),
+                p("paths", false, RpcParamKind::StringArray, "Optional path filters"),
+                p("depth", false, RpcParamKind::Integer, "Directory and module layout depth cap"),
+                p("detail", false, RpcParamKind::String, "Detail tier: brief | standard | full"),
+                p("budget_tokens", false, RpcParamKind::Integer, "Approximate token budget cap"),
+                p("compare", false, RpcParamKind::String, "Optional comparison revision selector"),
+                p("refresh", false, RpcParamKind::Boolean, "Force synchronous index refresh"),
+            ],
+            "Summarize ACL-visible repository package layout, architecture hubs, ownership, and checks.",
+        ),
+        read_op(
+            "impact",
+            10,
+            true,
+            true,
+            RpcChannel::Shared,
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+                "nodes",
+                "edges",
+                "paths_found",
+                "affected_packages",
+                "affected_checks",
+                "owners",
+                "radar_warnings",
+                "hub_dampened",
+                "suppressed_ambiguous_count",
+            ],
+            &[
+                "schema_version",
+                "repo",
+                "at",
+                "coverage",
+                "unmounted_prefixes",
+                "index_tier",
+                "radar_status",
+                "byte_budget",
+                "bytes_returned",
+                "truncated",
+                "truncation_reason",
+                "next_cursor",
+                "next_cmd",
+                "nodes",
+                "edges",
+                "paths_found",
+                "affected_packages",
+                "affected_checks",
+                "owners",
+                "radar_warnings",
+                "hub_dampened",
+                "suppressed_ambiguous_count",
+            ],
+            vec![
+                p("repo", true, RpcParamKind::String, "Repository identifier"),
+                p("at", true, RpcParamKind::AtSelector, "Target selector"),
+                p("symbols", false, RpcParamKind::StringArray, "Optional target symbol names or IDs"),
+                p("paths", false, RpcParamKind::StringArray, "Optional target file paths or globs"),
+                p("from", false, RpcParamKind::String, "Shortest-path start symbol or path"),
+                p("to", false, RpcParamKind::String, "Shortest-path destination symbol or path"),
+                p("direction", false, RpcParamKind::String, "Traversal direction: callers | callees | both"),
+                p("depth", false, RpcParamKind::Integer, "Max traversal hop depth (1..=6)"),
+                p("limit", false, RpcParamKind::Integer, "Max returned impact nodes"),
+                p("cursor", false, RpcParamKind::String, "Opaque pagination cursor"),
+                p("budget_tokens", false, RpcParamKind::Integer, "Approximate token budget cap"),
+                p("include_heuristic", false, RpcParamKind::Boolean, "Include ambiguous heuristic tier-4 edges"),
+                p("cold_index", false, RpcParamKind::Boolean, "Allow extended synchronous cold-index deadline"),
+            ],
+            "Compute ACL-visible blast radius, caller/callee paths, radar overlaps, owners, and affected checks.",
         ),
         read_op(
             "status",
@@ -729,13 +930,45 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             false,
             RpcChannel::Shared,
             &["change_id", "passed", "checks"],
-            &["change_id", "passed", "checks", "affected_targets"],
+            &[
+                "change_id",
+                "passed",
+                "checks",
+                "affected_targets",
+                "affected_packages",
+                "dry_run",
+            ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("change_id", true, RpcParamKind::Uuid, "Change UUID"),
                 p("affected", false, RpcParamKind::Boolean, "Run affected checks only"),
+                p(
+                    "dry_run",
+                    false,
+                    RpcParamKind::Boolean,
+                    "Preview affected packages and checks without executing",
+                ),
             ],
             "Execute or verify required checks on a change.",
+        ),
+        write_op(
+            "symbols_ingest",
+            false,
+            false,
+            RpcChannel::Shared,
+            &["repo", "rev_id", "records_ingested", "files_indexed"],
+            &["repo", "rev_id", "records_ingested", "files_indexed"],
+            vec![
+                p("repo", true, RpcParamKind::String, "Repository identifier"),
+                p("at", true, RpcParamKind::AtSelector, "Target selector"),
+                p(
+                    "scip_b64",
+                    false,
+                    RpcParamKind::String,
+                    "Optional base64 SCIP protobuf payload when binary frame is empty",
+                ),
+            ],
+            "Ingest compiler-exact SCIP symbol and relationship metadata for a revision.",
         ),
         write_op(
             "submit",
@@ -1581,5 +1814,87 @@ mod tests {
         assert!(ts.contains("export interface RpcMethodArgsMap {"));
         assert!(ts.contains("hardware_key_required"));
         assert!(ts.contains("purge_epoch_advanced"));
+    }
+
+    #[test]
+    fn schema_v050_code_graph_ops_batch_costs_and_hci_invariants() {
+        assert_eq!(API_SCHEMA_VERSION, "wot-api-0.5.0");
+        let ir = build_api_schema_ir();
+        assert_eq!(ir.schema_version, "wot-api-0.5.0");
+
+        let map_spec = find_op_spec(&ir, "map").expect("map op spec");
+        assert!(!map_spec.mutating);
+        assert_eq!(map_spec.batch_cost, Some(8));
+        assert!(map_spec.read_plane_eligible);
+        assert!(!map_spec.supports_cursor);
+
+        let impact_spec = find_op_spec(&ir, "impact").expect("impact op spec");
+        assert!(!impact_spec.mutating);
+        assert_eq!(impact_spec.batch_cost, Some(10));
+        assert!(impact_spec.read_plane_eligible);
+        assert!(impact_spec.supports_cursor);
+
+        let search_spec = find_op_spec(&ir, "search").expect("search op spec");
+        assert_eq!(search_spec.batch_cost, Some(8));
+        assert!(search_spec.read_plane_eligible);
+        assert!(search_spec.supports_cursor);
+        assert!(search_spec.params.iter().any(|p| p.name == "fixed_strings" && !p.required));
+
+        let symbols_spec = find_op_spec(&ir, "symbols").expect("symbols op spec");
+        assert_eq!(symbols_spec.batch_cost, Some(6));
+        assert!(symbols_spec.read_plane_eligible);
+        assert!(symbols_spec.supports_cursor);
+        assert!(symbols_spec.params.iter().any(|p| p.name == "prefix" && !p.required));
+        assert!(symbols_spec.params.iter().any(|p| p.name == "role" && !p.required));
+        assert!(symbols_spec.params.iter().any(|p| p.name == "paths" && !p.required));
+
+        let ingest_spec = find_op_spec(&ir, "symbols_ingest").expect("symbols_ingest op spec");
+        assert!(ingest_spec.mutating);
+        assert_eq!(ingest_spec.batch_cost, None);
+        assert!(!ingest_spec.read_plane_eligible);
+
+        let check_spec = find_op_spec(&ir, "check").expect("check op spec");
+        assert!(
+            check_spec
+                .params
+                .iter()
+                .any(|p| p.name == "dry_run" && !p.required && p.kind == RpcParamKind::Boolean)
+        );
+
+        // Exact cap 32: map (8) + impact (10) + search (8) + symbols (6) == 32.
+        let exact_cap = validate_batch_plan(
+            &ir,
+            &[
+                ("map", None),
+                ("impact", None),
+                ("search", None),
+                ("symbols", None),
+            ],
+        )
+        .expect("32 cost should fit MAX_BATCH_COST");
+        assert_eq!(exact_cap, 32);
+
+        // Overflow > 32 rejected with batch_cost_exceeded.
+        let overflow = validate_batch_plan(
+            &ir,
+            &[
+                ("map", None),
+                ("impact", None),
+                ("impact", None),
+                ("search", None),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(overflow.0, "batch_cost_exceeded");
+
+        // Mutating symbols_ingest rejected inside /api/v1/batch.
+        let mut_err = validate_batch_plan(&ir, &[("symbols_ingest", None)]).unwrap_err();
+        assert_eq!(mut_err.0, "mutating_op_in_batch");
+
+        // HCI gate: zero "ours" / "theirs" substrings in generated JSON Schema or TS SDK.
+        let js_str = serde_json::to_string(&generate_json_schema()).unwrap().to_ascii_lowercase();
+        assert!(!js_str.contains("ours") && !js_str.contains("theirs"));
+        let ts_str = generate_typescript_sdk().to_ascii_lowercase();
+        assert!(!ts_str.contains("ours") && !ts_str.contains("theirs"));
     }
 }

@@ -1,5 +1,5 @@
 // GENERATED FROM wot_proto::schema — DO NOT EDIT MANUALLY.
-export const WOT_API_SCHEMA_VERSION = "wot-api-0.4.0";
+export const WOT_API_SCHEMA_VERSION = "wot-api-0.5.0";
 export const MAX_BATCH_ITEMS = 16;
 export const MAX_BATCH_COST = 32;
 
@@ -131,6 +131,7 @@ export interface RpcMethodArgsMap {
     repo: string;
     regex: string;
     at: AtSelector;
+    fixed_strings?: boolean;
     paths?: string[];
     cursor?: string;
     limit?: number;
@@ -139,9 +140,37 @@ export interface RpcMethodArgsMap {
     repo: string;
     name: string;
     at: AtSelector;
+    prefix?: boolean;
     kind?: string;
+    role?: string;
+    paths?: string[];
     cursor?: string;
     limit?: number;
+  };
+  "map": {
+    repo: string;
+    at: AtSelector;
+    paths?: string[];
+    depth?: number;
+    detail?: string;
+    budget_tokens?: number;
+    compare?: string;
+    refresh?: boolean;
+  };
+  "impact": {
+    repo: string;
+    at: AtSelector;
+    symbols?: string[];
+    paths?: string[];
+    from?: string;
+    to?: string;
+    direction?: string;
+    depth?: number;
+    limit?: number;
+    cursor?: string;
+    budget_tokens?: number;
+    include_heuristic?: boolean;
+    cold_index?: boolean;
   };
   "status": {
     repo: string;
@@ -253,6 +282,12 @@ export interface RpcMethodArgsMap {
     repo: string;
     change_id: Uuid;
     affected?: boolean;
+    dry_run?: boolean;
+  };
+  "symbols_ingest": {
+    repo: string;
+    at: AtSelector;
+    scip_b64?: string;
   };
   "submit": {
     repo: string;
@@ -381,6 +416,8 @@ export const RPC_BATCH_COST: Partial<Record<RpcMethod, number>> = {
   "merge_base": 1,
   "search": 8,
   "symbols": 6,
+  "map": 8,
+  "impact": 10,
   "status": 2,
   "findings": 2,
   "comments": 1,
@@ -406,6 +443,7 @@ export const RPC_MUTATING_OPS: ReadonlyArray<RpcMethod> = [
   "drop_change",
   "approve",
   "check",
+  "symbols_ingest",
   "submit",
   "comment",
   "thread_create",
@@ -437,8 +475,10 @@ export const RPC_ALLOWED_FIELDS: Record<RpcMethod, ReadonlyArray<string>> = {
   "log": ["items","next_cursor"],
   "blame": ["path","at","lines","start_line","end_line"],
   "merge_base": ["rev","main_seq"],
-  "search": ["hits","truncated","next_cursor","indexed"],
-  "symbols": ["symbols","next_cursor"],
+  "search": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","hits","total_hits","truncated","truncation_reason","next_cursor","next_cmd","indexed"],
+  "symbols": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","symbols","truncated","truncation_reason","next_cursor","next_cmd"],
+  "map": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","truncated","truncation_reason","next_cursor","next_cmd","packages","directories","hubs","owners","checks","compare_diff","graph_indexed"],
+  "impact": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","truncated","truncation_reason","next_cursor","next_cmd","nodes","edges","paths_found","affected_packages","affected_checks","owners","radar_warnings","hub_dampened","suppressed_ambiguous_count"],
   "status": ["repo","changes","main_seq","open_changes","next_cursor"],
   "findings": ["change_id","rev","findings","checks"],
   "comments": ["threads","change_id","comments","next_cursor","attachments"],
@@ -460,7 +500,8 @@ export const RPC_ALLOWED_FIELDS: Record<RpcMethod, ReadonlyArray<string>> = {
   "resolve_conflict": ["change_id","head_rev","remaining_conflicts"],
   "drop_change": ["change_id","dropped"],
   "approve": ["change_id","revision_id","verdict","approved_dirs","missing_dirs","ready"],
-  "check": ["change_id","passed","checks","affected_targets"],
+  "check": ["change_id","passed","checks","affected_targets","affected_packages","dry_run"],
+  "symbols_ingest": ["repo","rev_id","records_ingested","files_indexed"],
   "submit": ["change_id","main_seq","landed_rev","landed_stack"],
   "comment": ["comment_id","thread_id","created_ns"],
   "thread_create": ["repo","num","uuid","kind","status","title","by","via_agent","created_ns"],

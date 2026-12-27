@@ -96,11 +96,13 @@ If you are an AI agent, editor plugin, or automation script operating inside a W
 ```bash
 wot schema --json                  # Machine-readable command, flag, and exit-code schema
 wot guide --topic agent --json     # Agent workflow, safety rules, and workspace mode guide
+wot guide --topic code --json      # Architecture map, search, symbols, and blast-radius guide
 ```
 
 See [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), and [`llms.txt`](llms.txt) for direct agent onboarding contracts.
 
 ### Key Highlights
+- **Native Codebase Map, Search, Symbols & Impact:** Orient instantly and check blast radius locally or against the brain with `wot inspect --map`, `wot inspect --impact`, `wot search`, `wot symbols` (`--prefix`, `--ingest`), and `wot check --affected --dry-run`—keeping `wot graph` strictly dedicated to the change-stack and `main@N` revision DAG.
 - **Ignore & Identity Defaults:** Honors `.gitignore`, `.wotignore` (including `!negation` overrides), `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), with identity falling back from `WOT_USER_NAME`/`WOT_USER_EMAIL` and `~/.config/wot/workstation.toml` to `~/.gitconfig`.
 - **Safe Editing & Recovery:** Consistent `-r`/`--rev` across commands, `wot split -m` without copying descriptions, `wot undo`/`redo --dry-run` (with automatic unsaved working-copy snapshotting), `wot recover --list` / `<rev>` for superseded revisions, `wot inspect` on local workspaces offline, `wot bundle import --allow-unrelated`, and lock-free `wot-git-shim` metadata via `.wot-ws/shim-state.json`.
 

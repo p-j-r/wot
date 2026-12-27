@@ -3229,3 +3229,1162 @@ fn damaged_bundles_with_a_valid_checksum_are_refused_or_unverified() {
     let done = bundle_import_changes(&eng, &alice, "repo", &bundle).unwrap();
     assert!(done[0].imported_from.verified, "the undamaged bundle still verifies");
 }
+
+struct WriteCountingStore<'a> {
+    inner: &'a dyn StoreBackend,
+    obj_writes: std::sync::atomic::AtomicUsize,
+    kv_writes: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> WriteCountingStore<'a> {
+    fn new(inner: &'a dyn StoreBackend) -> Self {
+        Self {
+            inner,
+            obj_writes: std::sync::atomic::AtomicUsize::new(0),
+            kv_writes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn total_writes(&self) -> usize {
+        self.obj_writes.load(std::sync::atomic::Ordering::SeqCst)
+            + self.kv_writes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl StoreBackend for WriteCountingStore<'_> {
+    fn put_obj(&self, bytes: &[u8]) -> Result<ObjectId, wot_store::StoreError> {
+        self.obj_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.put_obj(bytes)
+    }
+
+    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, wot_store::StoreError> {
+        self.inner.get_obj(id)
+    }
+
+    fn has_obj(&self, id: &ObjectId) -> Result<bool, wot_store::StoreError> {
+        self.inner.has_obj(id)
+    }
+
+    fn delete_obj(&self, id: &ObjectId) -> Result<bool, wot_store::StoreError> {
+        self.obj_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete_obj(id)
+    }
+
+    fn list_ids(&self) -> Result<Vec<ObjectId>, wot_store::StoreError> {
+        self.inner.list_ids()
+    }
+
+    fn kv_get(
+        &self,
+        partition: wot_store::KvPartition,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, wot_store::StoreError> {
+        self.inner.kv_get(partition, key)
+    }
+
+    fn kv_put(
+        &self,
+        partition: wot_store::KvPartition,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), wot_store::StoreError> {
+        self.kv_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.kv_put(partition, key, value)
+    }
+
+    fn kv_delete(
+        &self,
+        partition: wot_store::KvPartition,
+        key: &[u8],
+    ) -> Result<bool, wot_store::StoreError> {
+        self.kv_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.kv_delete(partition, key)
+    }
+
+    fn kv_cas(
+        &self,
+        partition: wot_store::KvPartition,
+        key: &[u8],
+        expected: Option<&[u8]>,
+        new_value: Option<&[u8]>,
+    ) -> Result<(), wot_store::StoreError> {
+        self.kv_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.kv_cas(partition, key, expected, new_value)
+    }
+
+    fn kv_prefix_scan(
+        &self,
+        partition: wot_store::KvPartition,
+        prefix: &[u8],
+    ) -> Result<Vec<wot_store::KvEntry>, wot_store::StoreError> {
+        self.inner.kv_prefix_scan(partition, prefix)
+    }
+
+    fn kv_write_batch(&self, batch: wot_store::WriteBatch) -> Result<(), wot_store::StoreError> {
+        self.kv_writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.kv_write_batch(batch)
+    }
+}
+
+#[test]
+fn read_only_overlay_performs_zero_store_writes_across_all_read_apis() {
+    assert_eq!(wot_vcs::DERIVED_KIND_CHECK_RUNS, wot_derived::DERIVED_KIND_CHECK_RUNS);
+
+    let h = Harness::new(VcsConfig::default());
+    h.add_user("alice", "Alice", "alice@ex.com", true);
+    let alice = h.user_session("alice", 0);
+    let eng = h.engine();
+
+    let c1 = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "r".to_owned(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![
+                    Edit::WriteBytes {
+                        path: "src/base.rs".to_owned(),
+                        content: Content::Bytes(b"pub fn base_fn() {}\n".to_vec()),
+                        executable: Some(false),
+                    },
+                    Edit::WriteBytes {
+                        path: "src/remove_me.rs".to_owned(),
+                        content: Content::Bytes(b"pub fn removed_fn() {}\n".to_vec()),
+                        executable: Some(false),
+                    },
+                ],
+                description: "seed".to_owned(),
+                provenance: Provenance::default(),
+            },
+        )
+        .unwrap();
+    let cid1 = eng.parse_change("r", &c1.change_id).unwrap();
+    let landed = eng.land(&alice, "r", &cid1, None).unwrap();
+
+    // Seed dirty `WsRec` key `5` with inline upsert, nested virtual directory addition, and deletion tombstone.
+    let mut up_entry = wot_model::IntKeyMap::new();
+    up_entry.insert(0, wot_model::CborValue::uint(0));
+    up_entry.insert(
+        1,
+        wot_model::CborValue::bytes(b"pub fn overlay_fn() {}\n".to_vec()),
+    );
+    let mut exec_entry = wot_model::IntKeyMap::new();
+    exec_entry.insert(0, wot_model::CborValue::uint(1));
+    exec_entry.insert(
+        1,
+        wot_model::CborValue::bytes(b"#!/bin/sh\necho hi\n".to_vec()),
+    );
+    let mut del_entry = wot_model::IntKeyMap::new();
+    del_entry.insert(0, wot_model::CborValue::uint(255));
+
+    let mut ws_map = wot_model::IntKeyMap::new();
+    ws_map.insert(0, wot_model::CborValue::text("r"));
+    ws_map.insert(1, wot_model::CborValue::uint(0));
+    ws_map.insert(2, wot_model::CborValue::bytes(cid1.as_bytes().to_vec()));
+    ws_map.insert(3, wot_model::CborValue::bytes(landed.rev_id.as_bytes().to_vec()));
+    ws_map.insert(
+        5,
+        wot_model::CborValue::Map(vec![
+            (wot_model::CborValue::text("src/base.rs"), up_entry.into_value()),
+            (wot_model::CborValue::text("scripts/nested_run.sh"), exec_entry.into_value()),
+            (wot_model::CborValue::text("src/remove_me.rs"), del_entry.into_value()),
+        ]),
+    );
+    h.store
+        .kv_put(
+            wot_store::KvPartition::WsRec,
+            &wot_store::fjall_kv::ws_rec_key("ws-ro"),
+            &ws_map.encode().unwrap(),
+        )
+        .unwrap();
+
+    let spy = WriteCountingStore::new(&*h.store);
+    let ro_eng = WotVcsEngine::new(&spy, h.cfg.clone())
+        .with_clock(h.clock.clone())
+        .with_read_only(true);
+
+    let ws_at = At::Ws("ws-ro".to_owned());
+    // Empty `main@0`, `read`, `list`, `stat`, `diff`, `blame`, `search`, `symbols` must perform ZERO store writes!
+    assert!(ro_eng.list("r", "", &At::MainSeq(0), &alice).unwrap().is_empty());
+    assert!(ro_eng.list("embed_empty", "", &At::MainTip, &alice).unwrap().is_empty());
+
+    let rv = ro_eng.read("r", "src/base.rs", &ws_at, &alice).unwrap();
+    assert_eq!(rv.bytes, b"pub fn overlay_fn() {}\n");
+    assert!(ro_eng.read("r", "src/remove_me.rs", &ws_at, &alice).is_err());
+
+    let sv = ro_eng.stat("r", "scripts/nested_run.sh", &ws_at, &alice).unwrap();
+    assert!(sv.executable);
+    assert_eq!(sv.size, 18);
+
+    let root_list = ro_eng.list("r", "", &ws_at, &alice).unwrap();
+    assert_eq!(
+        root_list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["scripts", "src"]
+    );
+    let src_list = ro_eng.list("r", "src", &ws_at, &alice).unwrap();
+    assert_eq!(
+        src_list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["base.rs"]
+    );
+
+    let diff = ro_eng.diff("r", &At::MainSeq(1), &ws_at, None, &alice).unwrap();
+    assert_eq!(diff.len(), 3);
+
+    let blame = ro_eng.blame("r", "src/base.rs", &At::MainSeq(1), &alice).unwrap();
+    assert_eq!(blame.len(), 1);
+    assert!(ro_eng.blame("r", "src/remove_me.rs", &ws_at, &alice).is_err());
+
+    let search_hits = ro_eng.search("r", "overlay_fn", &ws_at, None, &alice).unwrap();
+    assert_eq!(search_hits.len(), 1);
+
+    let sym_hits = ro_eng.symbols("r", "overlay_fn", &ws_at, &alice).unwrap();
+    assert_eq!(sym_hits.len(), 1);
+    assert!(ro_eng.symbols("r", "base_fn", &ws_at, &alice).unwrap().is_empty());
+    assert!(ro_eng.symbols("r", "removed_fn", &ws_at, &alice).unwrap().is_empty());
+
+    let cold_main_syms = ro_eng.symbols("r", "base_fn", &At::MainSeq(1), &alice).unwrap();
+    assert_eq!(cold_main_syms.len(), 1);
+
+    assert_eq!(
+        spy.total_writes(),
+        0,
+        "read operations over ReadOnlyOverlay and read_only engine must perform 0 object or KV writes"
+    );
+}
+
+#[test]
+fn symbols_and_glob_search_enforce_pre_counting_acl_and_grant_filters() {
+    let acls = AclConfig::parse_toml(
+        r#"
+[[repos.app.rules]]
+path_prefix = "crates/public/"
+read = ["alice", "bob"]
+write = ["alice"]
+
+[[repos.app.rules]]
+path_prefix = "crates/secret/"
+read = ["alice"]
+write = ["alice"]
+"#,
+    )
+    .unwrap();
+    let h = Harness::new(VcsConfig {
+        acls,
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@ex.com", true);
+    h.add_user("bob", "Bob", "bob@ex.com", false);
+    let alice = h.user_session("alice", 0);
+    let bob = h.user_session("bob", 0);
+    let restricted_agent = h.agent_session(
+        &alice,
+        "pub-only-agent",
+        DelegationGrant {
+            repos: RepoScope::Allow(BTreeSet::from(["app".to_owned()])),
+            ro_prefixes: BTreeSet::from(["crates/public".to_owned()]),
+            rw_prefixes: BTreeSet::new(),
+            allow_owners_approval: false,
+            ..DelegationGrant::full_user_grant()
+        },
+    );
+
+    let eng = h.engine();
+    let c = eng
+        .commit(
+            &alice,
+            &CommitRequest {
+                repo: "app".to_owned(),
+                base_rev: None,
+                change_id: None,
+                expected_change_rev: None,
+                edits: vec![
+                    Edit::WriteBytes {
+                        path: "crates/secret/src/lib.rs".to_owned(),
+                        content: Content::Bytes(
+                            b"pub struct VaultSecret {}\n// needle_glob_match\n".to_vec(),
+                        ),
+                        executable: Some(false),
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/public/src/lib.rs".to_owned(),
+                        content: Content::Bytes(
+                            b"pub fn use_vault() {\n    let _v: VaultSecret;\n    VaultSecret();\n}\n// needle_glob_match\n"
+                                .to_vec(),
+                        ),
+                        executable: Some(false),
+                    },
+                    Edit::WriteBytes {
+                        path: "crates/public/tests/it.rs".to_owned(),
+                        content: Content::Bytes(b"// needle_glob_match\n".to_vec()),
+                        executable: Some(false),
+                    },
+                ],
+                description: "seed app".to_owned(),
+                provenance: Provenance::default(),
+            },
+        )
+        .unwrap();
+    let cid = eng.parse_change("app", &c.change_id).unwrap();
+    eng.land(&alice, "app", &cid, None).unwrap();
+
+    // 1. Pre-counting Grant + ACL enforcement in `WotVcsEngine::symbols`:
+    //    Even though `alice` owns `restricted_agent`, the agent's narrow grant (`crates/public`)
+    //    is enforced BEFORE Pass 1 & Pass 2, so `VaultSecret` never resolves to `crates/secret/src/lib.rs`.
+    let agent_syms = eng
+        .symbols("app", "VaultSecret", &At::MainSeq(1), &restricted_agent)
+        .unwrap();
+    assert_eq!(agent_syms.len(), 1);
+    assert_eq!(agent_syms[0].path, "crates/public/src/lib.rs");
+    assert_eq!(agent_syms[0].symbol, "wot rust external VaultSecret#");
+    assert_eq!(agent_syms[0].kind, wot_derived::SymbolKind::Unknown);
+
+    // `alice` herself sees both definition and resolved struct reference; `bob` still sees zero leakage!
+    let alice_syms = eng.symbols("app", "VaultSecret", &At::MainSeq(1), &alice).unwrap();
+    assert!(alice_syms.iter().any(|s| s.path == "crates/secret/src/lib.rs"));
+
+    let bob_syms = eng.symbols("app", "VaultSecret", &At::MainSeq(1), &bob).unwrap();
+    assert_eq!(bob_syms.len(), 1);
+    assert_eq!(bob_syms[0].symbol, "wot rust external VaultSecret#");
+    assert_eq!(bob_syms[0].kind, wot_derived::SymbolKind::Unknown);
+
+    // 2. Glob validation (`norm_filter_glob`) and `search.paths` glob filtering with pre-counting ACLs:
+    let glob_filter = vec!["crates/*/src/*.rs".to_owned()];
+    let bob_out = eng
+        .search_bounded(
+            "app",
+            "needle_glob_match",
+            &At::MainSeq(1),
+            Some(&glob_filter),
+            Some(1),
+            &bob,
+        )
+        .unwrap();
+    assert_eq!(bob_out.hits.len(), 1);
+    assert_eq!(bob_out.hits[0].path, "crates/public/src/lib.rs");
+    assert_eq!(bob_out.total_hits, 1);
+    assert!(
+        !bob_out.truncated,
+        "denied crates/secret/src/lib.rs must be excluded pre-counting so limit=1 is not truncated"
+    );
+
+    let brace_filter = vec!["crates/*/src/*.{rs,ts}".to_owned()];
+    let agent_out = eng
+        .search_bounded(
+            "app",
+            "needle_glob_match",
+            &At::MainSeq(1),
+            Some(&brace_filter),
+            Some(1),
+            &restricted_agent,
+        )
+        .unwrap();
+    assert_eq!(agent_out.hits.len(), 1);
+    assert_eq!(agent_out.total_hits, 1);
+    assert!(!agent_out.truncated);
+
+    // Invalid globs & traversal segments must fail with `PathInvalid`.
+    for bad_glob in [
+        "/crates/*.rs",
+        "../secret/*.rs",
+        "crates/../secret/*.rs",
+        "crates/{..,public}/src/*.rs",
+        r"crates\*\src\*.rs",
+        "crates/\0/*.rs",
+        "crates/[unclosed/*.rs",
+        ".git/config",
+    ] {
+        let err = eng
+            .search(
+                "app",
+                "needle_glob_match",
+                &At::MainSeq(1),
+                Some(&[bad_glob.to_owned()]),
+                &alice,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            WireErrorCode::PathInvalid,
+            "expected PathInvalid for `{bad_glob}`, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn v2_search_and_symbols_extended_features_and_purged_safety() {
+    let h = Harness::new(VcsConfig {
+        brain_owners: vec!["alice".to_owned()],
+        derive_fence_timeout_ms: 5,
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@ex.com", true);
+    let alice = h.user_session("alice", 0);
+    let eng = h.engine();
+
+    let c1 = commit_files(
+        &eng,
+        &alice,
+        "app",
+        Some(ObjectId::ZERO),
+        &[
+            (
+                "crates/alpha/src/lib.rs",
+                b"pub struct AlphaConfig {\n    pub port: u16,\n}\npub fn alpha_init(cfg: &AlphaConfig) -> u16 {\n    let _x = \"foo(bar)+[0]\";\n    cfg.port\n}\npub fn alpha_run() {\n    let _a = \"needle_page_hit\";\n    let _b = \"needle_page_hit\";\n}\n",
+            ),
+            (
+                "crates/beta/src/lib.rs",
+                b"pub fn beta_step() {\n    let _c = \"needle_page_hit\";\n    let _d = \"foo(bar)+[0]\";\n    alpha_init();\n}\n",
+            ),
+            (
+                "crates/beta/tests/it.rs",
+                b"pub fn beta_test() {\n    let _t = \"needle_page_hit\";\n}\n",
+            ),
+        ],
+        "seed alpha and beta",
+    )
+    .unwrap();
+    let cid1 = eng.parse_change("app", &c1.change_id).unwrap();
+    let land1 = eng.land(&alice, "app", &cid1, Some(&c1.rev_id)).unwrap();
+    wot_derived::derive_step(&*h.store, "app", 1).unwrap();
+
+    // 1. `search` with `fixed_strings: true` escapes regex metacharacters cleanly.
+    let fixed_rep = eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "app",
+                "regex": "foo(bar)+[0]",
+                "at": "main@1",
+                "fixed_strings": true
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(fixed_rep["schema_version"], 1);
+    assert_eq!(fixed_rep["repo"], "app");
+    assert_eq!(fixed_rep["coverage"], "full");
+    assert_eq!(fixed_rep["index_tier"], "trigram");
+    assert_eq!(fixed_rep["radar_status"], "ok");
+    assert_eq!(fixed_rep["indexed"], true);
+    assert_eq!(fixed_rep["total_hits"], 2);
+    assert_eq!(fixed_rep["hits"].as_array().unwrap().len(), 2);
+    let actual_bytes = serde_json::to_string(&fixed_rep).unwrap().len() as u64;
+    assert_eq!(fixed_rep["bytes_returned"].as_u64().unwrap(), actual_bytes);
+
+    // 2. `search` cursor + limit pagination over deterministic sorted hits.
+    let page1 = eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "app",
+                "regex": "needle_page_hit",
+                "at": "main@1",
+                "limit": 2
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(page1["total_hits"], 4);
+    assert_eq!(page1["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(page1["truncated"], true);
+    assert_eq!(page1["truncation_reason"], "limit");
+    assert_eq!(page1["next_cursor"], "2");
+    assert!(page1["next_cmd"].as_str().unwrap().contains("--cursor 2"));
+
+    let page2 = eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "app",
+                "regex": "needle_page_hit",
+                "at": "main@1",
+                "limit": 2,
+                "cursor": "2"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(page2["total_hits"], 4);
+    assert_eq!(page2["hits"].as_array().unwrap().len(), 2);
+    assert_eq!(page2["truncated"], false);
+    assert!(page2["next_cursor"].is_null());
+
+    // 3. Empty search returns Ok with `hits: []`.
+    let empty_rep = eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "app",
+                "regex": "no_such_pattern_xyz",
+                "at": "main@1"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(empty_rep["hits"].as_array().unwrap().len(), 0);
+    assert_eq!(empty_rep["total_hits"], 0);
+    assert_eq!(empty_rep["truncated"], false);
+
+    // 4. `At::Ws` live overlay in memory with `read_only = true` (zero writes!).
+    let mut ov_new = wot_model::IntKeyMap::new();
+    ov_new.insert(0, wot_model::CborValue::uint(0));
+    ov_new.insert(
+        1,
+        wot_model::CborValue::bytes(b"pub fn ws_dirty_symbol() { let _z = \"ws_live_needle\"; }\n".to_vec()),
+    );
+    let mut ov_del = wot_model::IntKeyMap::new();
+    ov_del.insert(0, wot_model::CborValue::uint(2)); // tombstone
+    let mut ws = wot_model::IntKeyMap::new();
+    ws.insert(0, wot_model::CborValue::text("app"));
+    ws.insert(1, wot_model::CborValue::uint(0));
+    ws.insert(3, wot_model::CborValue::bytes(land1.rev_id.as_bytes().to_vec()));
+    ws.insert(
+        5,
+        wot_model::CborValue::Map(vec![
+            (wot_model::CborValue::text("crates/alpha/src/dirty.rs"), ov_new.into_value()),
+            (wot_model::CborValue::text("crates/beta/tests/it.rs"), ov_del.into_value()),
+        ]),
+    );
+    h.store
+        .kv_put(wot_store::KvPartition::WsRec, b"ws-search", &ws.encode().unwrap())
+        .unwrap();
+
+    let ro_eng = h.engine().with_read_only(true);
+    let objs_before = h.store.list_ids().unwrap();
+    let ws_search = ro_eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "app",
+                "regex": "ws_live_needle",
+                "at": "ws:ws-search"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(ws_search["total_hits"], 1);
+    assert_eq!(ws_search["hits"][0]["path"], "crates/alpha/src/dirty.rs");
+    // Tombstoned file must not appear in `ws:ws-search`.
+    let ws_tomb = ro_eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "app",
+                "regex": "needle_page_hit",
+                "at": "ws:ws-search"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert!(
+        !ws_tomb["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|hit| hit["path"] == "crates/beta/tests/it.rs"),
+        "tombstoned file must be excluded from ws overlay search"
+    );
+    assert_eq!(h.store.list_ids().unwrap(), objs_before, "read-only ws search wrote objects");
+
+    // 5. `symbols`: `--prefix`, `--kind`, `--role`, glob `--path`, and CAS signature hydration.
+    let sym_prefix = eng
+        .api_call(
+            "symbols",
+            &alice,
+            json!({
+                "repo": "app",
+                "name": "alpha_",
+                "at": "main@1",
+                "prefix": true,
+                "kind": "function",
+                "role": "def",
+                "paths": ["crates/*/src/*.rs"]
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(sym_prefix["schema_version"], 1);
+    let syms = sym_prefix["symbols"].as_array().unwrap();
+    assert_eq!(syms.len(), 2, "expected alpha_init and alpha_run, got {syms:?}");
+    assert!(
+        syms.iter()
+            .any(|s| s["name"] == "alpha_init" && s["signature"].as_str().unwrap_or("").contains("pub fn alpha_init")),
+        "expected lazy CAS signature hydration on alpha_init: {syms:?}"
+    );
+
+    // 6. `StoreError::Purged` safety on lazy signature hydration:
+    //    Persist SCIP index first, then purge `crates/alpha/src/lib.rs` blob directly in store;
+    //    `symbols` must still return Ok without crashing on `StoreError::Purged`.
+    let tree_obj = h.store.get_model_object(&land1.tree_id).unwrap();
+    let _ = eng.symbols("app", "alpha_init", &At::MainSeq(1), &alice).unwrap();
+    let alpha_blob_id = {
+        let WotObject::Tree(root_t) = tree_obj else { panic!("tree") };
+        let crates_id = match root_t.entries.iter().find(|e| e.name == b"crates").unwrap().id {
+            EntryId::Wot(id) => id,
+            _ => panic!("crates"),
+        };
+        let WotObject::Tree(ct) = h.store.get_model_object(&crates_id).unwrap() else { panic!() };
+        let alpha_id = match ct.entries.iter().find(|e| e.name == b"alpha").unwrap().id {
+            EntryId::Wot(id) => id,
+            _ => panic!("alpha"),
+        };
+        let WotObject::Tree(at_t) = h.store.get_model_object(&alpha_id).unwrap() else { panic!() };
+        let src_id = match at_t.entries.iter().find(|e| e.name == b"src").unwrap().id {
+            EntryId::Wot(id) => id,
+            _ => panic!("src"),
+        };
+        let WotObject::Tree(st) = h.store.get_model_object(&src_id).unwrap() else { panic!() };
+        match st.entries.iter().find(|e| e.name == b"lib.rs").unwrap().id {
+            EntryId::Wot(id) => id,
+            _ => panic!("lib.rs"),
+        }
+    };
+    h.store.purge_blob_with_chunks(&alpha_blob_id, 999).unwrap();
+
+    let after_purge = ro_eng
+        .api_call(
+            "symbols",
+            &alice,
+            json!({
+                "repo": "app",
+                "name": "alpha_init",
+                "at": "main@1",
+                "role": "def"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(after_purge["schema_version"], 1);
+    let post_syms = after_purge["symbols"].as_array().unwrap();
+    assert!(!post_syms.is_empty());
+    assert!(
+        post_syms[0].get("signature").is_none() || post_syms[0]["signature"].is_null(),
+        "purged blob signature must omit cleanly without crashing"
+    );
+}
+
+#[test]
+fn v2_map_impact_scip_invalidation_acl_zero_leak_and_check_dry_run() {
+    let acls = AclConfig::parse_toml(
+        r#"
+[groups]
+eng = ["alice", "bob"]
+
+[[repos.mono.rules]]
+path_prefix = ""
+read = ["group:eng"]
+write = ["group:eng"]
+
+[[repos.mono.rules]]
+path_prefix = "denied"
+read = ["alice"]
+write = ["alice"]
+"#,
+    )
+    .unwrap();
+
+    let h = Harness::new(VcsConfig {
+        acls,
+        brain_owners: vec!["alice".to_owned()],
+        derive_fence_timeout_ms: 5,
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@ex.com", true);
+    h.add_user("bob", "Bob", "bob@ex.com", false);
+    let alice = h.user_session("alice", 0);
+    let bob = h.user_session("bob", 0);
+    let ro_agent = h.agent_session(
+        &alice,
+        "ro-agent",
+        DelegationGrant {
+            repos: RepoScope::Allow(BTreeSet::from(["mono".to_owned()])),
+            ro_prefixes: BTreeSet::from([String::new()]),
+            rw_prefixes: BTreeSet::new(),
+            deny_prefixes: BTreeSet::new(),
+            cli_allow: None,
+            allow_owners_approval: false,
+        },
+    );
+
+    let exec = Arc::new(RecordingCheckExec {
+        seen_checks: Mutex::new(Vec::new()),
+        pass: true,
+        with_diagnostic_on: None,
+        store: h.store.clone(),
+    });
+    let eng = h.engine().with_check_executor(exec.clone());
+
+    // Landing 1: multi-crate workspace + non-manifest `apps/` Erlang dir + OWNERS + check + `public/A -> denied/H -> public/B`.
+    let root_cargo = br#"[workspace]
+members = ["crates/core", "crates/app"]
+"#;
+    let core_cargo = br#"[package]
+name = "core"
+version = "0.1.0"
+"#;
+    let app_cargo = br#"[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+core = { path = "../core" }
+"#;
+    let check_toml = br#"name = "core-test"
+kind = "test"
+cmd = ["cargo", "test", "-p", "core"]
+inputs = ["crates/core/**"]
+package_adapter = "cargo"
+"#;
+
+    let c1 = commit_files(
+        &eng,
+        &alice,
+        "mono",
+        Some(ObjectId::ZERO),
+        &[
+            ("Cargo.toml", root_cargo),
+            ("OWNERS", b"owners = [\"alice\"]\n"),
+            (".wot/checks/core-test.toml", check_toml),
+            ("crates/core/Cargo.toml", core_cargo),
+            (
+                "crates/core/src/lib.rs",
+                b"pub fn core_leaf() -> u32 { 42 }\n",
+            ),
+            ("crates/app/Cargo.toml", app_cargo),
+            (
+                "crates/app/src/lib.rs",
+                b"use core::core_leaf;\npub fn app_entry() -> u32 { core_leaf() }\n",
+            ),
+            ("apps/wot_api/src/srv.erl", b"-module(srv).\n-export([start/0]).\nstart() -> ok.\n"),
+            // ACL chain: `public/a.rs` calls `bridge_hidden()` in `denied/h.rs`, which calls `pub_target()` in `public/b.rs`.
+            (
+                "public/b.rs",
+                b"pub fn pub_target() -> i32 { 1 }\n",
+            ),
+            (
+                "denied/h.rs",
+                b"use crate::public::b::pub_target;\npub fn bridge_hidden() -> i32 { pub_target() }\n",
+            ),
+            (
+                "public/a.rs",
+                b"use crate::denied::h::bridge_hidden;\npub fn pub_caller() -> i32 { bridge_hidden() }\n",
+            ),
+        ],
+        "initial mono",
+    )
+    .unwrap();
+    let cid1 = eng.parse_change("mono", &c1.change_id).unwrap();
+    let land1 = eng.land(&alice, "mono", &cid1, Some(&c1.rev_id)).unwrap();
+    wot_derived::derive_step(&*h.store, "mono", 1).unwrap();
+
+    // Landing 2: add a new directory `web/` for `--compare` structural diff.
+    let c2 = commit_files(
+        &eng,
+        &alice,
+        "mono",
+        Some(land1.rev_id),
+        &[("web/app.ts", b"export function render(): void {}\n")],
+        "add web dir",
+    )
+    .unwrap();
+    let cid2 = eng.parse_change("mono", &c2.change_id).unwrap();
+    let land2 = eng.land(&alice, "mono", &cid2, Some(&c2.rev_id)).unwrap();
+    wot_derived::derive_step(&*h.store, "mono", 2).unwrap();
+
+    // 1. `map` (`brief` vs `standard`, `DirLanguageCensus`, `compare`, ACL filter, depth > 6 -> PathInvalid).
+    let map_brief = eng
+        .api_call(
+            "map",
+            &bob,
+            json!({
+                "repo": "mono",
+                "at": "main@2",
+                "detail": "brief",
+                "compare": "main@1"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(map_brief["schema_version"], 1);
+    let dirs = map_brief["directories"].as_array().unwrap();
+    assert!(
+        dirs.iter().any(|d| d["dir"].as_str().unwrap_or("").starts_with("apps")),
+        "expected DirLanguageCensus to surface non-manifest apps/ dir: {dirs:?}"
+    );
+    assert!(
+        !dirs.iter().any(|d| d["dir"].as_str().unwrap_or("").starts_with("denied")),
+        "ACL-denied directory must never appear in bob's map: {dirs:?}"
+    );
+    let cmp_added_dirs = map_brief["compare_diff"]["added_dirs"].as_array().unwrap();
+    assert!(
+        cmp_added_dirs.iter().any(|d| d.as_str() == Some("web")),
+        "expected compare_diff to report added web dir: {:?}",
+        map_brief["compare_diff"]
+    );
+
+    let map_std = eng
+        .api_call(
+            "map",
+            &alice,
+            json!({
+                "repo": "mono",
+                "at": "main@2",
+                "detail": "standard"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(map_std["schema_version"], 1);
+    assert!(map_std["packages"].as_array().unwrap().len() >= 2);
+
+    let bad_map_depth = eng
+        .api_call(
+            "map",
+            &alice,
+            json!({"repo": "mono", "at": "main@2", "depth": 7}),
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(bad_map_depth.code, WireErrorCode::PathInvalid);
+    assert!(bad_map_depth.msg.contains("Run: wot inspect --map --depth 6"));
+
+    // 2. `impact`: `public/A -> denied/H -> public/B` zero-leak invariant!
+    let bob_impact = eng
+        .api_call(
+            "impact",
+            &bob,
+            json!({
+                "repo": "mono",
+                "at": "main@2",
+                "symbols": ["pub_target"],
+                "direction": "callers",
+                "depth": 4
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    let bob_impact_str = serde_json::to_string(&bob_impact).unwrap();
+    assert!(
+        !bob_impact_str.contains("denied/h.rs") && !bob_impact_str.contains("hidden_edges"),
+        "bob impact must never leak denied/h.rs or hidden_edges: {bob_impact_str}"
+    );
+    assert!(
+        !bob_impact["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["path"] == "public/a.rs"),
+        "bob must see ZERO transitive reachability across denied/h.rs: {bob_impact}"
+    );
+
+    // Depth > 6 rejected cleanly with PathInvalid + exact Run hint.
+    let bad_impact_depth = eng
+        .api_call(
+            "impact",
+            &alice,
+            json!({"repo": "mono", "at": "main@2", "symbols": ["core_leaf"], "depth": 7}),
+            &[],
+        )
+        .unwrap_err();
+    assert_eq!(bad_impact_depth.code, WireErrorCode::PathInvalid);
+    assert!(bad_impact_depth.msg.contains("Run: wot inspect --impact --depth 6"));
+
+    // 3. `symbols_ingest` security + `scip_exact` + `@` overlay invalidation fallback to `ast_scoped`.
+    let core_sym = "wot rust crates/core/src/lib.rs core_leaf().".to_owned();
+    let app_sym = "wot rust crates/app/src/lib.rs app_entry().".to_owned();
+    let scip_payload = wot_derived::encode_scip_protobuf_ext(&[
+        wot_derived::ScipExtProtoDoc {
+            relative_path: "crates/core/src/lib.rs".to_owned(),
+            language: "rust".to_owned(),
+            records: vec![wot_derived::ScipRecV2 {
+                record: wot_derived::SymbolRecord {
+                    name: "core_leaf".to_owned(),
+                    symbol: core_sym.clone(),
+                    role: wot_derived::SymbolRole::Definition,
+                    kind: wot_derived::SymbolKind::Function,
+                    path: "crates/core/src/lib.rs".to_owned(),
+                    line: 1,
+                    column: 8,
+                    end_line: 1,
+                    end_column: 17,
+                    language: "rust".to_owned(),
+                },
+                enclosing_start_line: Some(1),
+                enclosing_end_line: Some(1),
+                doc_byte_len: None,
+            }],
+            relationships: Vec::new(),
+            documentation: std::collections::BTreeMap::new(),
+        },
+        wot_derived::ScipExtProtoDoc {
+            relative_path: "crates/app/src/lib.rs".to_owned(),
+            language: "rust".to_owned(),
+            records: vec![
+                wot_derived::ScipRecV2 {
+                    record: wot_derived::SymbolRecord {
+                        name: "app_entry".to_owned(),
+                        symbol: app_sym.clone(),
+                        role: wot_derived::SymbolRole::Definition,
+                        kind: wot_derived::SymbolKind::Function,
+                        path: "crates/app/src/lib.rs".to_owned(),
+                        line: 2,
+                        column: 8,
+                        end_line: 2,
+                        end_column: 17,
+                        language: "rust".to_owned(),
+                    },
+                    enclosing_start_line: Some(2),
+                    enclosing_end_line: Some(2),
+                    doc_byte_len: None,
+                },
+                wot_derived::ScipRecV2 {
+                    record: wot_derived::SymbolRecord {
+                        name: "core_leaf".to_owned(),
+                        symbol: core_sym.clone(),
+                        role: wot_derived::SymbolRole::Reference,
+                        kind: wot_derived::SymbolKind::Function,
+                        path: "crates/app/src/lib.rs".to_owned(),
+                        line: 2,
+                        column: 29,
+                        end_line: 2,
+                        end_column: 38,
+                        language: "rust".to_owned(),
+                    },
+                    enclosing_start_line: Some(2),
+                    enclosing_end_line: Some(2),
+                    doc_byte_len: None,
+                },
+            ],
+            relationships: vec![wot_derived::ScipRelEdge {
+                from_symbol: app_sym,
+                to_symbol: core_sym,
+                is_ref: true,
+                is_impl: false,
+                is_type_def: false,
+                is_def: false,
+            }],
+            documentation: std::collections::BTreeMap::new(),
+        },
+    ]);
+
+    // Read-only agent cannot ingest `.scip`.
+    let ro_err = eng
+        .api_call(
+            "symbols_ingest",
+            &ro_agent,
+            json!({"repo": "mono", "at": "main@2"}),
+            &scip_payload,
+        )
+        .unwrap_err();
+    assert_eq!(ro_err.code, WireErrorCode::GrantDenied);
+
+    // Bob cannot smuggle ACL-denied `denied/h.rs` via `.scip`.
+    let denied_scip = wot_derived::encode_scip_protobuf_ext(&[wot_derived::ScipExtProtoDoc {
+        relative_path: "denied/h.rs".to_owned(),
+        language: "rust".to_owned(),
+        records: vec![wot_derived::ScipRecV2 {
+            record: wot_derived::SymbolRecord {
+                name: "bridge_hidden".to_owned(),
+                symbol: "wot rust denied/h.rs bridge_hidden().".to_owned(),
+                role: wot_derived::SymbolRole::Definition,
+                kind: wot_derived::SymbolKind::Function,
+                path: "denied/h.rs".to_owned(),
+                line: 2,
+                column: 8,
+                end_line: 2,
+                end_column: 21,
+                language: "rust".to_owned(),
+            },
+            enclosing_start_line: None,
+            enclosing_end_line: None,
+            doc_byte_len: None,
+        }],
+        relationships: Vec::new(),
+        documentation: std::collections::BTreeMap::new(),
+    }]);
+    let acl_err = eng
+        .api_call(
+            "symbols_ingest",
+            &bob,
+            json!({"repo": "mono", "at": "main@2"}),
+            &denied_scip,
+        )
+        .unwrap_err();
+    assert_eq!(acl_err.code, WireErrorCode::AclDenied);
+
+    // Valid `.scip` ingest by `alice`.
+    let ingested = eng
+        .api_call(
+            "symbols_ingest",
+            &alice,
+            json!({"repo": "mono", "at": "main@2"}),
+            &scip_payload,
+        )
+        .unwrap()
+        .data;
+    assert_eq!(ingested["files_indexed"], 2);
+    assert!(ingested["records_ingested"].as_u64().unwrap() >= 3);
+
+    // On clean `main@2`, impact uses `scip_exact`!
+    let scip_impact = eng
+        .api_call(
+            "impact",
+            &alice,
+            json!({
+                "repo": "mono",
+                "at": "main@2",
+                "symbols": ["core_leaf"],
+                "direction": "callers",
+                "depth": 2
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(scip_impact["index_tier"], "ast+scip");
+    assert!(
+        scip_impact["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["confidence"] == "scip_exact"),
+        "expected scip_exact edge on clean main@2: {scip_impact}"
+    );
+
+    // Dirty `@` overlay editing `crates/app/src/lib.rs` invalidates `.scip` authority for that path and falls back to `ast_scoped`.
+    let dirty_impact = eng
+        .api_call(
+            "impact",
+            &alice,
+            json!({
+                "repo": "mono",
+                "at": "main@2",
+                "symbols": ["core_leaf"],
+                "direction": "callers",
+                "depth": 2,
+                "overlay": {
+                    "crates/app/src/lib.rs": "use core::core_leaf;\npub fn app_entry() -> u32 { core_leaf() + 1 }\n"
+                }
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert!(
+        dirty_impact["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["confidence"] == "ast_scoped"),
+        "expected dirty overlay path to fall back from scip_exact to ast_scoped: {dirty_impact}"
+    );
+    assert!(
+        !dirty_impact["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["confidence"] == "scip_exact"),
+        "dirty app file must not retain stale scip_exact edge: {dirty_impact}"
+    );
+
+    // 4. `check --affected --dry-run`: returns plan with ZERO CheckExecutor invocations & ZERO KV writes.
+    let open_change = commit_files(
+        &eng,
+        &alice,
+        "mono",
+        Some(land2.rev_id),
+        &[(
+            "crates/core/src/lib.rs",
+            b"pub fn core_leaf() -> u32 { 99 }\n",
+        )],
+        "edit core_leaf",
+    )
+    .unwrap();
+    let derived_before = h
+        .store
+        .kv_prefix_scan(wot_store::KvPartition::Derived, &[])
+        .unwrap();
+    let dry = eng
+        .api_call(
+            "check",
+            &alice,
+            json!({
+                "repo": "mono",
+                "change_id": open_change.change_id,
+                "affected": true,
+                "dry_run": true
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["ran"], false);
+    assert_eq!(dry["passed"], true);
+    assert!(
+        dry["affected_targets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "core-test"),
+        "expected core-test in affected_targets: {dry}"
+    );
+    assert!(
+        exec.seen_checks.lock().unwrap().is_empty(),
+        "dry_run must NOT invoke CheckExecutor"
+    );
+    assert_eq!(
+        h.store
+            .kv_prefix_scan(wot_store::KvPartition::Derived, &[])
+            .unwrap(),
+        derived_before,
+        "dry_run must NOT write DERIVED_KIND_CHECK_RUNS"
+    );
+
+    // Open change also surfaces in `impact`'s `radar_warnings`!
+    let with_radar = eng
+        .api_call(
+            "impact",
+            &alice,
+            json!({
+                "repo": "mono",
+                "at": "main@2",
+                "symbols": ["core_leaf"],
+                "direction": "callers",
+                "depth": 2
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(with_radar["radar_status"], "ok");
+    assert!(
+        !with_radar["radar_warnings"].as_array().unwrap().is_empty(),
+        "expected open change on crates/core/src/lib.rs in radar_warnings: {with_radar}"
+    );
+}

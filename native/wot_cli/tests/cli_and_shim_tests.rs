@@ -3226,3 +3226,392 @@ fn cli_bundle_accepts_compound_at_revsets_and_warns_on_invalid_repo_config() {
         "expected shim stderr warning, got: {shim_stderr}"
     );
 }
+
+fn pb_varint(mut n: u64, out: &mut Vec<u8>) {
+    while n >= 0x80 {
+        out.push(((n as u8) & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    out.push(n as u8);
+}
+
+fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
+    pb_varint(u64::from((field << 3) | 2), out);
+    pb_varint(data.len() as u64, out);
+    out.extend_from_slice(data);
+}
+
+fn pb_uint(field: u32, val: u64, out: &mut Vec<u8>) {
+    pb_varint(u64::from(field << 3), out);
+    pb_varint(val, out);
+}
+
+fn build_minimal_scip_fixture(path: &str, symbol: &str, display_name: &str, line0: u64) -> Vec<u8> {
+    let mut range_packed = Vec::new();
+    pb_varint(line0, &mut range_packed);
+    pb_varint(0, &mut range_packed);
+    pb_varint(display_name.len() as u64, &mut range_packed);
+
+    let mut occ = Vec::new();
+    pb_bytes(1, &range_packed, &mut occ);
+    pb_bytes(2, symbol.as_bytes(), &mut occ);
+    pb_uint(3, 1, &mut occ); // Definition
+
+    let mut sym_info = Vec::new();
+    pb_bytes(1, symbol.as_bytes(), &mut sym_info);
+    pb_uint(5, 17, &mut sym_info); // Function
+    pb_bytes(6, display_name.as_bytes(), &mut sym_info);
+
+    let mut doc = Vec::new();
+    pb_bytes(1, path.as_bytes(), &mut doc);
+    pb_bytes(2, &occ, &mut doc);
+    pb_bytes(3, &sym_info, &mut doc);
+    pb_bytes(4, b"rust", &mut doc);
+
+    let mut index = Vec::new();
+    pb_bytes(2, &doc, &mut index);
+    index
+}
+
+#[test]
+fn cli_code_search_symbols_map_impact_and_check_dry_run_plain_e2e() {
+    let td = tempfile::tempdir().unwrap();
+    let cfg = td.path().join("workstation.toml");
+    let state = td.path().join("state");
+    fs::write(
+        &cfg,
+        format!(
+            "[user]\nuser_id = \"alice\"\nname = \"Alice\"\nemail = \"alice@example.com\"\n[workstation]\nlocal_store_dir = {:?}\nprompts_dir = {:?}\nchange_notify_hint = false\n",
+            state.join("local_store"),
+            state.join("prompts"),
+        ),
+    )
+    .unwrap();
+    let ws = td.path().join("ws_code");
+
+    let open_out = Command::new(wot_bin())
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .args([
+            "--config",
+            cfg.to_str().unwrap(),
+            "--plain",
+            "open",
+            "codedemo",
+            ws.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        open_out.status.code(),
+        Some(0),
+        "open failed: {}",
+        String::from_utf8_lossy(&open_out.stderr)
+    );
+
+    // Seed Cargo workspace with 2 crates (`core_lib` -> `app_bin`), a non-manifest `apps/` dir,
+    // `OWNERS`, and `.wot/checks/cargo_test.toml`.
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/core_lib\", \"crates/app_bin\"]\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("crates/core_lib/src")).unwrap();
+    fs::write(
+        ws.join("crates/core_lib/Cargo.toml"),
+        "[package]\nname = \"core_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "pub fn compute_widget(x: i32) -> i32 {\n    x + 1\n}\n\npub struct WidgetConfig {\n    pub scale: i32,\n}\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(ws.join("crates/app_bin/src")).unwrap();
+    fs::write(
+        ws.join("crates/app_bin/Cargo.toml"),
+        "[package]\nname = \"app_bin\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncore_lib = { path = \"../core_lib\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("crates/app_bin/src/main.rs"),
+        "use core_lib::compute_widget;\n\npub fn run_entry() -> i32 {\n    compute_widget(41)\n}\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(ws.join("apps/demo_erl/src")).unwrap();
+    fs::write(
+        ws.join("apps/demo_erl/src/hello.erl"),
+        "-module(hello).\n-export([greet/0]).\ngreet() -> ok.\n",
+    )
+    .unwrap();
+
+    fs::write(ws.join("OWNERS"), "user:alice\n").unwrap();
+    fs::create_dir_all(ws.join(".wot/checks")).unwrap();
+    fs::write(
+        ws.join(".wot/checks/core_test.toml"),
+        "name = \"core-unit\"\nkind = \"test\"\ncmd = [\"cargo\", \"test\", \"-p\", \"core_lib\"]\ninputs = [\"crates/core_lib/**\", \"crates/app_bin/**\"]\npackage_adapter = \"cargo\"\n",
+    )
+    .unwrap();
+
+    let run_wot = |args: &[&str]| {
+        Command::new(wot_bin())
+            .current_dir(&ws)
+            .env("WOT_NO_AUTO_DAEMON", "1")
+            .args(["--config", cfg.to_str().unwrap(), "--plain"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `wot search` empty result exits 0 (both human & JSON).
+    let empty_human = run_wot(&["search", "definitely_not_present_xyz"]);
+    assert_eq!(empty_human.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&empty_human.stdout).contains("No matches found"));
+
+    let empty_json = run_wot(&["--json", "search", "definitely_not_present_xyz"]);
+    assert_eq!(empty_json.status.code(), Some(0));
+    let ej: serde_json::Value = serde_json::from_slice(&empty_json.stdout).unwrap();
+    assert_eq!(ej["hits"].as_array().unwrap().len(), 0);
+    assert_eq!(ej["coverage"], "local_full");
+    assert_eq!(ej["truncated"], false);
+
+    // 2. `wot search` finds live unsaved `@` edits, supports `-F` & `-p` globs, `--fields` preservation, `--raw-fields`, and rejects unknown keys (exit 2).
+    let search_fixed = run_wot(&[
+        "--json",
+        "search",
+        "compute_widget(41)",
+        "-F",
+        "-p",
+        "crates/app_bin/**",
+    ]);
+    assert_eq!(
+        search_fixed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&search_fixed.stderr)
+    );
+    let sfj: serde_json::Value = serde_json::from_slice(&search_fixed.stdout).unwrap();
+    let hits = sfj["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["path"], "crates/app_bin/src/main.rs");
+
+    let search_proj = run_wot(&[
+        "--json",
+        "--fields",
+        "hits.path",
+        "search",
+        "compute_widget",
+    ]);
+    assert_eq!(search_proj.status.code(), Some(0));
+    let spj: serde_json::Value = serde_json::from_slice(&search_proj.stdout).unwrap();
+    assert!(spj.get("hits").is_some());
+    assert_eq!(spj["truncated"], false);
+    assert_eq!(spj["coverage"], "local_full");
+    assert!(spj.as_object().unwrap().contains_key("next_cursor"));
+    assert!(spj.get("repo").is_none());
+
+    let search_raw = run_wot(&[
+        "--json",
+        "--fields",
+        "hits.path",
+        "--raw-fields",
+        "search",
+        "compute_widget",
+    ]);
+    assert_eq!(search_raw.status.code(), Some(0));
+    let srj: serde_json::Value = serde_json::from_slice(&search_raw.stdout).unwrap();
+    let sr_keys: Vec<_> = srj.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(sr_keys, vec!["hits"]);
+
+    let search_bad_field = run_wot(&["--json", "--fields", "nonexistent_field", "search", "compute_widget"]);
+    assert_eq!(search_bad_field.status.code(), Some(2));
+    let sbf_err: serde_json::Value = serde_json::from_slice(&search_bad_field.stderr).unwrap();
+    assert_eq!(sbf_err["exit_code"], 2);
+    assert_eq!(sbf_err["next_cmd"], "wot schema --json");
+
+    // 3. `wot symbols` with `--prefix`, `--kind`, `--ingest <FILE>`, and dirty `@` staleness fallback.
+    let sym_prefix = run_wot(&[
+        "--json",
+        "symbols",
+        "compute_",
+        "--prefix",
+        "--kind",
+        "function",
+    ]);
+    assert_eq!(
+        sym_prefix.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&sym_prefix.stderr)
+    );
+    let symj: serde_json::Value = serde_json::from_slice(&sym_prefix.stdout).unwrap();
+    let syms = symj["symbols"].as_array().unwrap();
+    assert!(
+        syms.iter().any(|s| s["name"] == "compute_widget"),
+        "expected compute_widget in symbols: {symj}"
+    );
+
+    let scip_file = td.path().join("demo.scip");
+    let scip_bytes = build_minimal_scip_fixture(
+        "crates/core_lib/src/lib.rs",
+        "scip-rust cargo core_lib 0.1.0 scip_exact_widget().",
+        "scip_exact_widget",
+        0,
+    );
+    fs::write(&scip_file, scip_bytes).unwrap();
+    let ing_out = run_wot(&["--json", "symbols", "--ingest", scip_file.to_str().unwrap()]);
+    assert_eq!(
+        ing_out.status.code(),
+        Some(0),
+        "symbols --ingest failed: {}",
+        String::from_utf8_lossy(&ing_out.stderr)
+    );
+    let ingj: serde_json::Value = serde_json::from_slice(&ing_out.stdout).unwrap();
+    assert_eq!(ingj["records_ingested"], 1);
+
+    let sym_scip = run_wot(&["--json", "symbols", "scip_exact_widget"]);
+    assert_eq!(sym_scip.status.code(), Some(0));
+    let scipj: serde_json::Value = serde_json::from_slice(&sym_scip.stdout).unwrap();
+    assert!(
+        scipj["symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "scip_exact_widget"),
+        "expected ingested SCIP symbol: {scipj}"
+    );
+
+    // Edit `crates/core_lib/src/lib.rs` in `@` so its blob_id changes -> stale `.scip` authority drops cleanly!
+    fs::write(
+        ws.join("crates/core_lib/src/lib.rs"),
+        "pub fn compute_widget(x: i32) -> i32 {\n    x + 2\n}\n\npub struct WidgetConfig {\n    pub scale: i32,\n}\n",
+    )
+    .unwrap();
+    let sym_after_dirty = run_wot(&["--json", "symbols", "scip_exact_widget"]);
+    assert_eq!(sym_after_dirty.status.code(), Some(0));
+    let sadj: serde_json::Value = serde_json::from_slice(&sym_after_dirty.stdout).unwrap();
+    assert_eq!(
+        sadj["symbols"].as_array().unwrap().len(),
+        0,
+        "stale SCIP record must drop after dirty @ edit: {sadj}"
+    );
+
+    // 4. `wot inspect --map` (brief + `--compare main@1`) shows packages AND non-manifest `apps/` directory census.
+    let map_human = run_wot(&["inspect", "--map"]);
+    assert_eq!(
+        map_human.status.code(),
+        Some(0),
+        "inspect --map failed: {}",
+        String::from_utf8_lossy(&map_human.stderr)
+    );
+    let map_txt = String::from_utf8_lossy(&map_human.stdout);
+    assert!(map_txt.contains("Layout & Packages:"), "missing layout header:\n{map_txt}");
+    assert!(map_txt.contains("core_lib"), "missing Cargo package:\n{map_txt}");
+    assert!(map_txt.contains("apps"), "missing non-manifest apps/ dir:\n{map_txt}");
+
+    let map_cmp = run_wot(&["--json", "inspect", "--map", "--compare", "main@1"]);
+    assert_eq!(
+        map_cmp.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&map_cmp.stderr)
+    );
+    let mcj: serde_json::Value = serde_json::from_slice(&map_cmp.stdout).unwrap();
+    assert!(mcj["compare_diff"].is_object());
+    assert!(!mcj["packages"].as_array().unwrap().is_empty());
+    assert!(!mcj["directories"].as_array().unwrap().is_empty());
+
+    // 5. `wot inspect --impact` (live `@` diff callers/callees, risk-first terminal order, `--from`/`--to`, `--depth 7` exit 2, backwards-compat `wot inspect`).
+    let impact_human = run_wot(&["inspect", "--impact", "-s", "compute_widget"]);
+    assert_eq!(
+        impact_human.status.code(),
+        Some(0),
+        "inspect --impact failed: {}",
+        String::from_utf8_lossy(&impact_human.stderr)
+    );
+    let imp_txt = String::from_utf8_lossy(&impact_human.stdout);
+    let pos_radar = imp_txt.find("Radar").expect("Radar section missing");
+    let pos_gov = imp_txt.find("Governance & Checks:").expect("Governance section missing");
+    let pos_pkgs = imp_txt.find("Affected Packages:").expect("Affected Packages section missing");
+    let pos_calls = imp_txt.find("Callers / Callees").expect("Callers section missing");
+    assert!(
+        pos_radar < pos_gov && pos_gov < pos_pkgs && pos_pkgs < pos_calls,
+        "impact output must be risk-first:\n{imp_txt}"
+    );
+
+    let impact_from_to = run_wot(&[
+        "--json",
+        "inspect",
+        "--impact",
+        "--from",
+        "run_entry",
+        "--to",
+        "compute_widget",
+    ]);
+    assert_eq!(
+        impact_from_to.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&impact_from_to.stderr)
+    );
+    let iftj: serde_json::Value = serde_json::from_slice(&impact_from_to.stdout).unwrap();
+    assert_eq!(iftj["coverage"], "local_full");
+
+    let bad_depth = run_wot(&["inspect", "--impact", "--depth", "7"]);
+    assert_eq!(bad_depth.status.code(), Some(2));
+    let bd_err = String::from_utf8_lossy(&bad_depth.stderr);
+    assert!(bd_err.contains("Run: wot inspect --impact --depth 6"), "got: {bd_err}");
+
+    let compat_inspect = run_wot(&["inspect"]);
+    assert_eq!(compat_inspect.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&compat_inspect.stdout).contains("Workspace "));
+
+    // 6. `wot check --affected --dry-run` works offline in `--plain` mode (computes affected
+    //    packages from `@` while honoring ratified checks from `main@tip`).
+    let chk_dry = run_wot(&["--json", "check", "--affected", "--dry-run"]);
+    assert_eq!(
+        chk_dry.status.code(),
+        Some(0),
+        "check --affected --dry-run failed: {}",
+        String::from_utf8_lossy(&chk_dry.stderr)
+    );
+    let chkj: serde_json::Value = serde_json::from_slice(&chk_dry.stdout).unwrap();
+    assert_eq!(chkj["dry_run"], true);
+    assert_eq!(chkj["affected"], true);
+    assert_eq!(chkj["ran"], false);
+    let aff_pkgs: Vec<_> = chkj["affected_packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        aff_pkgs.iter().any(|p| p.contains("core_lib"))
+            && aff_pkgs.iter().any(|p| p.contains("app_bin")),
+        "expected affected Cargo packages in dry-run plan: {chkj}"
+    );
+
+    let chk_dry_human = run_wot(&["check", "--affected", "--dry-run"]);
+    assert_eq!(chk_dry_human.status.code(), Some(0));
+    let chk_txt = String::from_utf8_lossy(&chk_dry_human.stdout);
+    assert!(chk_txt.contains("Check dry-run plan"), "got: {chk_txt}");
+    assert!(chk_txt.contains("core_lib"), "got: {chk_txt}");
+
+    // 7. `wot guide --topic code` and `wot schema --category code-explore`.
+    let guide_code = run_wot(&["guide", "--topic", "code"]);
+    assert_eq!(guide_code.status.code(), Some(0));
+    let gc_txt = String::from_utf8_lossy(&guide_code.stdout);
+    assert!(gc_txt.contains("wot search") && gc_txt.contains("wot inspect --map"));
+
+    let schema_code = run_wot(&["schema", "--category", "code-explore"]);
+    assert_eq!(schema_code.status.code(), Some(0));
+    let sc_json: serde_json::Value = serde_json::from_slice(&schema_code.stdout).unwrap();
+    let names: Vec<_> = sc_json["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["search", "symbols"]);
+}

@@ -10,7 +10,7 @@
 //! * Manages `local_purge_epoch` and scrubs `local_store`, `ObjectCache`, and materialized
 //!   checkouts on reconnect (`epoch_tomb`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -901,7 +901,7 @@ impl WorkstationDaemon {
 
     /// Apply `epoch_tomb` purge records received from the brain on reconnect (§5.3):
     /// physically scrubs `ObjectCache` tiers, staging, registered materialized checkouts (`[PURGED]`
-    /// stubs), AND `local_store` packs + `fjall` indexes.
+    /// stubs), AND `local_store` packs + `fjall` derived indexes (`kind = 2, 3, 6, 8`).
     pub fn apply_purge_tombs(
         &self,
         brain_purge_epoch: u64,
@@ -924,7 +924,76 @@ impl WorkstationDaemon {
             self.local_store
                 .purge_object(&t.blob_id, t.epoch, &t.scrubbed_chunks, ts)?;
         }
+        if !tombs.is_empty() {
+            self.scrub_derived_for_purged_tombs(tombs)?;
+        }
         Ok(report)
+    }
+
+    fn collect_all_local_repos(&self) -> Result<Vec<String>> {
+        let mut repos = BTreeSet::new();
+        {
+            let map = self
+                .workspaces
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for rt in map.values() {
+                if !rt.repo_id.is_empty() {
+                    repos.insert(rt.repo_id.clone());
+                }
+            }
+        }
+        for (k, _) in self.local_store.kv_prefix_scan(KvPartition::Repos, &[])? {
+            if let Ok(r) = std::str::from_utf8(&k)
+                && !r.is_empty()
+            {
+                repos.insert(r.to_owned());
+            }
+        }
+        for (k, _) in self.local_store.kv_prefix_scan(KvPartition::Derived, &[])? {
+            if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 0) {
+                repos.insert(r.to_owned());
+            }
+        }
+        for (k, _) in self.local_store.kv_prefix_scan(KvPartition::MainSeq, &[])? {
+            if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 1) {
+                repos.insert(r.to_owned());
+            }
+        }
+        for (k, _) in self.local_store.kv_prefix_scan(KvPartition::RefHeads, &[])? {
+            if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 1) {
+                repos.insert(r.to_owned());
+            }
+        }
+        Ok(repos.into_iter().collect())
+    }
+
+    fn scrub_derived_for_purged_tombs(&self, tombs: &[SyncTomb]) -> Result<()> {
+        let mut gone_set: HashSet<ObjectId> = HashSet::new();
+        for t in tombs {
+            gone_set.insert(t.blob_id);
+            gone_set.extend(t.scrubbed_chunks.iter().copied());
+        }
+        let repos = self.collect_all_local_repos()?;
+
+        // Run code-graph + SCIP + trigram checkpoint/delta purge BEFORE `purge_trigram_blob`
+        // so purged paths are never left in `kind = 3` removals or `kind = 8` deltas.
+        wot_derived::purge_code_graph_and_scip_for_blobs(
+            self.local_store.as_ref(),
+            &repos,
+            &gone_set,
+        )
+        .map_err(wot_vcs::VcsError::from)?;
+
+        for repo in &repos {
+            for t in tombs {
+                wot_search::purge_trigram_blob(self.local_store.as_ref(), repo, &t.blob_id)
+                    .map_err(wot_vcs::VcsError::from)?;
+            }
+            let _ = wot_derived::purge_blame_cache(self.local_store.as_ref(), repo, None)
+                .map_err(wot_vcs::VcsError::from)?;
+        }
+        Ok(())
     }
 
     /// Refresh `prompts/<ws_id>.bin` atomically from `local_store` and `ws_state`.
@@ -2019,6 +2088,21 @@ pub struct PersistedWorkspaceRuntime {
     pub scratch_paths: Vec<String>,
     pub main_seq: u64,
     pub ws_root: Option<PathBuf>,
+}
+
+fn parse_len_prefixed_repo(key: &[u8], offset: usize) -> Option<(&str, u8, &[u8])> {
+    let hdr = key.get(offset..offset + 2)?;
+    let rlen = usize::from(u16::from_be_bytes([hdr[0], hdr[1]]));
+    let r_start = offset + 2;
+    let r_end = r_start.checked_add(rlen)?;
+    let repo_bytes = key.get(r_start..r_end)?;
+    let repo = std::str::from_utf8(repo_bytes).ok()?;
+    let rest = key.get(r_end..)?;
+    if let Some((&first, tail)) = rest.split_first() {
+        Some((repo, first, tail))
+    } else {
+        Some((repo, 0, &[]))
+    }
 }
 
 fn cbor_string_list(items: &[String]) -> wot_model::CborValue {

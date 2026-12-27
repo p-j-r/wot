@@ -183,17 +183,49 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+/// Split an embedded 3-part error string (`reason\n  context...\nRun: <cmd>`) so callers
+/// never duplicate `Run:` lines when wrapping errors from `wot_vcs` / `wot_workstation`.
+#[must_use]
+pub fn split_embedded_three_part(raw_msg: &str) -> (String, Vec<String>, Option<String>) {
+    let mut reason = String::new();
+    let mut context = Vec::new();
+    let mut embedded_next = None;
+    for raw_line in raw_msg.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(cmd) = trimmed.strip_prefix("Run:") {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                embedded_next = Some(cmd.to_owned());
+            }
+            continue;
+        }
+        if reason.is_empty() {
+            reason = trimmed.to_owned();
+        } else {
+            context.push(trimmed.to_owned());
+        }
+    }
+    if reason.is_empty() {
+        reason = raw_msg.trim().to_owned();
+    }
+    (reason, context, embedded_next)
+}
+
 impl From<WorkstationError> for CliError {
     fn from(err: WorkstationError) -> Self {
         let code = err.wire_code();
         let exit = code.exit_code();
         let msg = err.to_string();
-        let next_cmd = suggested_next_command(code, &msg);
+        let (reason, context, embedded_next) = split_embedded_three_part(&msg);
+        let next_cmd = embedded_next.unwrap_or_else(|| suggested_next_command(code, &msg));
         Self {
             exit_code: exit,
             wire_code: Some(code),
-            reason: msg,
-            context: Vec::new(),
+            reason,
+            context,
             next_cmd,
         }
     }
@@ -201,12 +233,13 @@ impl From<WorkstationError> for CliError {
 
 impl From<VcsError> for CliError {
     fn from(err: VcsError) -> Self {
-        let next_cmd = suggested_next_command(err.code, &err.msg);
+        let (reason, context, embedded_next) = split_embedded_three_part(&err.msg);
+        let next_cmd = embedded_next.unwrap_or_else(|| suggested_next_command(err.code, &err.msg));
         Self {
             exit_code: err.code.exit_code(),
             wire_code: Some(err.code),
-            reason: err.msg,
-            context: Vec::new(),
+            reason,
+            context,
             next_cmd,
         }
     }
@@ -216,12 +249,13 @@ impl From<wot_merge::MergeError> for CliError {
     fn from(err: wot_merge::MergeError) -> Self {
         let code = err.wire_error_code();
         let msg = err.to_string();
-        let next_cmd = suggested_next_command(code, &msg);
+        let (reason, context, embedded_next) = split_embedded_three_part(&msg);
+        let next_cmd = embedded_next.unwrap_or_else(|| suggested_next_command(code, &msg));
         Self {
             exit_code: code.exit_code(),
             wire_code: Some(code),
-            reason: msg,
-            context: Vec::new(),
+            reason,
+            context,
             next_cmd,
         }
     }
@@ -260,7 +294,7 @@ impl From<std::io::Error> for CliError {
     }
 }
 
-/// Suggest an actionable next command for a [`WireErrorCode`] (§8.3 item 4).
+/// Suggest an actionable next command for a [`WireErrorCode`] (§8.3 item 4, §7.4).
 #[must_use]
 pub fn suggested_next_command(code: WireErrorCode, msg: &str) -> String {
     if msg.contains("wot resolve") {
@@ -268,6 +302,23 @@ pub fn suggested_next_command(code: WireErrorCode, msg: &str) -> String {
     }
     if msg.contains("wot undo") {
         return "wot undo".to_owned();
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("fence") || (lower.contains("derived") && lower.contains("timeout")) {
+        return "wot inspect --map --refresh".to_owned();
+    }
+    if lower.contains("locked") || lower.contains("database lock") || lower.contains("store lock") {
+        return "wot _daemon".to_owned();
+    }
+    if lower.contains("both `from` and `to`") || (lower.contains("--from") && lower.contains("--to")) {
+        return "wot inspect --impact --from <TARGET> --to <TARGET>".to_owned();
+    }
+    if lower.contains("depth") && lower.contains("out of bounds") {
+        return if lower.contains("map") {
+            "wot inspect --map --depth 6".to_owned()
+        } else {
+            "wot inspect --impact --depth 6".to_owned()
+        };
     }
     match code {
         WireErrorCode::BrainUnreachable | WireErrorCode::FrameTooLarge => "wot st".to_owned(),
@@ -280,7 +331,7 @@ pub fn suggested_next_command(code: WireErrorCode, msg: &str) -> String {
             "wot auth status".to_owned()
         }
         WireErrorCode::AmbiguousPrefix => "wot graph".to_owned(),
-        WireErrorCode::CasMismatch => "wot sync".to_owned(),
+        WireErrorCode::CasMismatch | WireErrorCode::MissingObject => "wot sync".to_owned(),
         WireErrorCode::WaitingOnParent => "wot graph".to_owned(),
         WireErrorCode::CheckFailed => "wot check".to_owned(),
         WireErrorCode::OwnersApprovalMissing => "wot review".to_owned(),
@@ -829,5 +880,27 @@ mod tests {
             suggested_next_command(WireErrorCode::Purged, "recover target purged"),
             "wot recover --list"
         );
+        assert_eq!(
+            suggested_next_command(WireErrorCode::BrainUnreachable, "derived index fence timeout"),
+            "wot inspect --map --refresh"
+        );
+        assert_eq!(
+            suggested_next_command(WireErrorCode::MissingObject, "sparse workspace unmounted"),
+            "wot sync"
+        );
+        assert_eq!(
+            suggested_next_command(WireErrorCode::NotFound, "Database is locked by another process"),
+            "wot _daemon"
+        );
+        assert_eq!(
+            suggested_next_command(WireErrorCode::PathInvalid, "depth 7 out of bounds"),
+            "wot inspect --impact --depth 6"
+        );
+        let (r, ctx, next) = split_embedded_three_part(
+            "Sparse workspace offline\n  unmounted: apps/\nRun: wot sync",
+        );
+        assert_eq!(r, "Sparse workspace offline");
+        assert_eq!(ctx, vec!["unmounted: apps/"]);
+        assert_eq!(next.as_deref(), Some("wot sync"));
     }
 }

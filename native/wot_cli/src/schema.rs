@@ -19,6 +19,7 @@ use crate::{WorkspaceMarkerMode, find_workspace_root};
 pub enum CommandCategory {
     WorkspaceEditing,
     StacksGraph,
+    CodeExplore,
     ReviewChecksLanding,
     SyncAuthOffline,
     AdminOwner,
@@ -29,10 +30,11 @@ pub enum CommandCategory {
 pub type SchemaCategory = CommandCategory;
 
 impl CommandCategory {
-    /// All six categories in exact display order.
-    pub const ALL: [Self; 6] = [
+    /// All seven categories in exact display order.
+    pub const ALL: [Self; 7] = [
         Self::WorkspaceEditing,
         Self::StacksGraph,
+        Self::CodeExplore,
         Self::ReviewChecksLanding,
         Self::SyncAuthOffline,
         Self::AdminOwner,
@@ -45,6 +47,7 @@ impl CommandCategory {
         match self {
             Self::WorkspaceEditing => "workspace-editing",
             Self::StacksGraph => "stacks-graph",
+            Self::CodeExplore => "code-explore",
             Self::ReviewChecksLanding => "review-checks-landing",
             Self::SyncAuthOffline => "sync-auth-offline",
             Self::AdminOwner => "admin-owner",
@@ -58,6 +61,7 @@ impl CommandCategory {
         match self {
             Self::WorkspaceEditing => "Workspace & Editing",
             Self::StacksGraph => "Stacks & Graph",
+            Self::CodeExplore => "Code Search & Symbols",
             Self::ReviewChecksLanding => "Review, Checks & Landing",
             Self::SyncAuthOffline => "Sync, Auth & Offline",
             Self::AdminOwner => "Admin / Owner Only",
@@ -326,7 +330,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         supports_json: true,
         supports_dry_run: false,
         agent_restrictions: "",
-        summary: "Show compact stack and main@N graph",
+        summary: "Show compact change-stack and main@N revision graph",
     },
     CommandMeta {
         name: "split",
@@ -411,7 +415,7 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         supports_json: true,
         supports_dry_run: false,
         agent_restrictions: "",
-        summary: "Inspect the current workspace or another workspace snapshot read-only",
+        summary: "Inspect a workspace snapshot, architecture map (--map), or blast radius (--impact)",
     },
     CommandMeta {
         name: "radar",
@@ -429,6 +433,41 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         supports_dry_run: false,
         agent_restrictions: "",
         summary: "Show overlapping active edits from wot_radar",
+    },
+    // ── Code Search & Symbols ────────────────────────────────────────────────
+    CommandMeta {
+        name: "search",
+        canonical: "wot search",
+        aliases: &[],
+        category: CommandCategory::CodeExplore,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        requires_user_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        agent_restrictions: "",
+        summary: "Search ACL-visible code with trigram + @ overlay (exits 0 on empty)",
+    },
+    CommandMeta {
+        name: "symbols",
+        canonical: "wot symbols",
+        aliases: &[],
+        category: CommandCategory::CodeExplore,
+        audience: CommandAudience::AgentSafe,
+        safe_for_agents: true,
+        mutates_state: false,
+        works_in_plain_mode: true,
+        requires_brain: false,
+        requires_owner_session: false,
+        requires_user_session: false,
+        supports_json: true,
+        supports_dry_run: false,
+        agent_restrictions: "Read-only by default; --ingest attaches .scip data and requires write grants on ingested paths",
+        summary: "Query or ingest SCIP/structural symbols across files and @",
     },
     // ── Review, Checks & Landing ─────────────────────────────────────────────
     CommandMeta {
@@ -461,9 +500,9 @@ pub const COMMAND_CATALOG: &[CommandMeta] = &[
         requires_owner_session: false,
         requires_user_session: false,
         supports_json: true,
-        supports_dry_run: false,
-        agent_restrictions: "",
-        summary: "Run ratified checks for a change",
+        supports_dry_run: true,
+        agent_restrictions: "--affected --dry-run previews affected packages and checks locally/offline; live check execution requires brain",
+        summary: "Run ratified checks for a change (or preview with --affected --dry-run)",
     },
     CommandMeta {
         name: "submit",
@@ -1172,8 +1211,10 @@ pub fn build_schema_json(
         },
         "recommended_agent_loop": [
             "wot schema",
+            "wot --json inspect --map",
             "wot --json st",
             "wot start -m \"<summary>\"",
+            "wot --json inspect --impact",
             "wot --json diff",
             "wot --json check",
             "wot submit",
@@ -1297,6 +1338,7 @@ pub enum GuideTopic {
     All,
     Quickstart,
     Agent,
+    Code,
     Conflicts,
     Stacks,
     Admin,
@@ -1308,6 +1350,7 @@ impl GuideTopic {
             Self::All => "all",
             Self::Quickstart => "quickstart",
             Self::Agent => "agent",
+            Self::Code => "code",
             Self::Conflicts => "conflicts",
             Self::Stacks => "stacks",
             Self::Admin => "admin",
@@ -1340,11 +1383,23 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
             title: "AI Agent Workflow, Exit Codes & wot-git-shim",
             lines: vec![
                 "Discover safe commands and workspace state: `wot schema --audience agent-safe`.",
-                "Recommended loop: `wot schema` -> `wot --json st` -> `wot start -m \"<summary>\"` -> `wot --json diff` -> `wot --json check` -> `wot submit` -> `wot undo`.",
+                "Recommended loop: `wot schema` -> `wot --json inspect --map` -> `wot --json st` -> `wot start -m \"<summary>\"` -> `wot --json inspect --impact` -> `wot --json diff` -> `wot --json check` -> `wot submit` -> `wot undo`.",
                 "Exit codes: 0=ok, 1=domain_error, 2=cli_syntax, 3=permission_denied, 4=budget_or_quota, 5=timeout_or_transport.",
                 "Errors always use 3 parts: plain-English reason, indented context lines, and `Run: <exact next command>`.",
                 "Session credentials: `wot auth status` works for agents; `wot auth login`, `wot auth logout`, `wot approve`, `wot token`, `wot verify --brain`, and `wot admin ...` refuse `WOT_AGENT_TOKEN` (exit 3).",
                 "wot-git-shim: inside a Wot workspace, read-only git queries (`rev-parse`, `status --porcelain`, `log -n 1`, `describe --always`, `show`, `ls-files`, `diff`) succeed while mutating git commands fail (exit 1); real git only runs under verified `$TMPDIR` paths with `GIT_*` stripped.",
+            ],
+        },
+        GuideSection {
+            id: "code",
+            title: "Code Search, Symbols, Architecture Map & Impact Analysis",
+            lines: vec![
+                "Fast ACL-visible code search with live `@` overlay: `wot search <pattern> [-F|--fixed-strings] [-p <glob>] [--limit <N>] [--cursor <C>] [-r <revset>]` (exits 0 when no matches are found).",
+                "Query structural or compiler-exact `.scip` symbols: `wot symbols [query] [--prefix] [--kind <kind>] [--role <def|ref|all>] [-p <glob>] [--ingest <file.scip>] [-r <revset>]`.",
+                "Orient on repository layout, non-manifest directories, hubs, owners, and checks: `wot inspect --map [--detail brief|standard|full] [--compare <revset>] [--depth 1..=6]`.",
+                "Check blast radius or shortest paths before editing: `wot inspect --impact [-s <sym>] [-p <path>] [--from <target> --to <target>] [--direction callers|callees|both] [--depth 1..=6]` (renders Radar collisions, governance/checks, affected packages, and confidence-tagged callers/callees).",
+                "Preview affected packages and ratified checks locally without running builds: `wot check --affected --dry-run` (works in `--plain` and connected modes).",
+                "JSON field projection (`--fields hits.path,hits.line_no`) preserves `truncated`, `truncation_reason`, `next_cursor`, and `coverage` unless `--raw-fields` is set; unknown keys fail with exit 2 (`Run: wot schema --json`).",
             ],
         },
         GuideSection {
@@ -1384,6 +1439,7 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
             GuideTopic::All => true,
             GuideTopic::Quickstart => s.id == "quickstart",
             GuideTopic::Agent => s.id == "agent",
+            GuideTopic::Code => s.id == "code",
             GuideTopic::Conflicts => s.id == "conflicts",
             GuideTopic::Stacks => s.id == "stacks",
             GuideTopic::Admin => s.id == "admin",
@@ -1516,6 +1572,11 @@ mod tests {
             clap_names, catalog_names,
             "COMMAND_CATALOG must match visible Cli::command() subcommands 1-to-1"
         );
+        assert_eq!(
+            COMMAND_CATALOG.len(),
+            53,
+            "visible command count must stay tightly bounded (53)"
+        );
     }
 
     #[test]
@@ -1544,6 +1605,26 @@ mod tests {
         }
         assert!(short_help.contains("[alias: log]"));
         assert!(short_help.contains("(alias for 'wot admin machine')"));
+
+        let cmd = Cli::command();
+        for sub_cmd in cmd
+            .get_subcommands()
+            .filter(|s| !s.is_hide_set() && s.get_name() != "help")
+        {
+            let sub = sub_cmd.get_name();
+            let s_err = cli_command()
+                .try_get_matches_from(["wot", sub, "-h"])
+                .expect_err("subcommand -h triggers DisplayHelp");
+            let l_err = cli_command()
+                .try_get_matches_from(["wot", sub, "--help"])
+                .expect_err("subcommand --help triggers DisplayHelp");
+            assert_eq!(
+                s_err.render().to_string(),
+                l_err.render().to_string(),
+                "wot {sub} -h and wot {sub} --help must be byte-for-byte identical"
+            );
+            assert_no_forbidden_terms(&s_err.render().to_string(), &format!("wot {sub} --help"));
+        }
     }
 
     #[test]
@@ -1595,6 +1676,7 @@ mod tests {
             GuideTopic::All,
             GuideTopic::Quickstart,
             GuideTopic::Agent,
+            GuideTopic::Code,
             GuideTopic::Conflicts,
             GuideTopic::Stacks,
             GuideTopic::Admin,

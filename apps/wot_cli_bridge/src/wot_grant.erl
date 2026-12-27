@@ -313,6 +313,8 @@ is_mutating_method(Method0) ->
         <<"search">> -> false;
         <<"findings">> -> false;
         <<"symbols">> -> false;
+        <<"map">> -> false;
+        <<"impact">> -> false;
         <<"comments">> -> false;
         <<"stream_blob">> -> false;
         <<"export_name_list">> -> false;
@@ -342,6 +344,7 @@ is_mutating_method(Method0) ->
         <<"attachment_s3_read_meta">> -> false;
         <<"attachment_s3_purge_outbox_list">> -> false;
         <<"attachment_s3_list_deks">> -> false;
+        <<"symbols_ingest">> -> true;
         _ -> true
     end.
 
@@ -1150,44 +1153,134 @@ check_paths_for_method(_G, _Method, false, [], _ExtraProtected) ->
     ok;
 check_paths_for_method(G, Method, Mutating, [RawP | Rest], ExtraProtected) ->
     PBin = to_bin(RawP),
-    IsListDir = (Method =:= <<"list">> orelse Method =:= <<"ls">>) andalso (PBin =:= <<>> orelse PBin =:= <<"/">>),
-    case validate_call_path(PBin, IsListDir) of
-        {error, PathErr} ->
-            {error, PathErr};
-        {ok, NormPath} ->
-            Deny = maps:get(deny, G),
-            case prefixes_cover(Deny, NormPath) of
-                true ->
-                    {error, grant_denied};
-                false ->
-                    Allowed = case Mutating andalso not is_forge_method(Method) of
-                        true ->
-                            (not is_protected_path(NormPath, ExtraProtected))
-                                andalso prefixes_cover(maps:get(rw, G), NormPath);
-                        false ->
-                            ReadSet = maps:get(ro, G) ++ maps:get(rw, G),
-                            case Method =:= <<"list">> orelse Method =:= <<"ls">> of
-                                true ->
-                                    prefixes_cover(ReadSet, NormPath)
-                                        orelse prefixes_exist_below(ReadSet, Deny, NormPath);
-                                false ->
-                                    prefixes_cover(ReadSet, NormPath)
-                            end
-                    end,
+    case (not Mutating) andalso is_filter_glob_method(Method) andalso has_glob_meta(PBin) of
+        true ->
+            case validate_filter_glob(PBin) of
+                {error, PathErr} ->
+                    {error, PathErr};
+                {ok, GlobPrefix} ->
+                    Deny = maps:get(deny, G),
+                    ReadSet = maps:get(ro, G) ++ maps:get(rw, G),
+                    Allowed = (not prefixes_cover(Deny, GlobPrefix))
+                        andalso (prefixes_cover(ReadSet, GlobPrefix)
+                                 orelse prefixes_exist_below(ReadSet, Deny, GlobPrefix)),
                     case Allowed of
                         true -> check_paths_for_method(G, Method, Mutating, Rest, ExtraProtected);
                         false -> {error, grant_denied}
                     end
+            end;
+        false ->
+            IsListDir = (Method =:= <<"list">> orelse Method =:= <<"ls">>) andalso (PBin =:= <<>> orelse PBin =:= <<"/">>),
+            case validate_call_path(PBin, IsListDir) of
+                {error, PathErr} ->
+                    {error, PathErr};
+                {ok, NormPath} ->
+                    Deny = maps:get(deny, G),
+                    case prefixes_cover(Deny, NormPath) of
+                        true ->
+                            {error, grant_denied};
+                        false ->
+                            Allowed = case Mutating andalso not is_forge_method(Method) of
+                                true ->
+                                    (not is_protected_path(NormPath, ExtraProtected))
+                                        andalso prefixes_cover(maps:get(rw, G), NormPath);
+                                false ->
+                                    ReadSet = maps:get(ro, G) ++ maps:get(rw, G),
+                                    case Method =:= <<"list">> orelse Method =:= <<"ls">> of
+                                        true ->
+                                            prefixes_cover(ReadSet, NormPath)
+                                                orelse prefixes_exist_below(ReadSet, Deny, NormPath);
+                                        false ->
+                                            prefixes_cover(ReadSet, NormPath)
+                                    end
+                            end,
+                            case Allowed of
+                                true -> check_paths_for_method(G, Method, Mutating, Rest, ExtraProtected);
+                                false -> {error, grant_denied}
+                            end
+                    end
             end
     end.
+
+-spec is_filter_glob_method(binary()) -> boolean().
+is_filter_glob_method(<<"search">>) -> true;
+is_filter_glob_method(<<"symbols">>) -> true;
+is_filter_glob_method(<<"map">>) -> true;
+is_filter_glob_method(<<"impact">>) -> true;
+is_filter_glob_method(_) -> false.
+
+-spec has_glob_meta(binary()) -> boolean().
+has_glob_meta(Bin) ->
+    binary:match(Bin, [<<"*">>, <<"?">>, <<"[">>, <<"{">>]) =/= nomatch.
+
+-spec validate_filter_glob(binary()) -> {ok, binary()} | {error, path_invalid}.
+validate_filter_glob(<<>>) ->
+    {error, path_invalid};
+validate_filter_glob(PBin) ->
+    case has_ctrl_or_backslash(PBin) orelse has_drive_prefix(PBin) of
+        true ->
+            {error, path_invalid};
+        false ->
+            S = byte_size(PBin),
+            case binary:at(PBin, 0) =:= $/ orelse binary:at(PBin, S - 1) =:= $/ of
+                true ->
+                    {error, path_invalid};
+                false ->
+                    Segs = binary:split(PBin, <<"/">>, [global]),
+                    case lists:any(fun is_invalid_glob_segment/1, Segs) of
+                        true ->
+                            {error, path_invalid};
+                        false ->
+                            LiteralSegs = lists:takewhile(
+                                fun(Seg) -> not has_glob_meta(Seg) end,
+                                Segs
+                            ),
+                            Prefix = case LiteralSegs of
+                                [] -> <<>>;
+                                _ -> iolist_to_binary(lists:join(<<"/">>, LiteralSegs))
+                            end,
+                            {ok, Prefix}
+                    end
+            end
+    end.
+
+-spec is_invalid_glob_segment(binary()) -> boolean().
+is_invalid_glob_segment(Seg) ->
+    is_invalid_segment(Seg) orelse has_dot_brace_branch(Seg).
+
+-spec has_dot_brace_branch(binary()) -> boolean().
+has_dot_brace_branch(Seg) ->
+    case binary:match(Seg, <<"{">>) of
+        nomatch ->
+            false;
+        {Start, 1} ->
+            Rest = binary:part(Seg, Start + 1, byte_size(Seg) - Start - 1),
+            case binary:split(Rest, <<"}">>) of
+                [Inner, Tail] ->
+                    Branches = binary:split(Inner, <<",">>, [global]),
+                    lists:any(fun(B) -> B =:= <<".">> orelse B =:= <<"..">> end, Branches)
+                        orelse has_dot_brace_branch(Tail);
+                _ ->
+                    false
+            end
+    end.
+
+-spec has_ctrl_or_backslash(binary()) -> boolean().
+has_ctrl_or_backslash(<<>>) -> false;
+has_ctrl_or_backslash(<<C, _Rest/binary>>) when C < 32; C =:= 127; C =:= $\\ -> true;
+has_ctrl_or_backslash(<<_, Rest/binary>>) -> has_ctrl_or_backslash(Rest).
+
+-spec has_drive_prefix(binary()) -> boolean().
+has_drive_prefix(<<C, $:, _/binary>>) when (C >= $A andalso C =< $Z); (C >= $a andalso C =< $z) -> true;
+has_drive_prefix(_) -> false.
 
 validate_call_path(_PBin, true) ->
     {ok, <<>>};
 validate_call_path(PBin0, false) ->
-    case binary:match(PBin0, <<0>>) of
-        {_, _} ->
+    case has_ctrl_or_backslash(PBin0) orelse has_drive_prefix(PBin0) of
+        true ->
             {error, path_invalid};
-        nomatch ->
+        false ->
             Trimmed = trim_slashes(PBin0),
             case Trimmed of
                 <<>> ->

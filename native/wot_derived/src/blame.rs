@@ -79,6 +79,17 @@ pub fn blame_at_main_seq(
     path: &str,
     main_seq: u64,
 ) -> Result<Vec<BlameLine>, DerivedError> {
+    blame_at_main_seq_with_mode(store, repo, path, main_seq, false)
+}
+
+/// Read-only-aware variant of [`blame_at_main_seq`]; skips `kv_put` caching when `read_only == true`.
+pub fn blame_at_main_seq_with_mode(
+    store: &dyn StoreBackend,
+    repo: &str,
+    path: &str,
+    main_seq: u64,
+    read_only: bool,
+) -> Result<Vec<BlameLine>, DerivedError> {
     let cache_key = blame_cache_key(store_repo_norm(repo), path, main_seq);
     if let Some(cached_bytes) = store.kv_get(KvPartition::Derived, &cache_key)?
         && let Some(lines) = decode_cached_blame(store, &cached_bytes, path)?
@@ -93,10 +104,12 @@ pub fn blame_at_main_seq(
     let (lines, target_blob_id) =
         compute_blame_first_parent(store, repo, path, entry.revision_id, Some(main_seq))?;
 
-    // Persist span metadata + `blob_id` in `KvPartition::Derived` (`kind = 2`).
-    // Plaintext file contents are NEVER written to `fjall` (hydrated from pack CAS on read).
-    let encoded = encode_cached_blame(path, &lines, &target_blob_id)?;
-    store.kv_put(KvPartition::Derived, &cache_key, &encoded)?;
+    if !read_only {
+        // Persist span metadata + `blob_id` in `KvPartition::Derived` (`kind = 2`).
+        // Plaintext file contents are NEVER written to `fjall` (hydrated from pack CAS on read).
+        let encoded = encode_cached_blame(path, &lines, &target_blob_id)?;
+        store.kv_put(KvPartition::Derived, &cache_key, &encoded)?;
+    }
     Ok(lines)
 }
 
@@ -108,9 +121,20 @@ pub fn blame_at_revision(
     path: &str,
     start_rev_id: ObjectId,
 ) -> Result<Vec<BlameLine>, DerivedError> {
+    blame_at_revision_with_mode(store, repo, path, start_rev_id, false)
+}
+
+/// Read-only-aware variant of [`blame_at_revision`]; skips `kv_put` caching when `read_only == true`.
+pub fn blame_at_revision_with_mode(
+    store: &dyn StoreBackend,
+    repo: &str,
+    path: &str,
+    start_rev_id: ObjectId,
+    read_only: bool,
+) -> Result<Vec<BlameLine>, DerivedError> {
     let rev_to_seq = build_rev_to_main_seq_map(store, repo)?;
     if let Some(&seq) = rev_to_seq.get(&start_rev_id) {
-        return blame_at_main_seq(store, repo, path, seq);
+        return blame_at_main_seq_with_mode(store, repo, path, seq, read_only);
     }
     let (lines, _) = compute_blame_first_parent(store, repo, path, start_rev_id, None)?;
     Ok(lines)

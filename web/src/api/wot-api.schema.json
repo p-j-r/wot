@@ -309,6 +309,10 @@
             "format": "uuid",
             "type": "string"
           },
+          "dry_run": {
+            "description": "Preview affected packages and checks without executing",
+            "type": "boolean"
+          },
           "repo": {
             "description": "Repository identifier",
             "type": "string"
@@ -323,7 +327,9 @@
           "change_id",
           "passed",
           "checks",
-          "affected_targets"
+          "affected_targets",
+          "affected_packages",
+          "dry_run"
         ],
         "x-wot-batch-cost": null,
         "x-wot-default-fields": [
@@ -873,6 +879,130 @@
         "x-wot-mutating": true,
         "x-wot-read-plane": false
       },
+      "impact": {
+        "additionalProperties": false,
+        "description": "Compute ACL-visible blast radius, caller/callee paths, radar overlaps, owners, and affected checks.",
+        "properties": {
+          "at": {
+            "description": "Target selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "budget_tokens": {
+            "description": "Approximate token budget cap",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cold_index": {
+            "description": "Allow extended synchronous cold-index deadline",
+            "type": "boolean"
+          },
+          "cursor": {
+            "description": "Opaque pagination cursor",
+            "type": "string"
+          },
+          "depth": {
+            "description": "Max traversal hop depth (1..=6)",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "direction": {
+            "description": "Traversal direction: callers | callees | both",
+            "type": "string"
+          },
+          "from": {
+            "description": "Shortest-path start symbol or path",
+            "type": "string"
+          },
+          "include_heuristic": {
+            "description": "Include ambiguous heuristic tier-4 edges",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Max returned impact nodes",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paths": {
+            "description": "Optional target file paths or globs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "symbols": {
+            "description": "Optional target symbol names or IDs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "to": {
+            "description": "Shortest-path destination symbol or path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "nodes",
+          "edges",
+          "paths_found",
+          "affected_packages",
+          "affected_checks",
+          "owners",
+          "radar_warnings",
+          "hub_dampened",
+          "suppressed_ambiguous_count"
+        ],
+        "x-wot-batch-cost": 10,
+        "x-wot-default-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "nodes",
+          "edges",
+          "paths_found",
+          "affected_packages",
+          "affected_checks",
+          "owners",
+          "radar_warnings",
+          "hub_dampened",
+          "suppressed_ambiguous_count"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
       "list": {
         "additionalProperties": false,
         "description": "List directory entries at a revision with bounded pagination.",
@@ -959,6 +1089,102 @@
         "x-wot-default-fields": [
           "items",
           "next_cursor"
+        ],
+        "x-wot-mutating": false,
+        "x-wot-read-plane": true
+      },
+      "map": {
+        "additionalProperties": false,
+        "description": "Summarize ACL-visible repository package layout, architecture hubs, ownership, and checks.",
+        "properties": {
+          "at": {
+            "description": "Target selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "budget_tokens": {
+            "description": "Approximate token budget cap",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "compare": {
+            "description": "Optional comparison revision selector",
+            "type": "string"
+          },
+          "depth": {
+            "description": "Directory and module layout depth cap",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detail": {
+            "description": "Detail tier: brief | standard | full",
+            "type": "string"
+          },
+          "paths": {
+            "description": "Optional path filters",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "refresh": {
+            "description": "Force synchronous index refresh",
+            "type": "boolean"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "packages",
+          "directories",
+          "hubs",
+          "owners",
+          "checks",
+          "compare_diff",
+          "graph_indexed"
+        ],
+        "x-wot-batch-cost": 8,
+        "x-wot-default-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "packages",
+          "directories",
+          "hubs",
+          "owners",
+          "checks",
+          "compare_diff",
+          "graph_indexed"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -1290,6 +1516,10 @@
             "description": "Opaque hit cursor",
             "type": "string"
           },
+          "fixed_strings": {
+            "description": "Treat pattern as a literal fixed string",
+            "type": "boolean"
+          },
           "limit": {
             "description": "Max matches returned",
             "minimum": 0,
@@ -1303,7 +1533,7 @@
             "type": "array"
           },
           "regex": {
-            "description": "Bounded regex pattern",
+            "description": "Bounded regex or literal search pattern",
             "type": "string"
           },
           "repo": {
@@ -1318,16 +1548,41 @@
         ],
         "type": "object",
         "x-wot-allowed-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "hits",
+          "total_hits",
           "truncated",
+          "truncation_reason",
           "next_cursor",
+          "next_cmd",
           "indexed"
         ],
         "x-wot-batch-cost": 8,
         "x-wot-default-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "hits",
+          "total_hits",
           "truncated",
-          "next_cursor"
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "indexed"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -1633,7 +1888,7 @@
       },
       "symbols": {
         "additionalProperties": false,
-        "description": "Query derived SCIP symbol definitions with strict path ACL filtering.",
+        "description": "Query derived SCIP and structural symbol records with strict path ACL filtering.",
         "properties": {
           "at": {
             "description": "Target selector",
@@ -1654,11 +1909,26 @@
             "type": "integer"
           },
           "name": {
-            "description": "Symbol prefix/query",
+            "description": "Symbol exact name or prefix query",
             "type": "string"
+          },
+          "paths": {
+            "description": "Optional path globs",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "prefix": {
+            "description": "Match symbols by prefix instead of exact name",
+            "type": "boolean"
           },
           "repo": {
             "description": "Repository identifier",
+            "type": "string"
+          },
+          "role": {
+            "description": "Optional occurrence role filter: def | ref | all",
             "type": "string"
           }
         },
@@ -1669,16 +1939,79 @@
         ],
         "type": "object",
         "x-wot-allowed-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "symbols",
-          "next_cursor"
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd"
         ],
         "x-wot-batch-cost": 6,
         "x-wot-default-fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "symbols",
-          "next_cursor"
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
+      },
+      "symbols_ingest": {
+        "additionalProperties": false,
+        "description": "Ingest compiler-exact SCIP symbol and relationship metadata for a revision.",
+        "properties": {
+          "at": {
+            "description": "Target selector",
+            "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "scip_b64": {
+            "description": "Optional base64 SCIP protobuf payload when binary frame is empty",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "at"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "rev_id",
+          "records_ingested",
+          "files_indexed"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "rev_id",
+          "records_ingested",
+          "files_indexed"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
       },
       "thread_accept_answer": {
         "additionalProperties": false,
@@ -2871,17 +3204,42 @@
       },
       {
         "allowed_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "hits",
+          "total_hits",
           "truncated",
+          "truncation_reason",
           "next_cursor",
+          "next_cmd",
           "indexed"
         ],
         "batch_cost": 8,
         "channel": "shared",
         "default_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "hits",
+          "total_hits",
           "truncated",
-          "next_cursor"
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "indexed"
         ],
         "description": "Search ACL-visible source files using bounded trigram + line verification.",
         "hardware_key_check": false,
@@ -2895,7 +3253,7 @@
             "required": true
           },
           {
-            "description": "Bounded regex pattern",
+            "description": "Bounded regex or literal search pattern",
             "kind": "string",
             "name": "regex",
             "required": true
@@ -2905,6 +3263,12 @@
             "kind": "at_selector",
             "name": "at",
             "required": true
+          },
+          {
+            "description": "Treat pattern as a literal fixed string",
+            "kind": "boolean",
+            "name": "fixed_strings",
+            "required": false
           },
           {
             "description": "Optional path globs",
@@ -2931,16 +3295,40 @@
       },
       {
         "allowed_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "symbols",
-          "next_cursor"
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd"
         ],
         "batch_cost": 6,
         "channel": "shared",
         "default_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
           "symbols",
-          "next_cursor"
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd"
         ],
-        "description": "Query derived SCIP symbol definitions with strict path ACL filtering.",
+        "description": "Query derived SCIP and structural symbol records with strict path ACL filtering.",
         "hardware_key_check": false,
         "mutating": false,
         "name": "symbols",
@@ -2952,7 +3340,7 @@
             "required": true
           },
           {
-            "description": "Symbol prefix/query",
+            "description": "Symbol exact name or prefix query",
             "kind": "string",
             "name": "name",
             "required": true
@@ -2964,9 +3352,27 @@
             "required": true
           },
           {
+            "description": "Match symbols by prefix instead of exact name",
+            "kind": "boolean",
+            "name": "prefix",
+            "required": false
+          },
+          {
             "description": "Optional symbol kind filter",
             "kind": "string",
             "name": "kind",
+            "required": false
+          },
+          {
+            "description": "Optional occurrence role filter: def | ref | all",
+            "kind": "string",
+            "name": "role",
+            "required": false
+          },
+          {
+            "description": "Optional path globs",
+            "kind": "string_array",
+            "name": "paths",
             "required": false
           },
           {
@@ -2979,6 +3385,250 @@
             "description": "Max hits",
             "kind": "integer",
             "name": "limit",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": true
+      },
+      {
+        "allowed_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "packages",
+          "directories",
+          "hubs",
+          "owners",
+          "checks",
+          "compare_diff",
+          "graph_indexed"
+        ],
+        "batch_cost": 8,
+        "channel": "shared",
+        "default_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "packages",
+          "directories",
+          "hubs",
+          "owners",
+          "checks",
+          "compare_diff",
+          "graph_indexed"
+        ],
+        "description": "Summarize ACL-visible repository package layout, architecture hubs, ownership, and checks.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "map",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Target selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          },
+          {
+            "description": "Optional path filters",
+            "kind": "string_array",
+            "name": "paths",
+            "required": false
+          },
+          {
+            "description": "Directory and module layout depth cap",
+            "kind": "integer",
+            "name": "depth",
+            "required": false
+          },
+          {
+            "description": "Detail tier: brief | standard | full",
+            "kind": "string",
+            "name": "detail",
+            "required": false
+          },
+          {
+            "description": "Approximate token budget cap",
+            "kind": "integer",
+            "name": "budget_tokens",
+            "required": false
+          },
+          {
+            "description": "Optional comparison revision selector",
+            "kind": "string",
+            "name": "compare",
+            "required": false
+          },
+          {
+            "description": "Force synchronous index refresh",
+            "kind": "boolean",
+            "name": "refresh",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": true,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "nodes",
+          "edges",
+          "paths_found",
+          "affected_packages",
+          "affected_checks",
+          "owners",
+          "radar_warnings",
+          "hub_dampened",
+          "suppressed_ambiguous_count"
+        ],
+        "batch_cost": 10,
+        "channel": "shared",
+        "default_fields": [
+          "schema_version",
+          "repo",
+          "at",
+          "coverage",
+          "unmounted_prefixes",
+          "index_tier",
+          "radar_status",
+          "byte_budget",
+          "bytes_returned",
+          "truncated",
+          "truncation_reason",
+          "next_cursor",
+          "next_cmd",
+          "nodes",
+          "edges",
+          "paths_found",
+          "affected_packages",
+          "affected_checks",
+          "owners",
+          "radar_warnings",
+          "hub_dampened",
+          "suppressed_ambiguous_count"
+        ],
+        "description": "Compute ACL-visible blast radius, caller/callee paths, radar overlaps, owners, and affected checks.",
+        "hardware_key_check": false,
+        "mutating": false,
+        "name": "impact",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Target selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          },
+          {
+            "description": "Optional target symbol names or IDs",
+            "kind": "string_array",
+            "name": "symbols",
+            "required": false
+          },
+          {
+            "description": "Optional target file paths or globs",
+            "kind": "string_array",
+            "name": "paths",
+            "required": false
+          },
+          {
+            "description": "Shortest-path start symbol or path",
+            "kind": "string",
+            "name": "from",
+            "required": false
+          },
+          {
+            "description": "Shortest-path destination symbol or path",
+            "kind": "string",
+            "name": "to",
+            "required": false
+          },
+          {
+            "description": "Traversal direction: callers | callees | both",
+            "kind": "string",
+            "name": "direction",
+            "required": false
+          },
+          {
+            "description": "Max traversal hop depth (1..=6)",
+            "kind": "integer",
+            "name": "depth",
+            "required": false
+          },
+          {
+            "description": "Max returned impact nodes",
+            "kind": "integer",
+            "name": "limit",
+            "required": false
+          },
+          {
+            "description": "Opaque pagination cursor",
+            "kind": "string",
+            "name": "cursor",
+            "required": false
+          },
+          {
+            "description": "Approximate token budget cap",
+            "kind": "integer",
+            "name": "budget_tokens",
+            "required": false
+          },
+          {
+            "description": "Include ambiguous heuristic tier-4 edges",
+            "kind": "boolean",
+            "name": "include_heuristic",
+            "required": false
+          },
+          {
+            "description": "Allow extended synchronous cold-index deadline",
+            "kind": "boolean",
+            "name": "cold_index",
             "required": false
           }
         ],
@@ -3910,7 +4560,9 @@
           "change_id",
           "passed",
           "checks",
-          "affected_targets"
+          "affected_targets",
+          "affected_packages",
+          "dry_run"
         ],
         "batch_cost": null,
         "channel": "shared",
@@ -3940,6 +4592,55 @@
             "description": "Run affected checks only",
             "kind": "boolean",
             "name": "affected",
+            "required": false
+          },
+          {
+            "description": "Preview affected packages and checks without executing",
+            "kind": "boolean",
+            "name": "dry_run",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "rev_id",
+          "records_ingested",
+          "files_indexed"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "rev_id",
+          "records_ingested",
+          "files_indexed"
+        ],
+        "description": "Ingest compiler-exact SCIP symbol and relationship metadata for a revision.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "symbols_ingest",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Target selector",
+            "kind": "at_selector",
+            "name": "at",
+            "required": true
+          },
+          {
+            "description": "Optional base64 SCIP protobuf payload when binary frame is empty",
+            "kind": "string",
+            "name": "scip_b64",
             "required": false
           }
         ],
@@ -4991,7 +5692,7 @@
         "supports_cursor": false
       }
     ],
-    "schema_version": "wot-api-0.4.0",
+    "schema_version": "wot-api-0.5.0",
     "sse_events": [
       {
         "acl_scoped": true,
@@ -5383,6 +6084,6 @@
   "maxBatchCost": 32,
   "maxBatchItems": 16,
   "title": "Wot Web & Control-Plane API",
-  "version": "wot-api-0.4.0",
+  "version": "wot-api-0.5.0",
   "wireProtocolVersion": 1
 }

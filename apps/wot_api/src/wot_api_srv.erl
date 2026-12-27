@@ -34,9 +34,12 @@
 -define(TAB_WS, wot_api_workspaces).
 -define(WIRE_VERSION, 1).
 -define(MAX_INLINE_COMMIT_PAYLOAD, 1048576). %% 1 MiB single-frame stream chunk cap
+-define(DEFAULT_READ_SOCK_POOL_SIZE, 4).
 
 -record(state, {
-    opts :: map()
+    opts :: map(),
+    read_sock_path = undefined :: string() | undefined,
+    read_pool = [] :: [gen_tcp:socket()]
 }).
 
 %%--------------------------------------------------------------------
@@ -231,16 +234,62 @@ handle_call({ws_put, WsId, Rec}, _From, State) ->
 handle_call({ws_delete, WsId}, _From, State) ->
     ets:delete(?TAB_WS, WsId),
     {reply, ok, State};
+handle_call({checkout_read_sock, SockPath}, {CallerPid, _}, State) ->
+    case State#state.read_sock_path of
+        SockPath ->
+            {Reply, Pool1} = pop_live_read_sock(State#state.read_pool, CallerPid),
+            {reply, Reply, State#state{read_pool = Pool1}};
+        _Other ->
+            close_read_pool(State#state.read_pool),
+            {reply, empty, State#state{read_sock_path = SockPath, read_pool = []}}
+    end;
 handle_call(_Req, _From, State) ->
     {reply, {error, unsupported}, State}.
 
+handle_cast({checkin_read_sock, SockPath, Sock}, State) ->
+    PoolCap = max(1, application:get_env(wot_api, read_sock_pool_size, ?DEFAULT_READ_SOCK_POOL_SIZE)),
+    case wot_port:read_sock_path() of
+        SockPath ->
+            case State#state.read_sock_path of
+                SockPath when length(State#state.read_pool) < PoolCap ->
+                    {noreply, State#state{read_pool = [Sock | State#state.read_pool]}};
+                SockPath ->
+                    _ = gen_tcp:close(Sock),
+                    {noreply, State};
+                _Other ->
+                    close_read_pool(State#state.read_pool),
+                    {noreply, State#state{read_sock_path = SockPath, read_pool = [Sock]}}
+            end;
+        _DifferentOrUndefined ->
+            _ = gen_tcp:close(Sock),
+            {noreply, State}
+    end;
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
 handle_info(_Info, State) ->
     {noreply, State}.
 
-terminate(_Reason, _State) ->
+terminate(_Reason, State) ->
+    close_read_pool(State#state.read_pool),
+    ok.
+
+-spec pop_live_read_sock([gen_tcp:socket()], pid()) ->
+    {{ok, gen_tcp:socket()} | empty, [gen_tcp:socket()]}.
+pop_live_read_sock([], _CallerPid) ->
+    {empty, []};
+pop_live_read_sock([Sock | Rest], CallerPid) ->
+    case gen_tcp:controlling_process(Sock, CallerPid) of
+        ok ->
+            {{ok, Sock}, Rest};
+        {error, _} ->
+            _ = gen_tcp:close(Sock),
+            pop_live_read_sock(Rest, CallerPid)
+    end.
+
+-spec close_read_pool([gen_tcp:socket()]) -> ok.
+close_read_pool(Pool) ->
+    lists:foreach(fun(S) -> _ = gen_tcp:close(S) end, Pool),
     ok.
 
 ensure_ws_table() ->
@@ -598,11 +647,19 @@ check_repo_acls_for_caller(CallerCtx, Method, Args, Mutating) ->
                 true ->
                     Paths = extract_touched_paths(Method, Args),
                     ForgeReadCheck = is_forge_method_srv(Method),
+                    FilterGlobCheck = (not Mutating) andalso is_filter_glob_method_srv(Method),
                     Violated = lists:any(
                         fun(P) ->
                             case Mutating andalso not ForgeReadCheck of
-                                true -> not wot_auth:check_acl_write(Repo, UserId, P);
-                                false -> not wot_auth:check_acl_read(Repo, UserId, P)
+                                true ->
+                                    not wot_auth:check_acl_write(Repo, UserId, P);
+                                false ->
+                                    case FilterGlobCheck andalso has_glob_meta_srv(P) of
+                                        true ->
+                                            not can_caller_read_acl_glob(Repo, UserId, P);
+                                        false ->
+                                            not wot_auth:check_acl_read(Repo, UserId, P)
+                                    end
                             end
                         end,
                         Paths
@@ -1339,14 +1396,40 @@ route_operation(CallerCtx, <<"stream_blob">>, Args, _Payload, _ExtraInFrames) ->
             {error, {grant_denied, <<"stream_blob over client TLS requires repo and attachment_id">>}}
     end;
 
+route_operation(CallerCtx, <<"impact">>, Args, Payload, _ExtraInFrames) ->
+    maybe_derive_fence(Args),
+    case call_engine_api(CallerCtx, <<"impact">>, Args, Payload) of
+        {ok, Data} when is_map(Data) ->
+            {ok, fuse_impact_radar(CallerCtx, Args, Data)};
+        Other ->
+            Other
+    end;
+
 route_operation(CallerCtx, Method, Args, Payload, _ExtraInFrames) ->
     case is_known_vcs_method(Method) of
         true ->
-            maybe_derive_fence(Args),
-            call_engine_api(CallerCtx, Method, Args, Payload);
+            case wot_grant:is_mutating_method(Method) of
+                false -> maybe_derive_fence(Args);
+                true -> ok
+            end,
+            Res = call_engine_api(CallerCtx, Method, Args, Payload),
+            maybe_refresh_main_after_mutation(Method, Args, Res),
+            Res;
         false ->
             {error, {not_found, <<"unknown API operation `", Method/binary, "`">>}}
     end.
+
+-spec maybe_refresh_main_after_mutation(binary(), map(), term()) -> ok.
+maybe_refresh_main_after_mutation(<<"land">>, Args, {ok, _}) ->
+    case {whereis(wot_ref_reg), maps:get(<<"repo">>, Args, undefined)} of
+        {Pid, Repo} when is_pid(Pid), is_binary(Repo), Repo =/= <<>> ->
+            _ = wot_ref:refresh(Repo, <<"main">>),
+            ok;
+        _ ->
+            ok
+    end;
+maybe_refresh_main_after_mutation(_Method, _Args, _Res) ->
+    ok.
 
 is_known_vcs_method(<<"list">>) -> true;
 is_known_vcs_method(<<"stat">>) -> true;
@@ -1360,6 +1443,9 @@ is_known_vcs_method(<<"resolve_prefix">>) -> true;
 is_known_vcs_method(<<"search">>) -> true;
 is_known_vcs_method(<<"findings">>) -> true;
 is_known_vcs_method(<<"symbols">>) -> true;
+is_known_vcs_method(<<"symbols_ingest">>) -> true;
+is_known_vcs_method(<<"map">>) -> true;
+is_known_vcs_method(<<"impact">>) -> true;
 is_known_vcs_method(<<"change_create">>) -> true;
 is_known_vcs_method(<<"change_amend">>) -> true;
 is_known_vcs_method(<<"move_change">>) -> true;
@@ -1995,7 +2081,7 @@ call_engine_api(CallerCtx0, Method, Args, Payload) ->
                 <<"caller_principal">> => wot_auth:caller_principal_json(CallerCtx),
                 <<"args">> => Args
             },
-            case wot_port:call(Port, Req, Payload, 30000) of
+            case call_engine_api_transport(Port, Method, Req, Payload, 30000) of
                 {ok, #{<<"ok">> := true, <<"data">> := Data}, <<>>, []} ->
                     {ok, Data};
                 {ok, #{<<"ok">> := true, <<"data">> := Data}, FirstPayload, []} ->
@@ -2009,6 +2095,227 @@ call_engine_api(CallerCtx0, Method, Args, Payload) ->
             end
     end.
 
+-spec call_engine_api_transport(pid(), binary(), map(), binary(), non_neg_integer()) ->
+    {ok, map(), binary(), [{map(), binary()}]} | {error, term()}.
+call_engine_api_transport(Port, Method, Req, Payload, TimeoutMs) ->
+    UseReadPlane = (Payload =:= <<>>)
+        andalso (os:type() =/= {win32, nt})
+        andalso is_read_plane_eligible_method(Method),
+    case UseReadPlane of
+        false ->
+            wot_port:call(Port, Req, Payload, TimeoutMs);
+        true ->
+            case wot_port:read_sock_path() of
+                SockPath when is_list(SockPath), SockPath =/= "" ->
+                    case call_read_sock(SockPath, Method, Req, TimeoutMs) of
+                        {fallback, _Reason} ->
+                            wot_port:call(Port, Req, Payload, TimeoutMs);
+                        Result ->
+                            Result
+                    end;
+                _ ->
+                    wot_port:call(Port, Req, Payload, TimeoutMs)
+            end
+    end.
+
+-spec is_read_plane_eligible_method(binary()) -> boolean().
+is_read_plane_eligible_method(<<"read">>) -> true;
+is_read_plane_eligible_method(<<"list">>) -> true;
+is_read_plane_eligible_method(<<"stat">>) -> true;
+is_read_plane_eligible_method(<<"show">>) -> true;
+is_read_plane_eligible_method(<<"diff">>) -> true;
+is_read_plane_eligible_method(<<"log">>) -> true;
+is_read_plane_eligible_method(<<"blame">>) -> true;
+is_read_plane_eligible_method(<<"merge_base">>) -> true;
+is_read_plane_eligible_method(<<"search">>) -> true;
+is_read_plane_eligible_method(<<"symbols">>) -> true;
+is_read_plane_eligible_method(<<"status">>) -> true;
+is_read_plane_eligible_method(<<"findings">>) -> true;
+is_read_plane_eligible_method(<<"comments">>) -> true;
+is_read_plane_eligible_method(<<"thread_list">>) -> true;
+is_read_plane_eligible_method(<<"thread_get">>) -> true;
+is_read_plane_eligible_method(<<"attachment_info">>) -> true;
+is_read_plane_eligible_method(<<"radar">>) -> true;
+is_read_plane_eligible_method(<<"resolve_prefix">>) -> true;
+is_read_plane_eligible_method(<<"export_name_list">>) -> true;
+is_read_plane_eligible_method(<<"map">>) -> true;
+is_read_plane_eligible_method(<<"impact">>) -> true;
+is_read_plane_eligible_method(_) -> false.
+
+-spec call_read_sock(string(), binary(), map(), non_neg_integer()) ->
+    {ok, map(), binary(), [{map(), binary()}]} | {fallback, term()} | {error, term()}.
+call_read_sock(SockPath, Method, Req, TimeoutMs) ->
+    ReqId = new_read_req_id(),
+    NormReq = Req#{<<"v">> => ?WIRE_VERSION, <<"req_id">> => ReqId},
+    try wot_port:encode_frame(NormReq, <<>>) of
+        FrameBin ->
+            case checkout_read_sock(SockPath) of
+                {ok, ReusedSock} ->
+                    case exchange_read_frames(ReusedSock, SockPath, Method, ReqId, FrameBin, TimeoutMs) of
+                        {retry_fresh, _StaleErr} ->
+                            call_fresh_read_sock(SockPath, Method, ReqId, FrameBin, TimeoutMs);
+                        Done ->
+                            Done
+                    end;
+                empty ->
+                    call_fresh_read_sock(SockPath, Method, ReqId, FrameBin, TimeoutMs)
+            end
+    catch
+        error:Reason ->
+            {error, Reason}
+    end.
+
+-spec call_fresh_read_sock(string(), binary(), binary(), binary(), non_neg_integer()) ->
+    {ok, map(), binary(), [{map(), binary()}]} | {fallback, term()} | {error, term()}.
+call_fresh_read_sock(SockPath, Method, ReqId, FrameBin, TimeoutMs) ->
+    ConnTimeout = min(TimeoutMs, 5000),
+    case gen_tcp:connect({local, SockPath}, 0, [binary, {active, false}, {packet, raw}], ConnTimeout) of
+        {ok, Sock} ->
+            case exchange_read_frames(Sock, SockPath, Method, ReqId, FrameBin, TimeoutMs) of
+                {retry_fresh, Err} ->
+                    {error, Err};
+                Done ->
+                    Done
+            end;
+        {error, timeout} ->
+            {error, timeout};
+        {error, ConnErr} ->
+            {fallback, ConnErr}
+    end.
+
+-spec checkout_read_sock(string()) -> {ok, gen_tcp:socket()} | empty.
+checkout_read_sock(SockPath) ->
+    case whereis(?MODULE) of
+        Pid when is_pid(Pid), Pid =/= self() ->
+            try gen_server:call(Pid, {checkout_read_sock, SockPath}, 5000) of
+                {ok, Sock} -> {ok, Sock};
+                empty -> empty
+            catch
+                _:_ -> empty
+            end;
+        _ ->
+            empty
+    end.
+
+-spec checkin_read_sock(string(), gen_tcp:socket()) -> ok.
+checkin_read_sock(SockPath, Sock) ->
+    case whereis(?MODULE) of
+        Pid when is_pid(Pid) ->
+            case gen_tcp:controlling_process(Sock, Pid) of
+                ok ->
+                    gen_server:cast(Pid, {checkin_read_sock, SockPath, Sock});
+                {error, _} ->
+                    _ = gen_tcp:close(Sock),
+                    ok
+            end;
+        undefined ->
+            _ = gen_tcp:close(Sock),
+            ok
+    end.
+
+-spec exchange_read_frames(gen_tcp:socket(), string(), binary(), binary(), binary(), non_neg_integer()) ->
+    {ok, map(), binary(), [{map(), binary()}]} | {retry_fresh, term()} | {error, term()}.
+exchange_read_frames(Sock, SockPath, Method, ReqId, FrameBin, TimeoutMs) ->
+    DeadlineMs = erlang:monotonic_time(millisecond) + TimeoutMs,
+    _ = inet:setopts(Sock, [{send_timeout, TimeoutMs}, {send_timeout_close, true}]),
+    case gen_tcp:send(Sock, FrameBin) of
+        {error, SendErr} ->
+            _ = gen_tcp:close(Sock),
+            {retry_fresh, SendErr};
+        ok ->
+            case recv_read_frame(Sock, <<>>, DeadlineMs, true) of
+                {initial_recv_error, RecvErr} ->
+                    _ = gen_tcp:close(Sock),
+                    {retry_fresh, RecvErr};
+                {error, Err} ->
+                    _ = gen_tcp:close(Sock),
+                    {error, Err};
+                {ok, FirstHdr, FirstPayload, Rest0} ->
+                    case maps:get(<<"req_id">>, FirstHdr, undefined) of
+                        ReqId ->
+                            ExtraCount = expected_read_extra_frames(Method, FirstHdr),
+                            case recv_extra_read_frames(Sock, ExtraCount, ReqId, Rest0, DeadlineMs, []) of
+                                {ok, ExtraFrames, <<>>} ->
+                                    checkin_read_sock(SockPath, Sock),
+                                    {ok, FirstHdr, FirstPayload, ExtraFrames};
+                                {ok, ExtraFrames, _NonEmptyTail} ->
+                                    _ = gen_tcp:close(Sock),
+                                    {ok, FirstHdr, FirstPayload, ExtraFrames};
+                                {error, ExtraErr} ->
+                                    _ = gen_tcp:close(Sock),
+                                    {error, ExtraErr}
+                            end;
+                        OtherId ->
+                            _ = gen_tcp:close(Sock),
+                            {error, {req_id_mismatch, OtherId}}
+                    end
+            end
+    end.
+
+-spec recv_read_frame(gen_tcp:socket(), binary(), integer(), boolean()) ->
+    {ok, map(), binary(), binary()} | {initial_recv_error, term()} | {error, term()}.
+recv_read_frame(Sock, Buf, DeadlineMs, IsInitial) ->
+    case wot_port:decode_frame_prefix(Buf) of
+        {ok, {HdrMap, Payload}, Rest} ->
+            {ok, HdrMap, Payload, Rest};
+        {error, FrameErr} ->
+            {error, {frame_error, FrameErr}};
+        {more, _Need} ->
+            RemMs = max(0, DeadlineMs - erlang:monotonic_time(millisecond)),
+            case gen_tcp:recv(Sock, 0, RemMs) of
+                {ok, Chunk} ->
+                    Buf1 = case Buf of
+                        <<>> -> Chunk;
+                        _ -> <<Buf/binary, Chunk/binary>>
+                    end,
+                    recv_read_frame(Sock, Buf1, DeadlineMs, false);
+                {error, RecvErr} when IsInitial, Buf =:= <<>>, RecvErr =/= timeout ->
+                    {initial_recv_error, RecvErr};
+                {error, RecvErr} ->
+                    {error, RecvErr}
+            end
+    end.
+
+-spec recv_extra_read_frames(
+    gen_tcp:socket(),
+    non_neg_integer(),
+    binary(),
+    binary(),
+    integer(),
+    [{map(), binary()}]
+) -> {ok, [{map(), binary()}], binary()} | {error, term()}.
+recv_extra_read_frames(_Sock, 0, _ReqId, Rest, _DeadlineMs, Acc) ->
+    {ok, lists:reverse(Acc), Rest};
+recv_extra_read_frames(Sock, Remaining, ReqId, Buf, DeadlineMs, Acc) ->
+    case recv_read_frame(Sock, Buf, DeadlineMs, false) of
+        {ok, HdrMap, Payload, Rest} ->
+            case maps:get(<<"req_id">>, HdrMap, undefined) of
+                ReqId ->
+                    recv_extra_read_frames(Sock, Remaining - 1, ReqId, Rest, DeadlineMs, [{HdrMap, Payload} | Acc]);
+                OtherId ->
+                    {error, {req_id_mismatch, OtherId}}
+            end;
+        {initial_recv_error, Err} ->
+            {error, Err};
+        {error, Err} ->
+            {error, Err}
+    end.
+
+-spec expected_read_extra_frames(binary(), map()) -> non_neg_integer().
+expected_read_extra_frames(<<"read">>, #{<<"ok">> := true, <<"data">> := Data}) when is_map(Data) ->
+    case maps:get(<<"chunks">>, Data, 0) of
+        N when is_integer(N), N > 0 -> N;
+        _ -> 0
+    end;
+expected_read_extra_frames(_Method, _HdrMap) ->
+    0.
+
+-spec new_read_req_id() -> binary().
+new_read_req_id() ->
+    U = erlang:unique_integer([positive, monotonic]),
+    T = erlang:system_time(microsecond),
+    iolist_to_binary(io_lib:format("rreq-~b-~b", [T, U])).
+
 %% Narrow `CallerCtx.grant` using `acls.toml` rules so `wot-engine` pre-filters
 %% unreadable paths BEFORE search counting, ranking, or truncation (§6, §9.1).
 apply_repo_acls_to_grant(CallerCtx, Method, Args)
@@ -2016,7 +2323,9 @@ apply_repo_acls_to_grant(CallerCtx, Method, Args)
        (Method =:= <<"search">> orelse Method =:= <<"list">> orelse Method =:= <<"log">>
         orelse Method =:= <<"build">> orelse Method =:= <<"diff">> orelse Method =:= <<"show">>
         orelse Method =:= <<"blame">> orelse Method =:= <<"findings">>
-        orelse Method =:= <<"symbols">> orelse Method =:= <<"radar">>
+        orelse Method =:= <<"symbols">> orelse Method =:= <<"symbols_ingest">>
+        orelse Method =:= <<"map">> orelse Method =:= <<"impact">>
+        orelse Method =:= <<"radar">>
         orelse Method =:= <<"read">> orelse Method =:= <<"stat">>
         orelse Method =:= <<"sync_pull">> orelse Method =:= <<"comments">>
         orelse Method =:= <<"status">> orelse Method =:= <<"merge_base">>
@@ -2295,19 +2604,103 @@ call_engine_raw(ReqMap, Payload) ->
             end
     end.
 
+-spec maybe_derive_fence(map()) -> ok.
 maybe_derive_fence(Args) ->
-    case {whereis(wot_derive), maps:get(<<"repo">>, Args, undefined), maps:get(<<"at">>, Args, undefined)} of
-        {Pid, Repo, <<"main@", SeqBin/binary>>} when is_pid(Pid), is_binary(Repo) ->
-            case string:to_integer(SeqBin) of
-                {Seq, <<>>} when Seq > 0 ->
-                    TimeoutMs = application:get_env(wot_core, derive_fence_timeout_ms, 250),
-                    _ = wot_derive:fence(Repo, Seq, TimeoutMs),
-                    ok;
-                _ ->
+    case {whereis(wot_derive), maps:get(<<"repo">>, Args, undefined)} of
+        {Pid, Repo} when is_pid(Pid), is_binary(Repo), Repo =/= <<>> ->
+            TimeoutMs = application:get_env(wot_core, derive_fence_timeout_ms, 250),
+            case classify_derive_fence_at(maps:get(<<"at">>, Args, undefined)) of
+                {seq, Seq} ->
+                    run_bounded_fence(TimeoutMs, fun() ->
+                        _ = wot_derive:fence(Repo, Seq, TimeoutMs),
+                        ok
+                    end);
+                main_tip ->
+                    run_bounded_fence(TimeoutMs, fun() ->
+                        case resolve_main_tip_seq(Repo) of
+                            TipSeq when TipSeq > 0 ->
+                                _ = wot_derive:fence(Repo, TipSeq, TimeoutMs),
+                                ok;
+                            0 ->
+                                ok
+                        end
+                    end);
+                none ->
                     ok
             end;
         _ ->
             ok
+    end.
+
+-spec classify_derive_fence_at(term()) -> {seq, pos_integer()} | main_tip | none.
+classify_derive_fence_at(undefined) ->
+    main_tip;
+classify_derive_fence_at(null) ->
+    main_tip;
+classify_derive_fence_at(<<"main@tip">>) ->
+    main_tip;
+classify_derive_fence_at(<<"main">>) ->
+    main_tip;
+classify_derive_fence_at(<<"@">>) ->
+    main_tip;
+classify_derive_fence_at(<<"ws:", _/binary>>) ->
+    main_tip;
+classify_derive_fence_at(<<"main@", SeqBin/binary>>) ->
+    case string:to_integer(SeqBin) of
+        {Seq, <<>>} when is_integer(Seq), Seq > 0 ->
+            {seq, Seq};
+        _ ->
+            none
+    end;
+classify_derive_fence_at(_) ->
+    none.
+
+-spec resolve_main_tip_seq(binary()) -> non_neg_integer().
+resolve_main_tip_seq(Repo) ->
+    case whereis(wot_ref_reg) of
+        Pid when is_pid(Pid) ->
+            case wot_ref:head(Repo, <<"main">>) of
+                {ok, #{seq := Seq}} when is_integer(Seq), Seq >= 0 ->
+                    Seq;
+                {ok, #{<<"seq">> := Seq}} when is_integer(Seq), Seq >= 0 ->
+                    Seq;
+                _ ->
+                    0
+            end;
+        undefined ->
+            case whereis(wot_engine_port) of
+                EPid when is_pid(EPid) ->
+                    read_main_seq_from_engine_kv(EPid, Repo);
+                undefined ->
+                    0
+            end
+    end.
+
+-spec read_main_seq_from_engine_kv(pid(), binary()) -> non_neg_integer().
+read_main_seq_from_engine_kv(EPid, Repo) ->
+    Key = wot_ref:ref_heads_key(Repo, <<"main">>),
+    case wot_ref:engine_kv_get(EPid, <<"ref_heads">>, Key) of
+        {ok, ValBin} when is_binary(ValBin) ->
+            try wot_ref:cbor_decode(ValBin) of
+                #{1 := Seq} when is_integer(Seq), Seq >= 0 -> Seq;
+                _ -> 0
+            catch
+                _:_ -> 0
+            end;
+        _ ->
+            0
+    end.
+
+-spec run_bounded_fence(non_neg_integer(), fun(() -> ok)) -> ok.
+run_bounded_fence(TimeoutMs, Fun) ->
+    BoundMs = TimeoutMs + 150,
+    {Pid, MRef} = spawn_monitor(fun() -> Fun() end),
+    receive
+        {'DOWN', MRef, process, Pid, _Reason} ->
+            ok
+    after BoundMs ->
+        erlang:demonitor(MRef, [flush]),
+        ok
     end.
 
 maybe_emit_submit_event(CallerCtx, Repo, ChangeId, ExpRev, {ok, Data}) when is_map(Data) ->
@@ -2648,10 +3041,14 @@ validate_args_api_paths(<<"radar">>, Args) ->
         _ -> ok
     end;
 validate_args_api_paths(Method, Args) ->
-    AllowEmpty = lists:member(Method, [<<"log">>, <<"diff">>, <<"show">>, <<"search">>, <<"findings">>, <<"symbols">>]),
+    AllowEmpty = lists:member(Method, [
+        <<"log">>, <<"diff">>, <<"show">>, <<"search">>,
+        <<"findings">>, <<"symbols">>, <<"map">>, <<"impact">>
+    ]),
+    AllowGlob = is_filter_glob_method_srv(Method),
     R1 = case maps:find(<<"path">>, Args) of
         error -> ok;
-        {ok, P} -> validate_path_field_val(P, AllowEmpty)
+        {ok, P} -> validate_path_or_glob_val(P, AllowEmpty, AllowGlob)
     end,
     case R1 of
         {error, _} = Err -> Err;
@@ -2667,9 +3064,145 @@ validate_args_api_paths(Method, Args) ->
                 {error, _} = Err2 -> Err2;
                 ok ->
                     case maps:get(<<"paths">>, Args, undefined) of
-                        Ps when is_list(Ps) -> check_paths_list(Ps, AllowEmpty);
+                        Ps when is_list(Ps) -> check_paths_or_globs_list(Ps, AllowEmpty, AllowGlob);
                         _ -> ok
                     end
+            end
+    end.
+
+-spec is_filter_glob_method_srv(binary()) -> boolean().
+is_filter_glob_method_srv(<<"search">>) -> true;
+is_filter_glob_method_srv(<<"symbols">>) -> true;
+is_filter_glob_method_srv(<<"map">>) -> true;
+is_filter_glob_method_srv(<<"impact">>) -> true;
+is_filter_glob_method_srv(_) -> false.
+
+-spec has_glob_meta_srv(binary()) -> boolean().
+has_glob_meta_srv(Bin) ->
+    binary:match(Bin, [<<"*">>, <<"?">>, <<"[">>, <<"{">>]) =/= nomatch.
+
+-spec extract_glob_dir_prefix_srv(binary()) -> binary().
+extract_glob_dir_prefix_srv(GlobBin) ->
+    Segs = binary:split(GlobBin, <<"/">>, [global]),
+    LiteralSegs = lists:takewhile(fun(Seg) -> not has_glob_meta_srv(Seg) end, Segs),
+    case LiteralSegs of
+        [] -> <<>>;
+        _ -> iolist_to_binary(lists:join(<<"/">>, LiteralSegs))
+    end.
+
+-spec can_caller_read_acl_glob(binary(), binary(), binary()) -> boolean().
+can_caller_read_acl_glob(Repo, UserId, GlobBin) ->
+    case extract_glob_dir_prefix_srv(GlobBin) of
+        <<>> ->
+            %% Repo-level access was already verified via `has_repo_access`;
+            %% `apply_repo_acls_to_grant` narrows the effective grant per rule.
+            true;
+        Prefix ->
+            wot_auth:check_acl_read(Repo, UserId, Prefix)
+                orelse has_readable_acl_rule_below(Repo, UserId, Prefix)
+    end.
+
+-spec has_readable_acl_rule_below(binary(), binary(), binary()) -> boolean().
+has_readable_acl_rule_below(Repo, UserId, DirPrefix) ->
+    case ets:whereis(wot_auth_meta) of
+        undefined ->
+            false;
+        _Tab ->
+            case ets:lookup(wot_auth_meta, acls_map) of
+                [{acls_map, AclsMap}] when is_map(AclsMap) ->
+                    ReposMap = maps:get(<<"repos">>, AclsMap, #{}),
+                    case maps:find(Repo, ReposMap) of
+                        {ok, #{<<"rules">> := Rules}} when is_list(Rules) ->
+                            lists:any(
+                                fun(Rule) ->
+                                    RulePfx = trim_slashes_bin(maps:get(<<"path_prefix">>, Rule, <<>>)),
+                                    RulePfx =/= <<>>
+                                        andalso prefix_covers_one(DirPrefix, RulePfx)
+                                        andalso wot_auth:check_acl_read(Repo, UserId, RulePfx)
+                                end,
+                                Rules
+                            );
+                        _ ->
+                            false
+                    end;
+                _ ->
+                    false
+            end
+    end.
+
+-spec check_paths_or_globs_list([term()], boolean(), boolean()) -> ok | {error, path_invalid}.
+check_paths_or_globs_list([], _AllowEmpty, _AllowGlob) ->
+    ok;
+check_paths_or_globs_list([P | Rest], AllowEmpty, AllowGlob) ->
+    case validate_path_or_glob_val(P, AllowEmpty, AllowGlob) of
+        ok -> check_paths_or_globs_list(Rest, AllowEmpty, AllowGlob);
+        Err -> Err
+    end.
+
+-spec validate_path_or_glob_val(term(), boolean(), boolean()) -> ok | {error, path_invalid}.
+validate_path_or_glob_val(undefined, _AllowEmpty, _AllowGlob) -> ok;
+validate_path_or_glob_val(null, _AllowEmpty, _AllowGlob) -> ok;
+validate_path_or_glob_val(P, AllowEmpty, false) ->
+    validate_path_field_val(P, AllowEmpty);
+validate_path_or_glob_val(P, AllowEmpty, true) ->
+    try to_bin(P) of
+        Bin ->
+            case has_glob_meta_srv(Bin) of
+                true -> validate_filter_glob_api_bin(Bin);
+                false -> validate_strict_api_path_bin(Bin, AllowEmpty)
+            end
+    catch
+        _:_ -> {error, path_invalid}
+    end.
+
+-spec validate_filter_glob_api_bin(binary()) -> ok | {error, path_invalid}.
+validate_filter_glob_api_bin(<<>>) ->
+    {error, path_invalid};
+validate_filter_glob_api_bin(GlobBin) ->
+    case validate_strict_api_path_bin(GlobBin, false) of
+        {error, _} = Err ->
+            Err;
+        ok ->
+            Segs = binary:split(GlobBin, <<"/">>, [global]),
+            case lists:any(fun is_forbidden_glob_seg_srv/1, Segs) of
+                true -> {error, path_invalid};
+                false -> ok
+            end
+    end.
+
+-spec is_forbidden_glob_seg_srv(binary()) -> boolean().
+is_forbidden_glob_seg_srv(<<".wot-ws">>) ->
+    true;
+is_forbidden_glob_seg_srv(Seg) ->
+    Lower = string:lowercase(string:trim(Seg, trailing, ". ")),
+    IsGit = case Lower of
+        <<".git">> -> true;
+        <<".git~", Rest/binary>> -> is_83_digits_srv(Rest);
+        <<"git~", Rest/binary>> -> is_83_digits_srv(Rest);
+        _ -> false
+    end,
+    IsGit orelse has_dot_brace_branch_srv(Seg).
+
+-spec is_83_digits_srv(binary()) -> boolean().
+is_83_digits_srv(Rest) ->
+    [Digits | _] = binary:split(Rest, <<".">>),
+    byte_size(Digits) > 0 andalso
+        lists:all(fun(B) -> B >= $0 andalso B =< $9 end, binary_to_list(Digits)).
+
+-spec has_dot_brace_branch_srv(binary()) -> boolean().
+has_dot_brace_branch_srv(Seg) ->
+    case binary:match(Seg, <<"{">>) of
+        nomatch ->
+            false;
+        {Start, 1} ->
+            Rest = binary:part(Seg, Start + 1, byte_size(Seg) - Start - 1),
+            case binary:split(Rest, <<"}">>) of
+                [Inner, Tail] ->
+                    Branches = binary:split(Inner, <<",">>, [global]),
+                    lists:any(fun(B) -> B =:= <<".">> orelse B =:= <<"..">> end, Branches)
+                        orelse has_dot_brace_branch_srv(Tail);
+                _ ->
+                    false
             end
     end.
 
@@ -3125,6 +3658,180 @@ filter_radar_hits(CallerCtx, Repo, Hits) ->
 can_caller_read_radar_path(Uid, Grant, Repo, Path) ->
     AclOk = (Uid =:= <<"@brain">>) orelse (is_binary(Uid) andalso wot_auth:check_acl_read(Repo, Uid, Path)),
     AclOk andalso (wot_grant:check_call(Grant, Repo, <<"read">>, [Path]) =:= ok).
+
+-spec fuse_impact_radar(map(), map(), map()) -> map().
+fuse_impact_radar(CallerCtx, Args, Data) ->
+    Repo = case maps:get(<<"repo">>, Args, undefined) of
+        R when is_binary(R), R =/= <<>> -> R;
+        _ -> to_bin(maps:get(<<"repo">>, Data, <<>>))
+    end,
+    ExpandedImpactedPaths = extract_impact_paths(Data, Args),
+    {RadarQueriedOk, LocalActiveRaw} = query_live_radar_for_impact(Repo, ExpandedImpactedPaths),
+    LocalActive = filter_radar_hits(CallerCtx, Repo, LocalActiveRaw),
+    ExistingRaw = to_list_safe(maps:get(<<"radar_warnings">>, Data, [])),
+    ExistingFiltered = filter_existing_impact_warnings(CallerCtx, Repo, ExistingRaw),
+    MergedWarnings = merge_radar_warnings(LocalActive, ExistingFiltered),
+    RadarStatus = resolve_impact_radar_status(RadarQueriedOk, Data),
+    Data#{
+        <<"radar_warnings">> => MergedWarnings,
+        <<"radar_status">> => RadarStatus
+    }.
+
+-spec extract_impact_paths(map(), map()) -> [binary()].
+extract_impact_paths(Data, Args) ->
+    RawCandidates = case maps:get(<<"nodes">>, Data, undefined) of
+        Nodes when is_list(Nodes), Nodes =/= [] ->
+            NodePaths = [
+                P
+                || N <- Nodes,
+                   is_map(N),
+                   P <- [maps:get(<<"path">>, N, undefined)],
+                   is_binary(P)
+            ],
+            case NodePaths of
+                [_ | _] -> NodePaths;
+                [] -> fallback_impact_arg_paths(Args)
+            end;
+        _ ->
+            fallback_impact_arg_paths(Args)
+    end,
+    unique_clean_impact_paths(RawCandidates, #{}, []).
+
+-spec fallback_impact_arg_paths(map()) -> [binary()].
+fallback_impact_arg_paths(Args) ->
+    case maps:get(<<"paths">>, Args, undefined) of
+        Ps when is_list(Ps) ->
+            [to_bin(P) || P <- Ps, is_binary(P) orelse is_list(P) orelse is_atom(P)];
+        _ ->
+            case maps:get(<<"path">>, Args, undefined) of
+                P when is_binary(P) -> [P];
+                _ -> []
+            end
+    end.
+
+-spec unique_clean_impact_paths([binary()], #{binary() => true}, [binary()]) -> [binary()].
+unique_clean_impact_paths([], _Seen, Acc) ->
+    lists:reverse(Acc);
+unique_clean_impact_paths([Raw | Rest], Seen, Acc) ->
+    Norm = trim_slashes_bin(Raw),
+    case Norm =/= <<>> andalso (not has_glob_meta_srv(Norm)) andalso (not maps:is_key(Norm, Seen)) of
+        true ->
+            unique_clean_impact_paths(Rest, Seen#{Norm => true}, [Norm | Acc]);
+        false ->
+            unique_clean_impact_paths(Rest, Seen, Acc)
+    end.
+
+-spec query_live_radar_for_impact(binary(), [binary()]) -> {boolean(), [map()]}.
+query_live_radar_for_impact(Repo, ExpandedImpactedPaths) ->
+    case whereis(wot_radar) of
+        Pid when is_pid(Pid) ->
+            case ExpandedImpactedPaths of
+                [] ->
+                    {true, []};
+                _ ->
+                    try wot_radar:query(Repo, ExpandedImpactedPaths) of
+                        {ok, Hits} ->
+                            {true, [normalize_json_keys(H) || H <- Hits]}
+                    catch
+                        _:_ ->
+                            {false, []}
+                    end
+            end;
+        undefined ->
+            {false, []}
+    end.
+
+-spec filter_existing_impact_warnings(map(), binary(), [term()]) -> [term()].
+filter_existing_impact_warnings(CallerCtx, Repo, ExistingRaw) ->
+    Uid = maps:get(user_id, CallerCtx, undefined),
+    Grant = maps:get(grant, CallerCtx, wot_grant:full_user_grant()),
+    lists:filtermap(
+        fun(Item) when is_map(Item) ->
+            Norm = normalize_json_keys(Item),
+            case maps:find(<<"paths">>, Norm) of
+                {ok, Ps} when is_list(Ps) ->
+                    case filter_radar_hits(CallerCtx, Repo, [Norm]) of
+                        [AllowedHit] -> {true, AllowedHit};
+                        [] -> false
+                    end;
+                _ ->
+                    case maps:find(<<"path">>, Norm) of
+                        {ok, P} when is_binary(P), P =/= <<>> ->
+                            case can_caller_read_radar_path(Uid, Grant, Repo, P) of
+                                true -> {true, Norm};
+                                false -> false
+                            end;
+                        _ ->
+                            {true, Norm}
+                    end
+            end;
+           (Other) ->
+            {true, Other}
+        end,
+        ExistingRaw
+    ).
+
+-spec merge_radar_warnings([term()], [term()]) -> [term()].
+merge_radar_warnings(LocalActive, EngineWarnings) ->
+    dedup_radar_warnings(LocalActive ++ EngineWarnings, #{}, []).
+
+-spec dedup_radar_warnings([term()], #{term() => true}, [term()]) -> [term()].
+dedup_radar_warnings([], _Seen, Acc) ->
+    lists:reverse(Acc);
+dedup_radar_warnings([Item | Rest], Seen, Acc) ->
+    Key = radar_warning_dedup_key(Item),
+    case maps:is_key(Key, Seen) of
+        true ->
+            dedup_radar_warnings(Rest, Seen, Acc);
+        false ->
+            dedup_radar_warnings(Rest, Seen#{Key => true}, [Item | Acc])
+    end.
+
+-spec radar_warning_dedup_key(term()) -> term().
+radar_warning_dedup_key(Hit) when is_map(Hit) ->
+    ChangeId = maps:get(<<"change_id">>, Hit, undefined),
+    WsId = maps:get(<<"ws_id">>, Hit, undefined),
+    UserId = maps:get(<<"user_id">>, Hit,
+        maps:get(<<"owner">>, Hit, maps:get(<<"by">>, Hit, undefined))),
+    PathsKey = case maps:get(<<"paths">>, Hit, undefined) of
+        Ps when is_list(Ps), Ps =/= [] ->
+            {paths, lists:usort([to_bin(P) || P <- Ps])};
+        _ ->
+            case maps:get(<<"path">>, Hit, undefined) of
+                P when is_binary(P), P =/= <<>> ->
+                    {paths, [P]};
+                _ ->
+                    no_paths
+            end
+    end,
+    case {ChangeId, WsId, PathsKey} of
+        {Cid, _, {paths, _} = PK} when is_binary(Cid), Cid =/= <<>> ->
+            {change_paths, Cid, PK, normalize_opt_bin(UserId)};
+        {undefined, Wid, {paths, _} = PK} when is_binary(Wid), Wid =/= <<>> ->
+            {ws_paths, Wid, PK, normalize_opt_bin(UserId)};
+        _ ->
+            {exact, Hit}
+    end;
+radar_warning_dedup_key(Other) ->
+    {exact, Other}.
+
+-spec normalize_opt_bin(term()) -> binary() | undefined.
+normalize_opt_bin(undefined) -> undefined;
+normalize_opt_bin(null) -> undefined;
+normalize_opt_bin(B) when is_binary(B) -> B;
+normalize_opt_bin(A) when is_atom(A) -> atom_to_binary(A, utf8);
+normalize_opt_bin(L) when is_list(L) -> unicode:characters_to_binary(L);
+normalize_opt_bin(I) when is_integer(I) -> integer_to_binary(I);
+normalize_opt_bin(_) -> undefined.
+
+-spec resolve_impact_radar_status(boolean(), map()) -> binary().
+resolve_impact_radar_status(true, _Data) ->
+    <<"ok">>;
+resolve_impact_radar_status(false, Data) ->
+    case maps:get(<<"radar_status">>, Data, undefined) of
+        S when is_binary(S), S =/= <<>> -> S;
+        _ -> <<"radar_unavailable">>
+    end.
 
 resolve_change_affected_paths(CallerCtx, Repo, RevId)
   when is_binary(RevId), RevId =/= <<>> ->

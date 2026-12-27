@@ -17,33 +17,42 @@ Run structured discovery before guessing commands or inspecting files manually:
 wot schema --json
 wot schema --api forge --fields topic,ops
 wot guide --topic agent --json
+wot guide --topic code --json
 ```
+
+When projecting JSON payloads with `--fields <mask>` (e.g., `--fields hits.path,hits.line_no`), Wot preserves top-level pagination and coverage envelope keys (`truncated`, `truncation_reason`, `next_cursor`, `coverage`) unless `--raw-fields` is set; unknown field names exit `2` (`Run: wot schema --json`).
 
 ### Workspace Detection & Modes
 Wot repositories have **no `.git` directory**. Locate the nearest ancestor containing `.wot-ws/workspace.toml`:
 
-- **`plain`**: Standalone local repository stored in `.wot-ws/local_store`. No brain connection; commands requiring a brain (`sync`, `submit`, `check`, `build`, `review` network actions, `handoff`, and inspecting unknown remote workspaces with `inspect <remote_ws>`) fail deterministically with exit `5` (`brain_unreachable`). Plain and brain workspaces share `.gitignore`, `.wotignore`, `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), with `.wotignore` able to re-include (`!pattern`).
-- **`local_full`**: Brain-connected full tree checkout managed via `wot _daemon`.
-- **`sparse`**: Brain-connected partial tree checkout (`sparse_paths` materialized; unmounted subtrees omitted).
+- **`plain`**: Standalone local repository stored in `.wot-ws/local_store`. Local inspection and codebase queries (`inspect` including `--map` and `--impact`, `search`, `symbols`, and `check --affected --dry-run`) work offline; commands requiring a live brain (`sync`, `submit`, live `check` execution, `build`, `review` network actions, `handoff`, and inspecting unknown remote workspaces with `inspect <remote_ws>`) fail deterministically with exit `5` (`brain_unreachable`). Plain and brain workspaces share `.gitignore`, `.wotignore`, `.git/info/exclude`, and OS scratch defaults (`.DS_Store`, `Thumbs.db`, `*.swp`, `*.swo`), with `.wotignore` able to re-include (`!pattern`).
+- **`local_full`**: Brain-connected full tree checkout managed via `wot _daemon` (serves `@` and synced local revisions offline from `local_store` + dirty `@` overlay, enriching `radar_warnings` when connected).
+- **`sparse`**: Brain-connected partial tree checkout (`sparse_paths` materialized; unmounted subtrees omitted). Codebase queries (`search`, `symbols`, `inspect --map`, `inspect --impact`) route through the brain for `"coverage": "full"` when online, and fail offline with exit `1` unless `--local-sparse` is passed explicitly (`"coverage": "partial_sparse"` with `"unmounted_prefixes"`).
 - **Outside a workspace**: Unless targeted explicitly via `--ws <path_or_id>`, `WOT_WORKSPACE`, or `WOT_WS_ID`, any workspace command exits `1` (`Not inside a Wot workspace (no .wot-ws/workspace.toml found).`) with `Run: wot open --plain <repo> [dir]` (when no brain is configured) or `Run: wot open <repo> [dir] --local-full` (when `brain_addr` is configured).
 
 ### Core Non-Interactive Agent Loop
 Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$EDITOR`:
 
-1. **Inspect state & nearby edits:**
+1. **Orient on codebase architecture, search symbols, & inspect state:**
    ```bash
+   wot --json inspect --map
+   wot --json search "<pattern>" -p "crates/**"
+   wot --json symbols "<query>" --prefix
    wot --json st
    wot --json diff
    wot --json graph -r "mine() | main"
    wot --json radar
    ```
-2. **Isolate & describe your change:**
+   (`wot search` exits `0` even on `0` matches; add `--local-sparse` only when intentionally querying mounted paths in an offline `sparse` workspace.)
+2. **Isolate your change & check pre-edit blast radius:**
    ```bash
    wot start -m "feat: concise summary of task"
+   wot --json inspect --impact -s <symbol> -p <path>
+   wot --json inspect --impact --from <target_a> --to <target_b>
    # Or update the active change description non-interactively:
    wot desc -m "feat: updated summary"
    ```
-   Working-copy edits snapshot automatically into `@`—there is no staging step.
+   Working-copy edits snapshot automatically into `@`—there is no staging step. Traversal `--depth` is bounded to `1..=6` (`--depth > 6` fails with exit `2`).
 3. **Manipulate stacks non-interactively (preview destructive rewrites with `--dry-run`, and pass `-r <revset>` or positional revset consistently):**
    ```bash
    wot --json split --dry-run path/a.rs
@@ -51,13 +60,14 @@ Always pass `--json` and non-interactive flags so `wot` never opens a TUI or `$E
    wot --json move <k_to_z> --onto <dest_revset>
    wot --json fold --from <src> --into <dst>
    ```
-4. **Verify before handoff or submit:**
+4. **Preview & verify checks before handoff or submit:**
    ```bash
-   wot --json check --affected        # Brain-connected ratified checks
-   wot --json verify --local          # Local object-store integrity
+   wot --json check --affected --dry-run  # Preview affected packages & checks (works in --plain & connected modes)
+   wot --json check --affected            # Brain-connected ratified checks
+   wot --json verify --local              # Local object-store integrity
    ```
-5. **Resolve conflicts with origin labels (never legacy Git conflict labels):**
-   Wot labels conflict origins strictly as `your change: <prefix>`, `base`, and `incoming` (and writes `.wot-conflict.<name>` sidecars for binary or modify-vs-delete conflicts). Wot **rejects** legacy Git conflict terminology everywhere.
+5. **Resolve conflicts with origin labels (viewpoint-neutral `your change:` / `base:` / `incoming:`):**
+   Wot labels conflict origins strictly as `your change: <prefix>`, `base`, and `incoming` (and writes `.wot-conflict.<name>` sidecars for binary or modify-vs-delete conflicts). Wot **rejects** Git-inherited side terminology everywhere.
    ```bash
    wot resolve <path> --keep-mine
    wot resolve <path> --keep-incoming
@@ -99,9 +109,9 @@ Every `wot` failure prints a 3-part plain-English error to `stderr` and exits wi
 
 | Exit Code | Meaning | Typical Causes |
 | :---: | :--- | :--- |
-| `0` | Success | Command completed cleanly |
-| `1` | Domain error | Conflict, missing change/path, `cas_mismatch`, `check_failed`, `owners_approval_missing`, `ambiguous_prefix`, `wot verify` failure |
-| `2` | CLI syntax error | Unknown subcommand (including Git verbs), invalid flag combination, missing config file, fatal `--check` downgrade attempt |
+| `0` | Success | Command completed cleanly (including `0`-match `wot search`) |
+| `1` | Domain error | Conflict, missing change/path, `cas_mismatch`, `check_failed`, `owners_approval_missing`, `ambiguous_prefix`, offline `--sparse` query without `--local-sparse`, `wot verify` failure |
+| `2` | CLI syntax error | Unknown subcommand (including Git verbs), invalid flag combination, unknown `--fields` key, out-of-bounds `--depth > 6`, missing config file, fatal `--check` downgrade attempt |
 | `3` | Permission / auth / grant denied | Unauthenticated, `WOT_AGENT_TOKEN` attempting user/owner command (`user_session_required`), `grant_denied`, `acl_denied`, `hardware_key_required`, `capability_missing` |
 | `4` | Budget or quota exceeded | `enospc` (disk full, storage quota, fail-closed `audit.log` write failure) |
 | `5` | Timeout or transport error | `brain_unreachable` (including brain commands run in `--plain` mode), `frame_too_large` |
@@ -111,8 +121,8 @@ Agent sessions (e.g., `WOT_AGENT_TOKEN` or brain `tokens_file` bearer tokens) ar
 
 | Classification | Commands | Agent Access |
 | :--- | :--- | :--- |
-| **Safe Inspection & Local Ops** | `wot` (overview), `st`, `diff`, `graph`/`log`, `radar`, `inspect`, `schema`, `guide`, `prompt`, `watch --once`, `verify --local` | Allowed (bounded by delegation grant `ro`/`rw`/`deny`/`cli_allow` and `acls.toml`) |
-| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `recover`, `history`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `issue`, `discuss`, `attach`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/forge grant scopes/`rw`/`protected_paths` (`OWNERS`, `.wot/**`) |
+| **Safe Inspection & Local Ops** | `wot` (overview), `st`, `diff`, `graph`/`log`, `radar`, `inspect` (`--map`, `--impact`), `search`, `symbols` (read queries), `check --affected --dry-run`, `schema`, `guide`, `prompt`, `watch --once`, `verify --local` | Allowed (bounded by delegation grant `ro`/`rw`/`deny`/`cli_allow` and `acls.toml`) |
+| **Safe Workspace Mutation** | `open`, `start`, `switch`, `desc`, `split`, `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `recover`, `history`, `checkpoint`, `symbols --ingest`, `sync`, `build`, `check`, `submit`, `review --summary`, `comment`, `issue`, `discuss`, `attach`, `handoff`, `bundle`, `export-name`, `pin`, `unpin` | Allowed unless `profile = "read_only"` or restricted by `cli_allow`/forge grant scopes/`rw`/`protected_paths` (`OWNERS`, `.wot/**`) |
 | **User-Session Only (No `WOT_AGENT_TOKEN`)** | `auth login`, `auth web`, `approve`, `token create` | **Forbidden (`exit 3`, `requires_human_stepup` on hardware step-up)** |
 | **Owner / Brain-Admin Only** | `wot admin <machine\|user\|purge\|kek\|flaky\|release\|git>` (and top-level aliases `machine`, `user`, `purge`, `kek`, `flaky`, `release`, `git`), `wot verify --brain` | **Forbidden (`exit 3`)** |
 
@@ -137,7 +147,7 @@ When modifying the Wot monorepo itself:
   make stage-bins && prove -j4 test/t/t[0-9]*.sh
   ```
 - **Hard codebase invariants:**
-  1. Only emit `your change:` / `base:` / `incoming:` conflict labels—never legacy Git conflict labels—in CLI output, TUI screens, conflict markers, or errors (`test_assert_clean_wot_language` enforces this).
+  1. Only emit `your change:` / `base:` / `incoming:` conflict labels—never Git-inherited conflict side names—in CLI output, TUI screens, conflict markers, or errors (`test_assert_clean_wot_language` enforces this).
   2. Never add Git mutating CLI verbs (`clone`, `add`, `checkout`, `stash`) to `wot`.
   3. Never colocate `.git` inside Wot workspaces or create hardlinks in `wot_cache_mount` (use CoW reflink/clonefile or plain copy).
   4. Keep `shard_for_ref(repo_id, ref_name)` identical across Rust and Erlang (`sha256(<<(len):16/big, repo_id, ref_name>>)[0] & 63`).
