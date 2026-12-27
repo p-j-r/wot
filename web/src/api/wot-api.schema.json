@@ -973,7 +973,8 @@
           "owners",
           "radar_warnings",
           "hub_dampened",
-          "suppressed_ambiguous_count"
+          "suppressed_ambiguous_count",
+          "graph_indexed"
         ],
         "x-wot-batch-cost": 10,
         "x-wot-default-fields": [
@@ -998,7 +999,8 @@
           "owners",
           "radar_warnings",
           "hub_dampened",
-          "suppressed_ambiguous_count"
+          "suppressed_ambiguous_count",
+          "graph_indexed"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -3520,7 +3522,8 @@
           "owners",
           "radar_warnings",
           "hub_dampened",
-          "suppressed_ambiguous_count"
+          "suppressed_ambiguous_count",
+          "graph_indexed"
         ],
         "batch_cost": 10,
         "channel": "shared",
@@ -3546,7 +3549,8 @@
           "owners",
           "radar_warnings",
           "hub_dampened",
-          "suppressed_ambiguous_count"
+          "suppressed_ambiguous_count",
+          "graph_indexed"
         ],
         "description": "Compute ACL-visible blast radius, caller/callee paths, radar overlaps, owners, and affected checks.",
         "hardware_key_check": false,

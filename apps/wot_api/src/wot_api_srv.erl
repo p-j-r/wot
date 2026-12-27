@@ -3005,11 +3005,7 @@ normalize_json_keys(Map) when is_map(Map) ->
         fun(K, V, Acc) ->
             NormV = case is_map(V) of
                 true -> normalize_json_keys(V);
-                false when is_list(V) ->
-                    case is_char_string(V) of
-                        true -> unicode:characters_to_binary(V);
-                        false -> [normalize_json_item(I) || I <- V]
-                    end;
+                false when is_list(V) -> [normalize_json_item(I) || I <- V];
                 false -> V
             end,
             Acc#{to_bin(K) => NormV}
@@ -3019,6 +3015,7 @@ normalize_json_keys(Map) when is_map(Map) ->
     ).
 
 normalize_json_item(M) when is_map(M) -> normalize_json_keys(M);
+normalize_json_item(L) when is_list(L) -> [normalize_json_item(I) || I <- L];
 normalize_json_item(V) -> V.
 
 sanitize_json(M) when is_map(M) ->
@@ -3032,10 +3029,7 @@ sanitize_json(A) when is_atom(A) -> atom_to_binary(A, utf8);
 sanitize_json(I) when is_integer(I) -> I;
 sanitize_json(F) when is_float(F) -> F;
 sanitize_json(L) when is_list(L) ->
-    case is_char_string(L) of
-        true -> unicode:characters_to_binary(L);
-        false -> [sanitize_json(X) || X <- L]
-    end;
+    [sanitize_json(X) || X <- L];
 sanitize_json(Other) ->
     ?LOG_WARNING(#{event => non_json_term_redacted, term => Other}),
     <<"[redacted]">>.
@@ -3901,11 +3895,6 @@ maybe_put_affected_paths(Payload, undefined) ->
     Payload;
 maybe_put_affected_paths(Payload, Paths) when is_list(Paths) ->
     Payload#{affected_paths => Paths}.
-
-is_char_string([]) ->
-    false;
-is_char_string(L) ->
-    lists:all(fun(C) -> is_integer(C) andalso C >= 0 andalso C =< 16#10FFFF end, L).
 
 to_list_safe(L) when is_list(L) -> L;
 to_list_safe(undefined) -> [];

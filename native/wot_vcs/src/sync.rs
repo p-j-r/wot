@@ -474,23 +474,6 @@ fn mark_tree_oids_seen(
     Ok(())
 }
 
-fn collect_revision_closure(
-    engine: &WotVcsEngine<'_>,
-    caller: &wot_model::SessionContext,
-    repo: &str,
-    root_revs: &[ObjectId],
-    follow_ancestors: bool,
-) -> VcsResult<Vec<Vec<u8>>> {
-    collect_revision_closure_with_stops(
-        engine,
-        caller,
-        repo,
-        root_revs,
-        follow_ancestors,
-        &HashSet::new(),
-    )
-}
-
 fn collect_revision_closure_with_stops(
     engine: &WotVcsEngine<'_>,
     caller: &wot_model::SessionContext,
@@ -692,7 +675,18 @@ pub fn sync_pull(
         }
     }
 
-    let objects = collect_revision_closure(engine, caller, repo, &rev_roots, true)?;
+    let mut stop_revs = HashSet::new();
+    if since_main_seq > 0 {
+        for (seq, e) in main_entries_since(engine.store, repo, 0)? {
+            if seq <= since_main_seq {
+                stop_revs.insert(e.revision);
+            } else {
+                break;
+            }
+        }
+    }
+    let objects =
+        collect_revision_closure_with_stops(engine, caller, repo, &rev_roots, true, &stop_revs)?;
     let pack_stream = encode_pack_stream(&objects);
     let (brain_purge_epoch, missed_tombs) = read_purge_tombs(engine.store)?;
 

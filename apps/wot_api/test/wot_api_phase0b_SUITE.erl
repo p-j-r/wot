@@ -1014,6 +1014,37 @@ t_auth_me_session_context_and_large_stream_port_and_api_srv(_Config) ->
             }
         }
     }, AgentData),
+    Sc = maps:get(<<"session_context">>, AgentData),
+    Fp = maps:get(<<"login_key_fp">>, Sc),
+    ?assert(is_list(Fp)),
+    ?assertEqual(32, length(Fp)),
+    ?assert(lists:all(fun(B) -> is_integer(B) andalso B >= 0 andalso B =< 255 end, Fp)),
+
+    %% Wire JSON frame encode -> decode MUST preserve `login_key_fp` as a 32-integer array
+    %% (never coercing integer lists into JSON strings), including all-zero `<<0:256>>` keys.
+    EncodedAuthMe = wot_api_sup:encode_frame(AuthMeReplyHdr, <<>>),
+    {ok, DecodedAuthMe, <<>>, <<>>} = wot_api_sup:decode_frame(EncodedAuthMe),
+    DecodedSc = maps:get(<<"session_context">>, maps:get(<<"data">>, DecodedAuthMe)),
+    ?assertEqual(Fp, maps:get(<<"login_key_fp">>, DecodedSc)),
+
+    TokensCtx = #{
+        principal_kind => user,
+        user_id => <<"alice">>,
+        user_name => <<"Alice">>,
+        user_email => <<"alice@wot.local">>,
+        source => tokens_file,
+        login_key_fp => <<0:256>>
+    },
+    [{ZeroReplyHdr, <<>>}] = wot_api_srv:handle_wire_request(
+        TokensCtx,
+        unix,
+        #{<<"v">> => 1, <<"req_id">> => <<"req-zero-fp">>, <<"op">> => <<"auth_me">>},
+        <<>>,
+        []
+    ),
+    {ok, DecodedZero, <<>>, <<>>} = wot_api_sup:decode_frame(wot_api_sup:encode_frame(ZeroReplyHdr, <<>>)),
+    ZeroSc = maps:get(<<"session_context">>, maps:get(<<"data">>, DecodedZero)),
+    ?assertEqual(lists:duplicate(32, 0), maps:get(<<"login_key_fp">>, ZeroSc)),
 
     %% Seed & land a revision so `symbols_ingest` >1.5 MiB runs cleanly end-to-end across
     %% `wot_api_srv` -> `wot_port:call/4` (`call_chunked`) -> live `wot-engine`!
@@ -1029,6 +1060,24 @@ t_auth_me_session_context_and_large_stream_port_and_api_srv(_Config) ->
         <<"change_id">> => Cid1,
         <<"expected_change_rev">> => Rev1
     }, <<>>),
+
+    %% Cross-language round-trip: re-encode decoded `session_context` JSON from `auth_me`
+    %% and verify live Rust `wot-engine` deserializes it into `wot_model::SessionContext`.
+    {ok, #{<<"ok">> := true, <<"data">> := #{<<"hits">> := [_ | _]}}, <<>>, []} = wot_port:call(
+        wot_engine_port,
+        #{
+            <<"op">> => <<"api_call">>,
+            <<"method">> => <<"search">>,
+            <<"caller_principal">> => iolist_to_binary(json:encode(DecodedSc)),
+            <<"args">> => #{
+                <<"repo">> => Repo,
+                <<"regex">> => <<"big_stream_sym">>,
+                <<"at">> => <<"main@1">>
+            }
+        },
+        <<>>,
+        15000
+    ),
 
     BigScip = build_large_scip_protobuf(<<"src/lib.rs">>, 28000),
     ?assert(byte_size(BigScip) > 1500000),

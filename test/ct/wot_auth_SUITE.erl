@@ -940,7 +940,20 @@ t_day1_web_auth_and_events_bridge(Config) ->
             wot_ct_helpers:wire_call(TlsSock, #{
                 <<"v">> => 1, <<"req_id">> => <<"tls-web-reject">>,
                 <<"op">> => <<"auth_me">>, <<"token">> => WebTok, <<"channel">> => <<"web">>
-            }, <<>>)
+            }, <<>>),
+
+        %% Live TLS `auth_me` for an agent token MUST return `login_key_fp` as `[u8; 32]` array!
+        [{#{<<"ok">> := true, <<"data">> := AgentMeData}, <<>>}] =
+            wot_ct_helpers:wire_call(TlsSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"tls-agent-me">>,
+                <<"op">> => <<"auth_me">>, <<"token">> => AgentTok
+            }, <<>>),
+        ?assertEqual(<<"agent_session">>, maps:get(<<"principal_kind">>, AgentMeData)),
+        AgentSc = maps:get(<<"session_context">>, AgentMeData),
+        AgentFp = maps:get(<<"login_key_fp">>, AgentSc),
+        ?assert(is_list(AgentFp)),
+        ?assertEqual(32, length(AgentFp)),
+        ?assert(lists:all(fun(B) -> is_integer(B) andalso B >= 0 andalso B =< 255 end, AgentFp))
     after
         wot_ct_helpers:transport_close(TlsSock)
     end,

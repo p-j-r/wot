@@ -478,7 +478,7 @@ export const RPC_ALLOWED_FIELDS: Record<RpcMethod, ReadonlyArray<string>> = {
   "search": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","hits","total_hits","truncated","truncation_reason","next_cursor","next_cmd","indexed"],
   "symbols": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","symbols","truncated","truncation_reason","next_cursor","next_cmd"],
   "map": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","truncated","truncation_reason","next_cursor","next_cmd","packages","directories","hubs","owners","checks","compare_diff","graph_indexed"],
-  "impact": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","truncated","truncation_reason","next_cursor","next_cmd","nodes","edges","paths_found","affected_packages","affected_checks","owners","radar_warnings","hub_dampened","suppressed_ambiguous_count"],
+  "impact": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","truncated","truncation_reason","next_cursor","next_cmd","nodes","edges","paths_found","affected_packages","affected_checks","owners","radar_warnings","hub_dampened","suppressed_ambiguous_count","graph_indexed"],
   "status": ["repo","changes","main_seq","open_changes","next_cursor"],
   "findings": ["change_id","rev","findings","checks"],
   "comments": ["threads","change_id","comments","next_cursor","attachments"],

@@ -1963,9 +1963,11 @@ pub async fn open_workspace(
 ) -> Result<OpenWorkspaceReport> {
     let lock = daemon.locks().get(&req.ws_id);
     let _g = lock.lock_async().await;
-    let pull = brain.sync_pull(token, &req.repo, 0, &[]).await?;
+    let mut pull = brain.sync_pull(token, &req.repo, 0, &[]).await?;
     daemon.apply_purge_tombs(pull.brain_purge_epoch, &pull.missed_tombs)?;
     import_pull_into_local_store(daemon, &pull, &HashSet::new())?;
+    pull.objects = Vec::new();
+    pull.pack_stream = Vec::new();
 
     let (base_rev, base_tree) = match pull.main_entries.last() {
         Some(e) => (Some(e.revision_id), e.tree_id),
@@ -5180,7 +5182,7 @@ pub async fn sync_workspace_with_opts(
     }
 
     // 1. Connect & pull remote delta + purge tombstones (if unreachable -> BrainUnreachable, 0 mutations!).
-    let pull = brain
+    let mut pull = brain
         .sync_pull(token, &info.repo_id, info.main_seq, &tracked)
         .await?;
 
@@ -5229,6 +5231,8 @@ pub async fn sync_workspace_with_opts(
     let scrub = daemon.apply_purge_tombs(pull.brain_purge_epoch, &pull.missed_tombs)?;
     let unsynced_set: HashSet<ChangeId> = ws_state.unsynced_changes.iter().copied().collect();
     import_pull_into_local_store(daemon, &pull, &unsynced_set)?;
+    pull.objects = Vec::new();
+    pull.pack_stream = Vec::new();
 
     let mut dropped_landed = Vec::new();
     let mut remote_status_by_cid: HashMap<ChangeId, ChangeStatus> = HashMap::new();
@@ -5319,11 +5323,13 @@ pub async fn sync_workspace_with_opts(
     {
         post_pull_cids.push(cur);
     }
-    let pull2 = brain
+    let mut pull2 = brain
         .sync_pull(token, &info.repo_id, pull.main_tip_seq, &post_pull_cids)
         .await?;
     let _ = daemon.apply_purge_tombs(pull2.brain_purge_epoch, &pull2.missed_tombs)?;
     import_pull_into_local_store(daemon, &pull2, &HashSet::new())?;
+    pull2.objects = Vec::new();
+    pull2.pack_stream = Vec::new();
 
     // 5. Update `ws_state` (`last_synced_heads`, `unsynced_changes`) and drop landed locals.
     let mut updated_ws_state = ws_state.clone();
@@ -7391,24 +7397,30 @@ fn import_pull_into_local_store(
     skip_unsynced_cids: &HashSet<ChangeId>,
 ) -> Result<()> {
     let store = daemon.local_store().as_ref();
-    let raw_objs = if !pull.pack_stream.is_empty() {
-        decode_pack_stream(&pull.pack_stream)?
+    let decoded_pack;
+    let raw_objs: &[Vec<u8>] = if !pull.objects.is_empty() {
+        &pull.objects
+    } else if !pull.pack_stream.is_empty() {
+        decoded_pack = decode_pack_stream(&pull.pack_stream)?;
+        &decoded_pack
     } else {
-        pull.objects.clone()
+        &[]
     };
 
     let mut blobs_to_cache = Vec::new();
     for raw in raw_objs {
-        let id = ObjectId::hash_bytes(&raw);
+        let id = ObjectId::hash_bytes(raw);
         if store.is_purged(&id)? || daemon.object_cache().is_purged(&id) {
             continue;
         }
         if !store.has_obj(&id)? {
-            store.put_obj_verified(&id, &raw)?;
+            store.put_obj_verified(&id, raw)?;
         }
-        let _ = daemon.object_cache().ingest_object(id, &raw);
-        if let Ok(WotObject::Blob(_)) = WotObject::from_cbor_bytes(&raw) {
-            blobs_to_cache.push(id);
+        if !daemon.object_cache().contains_object(&id) {
+            let _ = daemon.object_cache().ingest_object(id, raw);
+            if let Ok(WotObject::Blob(_)) = WotObject::from_cbor_bytes(raw) {
+                blobs_to_cache.push(id);
+            }
         }
     }
     for bid in blobs_to_cache {

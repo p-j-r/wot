@@ -3463,7 +3463,7 @@ impl RemoteBrain for SpyBrain {
 #[tokio::test]
 async fn bug1_live_agent_token_resolves_over_tls_on_daemon_ipc_and_enforces_token() {
     let td = tempfile::tempdir().unwrap();
-    let brain_store = Arc::new(wot_store::FjallPackStore::open(&td.path().join("brain_store")).unwrap());
+    let brain_store = Arc::new(wot_store::FjallPackStore::open(td.path().join("brain_store")).unwrap());
     let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
 
     let alice = user_session("alice", "Alice");
@@ -3728,7 +3728,7 @@ async fn bug1_live_agent_token_resolves_over_tls_on_daemon_ipc_and_enforces_toke
 #[tokio::test]
 async fn bug2_sync_push_prunes_unchanged_tree_and_streams_large_file_over_tls() {
     let td = tempfile::tempdir().unwrap();
-    let brain_store = Arc::new(wot_store::FjallPackStore::open(&td.path().join("brain_store")).unwrap());
+    let brain_store = Arc::new(wot_store::FjallPackStore::open(td.path().join("brain_store")).unwrap());
     let eng = WotVcsEngine::new(brain_store.as_ref(), VcsConfig::default());
     let alice = user_session("alice", "Alice");
 
@@ -3809,9 +3809,21 @@ async fn bug2_sync_push_prunes_unchanged_tree_and_streams_large_file_over_tls() 
         "83-byte edit pushed bloated pack of {pushed_small} bytes (expected < 32 KiB)"
     );
 
+    // Part C: Incremental `sync_pull(since_main_seq = 1, &[rep1_cid])` right after the 83-byte sync
+    // must NOT re-stream the 1.5 MiB base repository from `main@1`.
+    let pull_inc = tls_client
+        .sync_pull("tok-alice", "nyx-scale", 1, &[rep1.synced_changes[0]])
+        .await
+        .unwrap();
+    assert!(
+        pull_inc.pack_stream.len() < 32 * 1024,
+        "incremental sync_pull streamed bloated {} bytes (expected < 32 KiB)",
+        pull_inc.pack_stream.len()
+    );
+
     // Part B: Add a >2 MiB incompressible file -> multi-frame TLS SyncPush succeeds!
     let big_file: Vec<u8> = (0..(2150 * 1024))
-        .map(|i| ((i * 41 + (i >> 9) ^ (i >> 3)) & 0xff) as u8)
+        .map(|i| (((i * 41 + (i >> 9)) ^ (i >> 3)) & 0xff) as u8)
         .collect();
     fs::create_dir_all(ws_dir.join("docs/mockups")).unwrap();
     fs::write(ws_dir.join("docs/mockups/08-field-viewer.png"), &big_file).unwrap();
@@ -3844,6 +3856,12 @@ async fn bug2_sync_push_prunes_unchanged_tree_and_streams_large_file_over_tls() 
         )
         .unwrap();
     assert_eq!(read_back.bytes, big_file);
+
+    // Subsequent no-op sync completes cleanly without re-pushing or failing.
+    let _ = sync_workspace(&daemon, &alice, Some(&spy), "tok-alice", "ws-bug2", false)
+        .await
+        .unwrap()
+        .unwrap();
 
     tls_srv.shutdown().await;
 }
