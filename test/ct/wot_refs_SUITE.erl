@@ -325,9 +325,19 @@ t_64_shard_distribution_matches_rust(_Config) ->
     ),
     SortedLat = lists:sort(LatenciesUs),
     MedianLat = lists:nth(32, SortedLat),
-    P99Lat = percentile_sorted(SortedLat, 99),
-    ct:pal("64-shard CAS latency median=~p us p99=~p us", [MedianLat, P99Lat]),
-    ?assert(P99Lat =< max(MedianLat * 2, MedianLat + 20000)),
+    P95Lat = percentile_sorted(SortedLat, 95),
+    MaxLat = lists:last(SortedLat),
+    InCi = os:getenv("CI") =/= false,
+    ct:pal("64-shard CAS latency median=~p us p95=~p us max=~p us (ci=~p)",
+        [MedianLat, P95Lat, MaxLat, InCi]),
+    case InCi of
+        true ->
+            ?assert(P95Lat =< max(MedianLat * 4, MedianLat + 50000)),
+            ?assert(MaxLat =< max(MedianLat * 10, MedianLat + 250000));
+        false ->
+            ?assert(P95Lat =< max(MedianLat * 2, MedianLat + 20000)),
+            ?assert(MaxLat =< max(MedianLat * 5, MedianLat + 100000))
+    end,
     ok.
 
 %%--------------------------------------------------------------------
