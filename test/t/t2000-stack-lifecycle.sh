@@ -60,7 +60,7 @@ test_expect_success PYTHON3 'split (paths and --dry-run) separates stacked chang
 
     wot --json graph >"$TRASH_DIRECTORY/before_split.json" &&
     wot --json split --dry-run split_a.txt >"$TRASH_DIRECTORY/split_dry.json" &&
-    test_json_check "$TRASH_DIRECTORY/split_dry.json" "data[\"dry_run\"][\"would_mutate\"] is False" &&
+    test_json_check "$TRASH_DIRECTORY/split_dry.json" "data[\"dry_run\"] is True and data[\"would_mutate\"] is True" &&
     test_assert_clean_wot_language "$TRASH_DIRECTORY/split_dry.json" &&
     wot --json graph >"$TRASH_DIRECTORY/after_split_dry.json" &&
     test_cmp "$TRASH_DIRECTORY/before_split.json" "$TRASH_DIRECTORY/after_split_dry.json" &&
@@ -89,7 +89,7 @@ test_expect_success PYTHON3 'fold (--dry-run + real), move --onto (--dry-run + r
     cd ws &&
     wot --json graph >"$TRASH_DIRECTORY/before_fold_dry.json" &&
     wot --json fold --dry-run >"$TRASH_DIRECTORY/fold_dry.json" &&
-    test_json_check "$TRASH_DIRECTORY/fold_dry.json" "data[\"dry_run\"][\"would_mutate\"] is False" &&
+    test_json_check "$TRASH_DIRECTORY/fold_dry.json" "data[\"dry_run\"] is True and data[\"would_mutate\"] is True" &&
     test_assert_clean_wot_language "$TRASH_DIRECTORY/fold_dry.json" &&
     wot --json graph >"$TRASH_DIRECTORY/after_fold_dry.json" &&
     test_cmp "$TRASH_DIRECTORY/before_fold_dry.json" "$TRASH_DIRECTORY/after_fold_dry.json" &&
@@ -108,7 +108,7 @@ test_expect_success PYTHON3 'fold (--dry-run + real), move --onto (--dry-run + r
 
     wot --json graph >"$TRASH_DIRECTORY/before_move_dry.json" &&
     wot --json move "$folded_id" --onto "$onto_id" --dry-run >"$TRASH_DIRECTORY/move_dry.json" &&
-    test_json_check "$TRASH_DIRECTORY/move_dry.json" "data[\"dry_run\"][\"would_mutate\"] is False" &&
+    test_json_check "$TRASH_DIRECTORY/move_dry.json" "data[\"dry_run\"] is True and data[\"would_mutate\"] is True" &&
     test_assert_clean_wot_language "$TRASH_DIRECTORY/move_dry.json" &&
     wot --json graph >"$TRASH_DIRECTORY/after_move_dry.json" &&
     test_cmp "$TRASH_DIRECTORY/before_move_dry.json" "$TRASH_DIRECTORY/after_move_dry.json" &&
@@ -128,7 +128,7 @@ test_expect_success PYTHON3 'fold (--dry-run + real), move --onto (--dry-run + r
 
     wot --json graph >"$TRASH_DIRECTORY/before_drop_dry.json" &&
     wot --json drop "$drop_id" --dry-run >"$TRASH_DIRECTORY/drop_dry.json" &&
-    test_json_check "$TRASH_DIRECTORY/drop_dry.json" "data[\"dry_run\"][\"would_mutate\"] is False" &&
+    test_json_check "$TRASH_DIRECTORY/drop_dry.json" "data[\"dry_run\"] is True and data[\"would_mutate\"] is True" &&
     test_assert_clean_wot_language "$TRASH_DIRECTORY/drop_dry.json" &&
     wot --json graph >"$TRASH_DIRECTORY/after_drop_dry.json" &&
     test_cmp "$TRASH_DIRECTORY/before_drop_dry.json" "$TRASH_DIRECTORY/after_drop_dry.json" &&

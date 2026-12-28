@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use wot_model::{
-    BlobObject, CborError, CborValue, ChangeId, EntryId, EntryKind, IntKeyMap, IntMapReader,
-    OpenChangeIndex, PrefixResolveError, WotObject,
+    CborError, CborValue, ChangeId, EntryKind, IntMapReader, OpenChangeIndex,
+    PrefixResolveError, WotObject,
 };
 use wot_proto::{AtSelector, ObjectId};
-use wot_store::{BatchOp, KvPartition, StoreBackend, StoreError, WriteBatch};
+use wot_store::{KvPartition, StoreBackend, StoreError, WriteBatch};
 
 pub mod ancestry;
 pub mod blame;
@@ -52,9 +52,11 @@ pub use code_graph::{
     blob_fragment_key, build_repo_map, compute_impact, compute_manifest_tree_hash,
     file_graph_bucket_key, file_graph_bucket_key_by_hash, file_graph_ckpt_prefix,
     graph_landing_delta_key, graph_meta_key, is_snapshot_input_path,
-    load_or_build_pkg_owners_snapshot, object_reaches_purged, pkg_owners_snapshot_key,
-    purge_code_graph_and_scip_for_blobs, read_graph_meta, ref_token_bucket_key,
-    ref_token_bucket_key_by_hash, ref_token_ckpt_prefix, tightest_package_for_path,
+    latest_pkg_owners_snapshot_key, load_or_build_pkg_owners_snapshot,
+    load_or_build_pkg_owners_snapshot_strict, object_reaches_purged, pkg_owners_snapshot_key,
+    purge_code_graph_and_scip_for_blobs, read_graph_meta, read_latest_pkg_owners_snapshot,
+    ref_token_bucket_key, ref_token_bucket_key_by_hash, ref_token_ckpt_prefix,
+    stage_pkg_owners_snapshot, stage_pkg_owners_snapshot_strict, tightest_package_for_path,
 };
 pub use history::{
     blake3_trunc8, compute_touched_paths_for_landing, decode_history_seqs, encode_history_seqs,
@@ -67,9 +69,11 @@ pub use lang_scan::{
     is_skip_dir_name, path_in_skip_dir, scan_blob_fragment, scan_blob_fragment_with_cap,
 };
 pub use owners::{
-    AccessSection, AclConfig, AclRule, AutoApprovePolicy, ChecksSection, OwnersDecision, OwnersMap,
-    OwnersRule, RepoConfig, WorkspaceSection, is_owners_or_config_path, owners_map_key,
-    parse_owners_toml, read_owners_map, stage_owners_map,
+    AccessSection, AclConfig, AclRule, AutoApprovePolicy, ChecksSection, DEFAULT_SCRATCH_PATHS,
+    LandingMode, OwnersDecision, OwnersMap, OwnersRule, RepoConfig, WorkspaceSection,
+    default_scratch_paths, effective_scratch_paths, is_owners_or_config_path, owners_map_key,
+    parse_disk_budget_bytes, parse_owners_toml, read_owners_map, stage_owners_map,
+    validate_registry_allowlist_entry, validate_warm_seed,
 };
 pub use pkg_graph::{
     AffectedPlan, CheckSpec, LockPackage, PackageAdapter, PackageGraph, WorkspacePackage,
@@ -116,11 +120,11 @@ pub const DERIVED_KIND_SEQ: u8 = 255;
 /// Default derived-data consistency fence timeout (`250 ms`, §6, §22.1).
 pub const DERIVE_FENCE_TIMEOUT_MS: u64 = 250;
 
-/// Trigram checkpoint interval (`main@C` every 100 landings, §22.2 item 7).
-pub const TRIGRAM_CHECKPOINT_INTERVAL: u64 = 100;
+/// Trigram checkpoint interval (`main@C` every 100 landings, §22.2 item 7), re-exported from `wot_search`.
+pub const TRIGRAM_CHECKPOINT_INTERVAL: u64 = wot_search::CHECKPOINT_INTERVAL;
 
-/// Maximum UTF-8 blob size indexed for trigram search (`1 MiB`, §22.2 item 7).
-const MAX_TRIGRAM_BLOB_BYTES: usize = 1_048_576;
+/// Maximum retained trigram checkpoints (`4`), re-exported from `wot_search`.
+pub const TRIGRAM_MAX_RETAINED_CHECKPOINTS: usize = wot_search::MAX_RETAINED_CHECKPOINTS;
 
 /// Errors returned by `wot_derived` operations.
 #[derive(Debug, Error)]
@@ -155,6 +159,14 @@ pub enum DerivedError {
     /// Input blob or requested slice exceeds configured safety cap.
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
+}
+
+fn map_search_error(err: wot_search::SearchError) -> DerivedError {
+    match err {
+        wot_search::SearchError::Store(e) => DerivedError::Store(e),
+        wot_search::SearchError::Cbor(e) => DerivedError::Cbor(e),
+        other => DerivedError::CorruptData(other.to_string()),
+    }
 }
 
 /// Build a §20.1 `KvPartition::Derived` key: `repo_len_u16_be | repo_tstr | kind_u8 | subkey`.
@@ -292,15 +304,8 @@ pub fn derive_step(
     let mut ancestry_cache: HashMap<ObjectId, AncestryRecord> = HashMap::new();
     let mut frag_cache: HashMap<ObjectId, BlobFragment> = HashMap::new();
     let mut pending_history: BTreeMap<Vec<u8>, Vec<u64>> = BTreeMap::new();
-    let mut need_pkg_graph = current == 0
-        || store
-            .kv_get(KvPartition::Derived, &pkg_graph_key(repo))?
-            .is_none();
-    let mut need_owners_map = current == 0
-        || store
-            .kv_get(KvPartition::Derived, &owners_map_key(repo))?
-            .is_none();
-    let mut need_pkg_owners_snapshot = current == 0 || need_pkg_graph || need_owners_map;
+    let mut need_pkg_owners_snapshot =
+        current == 0 || code_graph::read_latest_pkg_owners_snapshot(store, repo)?.is_none();
     let mut last_tree_id: Option<ObjectId> = None;
 
     for seq in (current + 1)..=target_main_seq {
@@ -336,27 +341,21 @@ pub fn derive_step(
             &rev,
         )?;
 
-        if touched.iter().any(|p| is_manifest_or_lockfile_path(p)) {
-            need_pkg_graph = true;
-            need_pkg_owners_snapshot = true;
-        }
-        if touched.iter().any(|p| is_owners_or_config_path(p)) {
-            need_owners_map = true;
-            need_pkg_owners_snapshot = true;
-        }
-        if touched
-            .iter()
-            .any(|p| std::str::from_utf8(p).is_ok_and(code_graph::is_snapshot_input_path))
-        {
+        if touched.iter().any(|p| {
+            is_manifest_or_lockfile_path(p)
+                || is_owners_or_config_path(p)
+                || std::str::from_utf8(p).is_ok_and(code_graph::is_snapshot_input_path)
+        }) {
             need_pkg_owners_snapshot = true;
         }
 
-        // Compute structural blob diff ONCE per landing for both `kind = 3` (trigram) and `kind = 8` (code graph).
-        let mut blob_diff = BTreeMap::new();
-        diff_tree_blobs(store, prev_tree_opt.as_ref(), Some(&entry.tree_id), "", &mut blob_diff)?;
+        // Compute structural blob diff ONCE per landing via `wot_search::delta` for both `kind = 3` and `kind = 8`.
+        let blob_diff =
+            wot_search::delta::diff_trees_for_search(store, prev_tree_opt.as_ref(), &entry.tree_id)
+                .map_err(map_search_error)?;
 
-        // 3. Trigram search delta / every-100-landings checkpoint (`kind = 3`)
-        stage_trigram_sync_step(
+        // 3. Trigram search delta / every-100-landings checkpoint (`kind = 3`, delegated to `wot_search::delta::index_main_seq`)
+        wot_search::delta::index_main_seq(
             store,
             &mut batch,
             repo,
@@ -364,7 +363,8 @@ pub fn derive_step(
             entry.revision_id,
             &entry.tree_id,
             &blob_diff,
-        )?;
+        )
+        .map_err(map_search_error)?;
 
         // 4. Structural code graph incremental delta / checkpoint (`kind = 8`: `0x01`, `0x02`, `0x03`, `0x04`, `0x07`)
         if code_graph::stage_code_graph_step(
@@ -388,16 +388,11 @@ pub fn derive_step(
         batch.put(KvPartition::Derived, hkey, encode_history_seqs(&seqs)?);
     }
 
-    if let Some(final_tree) = last_tree_id {
-        if need_pkg_graph {
-            stage_pkg_graph(store, &mut batch, repo, &final_tree)?;
-        }
-        if need_owners_map {
-            stage_owners_map(store, &mut batch, repo, &final_tree)?;
-        }
-        if need_pkg_owners_snapshot {
-            code_graph::stage_pkg_owners_snapshot(store, &mut batch, repo, &final_tree)?;
-        }
+    // 5. Unified `kind = 8` (`0x05` + `0x08`) `PkgOwnersSnapshot` covering `pkg_graph`, `owners_map`, and ratified checks.
+    if let Some(final_tree) = last_tree_id
+        && need_pkg_owners_snapshot
+    {
+        code_graph::stage_pkg_owners_snapshot_strict(store, &mut batch, repo, &final_tree)?;
     }
 
     // 6. Derived sequence watermark (`kind = 255, subkey = "seq"`)
@@ -409,320 +404,6 @@ pub fn derive_step(
 
     store.kv_write_batch(batch)?;
     Ok(target_main_seq)
-}
-
-// ── Byte-Identical `kind = 3` Trigram Writer for `derive_step` ──────────────
-
-fn stage_trigram_sync_step(
-    store: &dyn StoreBackend,
-    batch: &mut WriteBatch,
-    repo: &str,
-    main_seq: u64,
-    rev_id: ObjectId,
-    new_tree_id: &ObjectId,
-    diff: &BTreeMap<String, Option<ObjectId>>,
-) -> Result<(), DerivedError> {
-    if main_seq > 0 && main_seq.is_multiple_of(TRIGRAM_CHECKPOINT_INTERVAL) {
-        // Drop any earlier trigram ops (`0x00`/`0x01`/`0x02`, or `0x03|s` with `s <= main_seq`) staged
-        // in this same in-memory `WriteBatch` before building the fresh checkpoint at `main@C`!
-        let tri_root_prefix = derived_key(repo, DERIVED_KIND_TRIGRAM, &[]);
-        let delta_prefix = derived_key(repo, DERIVED_KIND_TRIGRAM, &[0x03]);
-        batch.ops.retain(|op| match op {
-            BatchOp::Put {
-                partition: KvPartition::Derived,
-                key,
-                ..
-            } if key.starts_with(&tri_root_prefix) => {
-                if key.starts_with(&delta_prefix) && key.len() == delta_prefix.len() + 8 {
-                    let s =
-                        u64::from_be_bytes(key[delta_prefix.len()..].try_into().expect("8 bytes"));
-                    s > main_seq
-                } else {
-                    false
-                }
-            }
-            _ => true,
-        });
-
-        // Full checkpoint at `main@C`: prune old persisted postings (`0x01|*`), doc table (`0x02|*`), and deltas `<= C` (`0x03|*`).
-        let p_prefix = derived_key(repo, DERIVED_KIND_TRIGRAM, &[0x01]);
-        for (k, _) in store.kv_prefix_scan(KvPartition::Derived, &p_prefix)? {
-            batch.delete(KvPartition::Derived, k);
-        }
-        let d_prefix = derived_key(repo, DERIVED_KIND_TRIGRAM, &[0x02]);
-        for (k, _) in store.kv_prefix_scan(KvPartition::Derived, &d_prefix)? {
-            batch.delete(KvPartition::Derived, k);
-        }
-        for (k, _) in store.kv_prefix_scan(KvPartition::Derived, &delta_prefix)? {
-            if k.len() == delta_prefix.len() + 8 {
-                let s = u64::from_be_bytes(k[delta_prefix.len()..].try_into().expect("8 bytes"));
-                if s <= main_seq {
-                    batch.delete(KvPartition::Derived, k);
-                }
-            }
-        }
-
-        let mut files = BTreeMap::new();
-        collect_utf8_tree_blobs(store, new_tree_id, "", &mut files)?;
-
-        let mut postings: BTreeMap<[u8; 3], Vec<u32>> = BTreeMap::new();
-        let mut doc_id: u32 = 0;
-
-        for (path, blob_id) in files {
-            let Some(text) = load_trigram_eligible_blob(store, &blob_id)? else {
-                continue;
-            };
-            let cur = doc_id;
-            doc_id = doc_id
-                .checked_add(1)
-                .ok_or_else(|| DerivedError::CorruptData("trigram doc_u32 overflow".to_owned()))?;
-
-            let mut doc_map = IntKeyMap::new();
-            doc_map.insert(0, CborValue::text(path.as_str()));
-            doc_map.insert(1, CborValue::bytes(blob_id.as_bytes().as_slice()));
-            let mut doc_sub = [0u8; 5];
-            doc_sub[0] = 0x02;
-            doc_sub[1..].copy_from_slice(&cur.to_be_bytes());
-            batch.put(
-                KvPartition::Derived,
-                derived_key(repo, DERIVED_KIND_TRIGRAM, &doc_sub),
-                doc_map.encode()?,
-            );
-
-            for tri in extract_sorted_trigrams(text.as_bytes()) {
-                postings.entry(tri).or_default().push(cur);
-            }
-        }
-
-        for (tri, ids) in postings {
-            let cbor_list = CborValue::Array(
-                ids.into_iter()
-                    .map(|id| CborValue::uint(u64::from(id)))
-                    .collect(),
-            )
-            .encode()?;
-            batch.put(
-                KvPartition::Derived,
-                derived_key(repo, DERIVED_KIND_TRIGRAM, &[0x01, tri[0], tri[1], tri[2]]),
-                cbor_list,
-            );
-        }
-
-        let mut meta = IntKeyMap::new();
-        meta.insert(0, CborValue::uint(main_seq));
-        meta.insert(1, CborValue::bytes(rev_id.as_bytes().as_slice()));
-        meta.insert(2, CborValue::uint(u64::from(doc_id)));
-        batch.put(
-            KvPartition::Derived,
-            derived_key(repo, DERIVED_KIND_TRIGRAM, &[0x00]),
-            meta.encode()?,
-        );
-    } else {
-        // Incremental delta `0x03 | main_seq_u64_be(8)`
-        let mut upserts = Vec::new();
-        let mut removals = Vec::new();
-        for (path, opt_blob) in diff {
-            match opt_blob {
-                Some(blob_id) => match load_trigram_eligible_blob(store, blob_id)? {
-                    Some(text) => {
-                        let tris = extract_sorted_trigrams(text.as_bytes());
-                        let mut packed = Vec::with_capacity(tris.len() * 3);
-                        for t in &tris {
-                            packed.extend_from_slice(t);
-                        }
-                        let mut um = IntKeyMap::new();
-                        um.insert(0, CborValue::text(path.as_str()));
-                        um.insert(1, CborValue::bytes(blob_id.as_bytes().as_slice()));
-                        um.insert(2, CborValue::bytes(packed));
-                        upserts.push(um.into_value());
-                    }
-                    None => removals.push(CborValue::text(path.as_str())),
-                },
-                None => removals.push(CborValue::text(path.as_str())),
-            }
-        }
-
-        let mut dm = IntKeyMap::new();
-        dm.insert(0, CborValue::uint(main_seq));
-        dm.insert(1, CborValue::bytes(rev_id.as_bytes().as_slice()));
-        dm.insert(2, CborValue::Array(upserts));
-        dm.insert(3, CborValue::Array(removals));
-
-        let mut sub = [0u8; 9];
-        sub[0] = 0x03;
-        sub[1..].copy_from_slice(&main_seq.to_be_bytes());
-        batch.put(
-            KvPartition::Derived,
-            derived_key(repo, DERIVED_KIND_TRIGRAM, &sub),
-            dm.encode()?,
-        );
-    }
-    Ok(())
-}
-
-fn extract_sorted_trigrams(bytes: &[u8]) -> Vec<[u8; 3]> {
-    if bytes.len() < 3 {
-        return Vec::new();
-    }
-    let mut tris: Vec<[u8; 3]> = bytes.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
-    tris.sort_unstable();
-    tris.dedup();
-    tris
-}
-
-fn load_trigram_eligible_blob(
-    store: &dyn StoreBackend,
-    blob_id: &ObjectId,
-) -> Result<Option<String>, DerivedError> {
-    let obj = match store.get_model_object(blob_id) {
-        Ok(o) => o,
-        Err(StoreError::Purged(_)) => return Ok(None),
-        Err(e) => return Err(DerivedError::Store(e)),
-    };
-    let WotObject::Blob(blob) = obj else {
-        return Ok(None);
-    };
-    if blob.total_size() > MAX_TRIGRAM_BLOB_BYTES as u64 {
-        return Ok(None);
-    }
-    let raw = match blob {
-        BlobObject::Inline(b) => b,
-        BlobObject::Chunked { total_size, chunks } => {
-            let mut out = Vec::with_capacity(total_size as usize);
-            for c in chunks {
-                match store.get_model_object(&c.chunk_id) {
-                    Ok(WotObject::Chunk(ch)) => out.extend_from_slice(&ch.data),
-                    Err(StoreError::Purged(_)) => return Ok(None),
-                    Ok(_) => return Ok(None),
-                    Err(e) => return Err(DerivedError::Store(e)),
-                }
-            }
-            out
-        }
-    };
-    if raw.len() > MAX_TRIGRAM_BLOB_BYTES || raw.contains(&0) {
-        return Ok(None);
-    }
-    Ok(String::from_utf8(raw).ok())
-}
-
-fn collect_utf8_tree_blobs(
-    store: &dyn StoreBackend,
-    tree_id: &ObjectId,
-    prefix: &str,
-    out: &mut BTreeMap<String, ObjectId>,
-) -> Result<(), DerivedError> {
-    let obj = match store.get_model_object(tree_id) {
-        Ok(o) => o,
-        Err(StoreError::Purged(_)) => return Ok(()),
-        Err(e) => return Err(DerivedError::Store(e)),
-    };
-    let WotObject::Tree(tree) = obj else {
-        return Ok(());
-    };
-    for e in tree.entries {
-        let Ok(name) = std::str::from_utf8(&e.name) else {
-            continue;
-        };
-        let full = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        match (e.kind, e.id) {
-            (EntryKind::Tree, EntryId::Wot(sub)) => {
-                collect_utf8_tree_blobs(store, &sub, &full, out)?;
-            }
-            (EntryKind::File | EntryKind::Exec, EntryId::Wot(bid)) => {
-                out.insert(full, bid);
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-fn load_utf8_tree_map(
-    store: &dyn StoreBackend,
-    tree_id: Option<&ObjectId>,
-) -> Result<BTreeMap<String, (EntryKind, EntryId)>, DerivedError> {
-    let Some(id) = tree_id else {
-        return Ok(BTreeMap::new());
-    };
-    let obj = match store.get_model_object(id) {
-        Ok(o) => o,
-        Err(StoreError::Purged(_)) => return Ok(BTreeMap::new()),
-        Err(e) => return Err(DerivedError::Store(e)),
-    };
-    let WotObject::Tree(tree) = obj else {
-        return Ok(BTreeMap::new());
-    };
-    let mut map = BTreeMap::new();
-    for e in tree.entries {
-        if let Ok(name) = String::from_utf8(e.name) {
-            map.insert(name, (e.kind, e.id));
-        }
-    }
-    Ok(map)
-}
-
-fn diff_tree_blobs(
-    store: &dyn StoreBackend,
-    old_tree: Option<&ObjectId>,
-    new_tree: Option<&ObjectId>,
-    prefix: &str,
-    out: &mut BTreeMap<String, Option<ObjectId>>,
-) -> Result<(), DerivedError> {
-    if old_tree == new_tree {
-        return Ok(());
-    }
-    let old_map = load_utf8_tree_map(store, old_tree)?;
-    let new_map = load_utf8_tree_map(store, new_tree)?;
-
-    let mut names: Vec<&String> = old_map.keys().chain(new_map.keys()).collect();
-    names.sort();
-    names.dedup();
-
-    for name in names {
-        let full = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        let oe = old_map.get(name);
-        let ne = new_map.get(name);
-        if oe == ne {
-            continue;
-        }
-        match (oe, ne) {
-            (
-                Some((EntryKind::Tree, EntryId::Wot(os))),
-                Some((EntryKind::Tree, EntryId::Wot(ns))),
-            ) => {
-                diff_tree_blobs(store, Some(os), Some(ns), &full, out)?;
-            }
-            (Some((EntryKind::Tree, EntryId::Wot(os))), other_new) => {
-                diff_tree_blobs(store, Some(os), None, &full, out)?;
-                if let Some((EntryKind::File | EntryKind::Exec, EntryId::Wot(bid))) = other_new {
-                    out.insert(full, Some(*bid));
-                }
-            }
-            (other_old, Some((EntryKind::Tree, EntryId::Wot(ns)))) => {
-                if let Some((EntryKind::File | EntryKind::Exec, _)) = other_old {
-                    out.insert(full.clone(), None);
-                }
-                diff_tree_blobs(store, None, Some(ns), &full, out)?;
-            }
-            (_, Some((EntryKind::File | EntryKind::Exec, EntryId::Wot(bid)))) => {
-                out.insert(full, Some(*bid));
-            }
-            (Some(_), _) => {
-                out.insert(full, None);
-            }
-            (None, _) => {}
-        }
-    }
-    Ok(())
 }
 
 // ── Shared `MainSeq` & `AtSelector` Helpers ─────────────────────────────────
@@ -745,14 +426,7 @@ pub fn default_ref_shard(repo: &str, ref_name: &str) -> u8 {
 /// Build a §20.1 `main_seq` key (`shard_u8 | repo_len_u16_be | repo | main_seq_u64_be`).
 #[must_use]
 pub fn encode_main_seq_key(shard: u8, repo: &str, main_seq: u64) -> Vec<u8> {
-    let rb = repo.as_bytes();
-    let rlen = u16::try_from(rb.len()).expect("repo len fits in u16");
-    let mut key = Vec::with_capacity(1 + 2 + rb.len() + 8);
-    key.push(shard & 63);
-    key.extend_from_slice(&rlen.to_be_bytes());
-    key.extend_from_slice(rb);
-    key.extend_from_slice(&main_seq.to_be_bytes());
-    key
+    wot_store::main_seq_key(shard & 63, repo, main_seq)
 }
 
 /// Write a 72-byte `main_seq` entry into `KvPartition::MainSeq`.
@@ -764,29 +438,17 @@ pub fn put_main_seq_entry(
     tree_id: &ObjectId,
     landed_ns: i64,
 ) -> Result<(), DerivedError> {
-    let shard = default_ref_shard(repo, "main");
-    let key = encode_main_seq_key(shard, repo, main_seq);
-    let mut val = [0u8; 72];
-    val[0..32].copy_from_slice(revision_id.as_bytes());
-    val[32..64].copy_from_slice(tree_id.as_bytes());
-    val[64..72].copy_from_slice(&landed_ns.to_be_bytes());
-    store.kv_put(KvPartition::MainSeq, &key, &val)?;
-    Ok(())
-}
-
-fn decode_main_seq_record(main_seq: u64, bytes: &[u8]) -> Result<MainSeqRecord, DerivedError> {
-    if bytes.len() != 72 {
-        return Err(DerivedError::CorruptData(format!(
-            "expected 72-byte MainSeq value, got {}",
-            bytes.len()
-        )));
-    }
-    Ok(MainSeqRecord {
+    wot_store::put_main_seq(
+        store,
+        repo,
         main_seq,
-        revision_id: ObjectId::from_slice(&bytes[0..32]).expect("32 bytes"),
-        tree_id: ObjectId::from_slice(&bytes[32..64]).expect("32 bytes"),
-        landed_ns: i64::from_be_bytes(bytes[64..72].try_into().expect("8 bytes")),
-    })
+        &wot_store::MainSeqEntry {
+            revision: *revision_id,
+            tree: *tree_id,
+            landed_ns,
+        },
+    )?;
+    Ok(())
 }
 
 /// Look up `(repo, main_seq)` across any shard (`0..64`) in `KvPartition::MainSeq`.
@@ -795,34 +457,13 @@ pub fn lookup_main_seq(
     repo: &str,
     main_seq: u64,
 ) -> Result<Option<MainSeqRecord>, DerivedError> {
-    let preferred = default_ref_shard(repo, "main");
-    if let Some(val) = store.kv_get(
-        KvPartition::MainSeq,
-        &encode_main_seq_key(preferred, repo, main_seq),
-    )? {
-        return Ok(Some(decode_main_seq_record(main_seq, &val)?));
-    }
-    for shard in 0..64u8 {
-        if shard == preferred {
-            continue;
-        }
-        if let Some(val) = store.kv_get(
-            KvPartition::MainSeq,
-            &encode_main_seq_key(shard, repo, main_seq),
-        )? {
-            return Ok(Some(decode_main_seq_record(main_seq, &val)?));
-        }
-    }
-    let rb = repo.as_bytes();
-    let rlen = u16::try_from(rb.len()).expect("repo len fits in u16");
-    let mut unsharded = Vec::with_capacity(2 + rb.len() + 8);
-    unsharded.extend_from_slice(&rlen.to_be_bytes());
-    unsharded.extend_from_slice(rb);
-    unsharded.extend_from_slice(&main_seq.to_be_bytes());
-    if let Some(val) = store.kv_get(KvPartition::MainSeq, &unsharded)? {
-        return Ok(Some(decode_main_seq_record(main_seq, &val)?));
-    }
-    Ok(None)
+    let entry = wot_store::lookup_main_seq_entry(store, repo, main_seq)?;
+    Ok(entry.map(|e| MainSeqRecord {
+        main_seq,
+        revision_id: e.revision,
+        tree_id: e.tree,
+        landed_ns: e.landed_ns,
+    }))
 }
 
 /// Scan all `MainSeqRecord` entries for `repo` across all 64 shards.
@@ -830,22 +471,21 @@ pub fn scan_repo_main_seqs(
     store: &dyn StoreBackend,
     repo: &str,
 ) -> Result<BTreeMap<u64, MainSeqRecord>, DerivedError> {
-    let rb = repo.as_bytes();
-    let rlen = u16::try_from(rb.len()).expect("repo len fits in u16");
-    let mut out = BTreeMap::new();
-    for shard in 0..64u8 {
-        let mut prefix = Vec::with_capacity(1 + 2 + rb.len());
-        prefix.push(shard);
-        prefix.extend_from_slice(&rlen.to_be_bytes());
-        prefix.extend_from_slice(rb);
-        for (k, v) in store.kv_prefix_scan(KvPartition::MainSeq, &prefix)? {
-            if k.len() == prefix.len() + 8 && v.len() == 72 {
-                let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8 bytes"));
-                out.insert(seq, decode_main_seq_record(seq, &v)?);
-            }
-        }
-    }
-    Ok(out)
+    let entries = wot_store::scan_repo_main_seq_entries(store, repo)?;
+    Ok(entries
+        .into_iter()
+        .map(|(seq, e)| {
+            (
+                seq,
+                MainSeqRecord {
+                    main_seq: seq,
+                    revision_id: e.revision,
+                    tree_id: e.tree,
+                    landed_ns: e.landed_ns,
+                },
+            )
+        })
+        .collect())
 }
 
 /// Dirty workspace overlay entry from `KvPartition::WsRec` key `5` (evaluated strictly in memory).

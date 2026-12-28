@@ -31,6 +31,10 @@ pub enum OpsError {
     /// Reply invariant violated (`ok == true` with `err`, or `ok == false` without `err`).
     #[error("invalid wire reply state")]
     InvalidReplyState,
+
+    /// Unknown review verdict string.
+    #[error("invalid review verdict `{0}`")]
+    InvalidVerdict(String),
 }
 
 /// Target revision/tree selector (§21.2):
@@ -332,12 +336,50 @@ const fn default_true() -> bool {
 }
 
 /// Review verdict string for §7 `approve`.
+///
+/// Serializes canonically as `snake_case` (`"approve" | "reject" | "request_changes"`),
+/// while accepting `PascalCase` (`"Approve" | "Reject" | "RequestChanges"`) and
+/// `"request-changes"` aliases on deserialization for cross-crate compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireVerdict {
+    #[serde(alias = "Approve")]
     Approve,
+    #[serde(alias = "Reject")]
     Reject,
+    #[serde(alias = "RequestChanges", alias = "request-changes")]
     RequestChanges,
+}
+
+impl WireVerdict {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::RequestChanges => "request_changes",
+        }
+    }
+}
+
+impl fmt::Display for WireVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for WireVerdict {
+    type Err = OpsError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "approve" | "Approve" => Ok(Self::Approve),
+            "reject" | "Reject" => Ok(Self::Reject),
+            "request_changes" | "RequestChanges" | "request-changes" => Ok(Self::RequestChanges),
+            other => Err(OpsError::InvalidVerdict(other.to_owned())),
+        }
+    }
 }
 
 /// File edit operations for §7 `commit` (§7, §21.2).
@@ -468,6 +510,17 @@ pub enum WireOp {
         #[serde(default)]
         overrides: BTreeMap<String, String>,
     },
+    ReloadAcls {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acls_toml: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acls_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_principal: Option<String>,
+    },
+    CollectGcRoots {},
 
     // ── wotd ⇄ wot-engine: Key-value, checks, action cache, sshsig ────────
     KvGet {
@@ -544,6 +597,16 @@ pub enum WireOp {
         repo: String,
         direction: String,
     },
+    GitCheckPush {
+        repo: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        known_good: Option<String>,
+    },
 
     // ── Machines & Build Nodes ──────────────────────────────────────────────
     MachineHello {
@@ -588,7 +651,21 @@ pub enum WireOp {
     },
     SccacheGet {
         key_hex: String,
+        #[serde(default)]
         input_root: ObjectId,
+    },
+    SccachePut {
+        key_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_root: Option<ObjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acl_domain_hash: Option<ObjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        repo: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_root_prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_b64: Option<String>,
     },
     DiskStat {
         machine: String,
@@ -670,6 +747,13 @@ pub enum WireOp {
         repo: String,
         change_id: Uuid,
     },
+    CommentResolve {
+        repo: String,
+        change_id: Uuid,
+        thread_id: Uuid,
+        #[serde(default = "default_true")]
+        resolved: bool,
+    },
     Handoff {
         repo: String,
         change_id: Uuid,
@@ -725,8 +809,14 @@ pub enum WireOp {
     },
     List {
         repo: String,
+        #[serde(default)]
         dir: String,
-        at: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<AtSelector>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     Stat {
         repo: String,
@@ -735,10 +825,16 @@ pub enum WireOp {
     },
     Diff {
         repo: String,
-        a: AtSelector,
-        b: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        a: Option<AtSelector>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        b: Option<AtSelector>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         paths: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_bytes: Option<usize>,
     },
     Show {
         repo: String,
@@ -746,14 +842,23 @@ pub enum WireOp {
     },
     Log {
         repo: String,
-        revset_or_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revset_or_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         range: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     Blame {
         repo: String,
         path: String,
         at: AtSelector,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_line: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end_line: Option<u32>,
     },
     MergeBase {
         repo: String,
@@ -932,14 +1037,29 @@ pub enum WireOp {
         repo: String,
         change_id: Uuid,
         expected_revision_id: ObjectId,
+        #[serde(default)]
         stack: bool,
+    },
+    Land {
+        repo: String,
+        change_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision_id: Option<ObjectId>,
     },
     Status {
         repo: String,
-        change_id: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     Radar {
         repo: String,
+        #[serde(default)]
         paths: Vec<String>,
     },
     Pin {
@@ -962,10 +1082,31 @@ pub enum WireOp {
         repo: String,
         allow_direct_push: bool,
     },
+    ReleaseCreate {
+        repo: String,
+        release_name: String,
+        main_seq: u64,
+    },
     ReleaseCherryPick {
         repo: String,
         release_name: String,
         main_seq: u64,
+    },
+    NotifyDirectPush {
+        repo: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_oid: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head_oid: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        overtaken_changes: Vec<String>,
+    },
+    ForgeOnChangeLanded {
+        repo: String,
+        change_id: Uuid,
+        main_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        landed_ns: Option<i64>,
     },
     SubscribeEvents {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1117,6 +1258,45 @@ pub enum WireOp {
         repo: String,
         stage_id: String,
     },
+    AttachmentS3Stage {
+        repo: String,
+        filename: String,
+        content_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_len: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        s3_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        s3_prefix: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        s3_enc_meta_b64: Option<String>,
+    },
+    AttachmentS3Complete {
+        repo: String,
+        attachment_id: String,
+        byte_len: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sha256: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        s3_enc_meta_b64: Option<String>,
+    },
+    AttachmentS3ReadMeta {
+        repo: String,
+        attachment_id: String,
+    },
+    AttachmentS3Purge {
+        repo: String,
+        attachment_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<u64>,
+    },
+    AttachmentS3PurgeOutboxList {},
+    AttachmentS3PurgeOutboxAck {
+        repo: String,
+        attachment_id: String,
+    },
     AttachmentS3ListDeks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         old_kek_id: Option<u32>,
@@ -1126,10 +1306,16 @@ pub enum WireOp {
         attachment_id: String,
         s3_enc_meta_b64: String,
     },
+    AttachmentS3ReapOrphans {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_expired_age_secs: Option<u64>,
+    },
     WebauthnCredPut {
         cred_id_sha256: String,
         cred_id_b64: String,
         cose_pubkey_b64: String,
+        #[serde(default)]
+        sign_count: u32,
         backup_eligible: bool,
         #[serde(default)]
         backup_state: bool,
@@ -1209,6 +1395,23 @@ pub struct SshSigVerifyResp {
 pub struct SessionDelegateResp {
     pub session_token: String,
     pub session_id: String,
+    #[serde(default)]
+    pub expires_ns: i64,
+}
+
+/// Response to `flaky_clear`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlakyClearResp {
+    pub repo: String,
+    pub check_name: String,
+    pub cleared: bool,
+}
+
+/// Response to `set_push_policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetPushPolicyResp {
+    pub repo: String,
+    pub allow_direct_push: bool,
 }
 
 /// Purged blob tombstone entry sent during `machine_hello`.
@@ -1687,6 +1890,154 @@ mod tests {
             assert_eq!(val["op"], expected_tag);
             let encoded = serde_json::to_string(&req).unwrap();
             let decoded: WireRequest = serde_json::from_str(&encoded).unwrap();
+            decoded.validate().unwrap();
+            assert_eq!(decoded, req);
+        }
+    }
+
+    #[test]
+    fn verdict_casing_aliases_and_new_wire_ops_roundtrip() {
+        // WireVerdict always serializes as snake_case, while deserializing snake_case,
+        // PascalCase (wot_model::Verdict), and kebab-case seamlessly.
+        let cases = [
+            (WireVerdict::Approve, "\"approve\"", &["\"approve\"", "\"Approve\""][..]),
+            (WireVerdict::Reject, "\"reject\"", &["\"reject\"", "\"Reject\""][..]),
+            (
+                WireVerdict::RequestChanges,
+                "\"request_changes\"",
+                &["\"request_changes\"", "\"RequestChanges\"", "\"request-changes\""][..],
+            ),
+        ];
+        for (verdict, canonical, accepted) in cases {
+            assert_eq!(serde_json::to_string(&verdict).unwrap(), canonical);
+            for raw in accepted {
+                let parsed: WireVerdict = serde_json::from_str(raw).unwrap();
+                assert_eq!(parsed, verdict);
+                assert_eq!(raw.trim_matches('"').parse::<WireVerdict>().unwrap(), verdict);
+            }
+        }
+        assert!("unknown".parse::<WireVerdict>().is_err());
+
+        // SessionDelegateResp includes expires_ns and defaults to 0 for legacy payloads.
+        let del = SessionDelegateResp {
+            session_token: "wot_agt_1".to_owned(),
+            session_id: "sess_1".to_owned(),
+            expires_ns: 1_700_000_000_000_000_000,
+        };
+        let del_json = serde_json::to_value(&del).unwrap();
+        assert_eq!(del_json["expires_ns"], 1_700_000_000_000_000_000i64);
+        let del_back: SessionDelegateResp = serde_json::from_value(del_json).unwrap();
+        assert_eq!(del_back, del);
+
+        let cid = Uuid::parse_str("0193a8b2-1111-7222-8333-444455556666").unwrap();
+        let tid = Uuid::parse_str("0193a8b2-aaaa-7bbb-8ccc-ddddeeeeffff").unwrap();
+        let ops = [
+            (
+                "reload_acls",
+                WireOp::ReloadAcls {
+                    acls_toml: Some("[repos.wot]\n".to_owned()),
+                    path: None,
+                    acls_path: None,
+                    caller_principal: Some("@brain".to_owned()),
+                },
+            ),
+            ("collect_gc_roots", WireOp::CollectGcRoots {}),
+            (
+                "git_check_push",
+                WireOp::GitCheckPush {
+                    repo: "wot".to_owned(),
+                    url: "/srv/git/wot.git".to_owned(),
+                    branch: Some("main".to_owned()),
+                    remote: None,
+                    known_good: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+                },
+            ),
+            (
+                "sccache_put",
+                WireOp::SccachePut {
+                    key_hex: "deadbeef00112233".to_owned(),
+                    input_root: Some(ObjectId::ZERO),
+                    acl_domain_hash: Some(ObjectId::hash_bytes(b"acl")),
+                    repo: Some("wot".to_owned()),
+                    input_root_prefix: None,
+                    data_b64: None,
+                },
+            ),
+            (
+                "comment_resolve",
+                WireOp::CommentResolve {
+                    repo: "wot".to_owned(),
+                    change_id: cid,
+                    thread_id: tid,
+                    resolved: true,
+                },
+            ),
+            (
+                "blame",
+                WireOp::Blame {
+                    repo: "wot".to_owned(),
+                    path: "src/lib.rs".to_owned(),
+                    at: AtSelector::MainTip,
+                    start_line: Some(10),
+                    end_line: Some(50),
+                },
+            ),
+            (
+                "list",
+                WireOp::List {
+                    repo: "wot".to_owned(),
+                    dir: String::new(),
+                    at: None,
+                    cursor: Some("cur_l1".to_owned()),
+                    limit: Some(100),
+                },
+            ),
+            (
+                "diff",
+                WireOp::Diff {
+                    repo: "wot".to_owned(),
+                    a: None,
+                    b: Some(AtSelector::Change(cid)),
+                    paths: Some(vec!["src".to_owned()]),
+                    cursor: Some("cur_d1".to_owned()),
+                    max_bytes: Some(65_536),
+                },
+            ),
+            (
+                "log",
+                WireOp::Log {
+                    repo: "wot".to_owned(),
+                    revset_or_path: None,
+                    range: Some("1..20".to_owned()),
+                    cursor: Some("cur_g1".to_owned()),
+                    limit: Some(50),
+                },
+            ),
+            (
+                "status",
+                WireOp::Status {
+                    repo: "wot".to_owned(),
+                    change_id: None,
+                    revset: Some("conflicts()".to_owned()),
+                    cursor: Some("cur_st1".to_owned()),
+                    limit: Some(50),
+                },
+            ),
+            (
+                "attachment_s3_purge",
+                WireOp::AttachmentS3Purge {
+                    repo: "wot".to_owned(),
+                    attachment_id: "0193a8b2-1111-7222-8333-444455556666".to_owned(),
+                    epoch: Some(7),
+                },
+            ),
+        ];
+
+        for (expected_tag, op) in ops {
+            let req = WireRequest::new("req-sync", None, op);
+            let val = serde_json::to_value(&req).unwrap();
+            assert_eq!(val["op"], expected_tag);
+            let decoded: WireRequest = serde_json::from_value(val).unwrap();
             decoded.validate().unwrap();
             assert_eq!(decoded, req);
         }

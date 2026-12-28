@@ -73,8 +73,9 @@ pub use local_ops::{
     read_ws_state, record_op, snapshots_differ, write_cursor_snapshot, write_ws_state,
 };
 pub use scm_server::{
-    BlameLineInfo, DiffHunk, HunkDiffReport, RadarWarning, RevertHunkReport, ScmServer,
-    ScmStatusReport, handle_scm_op,
+    BlameLineInfo, DiffHunk, HunkDiffReport, RadarWarning, RevertFileReport, RevertHunkReport,
+    ScmChangedFile, ScmServer, ScmStatusReport, handle_scm_op, scm_blame, scm_blame_at,
+    scm_describe, scm_hunk_diff, scm_revert_file, scm_revert_hunk, scm_status,
 };
 pub use watcher::{DirtyHintBatch, WorkspaceLockRegistry, WorkspaceWatcher, WsLock, WsLockGuard};
 pub use ws_sync::{
@@ -82,9 +83,9 @@ pub use ws_sync::{
     RecoverApplyReport, RecoverCandidate, RemoteBrain, StatusFileEntry, SyncDryRunReport,
     SyncReport, SyncRequest, TlsBrainClient, TlsBrainServer, WorkstationStatusReport,
     drop_change_with_brain, drop_change_with_opts, list_conflict_items, list_split_items,
-    open_workspace_plain, plan_affected_local, preview_redo_workspace, preview_undo_workspace,
-    recover_list, recover_revision, resolve_ref_for_ws, split_change_with_contents,
-    sync_workspace_with_opts,
+    open_workspace_plain, plan_affected_local, preview_redo_workspace,
+    preview_restore_workspace_history, preview_undo_workspace, recover_list, recover_revision,
+    resolve_ref_for_ws, split_change_with_contents, sync_workspace_with_opts,
 };
 
 /// Boxed `Send` future for async [`RemoteBrain`] trait methods.
@@ -339,6 +340,72 @@ impl Default for WorkstationSection {
     }
 }
 
+/// Validated `[ui].color` terminal color output mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiColorMode {
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl UiColorMode {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "always" | "true" | "on" | "yes" => Ok(Self::Always),
+            "never" | "false" | "off" | "no" | "none" => Ok(Self::Never),
+            other => Err(WorkstationError::Config(format!(
+                "invalid `ui.color` `{other}`, expected `auto`, `always`, or `never`"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn should_colorize(self, stdout_is_tty: bool, no_color_env: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Never => false,
+            Self::Auto => stdout_is_tty && !no_color_env,
+        }
+    }
+}
+
+/// Validated `[ui].diff_algorithm` unified diff engine selection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDiffAlgorithm {
+    #[default]
+    Histogram,
+    Patience,
+    Myers,
+    Lcs,
+}
+
+impl UiDiffAlgorithm {
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "histogram" => Ok(Self::Histogram),
+            "patience" => Ok(Self::Patience),
+            "myers" => Ok(Self::Myers),
+            "lcs" => Ok(Self::Lcs),
+            other => Err(WorkstationError::Config(format!(
+                "invalid `ui.diff_algorithm` `{other}`, expected `histogram`, `patience`, `myers`, or `lcs`"
+            ))),
+        }
+    }
+
+    #[must_use]
+    pub const fn to_similar(self) -> similar::Algorithm {
+        match self {
+            Self::Histogram | Self::Patience => similar::Algorithm::Patience,
+            Self::Myers => similar::Algorithm::Myers,
+            Self::Lcs => similar::Algorithm::Lcs,
+        }
+    }
+}
+
 /// `[ui]` section of `~/.config/wot/workstation.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiSection {
@@ -388,6 +455,70 @@ impl Default for UiSection {
     }
 }
 
+impl UiSection {
+    /// Parse and validate `self.color`.
+    pub fn color_mode(&self) -> Result<UiColorMode> {
+        UiColorMode::parse_str(&self.color)
+    }
+
+    /// Evaluate whether ANSI colors should be emitted given `stdout_is_tty` and `NO_COLOR`.
+    pub fn should_use_color(&self, stdout_is_tty: bool, no_color_env: bool) -> Result<bool> {
+        Ok(self
+            .color_mode()?
+            .should_colorize(stdout_is_tty, no_color_env))
+    }
+
+    /// Parse and validate `self.diff_algorithm`.
+    pub fn parsed_diff_algorithm(&self) -> Result<UiDiffAlgorithm> {
+        UiDiffAlgorithm::parse_str(&self.diff_algorithm)
+    }
+
+    /// Resolve `self.diff_algorithm` to a `similar::Algorithm`.
+    pub fn similar_algorithm(&self) -> Result<similar::Algorithm> {
+        Ok(self.parsed_diff_algorithm()?.to_similar())
+    }
+
+    /// Validate `self.pager` and split into `(program, args)` (`None` when paging is disabled via
+    /// `""`, `"none"`, `"off"`, `"false"`, or `"cat"`).
+    pub fn parsed_pager_argv(&self) -> Result<Option<Vec<String>>> {
+        if self
+            .pager
+            .chars()
+            .any(|c| c.is_control() && c != '\t')
+        {
+            return Err(WorkstationError::Config(
+                "`ui.pager` must not contain control characters or newlines".to_owned(),
+            ));
+        }
+        let trimmed = self.pager.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "none" | "off" | "false" | "cat"
+            )
+        {
+            return Ok(None);
+        }
+        let parts: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
+        Ok((!parts.is_empty()).then_some(parts))
+    }
+
+    /// Validate all `[ui]` configuration fields (`color`, `diff_algorithm`, `pager`,
+    /// `short_change_prefix_min`).
+    pub fn validate(&self) -> Result<()> {
+        let _ = self.color_mode()?;
+        let _ = self.parsed_diff_algorithm()?;
+        let _ = self.parsed_pager_argv()?;
+        if self.short_change_prefix_min == 0 || self.short_change_prefix_min > 32 {
+            return Err(WorkstationError::Config(format!(
+                "`ui.short_change_prefix_min` must be in 1..=32, got {}",
+                self.short_change_prefix_min
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Complete `~/.config/wot/workstation.toml` configuration (§22.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WorkstationConfig {
@@ -400,9 +531,11 @@ pub struct WorkstationConfig {
 }
 
 impl WorkstationConfig {
-    /// Parse a `workstation.toml` string.
+    /// Parse and validate a `workstation.toml` string.
     pub fn from_toml_str(text: &str) -> Result<Self> {
-        toml::from_str(text).map_err(|e| WorkstationError::Config(e.to_string()))
+        let cfg: Self = toml::from_str(text).map_err(|e| WorkstationError::Config(e.to_string()))?;
+        cfg.ui.validate()?;
+        Ok(cfg)
     }
 
     /// Load `workstation.toml` from disk.
@@ -542,5 +675,86 @@ impl fmt::Display for ConfigOpenMode {
             Self::LocalFull => f.write_str("local_full"),
             Self::Sparse => f.write_str("sparse"),
         }
+    }
+}
+
+#[cfg(test)]
+mod config_ui_tests {
+    use super::*;
+
+    #[test]
+    fn workstation_config_validates_ui_pager_diff_algorithm_and_color() {
+        let example = include_str!("../../../config/workstation.toml.example");
+        let parsed = WorkstationConfig::from_toml_str(example).expect("example workstation.toml");
+        assert_eq!(parsed.ui.color_mode().unwrap(), UiColorMode::Auto);
+        assert!(parsed.ui.should_use_color(true, false).unwrap());
+        assert!(!parsed.ui.should_use_color(true, true).unwrap());
+        assert!(!parsed.ui.should_use_color(false, false).unwrap());
+        assert_eq!(
+            parsed.ui.parsed_diff_algorithm().unwrap(),
+            UiDiffAlgorithm::Histogram
+        );
+        assert_eq!(
+            parsed.ui.similar_algorithm().unwrap(),
+            similar::Algorithm::Patience
+        );
+        assert_eq!(
+            parsed.ui.parsed_pager_argv().unwrap(),
+            Some(vec!["less".to_owned(), "-FRX".to_owned()])
+        );
+
+        let custom = WorkstationConfig::from_toml_str(
+            r#"
+[ui]
+pager = "none"
+diff_algorithm = "myers"
+color = "always"
+"#,
+        )
+        .expect("valid custom ui");
+        assert_eq!(custom.ui.parsed_pager_argv().unwrap(), None);
+        assert_eq!(
+            custom.ui.similar_algorithm().unwrap(),
+            similar::Algorithm::Myers
+        );
+        assert!(custom.ui.should_use_color(false, true).unwrap());
+
+        assert!(WorkstationConfig::from_toml_str("[ui]\ncolor = \"rainbow\"\n").is_err());
+        assert!(WorkstationConfig::from_toml_str("[ui]\ndiff_algorithm = \"bogus\"\n").is_err());
+        assert!(WorkstationConfig::from_toml_str("[ui]\npager = \"less\\nrm\"\n").is_err());
+    }
+
+    #[test]
+    fn load_repo_workspace_hints_exposes_warm_seed_disk_budget_and_default_scratch_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wot_dir = tmp.path().join(".wot");
+        fs::create_dir_all(&wot_dir).expect("mkdir .wot");
+        fs::write(
+            wot_dir.join("config.toml"),
+            r#"
+[workspace]
+scratch_paths = ["bazel-out/"]
+warm_seed = "cargo build --workspace"
+disk_budget = "24GiB"
+
+[checks]
+landing_mode = "train"
+registry_allowlist = ["https://crates.io"]
+"#,
+        )
+        .expect("write .wot/config.toml");
+
+        let hints = crate::daemon::load_repo_workspace_hints(tmp.path());
+        assert!(hints.warning.is_none());
+        assert_eq!(
+            hints.warm_seed.as_deref(),
+            Some("cargo build --workspace")
+        );
+        assert_eq!(hints.disk_budget.as_deref(), Some("24GiB"));
+        assert_eq!(hints.disk_budget_bytes, Some(24 * 1024 * 1024 * 1024));
+        assert_eq!(hints.landing_mode, "train");
+        assert_eq!(hints.registry_allowlist, vec!["https://crates.io".to_owned()]);
+        assert!(hints.scratch_paths.contains(&"target/".to_owned()));
+        assert!(hints.scratch_paths.contains(&"bazel-out/".to_owned()));
     }
 }

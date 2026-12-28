@@ -50,6 +50,7 @@ fn make_cfg(td: &Path, brain_addr: &str, brain_pub: [u8; 32], dev_key: &Path) ->
         quota_poll_ms: 1000,
         real_git_bin: PathBuf::from(if cfg!(windows) { "git.exe" } else { "/usr/bin/git" }),
         workspaces_dir: Some(td.join("workspaces")),
+        protected_paths: Vec::new(),
     }
 }
 
@@ -642,4 +643,167 @@ async fn ws_snapshot_enforces_protected_paths_when_grant_is_restricted_even_if_u
     fs::write(opened.mount_path.join("OWNERS"), b"root_owners = [\"attacker\"]\n").unwrap();
     let err = node.ws_snapshot("ws-restricted-user-mode").unwrap_err();
     assert_eq!(err.wire_code(), WireErrorCode::GrantDenied);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_survives_node_restart_hunk_three_way_merge_alpn_and_sccache_roundtrip() {
+    let td = tempfile::tempdir().unwrap();
+    let brain_key = SigningKey::from_bytes(&[41u8; 32]);
+    let dev_key = SigningKey::from_bytes(&[42u8; 32]);
+    let dev_path = td.path().join("device.key");
+    fs::write(&dev_path, dev_key.to_bytes()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dev_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // 1. Verify ALPN is `b"wot-v1"` on both client and server TLS 1.3 mTLS configs,
+    //    and platform-aware config path helper resolves Windows and XDG defaults.
+    let client_tls = wot_node::build_mtls_client_config(
+        &dev_key,
+        "worker-test-01",
+        brain_key.verifying_key().to_bytes(),
+    )
+    .unwrap();
+    let server_tls = wot_node::build_mtls_server_config(
+        &brain_key,
+        [dev_key.verifying_key().to_bytes()],
+    )
+    .unwrap();
+    assert_eq!(client_tls.alpn_protocols, vec![b"wot-v1".to_vec()]);
+    assert_eq!(server_tls.alpn_protocols, vec![b"wot-v1".to_vec()]);
+    assert_eq!(
+        wot_node::default_node_config_path_with(
+            true,
+            Some(PathBuf::from(r"D:\ProgramData")),
+            None,
+            None,
+            false,
+        ),
+        PathBuf::from(r"D:\ProgramData").join("wot-node").join("node.toml")
+    );
+    assert_eq!(
+        wot_node::default_node_config_path_with(
+            false,
+            None,
+            None,
+            Some(PathBuf::from("/tmp/xdg-cfg")),
+            false,
+        ),
+        PathBuf::from("/tmp/xdg-cfg/wot-node/node.toml")
+    );
+
+    // 2. Start loopback mTLS brain (`b"wot-v1"`) and open workspace with custom `protected_paths`.
+    let brain = Arc::new(LoopbackBrain::new());
+    let base_file = "hunk_top_base\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nhunk_bot_base\n";
+    let (base_rev, _) = store_rev(
+        &brain,
+        vec![
+            ("src/app.rs", base_file.as_bytes(), false),
+            ("secrets/token.txt", b"initial\n", false),
+        ],
+    );
+    let incoming_file = "hunk_top_base\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nHUNK_BOT_INCOMING\n";
+    let (target_rev, _) = store_rev(
+        &brain,
+        vec![
+            ("src/app.rs", incoming_file.as_bytes(), false),
+            ("secrets/token.txt", b"initial\n", false),
+        ],
+    );
+
+    let srv = wot_node::spawn_mtls_loopback_brain(
+        Arc::clone(&brain),
+        &brain_key,
+        vec![dev_key.verifying_key().to_bytes()],
+    )
+    .await
+    .unwrap();
+
+    let mut cfg = make_cfg(
+        td.path(),
+        &srv.addr.to_string(),
+        brain_key.verifying_key().to_bytes(),
+        &dev_path,
+    );
+    cfg.protected_paths = vec!["secrets/**".into()];
+
+    let mtls_client1 = Arc::new(
+        wot_node::MtlsBrainClient::new(
+            srv.addr.to_string(),
+            &dev_key,
+            &cfg.machine_id,
+            brain_key.verifying_key().to_bytes(),
+        )
+        .unwrap(),
+    );
+    let node1 = WotNode::open(cfg.clone(), [MachineCapability::Host], mtls_client1).unwrap();
+    let opened = node1
+        .ws_open(WsOpenParams {
+            ws_id: Some("ws-restart-merge".into()),
+            repo: "app".into(),
+            base_rev,
+            mode: WorkspaceMode::AgentManaged,
+            ..WsOpenParams::default()
+        })
+        .await
+        .unwrap();
+
+    // Edit top hunk locally before node restart.
+    let local_edit = "HUNK_TOP_LOCAL\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nhunk_bot_base\n";
+    fs::write(opened.mount_path.join("src/app.rs"), local_edit).unwrap();
+    drop(node1);
+
+    // 3. Restart `WotNode::open` on the same config directory -> workspace MUST survive!
+    let mtls_client2 = Arc::new(
+        wot_node::MtlsBrainClient::new(
+            srv.addr.to_string(),
+            &dev_key,
+            &cfg.machine_id,
+            brain_key.verifying_key().to_bytes(),
+        )
+        .unwrap(),
+    );
+    let node2 = WotNode::open(cfg, [MachineCapability::Host], mtls_client2).unwrap();
+
+    // Custom `protected_paths` ("secrets/**") is enforced on the reloaded workspace!
+    fs::write(opened.mount_path.join("secrets/token.txt"), b"tampered\n").unwrap();
+    let prot_err = node2.ws_snapshot("ws-restart-merge").unwrap_err();
+    assert_eq!(prot_err.wire_code(), wot_proto::WireErrorCode::GrantDenied);
+    fs::write(opened.mount_path.join("secrets/token.txt"), b"initial\n").unwrap();
+
+    // 4. `ws_sync` merges non-overlapping hunks in `src/app.rs` cleanly via `wot_merge`!
+    let sync_res = node2
+        .ws_sync("ws-restart-merge", target_rev, None)
+        .await
+        .unwrap();
+    assert!(
+        sync_res.conflicts.is_empty(),
+        "non-overlapping hunks in same file must merge cleanly without conflicts: {:?}",
+        sync_res.conflicts
+    );
+    let merged_disk = fs::read_to_string(opened.mount_path.join("src/app.rs")).unwrap();
+    assert_eq!(
+        merged_disk,
+        "HUNK_TOP_LOCAL\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nHUNK_BOT_INCOMING\n"
+    );
+
+    // 5. `BrainSharedSccache` round-trips `put` + `get` over mTLS `wot-v1` isolated by `acl_domain_hash`
+    //    and enforces `8..=128` hex key length.
+    let domain1 = ObjectId::hash_bytes(b"acl-domain-1");
+    let domain2 = ObjectId::hash_bytes(b"acl-domain-2");
+    assert!(node2.shared_sccache().put(&domain1, "abcd", b"too-short").is_err());
+    node2
+        .shared_sccache()
+        .put(&domain1, "0123456789abcdef", b"cached-rlib-bytes")
+        .unwrap();
+    assert_eq!(
+        node2
+            .shared_sccache()
+            .get(&domain1, "0123456789abcdef")
+            .as_deref(),
+        Some(b"cached-rlib-bytes".as_slice())
+    );
+    assert_eq!(node2.shared_sccache().get(&domain2, "0123456789abcdef"), None);
 }

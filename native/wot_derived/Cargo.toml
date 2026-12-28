@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+wot_search.workspace = true
 wot_proto.workspace = true
 wot_model.workspace = true
 wot_store.workspace = true

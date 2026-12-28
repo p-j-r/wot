@@ -45,3 +45,5 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+wot_git.workspace = true
+wot_reapi.workspace = true

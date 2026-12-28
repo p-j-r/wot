@@ -7,10 +7,11 @@ pub mod frame;
 pub mod ops;
 pub mod schema;
 pub mod sshsig;
+pub mod tls;
 
 pub use bao::{
     BAO_BLOCK_SIZE, BAO_CHUNK_GROUP_BYTES, BAO_CHUNK_LOG, BAO_STREAM_THRESHOLD_BYTES,
-    BaoChunkFlag, BaoChunkPacket, BaoError, BaoStreamVerifier,
+    BaoChunkFlag, BaoChunkPacket, BaoError, BaoStreamVerifier, needs_bao_outboard,
 };
 pub use digest::{DigestError, ObjectId, Sha256Id};
 pub use errors::{ExitCode, ParseWireErrorCodeError, WireError, WireErrorCode};
@@ -19,9 +20,10 @@ pub use frame::{
     read_frame, try_decode_frame,
 };
 pub use ops::{
-    AUTH_CHALLENGE_DOMAIN, AtSelector, BatchReadItem, CommitEdit, ConflictChoice,
-    MachineCapability, OpsError, RefCommitUpdate, WIRE_PROTOCOL_VERSION, WebLoginMintResp,
-    WebLoginRedeemResp, WireOp, WireReply, WireRequest, WireVerdict, WsCmdAction,
+    AUTH_CHALLENGE_DOMAIN, AtSelector, BatchReadItem, CommitEdit, ConflictChoice, FlakyClearResp,
+    MachineCapability, OpsError, RefCommitUpdate, SessionDelegateResp, SetPushPolicyResp,
+    WIRE_PROTOCOL_VERSION, WebLoginMintResp, WebLoginRedeemResp, WireOp, WireReply, WireRequest,
+    WireVerdict, WsCmdAction,
 };
 pub use schema::{
     API_SCHEMA_VERSION, ApiSchemaIr, EdgeErrorSpec, MAX_BATCH_COST, MAX_BATCH_ITEMS, RpcChannel,

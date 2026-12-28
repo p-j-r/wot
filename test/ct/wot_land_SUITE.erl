@@ -29,7 +29,9 @@
     t_allow_direct_push_forward_merge_and_quarantine/1,
     t_land_batch_id_consistency_and_partial_recovery/1,
     t_wot_ref_notify_committed_deadlock_freedom/1,
-    t_land_auto_closes_resolves_issues_and_emits_event/1
+    t_land_auto_closes_resolves_issues_and_emits_event/1,
+    t_wire_flaky_push_policy_cherry_pick_writer_heads_and_acl_landed_event/1,
+    t_ets_acls_owners_consolidation_and_direct_land_policy_events/1
 ]).
 
 -define(ACTIVE_INTENTS_KEY, <<0:8, 0:16, "__active_intents__">>).
@@ -47,7 +49,9 @@ all() ->
         t_allow_direct_push_forward_merge_and_quarantine,
         t_land_batch_id_consistency_and_partial_recovery,
         t_wot_ref_notify_committed_deadlock_freedom,
-        t_land_auto_closes_resolves_issues_and_emits_event
+        t_land_auto_closes_resolves_issues_and_emits_event,
+        t_wire_flaky_push_policy_cherry_pick_writer_heads_and_acl_landed_event,
+        t_ets_acls_owners_consolidation_and_direct_land_policy_events
     ].
 
 init_per_suite(Config) ->
@@ -471,7 +475,11 @@ t_mode_b_post_submit_flaky_revert_and_fallback(_Config) ->
 
     %% `flaky_clear` refused from agent session, permitted from owner's own session
     ?assertEqual({error, user_session_required}, wot_land:flaky_clear(Repo, <<"flaky-lint">>, AgentCtx)),
-    ok = wot_land:flaky_clear(Repo, <<"flaky-lint">>, AliceCtx),
+    {ok, #{
+        <<"repo">> := Repo,
+        <<"check_name">> := <<"flaky-lint">>,
+        <<"cleared">> := true
+    }} = wot_land:flaky_clear(Repo, <<"flaky-lint">>, AliceCtx),
     ?assertEqual(false, wot_land:is_flaky_quarantined(Repo, <<"flaky-lint">>)),
     ok.
 
@@ -496,7 +504,11 @@ t_allow_direct_push_forward_merge_and_quarantine(_Config) ->
     ?assertEqual({error, user_session_required}, wot_land:set_push_policy(Repo, allow_direct_push, AgentCtx)),
     ?assertEqual({error, acl_denied}, wot_land:set_push_policy(Repo, allow_direct_push, BobCtx)),
 
-    ok = wot_land:set_push_policy(Repo, allow_direct_push, AliceCtx),
+    {ok, #{
+        <<"repo">> := Repo,
+        <<"allow_direct_push">> := true,
+        <<"push_policy">> := <<"allow_direct_push">>
+    }} = wot_land:set_push_policy(Repo, allow_direct_push, AliceCtx),
 
     %% Seed main@1
     {ok, #{<<"change_id">> := C1, <<"rev_id">> := R1}} =
@@ -777,3 +789,247 @@ collect_events(EvName, Acc) ->
     after 200 ->
         lists:reverse(Acc)
     end.
+
+t_wire_flaky_push_policy_cherry_pick_writer_heads_and_acl_landed_event(Config) ->
+    TcDir = proplists:get_value(tc_dir, Config),
+    Env = proplists:get_value(env, Config),
+    TlsPort = maps:get(tls_port, Env),
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, AliceTok, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    {BobPub, BobPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"bob">>, <<"Bob">>, <<"bob@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(BobPub)),
+    {ok, _, _, BobCtx} = wot_ct_helpers:login_user_ed25519(<<"bob">>, BobPub, BobPriv),
+
+    Repo = <<"wave1b_wire_land_repo">>,
+    {ok, TlsSock} = wot_ct_helpers:tls_connect(TlsPort),
+    try
+        %% 1. Wire `flaky_clear` and `set_push_policy` return `{ok, DataMap}` without closing socket
+        [{#{<<"ok">> := true, <<"data">> := #{
+            <<"repo">> := Repo,
+            <<"check_name">> := <<"unit-check">>,
+            <<"cleared">> := true
+        }}, <<>>}] = wot_ct_helpers:wire_call(TlsSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"fc-1">>, <<"op">> => <<"flaky_clear">>,
+            <<"token">> => AliceTok,
+            <<"args">> => #{<<"repo">> => Repo, <<"check_name">> => <<"unit-check">>}
+        }, <<>>),
+
+        [{#{<<"ok">> := true, <<"data">> := #{
+            <<"repo">> := Repo,
+            <<"allow_direct_push">> := true,
+            <<"push_policy">> := <<"allow_direct_push">>
+        }}, <<>>}] = wot_ct_helpers:wire_call(TlsSock, #{
+            <<"v">> => 1, <<"req_id">> => <<"pp-1">>, <<"op">> => <<"set_push_policy">>,
+            <<"token">> => AliceTok,
+            <<"args">> => #{<<"repo">> => Repo, <<"allow_direct_push">> => true}
+        }, <<>>),
+
+        %% 2. Wire `release_cherry_pick` with `main_seq <= 0` or missing returns `path_invalid` (no crash!)
+        lists:foreach(
+            fun(BadArgs) ->
+                [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"path_invalid">>}}, <<>>}] =
+                    wot_ct_helpers:wire_call(TlsSock, #{
+                        <<"v">> => 1, <<"req_id">> => <<"rcp-bad">>, <<"op">> => <<"release_cherry_pick">>,
+                        <<"token">> => AliceTok,
+                        <<"args">> => BadArgs
+                    }, <<>>)
+            end,
+            [
+                #{<<"repo">> => Repo, <<"release_name">> => <<"v1">>, <<"main_seq">> => 0},
+                #{<<"repo">> => Repo, <<"release_name">> => <<"v1">>, <<"main_seq">> => -2},
+                #{<<"repo">> => Repo, <<"release_name">> => <<"v1">>}
+            ]
+        )
+    after
+        wot_ct_helpers:transport_close(TlsSock)
+    end,
+
+    %% 3. `wot_ref_writer_heads` ETS table is created and populated upon landing,
+    %%    and `change_landed` includes `affected_paths` so ACL-restricted repos deliver it!
+    ?assertNotEqual(undefined, ets:whereis(wot_ref_writer_heads)),
+    AclsPath = filename:join(TcDir, "acls_landed.toml"),
+    AclsToml = <<"[repos.wave1b_wire_land_repo]\nrules = [\n  { path_prefix = \"public\", read = [\"*\"], write = [\"*\"] },\n  { path_prefix = \"secrets\", read = [\"alice\"], write = [\"alice\"] }\n]\n">>,
+    ok = file:write_file(AclsPath, AclsToml),
+    {ok, #{<<"reloaded">> := true}} = wot_auth:reload_acls(AliceCtx, AclsPath),
+
+    {ok, _, InitHeadSeq, _} = wot_events:events_since(0, #{caller_ctx => BobCtx, repo => Repo}),
+
+    {ok, #{<<"change_id">> := PubCid, <<"rev_id">> := PubRev}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"public/hello.txt">>, <<"hi\n">>, <<"pub land">>),
+    {ok, SubmitPubData} = wot_land:submit(Repo, PubCid, PubRev, false, AliceCtx),
+    ?assert(maps:is_key(<<"main_seq">>, SubmitPubData)),
+    ?assert(maps:is_key(<<"landed_rev">>, SubmitPubData)),
+    ?assert(maps:is_key(<<"landed_stack">>, SubmitPubData)),
+    ok = wot_land:sync_wait(Repo),
+
+    ?assertMatch([{{Repo, <<"main">>}, {Seq, _}}] when Seq >= 1, ets:lookup(wot_ref_writer_heads, {Repo, <<"main">>})),
+
+    {ok, BobEvents1, AfterPubSeq, false} = wot_events:events_since(InitHeadSeq, #{caller_ctx => BobCtx, repo => Repo}),
+    LandedForBob = [E || E <- BobEvents1, maps:get(<<"event">>, E, undefined) =:= <<"change_landed">>],
+    ?assertEqual(1, length(LandedForBob)),
+
+    %% Landing a change under `secrets/` is visible to `alice` but filtered out for `bob`
+    {ok, #{<<"change_id">> := SecCid, <<"rev_id">> := SecRev}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"secrets/key.txt">>, <<"top\n">>, <<"sec land">>),
+    {ok, _} = wot_land:submit(Repo, SecCid, SecRev, false, AliceCtx),
+    ok = wot_land:sync_wait(Repo),
+
+    {ok, AliceSecEvents, _, false} = wot_events:events_since(AfterPubSeq, #{caller_ctx => AliceCtx, repo => Repo}),
+    {ok, BobSecEvents, _, false} = wot_events:events_since(AfterPubSeq, #{caller_ctx => BobCtx, repo => Repo}),
+    ?assertEqual(1, length([E || E <- AliceSecEvents, maps:get(<<"event">>, E, undefined) =:= <<"change_landed">>])),
+    ?assertEqual(0, length([E || E <- BobSecEvents, maps:get(<<"event">>, E, undefined) =:= <<"change_landed">>])),
+    ok.
+
+%%--------------------------------------------------------------------
+%% 11. Wave 4B: Reloaded ETS `acls_map` in `wot_change` (no stale disk
+%%     re-reads) + tightened `land` push policy, ratified check gates,
+%%     path write ACLs, SSE events & issue auto-close
+%%--------------------------------------------------------------------
+
+t_ets_acls_owners_consolidation_and_direct_land_policy_events(Config) ->
+    TcDir = proplists:get_value(tc_dir, Config),
+    Env = proplists:get_value(env, Config),
+    OrigAclsPath = maps:get(acls_path, Env),
+
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, AliceTok, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    {BobPub, BobPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"bob">>, <<"Bob">>, <<"bob@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(BobPub)),
+    {ok, _, _, BobCtx} = wot_ct_helpers:login_user_ed25519(<<"bob">>, BobPub, BobPriv),
+
+    {CarolPub, CarolPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"carol">>, <<"Carol">>, <<"carol@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(CarolPub)),
+    {ok, _, _, CarolCtx} = wot_ct_helpers:login_user_ed25519(<<"carol">>, CarolPub, CarolPriv),
+
+    Repo = <<"wave4b_owners_land_repo">>,
+    %% 1. Seed root `OWNERS` referencing `group:release_mgrs`, `.wot/config.toml` `protected_paths`,
+    %%    and ratified `.wot/checks/unit.toml`
+    WotCfgToml = <<"protected_paths = [\"infra/**\"]\n">>,
+    OwnersToml = <<"owners = [\"alice\", \"group:release_mgrs\"]\nself_approve = true\n">>,
+    CheckToml = <<"name = \"unit\"\nkind = \"test\"\ncmd = [\"true\"]\ninputs = [\"**\"]\n">>,
+    {ok, #{<<"change_id">> := SeedCid, <<"rev_id">> := SeedRev}} =
+        wot_api_srv:dispatch(AliceCtx, <<"commit">>, #{
+            <<"repo">> => Repo,
+            <<"description">> => <<"seed group owners and ratified check">>,
+            <<"edits">> => [
+                #{<<"kind">> => <<"write_bytes">>, <<"path">> => <<".wot/config.toml">>, <<"total_bytes">> => byte_size(WotCfgToml)},
+                #{<<"kind">> => <<"write_bytes">>, <<"path">> => <<"OWNERS">>, <<"total_bytes">> => byte_size(OwnersToml)},
+                #{<<"kind">> => <<"write_bytes">>, <<"path">> => <<".wot/checks/unit.toml">>, <<"total_bytes">> => byte_size(CheckToml)}
+            ]
+        }, <<WotCfgToml/binary, OwnersToml/binary, CheckToml/binary>>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => SeedCid, <<"expected_change_rev">> => SeedRev
+    }, <<>>),
+
+    %% Before reloading ACLs, `bob` is NOT in `group:release_mgrs`
+    ?assertEqual(false, wot_change:is_root_owner(Repo, BobCtx)),
+    {ok, #{<<"satisfied">> := false}} = wot_change:check_owners(
+        Repo,
+        [<<"src/main.rs">>],
+        #{<<"by">> => #{<<"user_id">> => <<"bob">>, <<"via">> => []}},
+        BobCtx
+    ),
+
+    %% Reload ACLs from a separate path putting `bob` into `group:release_mgrs` and
+    %% restricting `locked/` writes to `alice`, while writing STALE empty `[groups]`
+    %% into `OrigAclsPath` (`application:get_env(wot_core, acls_path)`)!
+    ok = file:write_file(OrigAclsPath, <<"[groups]\nrelease_mgrs = []\n">>),
+    ReloadedAclsPath = filename:join(TcDir, "reloaded_ets_acls.toml"),
+    ReloadedToml = <<
+        "[groups]\n"
+        "release_mgrs = [\"bob\"]\n\n"
+        "[repos.wave4b_owners_land_repo]\n"
+        "rules = [\n"
+        "  { path_prefix = \"\", read = [\"*\"], write = [\"alice\", \"bob\", \"carol\"] },\n"
+        "  { path_prefix = \"locked\", read = [\"*\"], write = [\"alice\"] }\n"
+        "]\n"
+    >>,
+    ok = file:write_file(ReloadedAclsPath, ReloadedToml),
+    {ok, #{<<"reloaded">> := true}} = wot_auth:reload_acls(AliceCtx, ReloadedAclsPath),
+
+    %% `wot_change` immediately sees live ETS `acls_map` (`bob` in `release_mgrs` + `infra/**` protected)
+    %% without re-reading the stale `OrigAclsPath` on disk!
+    ?assertEqual(true, wot_change:is_root_owner(Repo, BobCtx)),
+    ?assert(lists:member(<<"infra/**">>, wot_change:repo_protected_paths(Repo))),
+    {ok, #{<<"satisfied">> := true, <<"protected_paths">> := [<<"infra/prod.tf">>]}} =
+        wot_change:check_owners(
+            Repo,
+            [<<"infra/prod.tf">>],
+            #{<<"by">> => #{<<"user_id">> => <<"bob">>, <<"via">> => []}},
+            BobCtx
+        ),
+
+    %% 2. Tightened `land` policy on `protected_main`:
+    %%    a) Agent session cannot call direct `land` on `protected_main` (`user_session_required`)
+    {ok, #{<<"session_token">> := AgentTok}} = wot_auth:session_delegate(AliceTok, #{repos => [Repo]}, 600),
+    {ok, AgentCtx} = wot_auth:authenticate_token(AgentTok),
+    {ok, #{<<"change_id">> := AgCid, <<"rev_id">> := AgRev}} =
+        wot_ct_helpers:commit_file(AgentCtx, Repo, undefined, undefined, <<"src/ag.rs">>, <<"pub fn ag() {}\n">>, <<"agent edit">>),
+    ?assertEqual(
+        {error, user_session_required},
+        wot_api_srv:dispatch(AgentCtx, <<"land">>, #{
+            <<"repo">> => Repo, <<"change_id">> => AgCid, <<"expected_change_rev">> => AgRev
+        }, <<>>)
+    ),
+
+    %%    b) Non-authorized writer (`carol` on `locked/cfg.toml`, committed by `alice` & handed/attempted by `carol`)
+    %%       is rejected by `acls.toml` write check (`acl_denied`)
+    {ok, #{<<"change_id">> := LockedCid, <<"rev_id">> := LockedRev}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"locked/cfg.toml">>, <<"k = 1\n">>, <<"locked">>),
+    ?assertEqual(
+        {error, acl_denied},
+        wot_api_srv:dispatch(CarolCtx, <<"land">>, #{
+            <<"repo">> => Repo, <<"change_id">> => LockedCid, <<"expected_change_rev">> => LockedRev
+        }, <<>>)
+    ),
+
+    %%    c) Unpassed ratified check (`unit`) blocks direct `land` on `protected_main` (`check_failed`)!
+    {ok, #{<<"change_id">> := UncheckedCid, <<"rev_id">> := UncheckedRev}} =
+        wot_ct_helpers:commit_file(BobCtx, Repo, undefined, undefined, <<"src/feat.rs">>, <<"pub fn feat() {}\n">>, <<"feat">>),
+    ?assertMatch(
+        {error, {check_failed, _}},
+        wot_api_srv:dispatch(BobCtx, <<"land">>, #{
+            <<"repo">> => Repo, <<"change_id">> => UncheckedCid, <<"expected_change_rev">> => UncheckedRev
+        }, <<>>)
+    ),
+
+    %%    d) Missing `OWNERS` approval on `carol`'s change under `allow_direct_push` emits `approval_requested` and fails!
+    {ok, _} = wot_land:set_push_policy(Repo, allow_direct_push, BobCtx), %% `bob` is root owner via ETS `group:release_mgrs`!
+    {ok, #{<<"change_id">> := CarolCid, <<"rev_id">> := CarolRev}} =
+        wot_ct_helpers:commit_file(CarolCtx, Repo, undefined, undefined, <<"src/carol.rs">>, <<"pub fn c() {}\n">>, <<"carol">>),
+    {ok, _, PreCarolSeq, _} = wot_events:events_since(0, #{caller_ctx => AliceCtx, repo => Repo}),
+    ?assertMatch(
+        {error, {owners_approval_missing, _}},
+        wot_api_srv:dispatch(CarolCtx, <<"land">>, #{
+            <<"repo">> => Repo, <<"change_id">> => CarolCid, <<"expected_change_rev">> => CarolRev
+        }, <<>>)
+    ),
+    {ok, CarolFailEvents, _, false} = wot_events:events_since(PreCarolSeq, #{caller_ctx => AliceCtx, repo => Repo}),
+    ?assert(lists:any(
+        fun(E) -> maps:get(<<"event">>, E, <<>>) =:= <<"approval_requested">> end,
+        CarolFailEvents
+    )),
+
+    %%    e) Under `allow_direct_push`, owner `bob` lands `UncheckedCid` linked with `resolves` to issue #1:
+    %%       emits BOTH `change_landed` (with `affected_paths`) AND `issue_updated` (`status = closed`)!
+    {ok, #{<<"num">> := IssueNum}} = wot_api_srv:dispatch(AliceCtx, <<"thread_create">>, #{
+        <<"repo">> => Repo, <<"kind">> => <<"issue">>, <<"title">> => <<"Track feat">>, <<"body">> => <<"auto close on direct land">>
+    }, <<>>),
+    {ok, _} = wot_api_srv:dispatch(BobCtx, <<"thread_link_change">>, #{
+        <<"repo">> => Repo, <<"num">> => IssueNum, <<"change_id">> => UncheckedCid, <<"kind">> => <<"resolves">>
+    }, <<>>),
+    {ok, _, PreLandSeq, _} = wot_events:events_since(0, #{caller_ctx => AliceCtx, repo => Repo}),
+    {ok, #{<<"main_seq">> := 2}} = wot_api_srv:dispatch(BobCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => UncheckedCid, <<"expected_change_rev">> => UncheckedRev
+    }, <<>>),
+    {ok, DirectLandEvents, _, false} = wot_events:events_since(PreLandSeq, #{caller_ctx => AliceCtx, repo => Repo}),
+    DirectEventNames = [maps:get(<<"event">>, E, <<>>) || E <- DirectLandEvents],
+    ?assert(lists:member(<<"change_landed">>, DirectEventNames)),
+    ?assert(lists:member(<<"issue_updated">>, DirectEventNames)),
+    {ok, #{<<"status">> := <<"closed">>, <<"close_reason">> := <<"landed">>}} =
+        wot_api_srv:dispatch(AliceCtx, <<"thread_get">>, #{<<"repo">> => Repo, <<"num">> => IssueNum}, <<>>),
+    ok.

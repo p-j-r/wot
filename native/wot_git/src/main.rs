@@ -1,5 +1,5 @@
-//! `wot-git`: runs either as a §2.2 framed worker (`serve`, stdin/stdout) or as a set of
-//! inspection / test CLI subcommands.
+//! `wot-git`: inspection, import, export, and quarantine validation CLI subcommands
+//! (the §2.2 framed worker runs inside `wot-engine` via `wot_git::worker::serve`).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +12,7 @@ use wot_git::import::{ImportOptions, import_path, read_map_entry};
 use wot_git::meta::ImportIdentity;
 use wot_git::sanitize::{QuarantineContext, check_direct_push};
 use wot_git::source::GitSource;
-use wot_git::worker::{inspect_source, parse_at, serve};
+use wot_git::worker::{inspect_source, parse_at};
 use wot_git::{GitError, GitHashKind, GitOid, parse_oid};
 use wot_store::{FjallPackStore, LooseStore, StoreBackend, StoreBackendKind, detect_store_backend};
 
@@ -38,12 +38,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Run as a §2.2 framed worker on stdin/stdout.
-    Serve {
-        /// Wot object store (`LooseStore` or `FjallPackStore`) directory.
-        #[arg(long)]
-        store: PathBuf,
-    },
     /// Import a repository, bare repository or bundle.
     Import {
         #[arg(long)]
@@ -129,7 +123,6 @@ enum Cmd {
 
 fn run(cli: Cli) -> Result<Value, GitError> {
     match cli.cmd {
-        Cmd::Serve { .. } => unreachable!("handled in main"),
         Cmd::Import {
             store,
             repo,
@@ -250,26 +243,6 @@ fn run(cli: Cli) -> Result<Value, GitError> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Cmd::Serve { store } = &cli.cmd {
-        let store = match open_store(store) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("wot-git: cannot open store: {e}");
-                return ExitCode::from(4);
-            }
-        };
-        let stdin = io::stdin();
-        let stdout = io::stdout();
-        let mut r = stdin.lock();
-        let mut w = stdout.lock();
-        return match serve(store.as_ref(), &mut r, &mut w) {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("wot-git: protocol error: {e}");
-                ExitCode::from(5)
-            }
-        };
-    }
     match run(cli) {
         Ok(v) => {
             let mut out = io::stdout().lock();

@@ -1,6 +1,6 @@
 # Everyday Workflows & Recipes ("How Do I…?")
 
-Practical, copy-pasteable recipes for real situations you run into every day. Run `wot guide --topic recipes` for the compact terminal version.
+Practical, copy-pasteable recipes for everyday tasks. Run `wot guide --topic recipes` for the compact terminal version, or see [Complete User Reference](user-guide.md) for exhaustive flag and config tables.
 
 ---
 
@@ -14,37 +14,41 @@ Suppose `@` currently modifies both `src/parser.rs` (a bug fix) and `src/metrics
 wot split -i
 ```
 
-Use `j`/`k` (or arrow keys) to move, `Tab` to expand/collapse hunks, `Space` to select what goes into the **first (parent)** change, `Enter` to confirm, or `q` to cancel.
+Inside the interactive picker:
+- `j` / `k` (or arrow keys): move through files and hunks
+- `Tab` or `Enter` (on a file row): expand or collapse that file's hunks
+- `Space`: toggle the current file or individual hunk into the **first (parent)** change
+- `a`: toggle all hunks in the current file
+- `c`: confirm the split from anywhere (`Enter` on a hunk row also confirms)
+- `q` or `Esc`: cancel without mutating `@`
 
-### Split by file paths (great for scripts too)
+### Split by file paths (script-friendly)
 
 ```bash
-# 1. Always preview if unsure
+# 1. Preview without mutating state
 wot split src/parser.rs --dry-run
 
-# 2. Split src/parser.rs into a parent change, keeping the rest in @
+# 2. Extract src/parser.rs into a new parent change, keeping the rest in @
 wot split src/parser.rs \
   -m "fix: handle trailing commas in parser" \
   --second-message "chore: tidy metrics labels"
 ```
 
-Note that `-m` / `--first-message` sets the message for the split-out parent change, and `--second-message` sets the message for the remaining child change.
+`-m` / `--first-message` sets the summary on the split-out parent change; `--second-message` sets the summary on the remaining child change (`@`).
 
 ---
 
 ## 2. "I noticed a bug in an earlier change in my stack"
 
-Look at `wot graph`:
+Given a two-change stack in `wot graph`:
 
 ```text
-@  kprn  test: add edge-case tests
+@ kprn ↑ [Wot User] test: add edge-case tests
 │
-○  kmqw  feat: add parser
+○ kmqw ↑ [Wot User] feat: add parser
 │
-◆  main@41
+◆ main@41
 ```
-
-You have two clean ways to fix `kmqw`:
 
 ### Approach A: Switch down, edit directly, switch back
 
@@ -54,11 +58,11 @@ wot switch kmqw
 wot switch kprn
 ```
 
-When you return to `kprn`, Wot automatically carries the parent update cleanly underneath `kprn` (and marks any overlap as a non-blocking conflict to resolve if needed).
+Wot automatically rebases `kprn` onto the updated `kmqw` (recording any overlap as a non-blocking conflict to resolve with `wot resolve`).
 
 ### Approach B: Edit in `@` and fold down
 
-If you already wrote the fix inside a new temporary change at `@`, squash it straight into `kmqw`:
+If you already wrote the fix in a temporary change at `@`, squash it straight into `kmqw`:
 
 ```bash
 wot fold --from @ --into kmqw --dry-run   # preview first
@@ -74,54 +78,59 @@ wot move kmqw --onto main@tip
 
 ---
 
-## 3. "I broke something — how do I undo or recover lost work?"
+## 3. "I broke something — how do I discard edits, undo, or recover lost work?"
 
-Wot keeps three overlapping safety nets so work is almost never lost locally:
+Pick the tool matching the granularity you want to rewind (see the [4-row Rewind & Recovery Decision Table](user-guide.md#6-undo-redo-operation-history--recovery) for full rules):
 
-### A. Quick rewind: `wot undo` and `wot redo`
-
-Even if you have unsaved edits sitting in your working directory right now, `wot undo` automatically saves them first before reverting the previous `wot` command — meaning `wot redo` gets everything back cleanly:
+### A. Discard edits in one file or a single diff hunk: `wot revert`
 
 ```bash
-wot undo --dry-run    # See which operation & files will change
+wot revert src/parser.rs            # Reset the whole file in @ back to @-
+wot revert src/parser.rs --hunk 0   # Or revert only 0-based diff hunk #0
+```
+
+`wot revert` records an operation entry, so `wot undo` brings your reverted edits right back.
+
+### B. Step backward/forward or jump multiple commands: `wot undo` / `wot history`
+
+`wot undo` automatically snapshots any unsaved working-tree edits before rewinding, so `wot redo` never loses work:
+
+```bash
+wot undo --dry-run                            # Preview what undo will restore
 wot undo
-wot redo              # Changed your mind? Put it back
+wot redo                                      # Changed your mind? Roll forward again
+
+wot history                                   # Inspect recorded op_seq and op_id entries
+wot history --restore <op_id> --dry-run       # Preview jumping back several steps
+wot history --restore <op_id>
 ```
 
-### B. Jump back several steps: `wot history`
+### C. Rescue a dropped or superseded revision: `wot recover`
 
 ```bash
-wot history                      # Find the op_id marked before things went wrong
-wot history --restore <op_id>    # Jump the workspace back to that operation snapshot
+wot recover --list               # List dropped or superseded local revisions
+wot recover <rev> --dry-run      # Preview 3-way merge recovery onto @
+wot recover <rev>                # Merge the old revision onto @
 ```
 
-### C. Rescue a dropped or amended revision: `wot recover`
+### D. Snapshot risky working-tree experiments: `wot checkpoint`
 
-Whenever you rewrite or drop a local change, its old snapshot stays in your local store until GC:
-
-```bash
-wot recover --list               # Lists superseded or orphaned local revisions
-wot recover <rev> --dry-run      # Preview 3-way recovery onto @
-wot recover <rev>                # Merge the old revision cleanly onto @
-```
-
-### D. Try risky experiments cleanly: `wot checkpoint`
-
-Save the live working tree under a memorable name **without** changing `@`, your stack, or history:
+Save live files under a name **without** altering `@` or stack history:
 
 ```bash
 wot checkpoint create before-refactor
-# ...hack freely...
-wot checkpoint show before-refactor --diff    # Compare saved checkpoint vs live files
-wot checkpoint restore before-refactor        # Put those exact files back on disk
-wot checkpoint delete before-refactor         # Clean up when done
+# ...experiment freely...
+wot checkpoint show before-refactor --diff       # Compare checkpoint vs live working files
+wot checkpoint restore before-refactor --dry-run # Preview restored/deleted paths
+wot checkpoint restore before-refactor           # Restore exact files on disk
+wot checkpoint delete before-refactor            # Clean up when finished
 ```
 
 ---
 
 ## 4. "I hit a merge conflict — what do I do?"
 
-First: **don’t panic.** Unlike Git, Wot never gets wedged mid-rebase. Rebase/move/sync finishes immediately and marks the conflicted file with crystal-clear labels:
+Wot never stalls mid-rebase. `wot move` and `wot sync` finish immediately and mark conflicted files with explicit origin headers:
 
 ```text
 <<<<<<< your change: kmqw
@@ -133,67 +142,55 @@ pub fn timeout_ms() -> u64 { 3_000 }
 >>>>>>> incoming
 ```
 
-(Binary files or delete-vs-modify conflicts produce a `.wot-conflict.<filename>` sidecar explaining `your change:` vs `incoming:`.)
+(Binary or delete-vs-modify conflicts write a `.wot-conflict.<filename>` sidecar explaining `your change:` vs `incoming:`.)
 
-### Resolve interactively (TUI or configured `$MERGE_TOOL`)
+### Resolve interactively or from the CLI
 
 ```bash
+# Open the 3-pane / unified resolver TUI (or configured $MERGE_TOOL):
 wot resolve
 ```
 
-Helpful keys inside the `wot resolve` TUI:
-- `j` / `k` (or arrows): scroll; `n` / `p`: jump between conflicted files
-- `v`: switch between **3-pane** (`your change:` | `base` | `incoming`) and **unified** view
-- `1` / `m`: keep **your change**
-- `2` / `i`: keep **incoming**
-- `3` / `b`: keep **base**
-- `4` / `B`: keep **both**
-- `e`: edit inline; `Enter` or `s`: save and finish; `q`: cancel
-
-### Or resolve straight from the command line
+See [Cheat Sheet — TUI Keyboard Shortcuts](cheatsheet.md#tui-keyboard-shortcuts) for all `wot resolve` keys (`1`/`m` mine, `2`/`i` incoming, `3`/`b` base, `4`/`B` both, `v` toggle 3-pane, `e` inline edit, `Enter`/`s` save). For one-shot scripted resolution:
 
 ```bash
 wot resolve src/config.rs --keep-mine
 wot resolve src/config.rs --keep-incoming
 wot resolve src/config.rs --keep-base
+wot resolve src/config.rs --keep-both
 wot resolve src/config.rs --file ./hand_merged.rs
 ```
 
-### Spot conflicts before they happen (`wot radar`)
-
-When connected to a team brain, run `wot radar` (or watch the warning line in `wot st`) to see if a teammate or AI agent is currently editing the same files in another workspace.
+When connected to a team brain, `wot st` and `wot radar` warn you proactively when teammates or AI agents are editing overlapping paths.
 
 ---
 
 ## 5. "I just opened a huge repo — how do I understand it fast?"
 
-Instead of grepping blindly or reading dozens of files, let Wot orient you in four commands (all work offline in `--plain` / `--local_full`, and include live unsaved edits in `@`):
+All five commands work offline in `--plain` and `--local-full` workspaces and automatically include unsaved edits in `@`:
 
 ```bash
 # 1. Bird's-eye architecture map (packages, directories, hubs, owners, checks)
-wot inspect --map --detail brief
+wot inspect map --detail brief
 
 # 2. Fast regex or literal (-F) search scoped to a directory glob
 wot search -F "RateLimiter" -p "src/**" --limit 30
 
-# 3. Structural symbols (functions, structs, traits, classes)
+# 3. Structural symbol definitions & references (functions, structs, traits, classes)
 wot symbols "rate_limit" --prefix --role def
 
-# 4. Before modifying a function or file, inspect its blast radius
-wot inspect --impact -s check_quota -p src/auth.rs
-# Or trace how module A connects to module B:
-wot inspect --impact --from auth::login --to audit::write_entry
+# 4. Line-by-line authorship and revision origin for an unfamiliar file slice
+wot blame src/auth.rs --start-line 1 --end-line 40
+
+# 5. Transitive blast radius or shortest call path before changing a symbol
+wot inspect impact -s check_quota -p src/auth.rs
+wot inspect impact --from auth::login --to audit::write_entry
 ```
 
-Working on a compiler-heavy repo with `.scip` indexes? Ingest exact cross-file types and call edges onto `@` anytime:
+Have a compiler-generated `.scip` index? Ingest exact cross-file types and call edges onto `@`, then preview affected checks:
 
 ```bash
-wot symbols --ingest ./index.scip
-```
-
-And preview which packages/checks need to run for your edits without waiting on a full build:
-
-```bash
+wot symbols ingest ./index.scip
 wot check --affected --dry-run
 ```
 
@@ -201,22 +198,16 @@ wot check --affected --dry-run
 
 ## 6. "How do I share changes offline or between air-gapped repos?"
 
-Pack any single change (`@`) or entire stack (`"stack(@)"`) into a single BLAKE3-verified `GRVBNDL1` bundle file:
+Pack a single change (`@`) or full stack (`"stack(@)"`) into a BLAKE3-verified `GRVBNDL1` bundle:
 
 ```bash
 # Sender machine
 wot bundle create "stack(@)" -o feature-stack.wotbundle
+wot bundle create "stack(@)" --shallow -o feature-stack.wotbundle   # smaller when peer already has main
 
-# Optional: smaller bundle when receiver already has `main`
-wot bundle create "stack(@)" --shallow -o feature-stack.wotbundle
-```
-
-```bash
-# Recipient machine (same repo)
+# Recipient machine
 wot bundle import feature-stack.wotbundle
-
-# Or importing into a completely separate standalone repo
-wot bundle import feature-stack.wotbundle --allow-unrelated
+wot bundle import feature-stack.wotbundle --allow-unrelated         # across separate standalone repos
 ```
 
 ---
@@ -226,29 +217,33 @@ wot bundle import feature-stack.wotbundle --allow-unrelated
 Once signed in to your central brain (`wot auth login`):
 
 ```bash
-# 1. Sync down latest main@N and push your local changes (rebase if desired)
+# 1. Sync latest main@N and push local changes (rebases onto main@tip by default; --no-rebase skips rebase)
 wot sync --dry-run
-wot sync --rebase
+wot sync
 
-# 2. Run affected checks (locally/remotely via paired wot-node cluster)
+# 2. Run affected checks or remote builds via the paired wot-node cluster
 wot check --affected
 wot build --rev @
 
-# 3. Open interactive review TUI, or leave an inline comment from CLI
+# 3. Open interactive review TUI, or post an inline comment (with optional --attach / --upload-id)
 wot review
 wot comment kmqw -m "Should we cap retries at 5?" --path src/client.rs --line 84
 
-# 4. Track issues, Q&A/RFC discussions, and diagnostic attachments
-wot issue create -t "Retry backoff exceeds timeout" -l bug --attach trace.log
-wot issue link 12 --change kmqw --kind resolves
-wot discuss create -t "RFC: Token bucket burst window" --category rfc
+# 4. Track issues, Q&A/RFC discussions, and content-addressed attachments
+wot issue create -t "Retry backoff exceeds timeout" -b "Reproduction trace attached" -l bug --attach trace.log
+wot issue link 12 kmqw --kind resolves
+wot issue close 12 -m completed
 
-# 5. Approve (human session required) or hand off to another teammate
+wot discuss create -t "RFC: Token bucket burst window" --category rfc -b "Proposal summary"
+wot discuss edit 15 -t "RFC: Adaptive token bucket burst window"
+wot discuss accept-answer 15 2
+
+# 5. Approve (human session required) or hand off to a teammate
 wot approve kmqw --verdict approve
 wot handoff kmqw --to bob -m "Ready for final review and submit"
 
-# 6. Land @ (or your whole open stack) through the landing train
+# 6. Submit @ (or your entire open stack) to the landing train
 wot submit --stack
 ```
 
-If your deployment runs the optional Web Forge (`wot-web`), run `wot auth web` to print a one-time 60-second login link for your browser.
+If your deployment runs the optional Web Forge (`wot-web`), run `wot auth web` (or `wot auth web --origin https://wot.example.com`) to mint a single-use 60-second `wcode_...` code for the browser `/auth/redeem` page.

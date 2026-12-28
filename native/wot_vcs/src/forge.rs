@@ -278,6 +278,7 @@ impl AttachmentRef {
         let byte_len = req(&mut r, 7)?.as_u64().map_err(|e| VcsError::corrupt(e.to_string()))?;
         let uploaded_by = text(req(&mut r, 8)?)?;
         let uploaded_ns = req(&mut r, 9)?.as_i64().map_err(|e| VcsError::corrupt(e.to_string()))?;
+        crate::traits::finish(r)?;
         Ok(Self {
             storage_kind_u8,
             attachment_id,
@@ -364,11 +365,13 @@ impl ExternalMediaRecord {
             let mut pr = reader(pv)?;
             let ns = req(&mut pr, 0)?.as_i64().map_err(|e| VcsError::corrupt(e.to_string()))?;
             let ep = req(&mut pr, 1)?.as_u64().map_err(|e| VcsError::corrupt(e.to_string()))?;
+            crate::traits::finish(pr)?;
             Some((ns, ep))
         } else {
             None
         };
         let s3_enc_meta = r.take_opt(7).map(bytes).transpose()?;
+        crate::traits::finish(r)?;
         Ok(Self {
             attachment,
             state,
@@ -497,6 +500,7 @@ impl ForgeItemRecord {
                 .map_err(|_| VcsError::corrupt("linked change_id must be 16 bytes"))?;
             let edge_u8 = req(&mut lr, 1)?.as_u8().map_err(|e| VcsError::corrupt(e.to_string()))?;
             let active = matches!(req(&mut lr, 2)?, CborValue::Bool(true));
+            crate::traits::finish(lr)?;
             linked_changes.push(LinkedChangeEdge {
                 change_id: ChangeId::from(Uuid::from_bytes(cid_arr)),
                 kind: ChangeEdgeKind::from_u8(edge_u8)?,
@@ -527,6 +531,7 @@ impl ForgeItemRecord {
             .map(|b| String::from_utf8(b).map_err(|e| VcsError::corrupt(e.to_string())))
             .transpose()?;
         let via_agent = matches!(r.take_opt(18), Some(CborValue::Bool(true)));
+        crate::traits::finish(r)?;
         Ok(Self {
             kind,
             uuid,
@@ -604,6 +609,7 @@ impl ForgePostRecord {
             .transpose()?
             .unwrap_or_default();
         let via_agent = matches!(r.take_opt(7), Some(CborValue::Bool(true)));
+        crate::traits::finish(r)?;
         Ok(Self {
             by_principal,
             body_blob_id,
@@ -1135,9 +1141,7 @@ impl WotVcsEngine<'_> {
             return Err(VcsError::not_found(format!("attachment `{id_str}` not found")));
         };
         let rec = ExternalMediaRecord::decode(&raw)?;
-        if let Some(path) = &rec.immutable_acl_path {
-            self.check_read(c, repo, path)?;
-        }
+        self.check_attachment_record_acl(c, repo, &rec)?;
         let mut out = attachment_json_with_live_purge(self.store, repo, &rec.attachment);
         if let Some(obj) = out.as_object_mut() {
             obj.insert("state".to_owned(), json!(rec.state.as_str()));
@@ -1157,9 +1161,7 @@ impl WotVcsEngine<'_> {
             return Err(VcsError::not_found(format!("attachment `{id_str}` not found")));
         };
         let rec = ExternalMediaRecord::decode(&raw)?;
-        if let Some(path) = &rec.immutable_acl_path {
-            self.check_read(c, repo, path)?;
-        }
+        self.check_attachment_record_acl(c, repo, &rec)?;
         if rec.state == MediaState::Purged {
             return Err(VcsError::new(
                 WireErrorCode::Purged,
@@ -1171,6 +1173,280 @@ impl WotVcsEngine<'_> {
         };
         let bytes = read_blob_bytes(self.store, &blob_id)?;
         Ok((rec.attachment, bytes))
+    }
+
+    fn check_attachment_record_acl(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        rec: &ExternalMediaRecord,
+    ) -> VcsResult<()> {
+        if let Some(path) = &rec.immutable_acl_path {
+            self.check_read(c, repo, path)?;
+        } else {
+            match (&rec.owner_kind, &rec.owner_key) {
+                (MediaOwnerKind::Issue, Some(okey)) => {
+                    if let Some(iraw) = self.store.kv_get(KvPartition::ForgeItems, okey)?
+                        && let Ok(item) = ForgeItemRecord::decode(&iraw)
+                        && let Some(ps) = &item.path_scope
+                    {
+                        self.check_read(c, repo, ps)?;
+                    }
+                }
+                (MediaOwnerKind::ForgePost, Some(okey)) => {
+                    // `forge_posts` key: `repo_len_u16 | repo | item_num_u64/big | post_seq_u32/big`.
+                    let pfx_len = 2 + repo.len();
+                    if okey.len() == pfx_len + 12 {
+                        let num = u64::from_be_bytes(okey[pfx_len..pfx_len + 8].try_into().expect("8"));
+                        let ikey = forge_items_primary_key(repo, num);
+                        if let Some(iraw) = self.store.kv_get(KvPartition::ForgeItems, &ikey)?
+                            && let Ok(item) = ForgeItemRecord::decode(&iraw)
+                            && let Some(ps) = &item.path_scope
+                        {
+                            self.check_read(c, repo, ps)?;
+                        }
+                    }
+                }
+                (MediaOwnerKind::ReviewComment, Some(okey)) if okey.len() >= 4 => {
+                    let mut root_key = okey[..okey.len() - 4].to_vec();
+                    root_key.extend_from_slice(&0u32.to_be_bytes());
+                    if let Some(craw) = self.store.kv_get(KvPartition::ReviewComments, &root_key)?
+                        && let Ok(cval) = CborValue::decode(&craw)
+                        && let Ok(mut cr) = reader(&cval)
+                        && let Some(Ok(pb)) = cr.take_opt(1).map(bytes)
+                        && let Ok(pstr) = String::from_utf8(pb)
+                    {
+                        self.check_read(c, repo, &pstr)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if rec.state == MediaState::Pending
+            && rec.attachment.uploaded_by != principal_of(c)
+            && c.user_id != RESERVED_BRAIN_USER_ID
+        {
+            return Err(VcsError::new(
+                WireErrorCode::AclDenied,
+                "pending unattached upload belongs to another principal",
+            ));
+        }
+        Ok(())
+    }
+
+    fn external_media_records_for_blob(
+        &self,
+        blob_id: &ObjectId,
+        filter_repo: Option<&str>,
+    ) -> VcsResult<Vec<(String, ExternalMediaRecord)>> {
+        let mut idx_prefix = Vec::with_capacity(33);
+        idx_prefix.push(0x02);
+        idx_prefix.extend_from_slice(blob_id.as_bytes());
+        let mut out = Vec::new();
+        for (k, _) in self
+            .store
+            .kv_prefix_scan(KvPartition::ExternalMedia, &idx_prefix)?
+        {
+            if k.len() < 33 + 2 + 16 {
+                continue;
+            }
+            let rlen = u16::from_be_bytes([k[33], k[34]]) as usize;
+            if k.len() != 35 + rlen + 16 {
+                continue;
+            }
+            let Ok(r_name) = std::str::from_utf8(&k[35..35 + rlen]) else {
+                continue;
+            };
+            if let Some(want) = filter_repo
+                && r_name != want
+            {
+                continue;
+            }
+            let att_id: [u8; 16] = k[35 + rlen..].try_into().expect("16");
+            if let Some(raw) = self
+                .store
+                .kv_get(KvPartition::ExternalMedia, &external_media_primary_key(r_name, &att_id))?
+                && let Ok(rec) = ExternalMediaRecord::decode(&raw)
+            {
+                out.push((r_name.to_owned(), rec));
+            }
+        }
+        Ok(out)
+    }
+
+    fn blob_exists_at_readable_repo_path(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        blob_id: &ObjectId,
+    ) -> VcsResult<bool> {
+        let mut tree_roots = Vec::new();
+        if let Some((_, tip_entry)) = crate::traits::main_tip(self.store, repo)? {
+            tree_roots.push(tip_entry.tree);
+        }
+        for (_, meta) in crate::traits::scan_change_metas(self.store, repo)? {
+            if let Some(tip_rev_id) = meta.tip()
+                && let Ok(rev) = self.rev(&tip_rev_id)
+                && !tree_roots.contains(&rev.tree)
+            {
+                tree_roots.push(rev.tree);
+            }
+        }
+        for root in tree_roots {
+            let mut found_readable = false;
+            crate::api::walk_leaves(self.store, &root, "", &mut |path, ent| {
+                if crate::api::entry_oid(ent) == Some(*blob_id) && self.can_read(c, repo, path) {
+                    found_readable = true;
+                    return Ok(false);
+                }
+                Ok(true)
+            })?;
+            if found_readable {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Authenticate and authorize a `stream_blob` request against session liveness, repository
+    /// ACLs, attachment metadata (`KvPartition::ExternalMedia`), `attachment:read` grant scopes,
+    /// and `path_scope` / directory ACL restrictions.
+    pub fn authorize_stream_blob(
+        &self,
+        c: &SessionContext,
+        repo: Option<&str>,
+        blob_id: &ObjectId,
+        attachment_id: Option<&str>,
+    ) -> VcsResult<()> {
+        self.ensure_active(c)?;
+
+        if let Some(att_str) = attachment_id {
+            let Some(repo) = repo else {
+                return Err(VcsError::invalid(
+                    "stream_blob with `attachment_id` requires `repo`",
+                ));
+            };
+            self.check_repo(c, repo)?;
+            ensure_forge_scope(c, "attachment:read", false)?;
+            let att_id = parse_att_id(att_str)?;
+            let Some(raw) = self
+                .store
+                .kv_get(KvPartition::ExternalMedia, &external_media_primary_key(repo, &att_id))?
+            else {
+                return Err(VcsError::not_found(format!(
+                    "attachment `{att_str}` not found"
+                )));
+            };
+            let rec = ExternalMediaRecord::decode(&raw)?;
+            self.check_attachment_record_acl(c, repo, &rec)?;
+            if rec.state == MediaState::Purged {
+                return Err(VcsError::new(
+                    WireErrorCode::Purged,
+                    format!("attachment `{att_str}` has been physically purged"),
+                ));
+            }
+            if rec.attachment.blob_id != Some(*blob_id) {
+                return Err(VcsError::new(
+                    WireErrorCode::AclDenied,
+                    "attachment blob digest mismatch",
+                ));
+            }
+            return Ok(());
+        }
+
+        let Some(repo) = repo else {
+            if crate::api::is_agent(c) {
+                return Err(VcsError::new(
+                    WireErrorCode::GrantDenied,
+                    "agent_token stream_blob requires explicit `repo` scope",
+                ));
+            }
+            let att_recs = self.external_media_records_for_blob(blob_id, None)?;
+            if !att_recs.is_empty() {
+                let mut last_err = None;
+                for (att_repo, rec) in &att_recs {
+                    let res = (|| -> VcsResult<()> {
+                        self.check_repo(c, att_repo)?;
+                        ensure_forge_scope(c, "attachment:read", false)?;
+                        self.check_attachment_record_acl(c, att_repo, rec)?;
+                        if rec.state == MediaState::Purged {
+                            return Err(VcsError::new(
+                                WireErrorCode::Purged,
+                                "attachment has been physically purged",
+                            ));
+                        }
+                        Ok(())
+                    })();
+                    match res {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(e) = last_err {
+                    return Err(e);
+                }
+            }
+            if !self.cfg.acls.repos.is_empty() && c.user_id != wot_model::RESERVED_BRAIN_USER_ID {
+                return Err(VcsError::new(
+                    WireErrorCode::GrantDenied,
+                    "stream_blob requires explicit `repo` scope when repository ACLs are configured",
+                ));
+            }
+            return Ok(());
+        };
+
+        self.check_repo(c, repo)?;
+        let att_recs = self.external_media_records_for_blob(blob_id, Some(repo))?;
+        if !att_recs.is_empty() {
+            let mut last_err = None;
+            for (_, rec) in &att_recs {
+                let res = (|| -> VcsResult<()> {
+                    ensure_forge_scope(c, "attachment:read", false)?;
+                    self.check_attachment_record_acl(c, repo, rec)?;
+                    if rec.state == MediaState::Purged {
+                        return Err(VcsError::new(
+                            WireErrorCode::Purged,
+                            "attachment has been physically purged",
+                        ));
+                    }
+                    Ok(())
+                })();
+                match res {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if !self.blob_exists_at_readable_repo_path(c, repo, blob_id)?
+                && let Some(e) = last_err
+            {
+                return Err(e);
+            }
+            return Ok(());
+        }
+
+        let has_repo_acl_rules = self
+            .cfg
+            .acls
+            .repos
+            .get(repo)
+            .is_some_and(|rules| !rules.is_empty());
+        let has_narrow_grant = crate::api::is_agent(c)
+            || !c.grant.deny_prefixes.is_empty()
+            || (!c.grant.ro_prefixes.contains("") && !c.grant.rw_prefixes.contains(""));
+        if c.user_id != RESERVED_BRAIN_USER_ID && (has_repo_acl_rules || has_narrow_grant)
+            && !self.blob_exists_at_readable_repo_path(c, repo, blob_id)?
+        {
+            let code = if crate::api::is_agent(c) || has_narrow_grant {
+                WireErrorCode::GrantDenied
+            } else {
+                WireErrorCode::AclDenied
+            };
+            return Err(VcsError::new(
+                code,
+                format!("blob {blob_id} is not readable under `{repo}` path permissions"),
+            ));
+        }
+        Ok(())
     }
 
     // ── Pure-Metadata S3/R2 Encrypted Attachment Ops (§5.2) ────────────────

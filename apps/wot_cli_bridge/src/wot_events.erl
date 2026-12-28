@@ -52,34 +52,23 @@
 -type event_name() ::
     change_landed |
     change_failed_check |
-    change_conflicted |
-    post_submit_culprit |
     approval_requested |
+    change_conflicted |
     review_commented |
     handoff_requested |
+    post_submit_culprit |
     issue_created |
     issue_updated |
     issue_commented |
     discussion_created |
+    discussion_updated |
     discussion_commented |
     attachment_purged |
+    purge_epoch_advanced |
     radar_updated |
-    check_completed |
     landing_queue_updated |
     approval_recorded |
-    purge_epoch_advanced |
-    main_advanced |
-    change_updated |
-    check_finished |
-    workspace_conflict |
-    review_comment |
-    handoff |
-    issue_created |
-    issue_updated |
-    issue_commented |
-    discussion_created |
-    discussion_commented |
-    attachment_purged.
+    check_completed.
 
 -record(sub, {
     id :: reference() | pid(),
@@ -139,34 +128,23 @@ supported_events() ->
     [
         change_landed,
         change_failed_check,
-        change_conflicted,
-        post_submit_culprit,
         approval_requested,
+        change_conflicted,
         review_commented,
         handoff_requested,
+        post_submit_culprit,
         issue_created,
         issue_updated,
         issue_commented,
         discussion_created,
+        discussion_updated,
         discussion_commented,
         attachment_purged,
+        purge_epoch_advanced,
         radar_updated,
-        check_completed,
         landing_queue_updated,
         approval_recorded,
-        purge_epoch_advanced,
-        main_advanced,
-        change_updated,
-        check_finished,
-        workspace_conflict,
-        review_comment,
-        handoff,
-        issue_created,
-        issue_updated,
-        issue_commented,
-        discussion_created,
-        discussion_commented,
-        attachment_purged
+        check_completed
     ].
 
 %% @doc Subscribe calling process to all §14.1 events.

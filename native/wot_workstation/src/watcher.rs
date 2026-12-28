@@ -5,19 +5,31 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::UNIX_EPOCH;
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use wot_cache_mount::plain::{BaseEntry, ScanOptions, ScanReport, scan_workspace_changes};
+use wot_cache_mount::plain::{
+    BaseEntry, ChangeKind, ScanOptions, ScanReport, ScannedChange, WorkspaceIgnoreMatcher,
+    content_blob_id, scan_workspace_changes,
+};
 use wot_merge::{CONFLICT_SIDECAR_PREFIX, has_unresolved_conflict_markers};
-use wot_model::{SENTINEL_WOT_WS, ScratchPathMatcher, is_forbidden_git_component};
+use wot_model::{
+    SENTINEL_WOT_WS, ScratchPathMatcher, check_windows_unsafe, is_forbidden_git_component,
+    is_forbidden_wot_ws_component, validate_repo_path,
+};
 
 use crate::Result;
 
-/// Default `scratch_paths` excluded from dirty-path hints and snapshots (§22.1).
-pub const DEFAULT_SCRATCH_PATHS: &[&str] = &["target/", "node_modules/", ".venv/", "dist/"];
+/// Maximum queued dirty-path hints before automatically falling back to a full scan.
+const MAX_DIRTY_HINTS: usize = 4096;
+
+/// Default `scratch_paths` excluded from dirty-path hints and snapshots (§22.1),
+/// centralized in [`wot_derived::owners::DEFAULT_SCRATCH_PATHS`].
+pub use wot_derived::owners::DEFAULT_SCRATCH_PATHS;
 
 /// Result of draining `notify` hints from [`WorkspaceWatcher`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +178,9 @@ pub struct WorkspaceWatcher {
     scratch_matcher: ScratchPathMatcher,
     dirty_hints: Arc<Mutex<BTreeSet<String>>>,
     needs_full_scan: Arc<AtomicBool>,
+    initial_scan_done: AtomicBool,
+    last_root_mtime_ns: Mutex<Option<i64>>,
+    notify_active: bool,
     ws_lock: Arc<WsLock>,
     _watcher: Option<RecommendedWatcher>,
 }
@@ -209,6 +224,7 @@ impl WorkspaceWatcher {
         if enable_notify_hint && watcher.is_none() {
             needs_full_scan.store(true, Ordering::SeqCst);
         }
+        let notify_active = watcher.is_some();
 
         Self {
             ws_id,
@@ -217,6 +233,9 @@ impl WorkspaceWatcher {
             scratch_matcher,
             dirty_hints,
             needs_full_scan,
+            initial_scan_done: AtomicBool::new(false),
+            last_root_mtime_ns: Mutex::new(None),
+            notify_active,
             ws_lock,
             _watcher: watcher,
         }
@@ -244,6 +263,14 @@ impl WorkspaceWatcher {
                         if matches!(ev.kind, EventKind::Access(_)) {
                             return;
                         }
+                        if matches!(
+                            ev.kind,
+                            EventKind::Create(notify::event::CreateKind::Folder)
+                                | EventKind::Remove(notify::event::RemoveKind::Folder)
+                        ) {
+                            full_scan.store(true, Ordering::SeqCst);
+                            return;
+                        }
                         let mut guard = match hints.lock() {
                             Ok(g) => g,
                             Err(_) => {
@@ -252,9 +279,22 @@ impl WorkspaceWatcher {
                             }
                         };
                         for p in &ev.paths {
+                            if p == &root_owned || p == &canonical_root {
+                                full_scan.store(true, Ordering::SeqCst);
+                                continue;
+                            }
                             if let Some(rel) = to_rel_path(&root_owned, &canonical_root, p)
                                 && !is_excluded_hint(&rel, &scratch)
                             {
+                                if is_ignore_rules_path(&rel) {
+                                    full_scan.store(true, Ordering::SeqCst);
+                                    continue;
+                                }
+                                if guard.len() >= MAX_DIRTY_HINTS {
+                                    guard.clear();
+                                    full_scan.store(true, Ordering::SeqCst);
+                                    return;
+                                }
                                 guard.insert(rel);
                             }
                         }
@@ -313,10 +353,19 @@ impl WorkspaceWatcher {
     /// Record a dirty-path hint manually (useful in tests or after editor save hooks).
     pub fn record_hint(&self, rel_path: &str) {
         let clean = rel_path.trim_start_matches('/');
-        if !clean.is_empty() && !is_excluded_hint(clean, &self.scratch_matcher)
-            && let Ok(mut g) = self.dirty_hints.lock()
-        {
-            g.insert(clean.to_owned());
+        if !clean.is_empty() && !is_excluded_hint(clean, &self.scratch_matcher) {
+            if is_ignore_rules_path(clean) {
+                self.needs_full_scan.store(true, Ordering::SeqCst);
+                return;
+            }
+            if let Ok(mut g) = self.dirty_hints.lock() {
+                if g.len() >= MAX_DIRTY_HINTS {
+                    g.clear();
+                    self.needs_full_scan.store(true, Ordering::SeqCst);
+                } else {
+                    g.insert(clean.to_owned());
+                }
+            }
         }
     }
 
@@ -348,8 +397,10 @@ impl WorkspaceWatcher {
         }
     }
 
-    /// Run a stat-accelerated workspace scan (`wot_cache_mount::scan_workspace_changes`),
-    /// draining any accumulated `notify` hints and excluding `scratch_paths`.
+    /// Run an incremental dirty-hint workspace scan when `notify` hints are armed, falling back
+    /// to a full stat-accelerated tree scan (`wot_cache_mount::scan_workspace_changes`) on the
+    /// initial scan, watcher overflow / rescan, `force_rehash`, ignore-file edits, or directory
+    /// create/delete/rename.
     ///
     /// Note: callers that mutate workspace files must already hold `ws_lock`.
     pub fn scan_workspace(
@@ -358,14 +409,303 @@ impl WorkspaceWatcher {
         unmounted_prefixes: &[String],
         force_rehash: bool,
     ) -> Result<ScanReport> {
-        let _ = self.drain_dirty_hints();
+        if self.notify_active && !cfg!(target_os = "macos") {
+            std::thread::yield_now();
+        }
+        let batch = self.drain_dirty_hints();
+        let initial_done = self.initial_scan_done.load(Ordering::SeqCst);
+        if force_rehash || base.is_empty() || !initial_done {
+            return self.run_full_scan(base, unmounted_prefixes, force_rehash);
+        }
+
+        // macOS `FsEventWatcher` (`fseventsd`) coalesces events asynchronously for ~100-300ms
+        // without a synchronous flush barrier, and on small workspaces (`<= 1024` tracked files)
+        // when `notify` runs on an unfenced background thread, a sub-millisecond stat scan avoids
+        // any race with edits written microseconds before `scan_workspace`.
+        if self.notify_active && (cfg!(target_os = "macos") || base.len() <= 1024) {
+            return self.run_full_scan(base, unmounted_prefixes, force_rehash);
+        }
+
+        match batch {
+            DirtyHintBatch::FullScan => self.run_full_scan(base, unmounted_prefixes, force_rehash),
+            DirtyHintBatch::Paths(paths) => {
+                if self.notify_active {
+                    let cur_root_mtime =
+                        fs::metadata(&self.ws_root).ok().and_then(|m| mtime_ns_of_meta(&m));
+                    let prev_root_mtime = *self
+                        .last_root_mtime_ns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if prev_root_mtime.is_some() && cur_root_mtime != prev_root_mtime {
+                        return self.run_full_scan(base, unmounted_prefixes, force_rehash);
+                    }
+                }
+                if paths.is_empty() {
+                    if !self.notify_active {
+                        return self.run_full_scan(base, unmounted_prefixes, force_rehash);
+                    }
+                    let unchanged = if base.len() <= 2048 {
+                        base.clone()
+                    } else {
+                        BTreeMap::new()
+                    };
+                    return Ok(ScanReport {
+                        unchanged,
+                        ..ScanReport::default()
+                    });
+                }
+                self.scan_hinted_paths(base, unmounted_prefixes, &paths)
+            }
+        }
+    }
+
+    fn run_full_scan(
+        &self,
+        base: &BTreeMap<String, BaseEntry>,
+        unmounted_prefixes: &[String],
+        force_rehash: bool,
+    ) -> Result<ScanReport> {
         let opts = ScanOptions {
             scratch_paths: self.scratch_paths.clone(),
             unmounted_prefixes: unmounted_prefixes.to_vec(),
             force_rehash,
         };
-        Ok(scan_workspace_changes(&self.ws_root, base, &opts)?)
+        let report = scan_workspace_changes(&self.ws_root, base, &opts)?;
+        self.record_root_mtime();
+        self.initial_scan_done.store(true, Ordering::SeqCst);
+        Ok(report)
     }
+
+    fn record_root_mtime(&self) {
+        let cur = fs::metadata(&self.ws_root).ok().and_then(|m| mtime_ns_of_meta(&m));
+        *self
+            .last_root_mtime_ns
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = cur;
+    }
+
+    fn scan_hinted_paths(
+        &self,
+        base: &BTreeMap<String, BaseEntry>,
+        unmounted_prefixes: &[String],
+        paths: &[String],
+    ) -> Result<ScanReport> {
+        let mut candidates = BTreeSet::new();
+        for raw in paths {
+            let rel = raw.trim_matches('/');
+            if rel.is_empty() || is_ignore_rules_path(rel) {
+                return self.run_full_scan(base, unmounted_prefixes, false);
+            }
+            candidates.insert(rel.to_owned());
+        }
+
+        let mut report = ScanReport::default();
+        let mut unchanged: Option<BTreeMap<String, BaseEntry>> = None;
+        let mut settled_updates: Vec<(String, BaseEntry)> = Vec::new();
+        let mut ignore_matcher: Option<WorkspaceIgnoreMatcher> = None;
+
+        for rel in candidates {
+            if rel
+                .split('/')
+                .any(|c| is_forbidden_git_component(c) || is_forbidden_wot_ws_component(c))
+            {
+                return self.run_full_scan(base, unmounted_prefixes, false);
+            }
+            if unmounted_prefixes.iter().any(|p| path_under_prefix(&rel, p)) {
+                continue;
+            }
+            if self.scratch_matcher.is_match(&rel) {
+                report.scratch_skipped += 1;
+                continue;
+            }
+            if validate_repo_path(&rel).is_err() || check_windows_unsafe(&rel).is_some() {
+                return self.run_full_scan(base, unmounted_prefixes, false);
+            }
+
+            report.visited += 1;
+            let full = self.ws_root.join(&rel);
+            match fs::symlink_metadata(&full) {
+                Ok(meta) => {
+                    if meta.is_dir() || meta.file_type().is_symlink() {
+                        // Directory create/rename/touch or symlink change -> full scan fallback.
+                        return self.run_full_scan(base, unmounted_prefixes, false);
+                    }
+                    if !meta.is_file() {
+                        return self.run_full_scan(base, unmounted_prefixes, false);
+                    }
+                    if has_tracked_prefix(base, &rel) {
+                        // A directory with tracked children was replaced by a regular file!
+                        return self.run_full_scan(base, unmounted_prefixes, false);
+                    }
+                    let size = meta.len();
+                    let mtime_ns = mtime_ns_of_meta(&meta);
+                    match base.get(&rel) {
+                        None => {
+                            let ig = ignore_matcher.get_or_insert_with(|| {
+                                WorkspaceIgnoreMatcher::from_workspace(&self.ws_root)
+                            });
+                            if ig.is_ignored_path(&rel, false) {
+                                report.ignored_skipped += 1;
+                                continue;
+                            }
+                            let exec = is_exec_meta(&meta, false);
+                            let bytes = match crate::daemon::read_file_nofollow(&full) {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    return self.run_full_scan(base, unmounted_prefixes, false);
+                                }
+                            };
+                            let new_id = content_blob_id(&bytes)?;
+                            report.hashed += 1;
+                            let _ = unchanged.get_or_insert_with(|| base.clone());
+                            report.changes.push(ScannedChange {
+                                path: rel,
+                                kind: ChangeKind::Added,
+                                new_id: Some(new_id),
+                                size: bytes.len() as u64,
+                                exec,
+                                symlink_target: None,
+                                mtime_ns,
+                            });
+                        }
+                        Some(BaseEntry::Symlink { .. }) => {
+                            return self.run_full_scan(base, unmounted_prefixes, false);
+                        }
+                        Some(BaseEntry::File {
+                            id: old_id,
+                            size: old_size,
+                            exec: old_exec,
+                            mtime_ns: old_mtime,
+                        }) => {
+                            let exec = is_exec_meta(&meta, *old_exec);
+                            if size == *old_size
+                                && exec == *old_exec
+                                && mtime_ns.is_some()
+                                && mtime_ns == *old_mtime
+                            {
+                                continue;
+                            }
+                            let bytes = match crate::daemon::read_file_nofollow(&full) {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    return self.run_full_scan(base, unmounted_prefixes, false);
+                                }
+                            };
+                            let new_id = content_blob_id(&bytes)?;
+                            report.hashed += 1;
+                            if new_id == *old_id && exec == *old_exec {
+                                settled_updates.push((
+                                    rel,
+                                    BaseEntry::File {
+                                        id: *old_id,
+                                        size: bytes.len() as u64,
+                                        exec,
+                                        mtime_ns,
+                                    },
+                                ));
+                            } else {
+                                let kind = if new_id == *old_id {
+                                    ChangeKind::ModeChanged
+                                } else {
+                                    ChangeKind::Modified
+                                };
+                                let map = unchanged.get_or_insert_with(|| base.clone());
+                                map.remove(&rel);
+                                report.changes.push(ScannedChange {
+                                    path: rel,
+                                    kind,
+                                    new_id: Some(new_id),
+                                    size: bytes.len() as u64,
+                                    exec,
+                                    symlink_target: None,
+                                    mtime_ns,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if has_tracked_prefix(base, &rel) {
+                        // A tracked directory was deleted or renamed -> full scan fallback.
+                        return self.run_full_scan(base, unmounted_prefixes, false);
+                    }
+                    if base.contains_key(&rel) {
+                        let map = unchanged.get_or_insert_with(|| base.clone());
+                        map.remove(&rel);
+                        report.changes.push(ScannedChange {
+                            path: rel,
+                            kind: ChangeKind::Deleted,
+                            new_id: None,
+                            size: 0,
+                            exec: false,
+                            symlink_target: None,
+                            mtime_ns: None,
+                        });
+                    }
+                }
+                Err(_) => {
+                    return self.run_full_scan(base, unmounted_prefixes, false);
+                }
+            }
+        }
+
+        report.changes.sort_by(|a, b| a.path.cmp(&b.path));
+        if let Some(mut map) = unchanged {
+            for (k, v) in settled_updates {
+                map.insert(k, v);
+            }
+            report.unchanged = map;
+        } else if !settled_updates.is_empty() {
+            // Only mtimes settled with zero semantic changes: pass only the settled entries
+            // (`daemon.rs:1208` `remember_settled_mtimes` iterates only over `report.unchanged`).
+            report.unchanged = if base.len() <= 2048 {
+                let mut map = base.clone();
+                for (k, v) in settled_updates {
+                    map.insert(k, v);
+                }
+                map
+            } else {
+                settled_updates.into_iter().collect()
+            };
+        } else if base.len() <= 2048 {
+            report.unchanged = base.clone();
+        }
+        self.record_root_mtime();
+        Ok(report)
+    }
+}
+
+fn is_ignore_rules_path(rel: &str) -> bool {
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
+    fname == ".gitignore" || fname == ".wotignore" || rel == ".git/info/exclude"
+}
+
+fn path_under_prefix(path: &str, prefix: &str) -> bool {
+    let p = prefix.trim_end_matches('/');
+    !p.is_empty() && (path == p || path.starts_with(&format!("{p}/")))
+}
+
+fn has_tracked_prefix(base: &BTreeMap<String, BaseEntry>, rel_dir: &str) -> bool {
+    let prefix = format!("{rel_dir}/");
+    base.range(prefix.clone()..)
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(&prefix))
+}
+
+fn mtime_ns_of_meta(meta: &fs::Metadata) -> Option<i64> {
+    let d = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(d.as_nanos()).ok()
+}
+
+#[cfg(unix)]
+fn is_exec_meta(meta: &fs::Metadata, _fallback: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_exec_meta(_meta: &fs::Metadata, fallback: bool) -> bool {
+    fallback
 }
 
 /// Return `true` if `ws_root/rel_path` exists as a regular file and contains unresolved jj-style
@@ -577,5 +917,148 @@ mod tests {
             true,
         );
         assert_eq!(stripped, Some(PathBuf::from("src/main.rs")));
+    }
+
+    fn build_base_map(root: &Path, rels: &[&str]) -> BTreeMap<String, BaseEntry> {
+        rels.iter()
+            .map(|rel| {
+                let full = root.join(rel);
+                let data = fs::read(&full).unwrap();
+                let meta = fs::symlink_metadata(&full).unwrap();
+                (
+                    (*rel).to_owned(),
+                    BaseEntry::File {
+                        id: content_blob_id(&data).unwrap(),
+                        size: data.len() as u64,
+                        exec: is_exec_meta(&meta, false),
+                        mtime_ns: mtime_ns_of_meta(&meta),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn incremental_dirty_hints_never_miss_creates_edits_deletes_renames_or_nested_dirs() {
+        let td = tempfile::tempdir().unwrap();
+        let ws_root = td.path().join("ws-inc");
+        fs::create_dir_all(ws_root.join("src")).unwrap();
+        fs::create_dir_all(ws_root.join("pkg/sub")).unwrap();
+        fs::write(ws_root.join("src/keep.rs"), b"pub fn keep() {}\n").unwrap();
+        fs::write(ws_root.join("src/edit.rs"), b"pub fn v1() {}\n").unwrap();
+        fs::write(ws_root.join("src/delete_me.rs"), b"bye\n").unwrap();
+        fs::write(ws_root.join("src/rename_from.rs"), b"moving\n").unwrap();
+        fs::write(ws_root.join("pkg/sub/old_dir_file.rs"), b"in dir\n").unwrap();
+
+        let mut base = build_base_map(
+            &ws_root,
+            &[
+                "src/keep.rs",
+                "src/edit.rs",
+                "src/delete_me.rs",
+                "src/rename_from.rs",
+                "pkg/sub/old_dir_file.rs",
+            ],
+        );
+
+        let reg = WorkspaceLockRegistry::new();
+        let watcher = WorkspaceWatcher::new(
+            "ws-inc",
+            &ws_root,
+            vec!["target/".into()],
+            false,
+            reg.get("ws-inc"),
+        );
+
+        // 1. Initial scan MUST run a full tree scan.
+        let r0 = watcher.scan_workspace(&base, &[], false).unwrap();
+        assert!(r0.changes.is_empty(), "initial clean scan: {:?}", r0.changes);
+        assert_eq!(r0.unchanged.len(), 5);
+
+        // 2. Incremental file create, edit, delete, and file rename (visit only hinted paths, not keep.rs!).
+        fs::write(ws_root.join("src/created.rs"), b"pub fn created() {}\n").unwrap();
+        fs::write(ws_root.join("src/edit.rs"), b"pub fn v2_edited() {}\n").unwrap();
+        fs::remove_file(ws_root.join("src/delete_me.rs")).unwrap();
+        fs::rename(
+            ws_root.join("src/rename_from.rs"),
+            ws_root.join("src/rename_to.rs"),
+        )
+        .unwrap();
+
+        watcher.record_hint("src/created.rs");
+        watcher.record_hint("src/edit.rs");
+        watcher.record_hint("src/delete_me.rs");
+        watcher.record_hint("src/rename_from.rs");
+        watcher.record_hint("src/rename_to.rs");
+
+        let r1 = watcher.scan_workspace(&base, &[], false).unwrap();
+        assert_eq!(r1.visited, 5, "must visit only the 5 hinted file paths");
+        let summary: Vec<(&str, ChangeKind)> = r1
+            .changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("src/created.rs", ChangeKind::Added),
+                ("src/delete_me.rs", ChangeKind::Deleted),
+                ("src/edit.rs", ChangeKind::Modified),
+                ("src/rename_from.rs", ChangeKind::Deleted),
+                ("src/rename_to.rs", ChangeKind::Added),
+            ]
+        );
+
+        // Advance `base` to match disk state.
+        base = build_base_map(
+            &ws_root,
+            &[
+                "src/keep.rs",
+                "src/created.rs",
+                "src/edit.rs",
+                "src/rename_to.rs",
+                "pkg/sub/old_dir_file.rs",
+            ],
+        );
+
+        // 3. Nested directory creation (`deep/a/b/c/nested.rs`) where only top dir `deep` is hinted -> full scan fallback finds nested file!
+        fs::create_dir_all(ws_root.join("deep/a/b/c")).unwrap();
+        fs::write(ws_root.join("deep/a/b/c/nested.rs"), b"nested!\n").unwrap();
+        watcher.record_hint("deep");
+        let r2 = watcher.scan_workspace(&base, &[], false).unwrap();
+        assert_eq!(r2.changes.len(), 1);
+        assert_eq!(r2.changes[0].path, "deep/a/b/c/nested.rs");
+        assert_eq!(r2.changes[0].kind, ChangeKind::Added);
+
+        base = build_base_map(
+            &ws_root,
+            &[
+                "src/keep.rs",
+                "src/created.rs",
+                "src/edit.rs",
+                "src/rename_to.rs",
+                "pkg/sub/old_dir_file.rs",
+                "deep/a/b/c/nested.rs",
+            ],
+        );
+
+        // 4. Directory rename (`pkg/sub` -> `pkg/renamed_sub`) & directory delete (`deep`) -> full scan fallback catches all children!
+        fs::rename(ws_root.join("pkg/sub"), ws_root.join("pkg/renamed_sub")).unwrap();
+        fs::remove_dir_all(ws_root.join("deep")).unwrap();
+        watcher.record_hint("pkg/sub");
+        let r3 = watcher.scan_workspace(&base, &[], false).unwrap();
+        let summary3: Vec<(&str, ChangeKind)> = r3
+            .changes
+            .iter()
+            .map(|c| (c.path.as_str(), c.kind))
+            .collect();
+        assert_eq!(
+            summary3,
+            vec![
+                ("deep/a/b/c/nested.rs", ChangeKind::Deleted),
+                ("pkg/renamed_sub/old_dir_file.rs", ChangeKind::Added),
+                ("pkg/sub/old_dir_file.rs", ChangeKind::Deleted),
+            ]
+        );
     }
 }

@@ -22,7 +22,7 @@ use wot_proto::ObjectId;
 
 use crate::backend::{KvPartition, StoreBackend, StoreError, WriteBatch};
 use crate::fjall_kv::{
-    BAO_MIN_RAW_LEN, BaoIdxEntry, ObjIdxEntry, PersistMode, SHARD_COUNT, id_from_idx_key,
+    BaoIdxEntry, ObjIdxEntry, PersistMode, SHARD_COUNT, id_from_idx_key,
     obj_idx_key,
 };
 use crate::pack::{
@@ -221,7 +221,11 @@ impl FjallPackStore {
                 let plen = pack.metadata()?.len();
                 let bao_path = self.bao_path(shard, p.seg);
                 let bao_recs: HashMap<ObjectId, (u64, u32)> =
-                    if p.live.iter().any(|r| r.raw_len >= BAO_MIN_RAW_LEN) {
+                    if p
+                        .live
+                        .iter()
+                        .any(|r| wot_proto::needs_bao_outboard(u64::from(r.raw_len)))
+                    {
                         scan_bao(&bao_path)?
                             .recs
                             .into_iter()
@@ -238,7 +242,7 @@ impl FjallPackStore {
                 for r in &p.live {
                     let (raw_len, stored_len, codec, grec) =
                         read_grec(&pack, plen, r.offset, &r.id)?;
-                    let gbao = if raw_len >= BAO_MIN_RAW_LEN {
+                    let gbao = if wot_proto::needs_bao_outboard(u64::from(raw_len)) {
                         Some(self.load_or_regen_gbao(
                             &r.id,
                             &pack,

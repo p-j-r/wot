@@ -734,130 +734,16 @@ parse_sha256_or_zero(Val) ->
     end.
 
 %%--------------------------------------------------------------------
-%% RFC 8949 §4.2.1 Core Deterministic CBOR codec
+%% RFC 8949 §4.2.1 Core Deterministic CBOR codec (delegates to `wot_cbor`)
 %%--------------------------------------------------------------------
 
 -spec cbor_encode(term()) -> binary().
 cbor_encode(Term) ->
-    iolist_to_binary(cbor_encode_io(Term)).
-
-cbor_encode_io(N) when is_integer(N), N >= 0, N =< 16#ffffffffffffffff ->
-    cbor_head(0, N);
-cbor_encode_io(N) when is_integer(N), N < 0, N >= -18446744073709551616 ->
-    cbor_head(1, -1 - N);
-cbor_encode_io({bytes, B}) when is_binary(B) ->
-    [cbor_head(2, byte_size(B)), B];
-cbor_encode_io(S) when is_binary(S) ->
-    [cbor_head(3, byte_size(S)), S];
-cbor_encode_io(false) ->
-    <<16#f4>>;
-cbor_encode_io(true) ->
-    <<16#f5>>;
-cbor_encode_io(List) when is_list(List) ->
-    [cbor_head(4, length(List)) | [cbor_encode_io(Item) || Item <- List]];
-cbor_encode_io(Map) when is_map(Map) ->
-    Encoded = lists:map(
-        fun({K, V}) ->
-            {cbor_encode(K), cbor_encode(V)}
-        end,
-        maps:to_list(Map)
-    ),
-    Sorted = lists:sort(fun({KA, _}, {KB, _}) -> KA =< KB end, Encoded),
-    check_no_dup_keys(Sorted),
-    [cbor_head(5, length(Sorted)) | [[K, V] || {K, V} <- Sorted]];
-cbor_encode_io(Other) ->
-    erlang:error({unsupported_cbor_term, Other}).
-
-check_no_dup_keys([]) -> ok;
-check_no_dup_keys([_]) -> ok;
-check_no_dup_keys([{K, _}, {K, _} | _]) -> erlang:error(duplicate_cbor_map_key);
-check_no_dup_keys([_ | Rest]) -> check_no_dup_keys(Rest).
-
-cbor_head(Major, Val) when Val =< 23 ->
-    <<(Major bsl 5 bor Val):8>>;
-cbor_head(Major, Val) when Val =< 16#ff ->
-    <<(Major bsl 5 bor 24):8, Val:8>>;
-cbor_head(Major, Val) when Val =< 16#ffff ->
-    <<(Major bsl 5 bor 25):8, Val:16/big>>;
-cbor_head(Major, Val) when Val =< 16#ffffffff ->
-    <<(Major bsl 5 bor 26):8, Val:32/big>>;
-cbor_head(Major, Val) ->
-    <<(Major bsl 5 bor 27):8, Val:64/big>>.
+    wot_cbor:encode(Term).
 
 -spec cbor_decode(binary()) -> term().
 cbor_decode(Bin) when is_binary(Bin) ->
-    {Val, Rest} = cbor_dec(Bin),
-    case Rest of
-        <<>> -> Val;
-        _ -> erlang:error(cbor_trailing_bytes)
-    end.
-
-cbor_dec(<<Header:8, Rest/binary>>) ->
-    Major = Header bsr 5,
-    Ai = Header band 31,
-    case Major of
-        0 ->
-            {Arg, Rest1} = cbor_dec_uint(Ai, Rest),
-            {Arg, Rest1};
-        1 ->
-            {Arg, Rest1} = cbor_dec_uint(Ai, Rest),
-            {-1 - Arg, Rest1};
-        2 ->
-            {Len, Rest1} = cbor_dec_uint(Ai, Rest),
-            <<Bytes:Len/binary, Rest2/binary>> = Rest1,
-            {{bytes, Bytes}, Rest2};
-        3 ->
-            {Len, Rest1} = cbor_dec_uint(Ai, Rest),
-            <<Str:Len/binary, Rest2/binary>> = Rest1,
-            {Str, Rest2};
-        4 ->
-            {Len, Rest1} = cbor_dec_uint(Ai, Rest),
-            cbor_dec_array(Len, Rest1, []);
-        5 ->
-            {Len, Rest1} = cbor_dec_uint(Ai, Rest),
-            cbor_dec_map(Len, Rest1, undefined, #{});
-        7 when Ai =:= 20 ->
-            {false, Rest};
-        7 when Ai =:= 21 ->
-            {true, Rest};
-        _ ->
-            erlang:error({unsupported_cbor_header, Major, Ai})
-    end;
-cbor_dec(<<>>) ->
-    erlang:error(cbor_unexpected_eof).
-
-cbor_dec_uint(Ai, Rest) when Ai =< 23 ->
-    {Ai, Rest};
-cbor_dec_uint(24, <<V:8, Rest/binary>>) when V >= 24 ->
-    {V, Rest};
-cbor_dec_uint(25, <<V:16/big, Rest/binary>>) when V > 16#ff ->
-    {V, Rest};
-cbor_dec_uint(26, <<V:32/big, Rest/binary>>) when V > 16#ffff ->
-    {V, Rest};
-cbor_dec_uint(27, <<V:64/big, Rest/binary>>) when V > 16#ffffffff ->
-    {V, Rest};
-cbor_dec_uint(Ai, _Rest) ->
-    erlang:error({cbor_invalid_uint, Ai}).
-
-cbor_dec_array(0, Rest, Acc) ->
-    {lists:reverse(Acc), Rest};
-cbor_dec_array(N, Bin, Acc) ->
-    {Elem, Rest} = cbor_dec(Bin),
-    cbor_dec_array(N - 1, Rest, [Elem | Acc]).
-
-cbor_dec_map(0, Rest, _PrevKeyBytes, Acc) ->
-    {Acc, Rest};
-cbor_dec_map(N, Bin, PrevKeyBytes, Acc) ->
-    {K, Rest1} = cbor_dec(Bin),
-    KeyBytesLen = byte_size(Bin) - byte_size(Rest1),
-    <<KeyBytes:KeyBytesLen/binary, _/binary>> = Bin,
-    case PrevKeyBytes of
-        undefined -> ok;
-        Prev when Prev < KeyBytes -> ok;
-        _ -> erlang:error(cbor_unsorted_or_duplicate_key)
-    end,
-    {V, Rest2} = cbor_dec(Rest1),
-    cbor_dec_map(N - 1, Rest2, KeyBytes, Acc#{K => V}).
+    wot_cbor:decode(Bin).
 
 %%--------------------------------------------------------------------
 %% Misc helpers

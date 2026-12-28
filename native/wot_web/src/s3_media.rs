@@ -1028,6 +1028,123 @@ impl S3MediaService {
         Ok((meta_bytes, sha256_str, plaintext_len))
     }
 
+    /// Stream an on-disk spooled upload into S3 using 64 KiB STREAM AEAD chunks (`O(128 KiB)` RAM).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn encrypt_and_put_file(
+        &self,
+        repo: &str,
+        att_id: [u8; 16],
+        s3_key: &str,
+        file_path: std::path::PathBuf,
+        plaintext_len: u64,
+        plaintext_blake3: [u8; 32],
+        sha256_str: String,
+    ) -> Result<(Vec<u8>, String, u64), ApiHttpError> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut dek = [0u8; 32];
+        let mut nonce_prefix = [0u8; 4];
+        random_bytes(&mut dek).map_err(|e| corrupt_s3_err(e.to_string()))?;
+        random_bytes(&mut nonce_prefix).map_err(|e| corrupt_s3_err(e.to_string()))?;
+
+        let (kek_id, wrap_nonce, wrapped_dek) = {
+            let guard = self.kek.read().await;
+            guard
+                .wrap_dek(&att_id, repo, &dek)
+                .map_err(|e| corrupt_s3_err(e.to_string()))?
+        };
+        let meta = S3EncMeta {
+            kek_id,
+            wrap_nonce,
+            wrapped_dek,
+            nonce_prefix,
+            chunk_size: STREAM_CHUNK_SIZE as u32,
+            plaintext_len,
+            plaintext_blake3,
+            cipher: STREAM_CIPHER_NAME.to_owned(),
+            aad_kek_id: kek_id,
+        };
+        let meta_bytes = meta.encode().map_err(|e| corrupt_s3_err(e.to_string()))?;
+        let ct_len = expected_ciphertext_len(plaintext_len, STREAM_CHUNK_SIZE)
+            .map_err(|e| corrupt_s3_err(e.to_string()))?;
+
+        let mut file = tokio::fs::File::open(&file_path).await.map_err(|e| {
+            ApiHttpError::edge(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "enospc",
+                format!("Failed opening spooled upload file: {e}"),
+                true,
+                "retry",
+            )
+        })?;
+
+        let k_enc = derive_stream_content_key(&dek, &att_id);
+        let repo_own = repo.to_owned();
+        let chunk_count = if plaintext_len == 0 {
+            1u64
+        } else {
+            plaintext_len.div_ceil(STREAM_CHUNK_SIZE as u64)
+        };
+
+        let (tx, rx) = mpsc::channel::<Result<BodyFrame<Bytes>, Infallible>>(2);
+        tokio::spawn(async move {
+            let mut read_buf = vec![0u8; STREAM_CHUNK_SIZE];
+            let mut remaining = plaintext_len;
+            for idx in 0..chunk_count {
+                let want = (remaining as usize).min(STREAM_CHUNK_SIZE);
+                let mut filled = 0usize;
+                while filled < want {
+                    match file.read(&mut read_buf[filled..want]).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => filled += n,
+                    }
+                }
+                remaining = remaining.saturating_sub(filled as u64);
+                let is_final = idx + 1 == chunk_count;
+                let Ok(ct) = encrypt_stream_chunk(
+                    &k_enc,
+                    &nonce_prefix,
+                    kek_id,
+                    &att_id,
+                    &repo_own,
+                    idx,
+                    is_final,
+                    plaintext_len,
+                    &read_buf[..filled],
+                ) else {
+                    break;
+                };
+                if tx.send(Ok(BodyFrame::data(Bytes::from(ct)))).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let put_body: HttpBoxBody = StreamBody::new(ReceiverStream::new(rx)).boxed();
+
+        let resp = self
+            .send_s3_request(
+                Method::PUT,
+                s3_key,
+                put_body,
+                Some(ct_len),
+                Some(UNSIGNED_PAYLOAD),
+            )
+            .await?;
+
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err_txt = read_s3_error_snippet(resp.into_body()).await;
+            return Err(ApiHttpError::edge(
+                StatusCode::BAD_GATEWAY,
+                "brain_unreachable",
+                format!("S3 PUT failed with HTTP {}: {err_txt}", st.as_u16()),
+                true,
+                "retry",
+            ));
+        }
+        Ok((meta_bytes, sha256_str, plaintext_len))
+    }
+
     /// Perform S3 `HeadObject`, returning `Ok(Some(content_length))` or `Ok(None)` on `404`.
     pub async fn head_object(&self, s3_key: &str) -> Result<Option<u64>, ApiHttpError> {
         let resp = self

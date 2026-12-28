@@ -52,7 +52,9 @@ fn local_path(url: &str) -> Result<&Path> {
     }
     if url.contains("://") || url.starts_with("git@") {
         return Err(GitError::Unsupported(format!(
-            "`{url}`: wot-git only reads local repositories and bundles; fetch first"
+            "`{url}`: wot-git operates strictly on local git repositories and bundles (airgapped worker); \
+             configure `[git_bridge].mirror_roots` in `wotd.toml`, clone or `git fetch` into a local bare mirror \
+             under one of those roots, and pass that local mirror path instead"
         )));
     }
     Ok(Path::new(url))
@@ -74,8 +76,11 @@ fn opt_str<'a>(h: &'a Value, k: &str) -> Option<&'a str> {
     h.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
-/// Parse an `at` selector (`main@N` or `rev:blake3:<hex>`).
+/// Parse an `at` selector (`main@tip`, `main@N`, or `rev:blake3:<hex>`).
 pub fn parse_at(s: &str) -> Result<ExportAt> {
+    if s == "main@tip" {
+        return Ok(ExportAt::Tip);
+    }
     if let Some(n) = s.strip_prefix("main@") {
         return n
             .parse()
@@ -128,8 +133,13 @@ fn export_options(h: &Value) -> Result<ExportOptions> {
     if let Some(at) = opt_str(h, "at") {
         o.at = parse_at(at)?;
     }
+    let force_with_lease = h
+        .get("force_with_lease")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     o.lease = Some(match opt_str(h, "expected_old") {
         Some(old) => RefLease::Expect(parse_oid(old)?),
+        None if force_with_lease => RefLease::ForceWithLease,
         None => RefLease::FastForward,
     });
     if h.get("objects_only").and_then(Value::as_bool) == Some(true) {

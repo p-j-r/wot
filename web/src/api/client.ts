@@ -86,8 +86,8 @@ export interface RpcMethodArgsMap {
   };
   "list": {
     repo: string;
-    dir: string;
-    at: AtSelector;
+    dir?: string;
+    at?: AtSelector;
     cursor?: string;
     limit?: number;
   };
@@ -102,8 +102,8 @@ export interface RpcMethodArgsMap {
   };
   "diff": {
     repo: string;
-    a: AtSelector;
-    b: AtSelector;
+    a?: AtSelector;
+    b?: AtSelector;
     paths?: string[];
     cursor?: string;
     max_bytes?: number;
@@ -175,6 +175,7 @@ export interface RpcMethodArgsMap {
   "status": {
     repo: string;
     change_id?: Uuid;
+    revset?: string;
     cursor?: string;
     limit?: number;
   };
@@ -205,7 +206,7 @@ export interface RpcMethodArgsMap {
   };
   "radar": {
     repo: string;
-    paths: string[];
+    paths?: string[];
   };
   "resolve_prefix": {
     repo: string;
@@ -305,6 +306,12 @@ export interface RpcMethodArgsMap {
     thread_id?: Uuid;
     upload_ids?: string[];
   };
+  "comment_resolve": {
+    repo: string;
+    change_id: Uuid;
+    thread_id: Uuid;
+    resolved?: boolean;
+  };
   "thread_create": {
     repo: string;
     kind?: string;
@@ -382,6 +389,10 @@ export interface RpcMethodArgsMap {
     repo: string;
     name: string;
   };
+  "flaky_clear": {
+    repo: string;
+    check_name: string;
+  };
   "set_push_policy": {
     repo: string;
     allow_direct_push: boolean;
@@ -446,6 +457,7 @@ export const RPC_MUTATING_OPS: ReadonlyArray<RpcMethod> = [
   "symbols_ingest",
   "submit",
   "comment",
+  "comment_resolve",
   "thread_create",
   "thread_edit",
   "thread_post_create",
@@ -459,6 +471,7 @@ export const RPC_MUTATING_OPS: ReadonlyArray<RpcMethod> = [
   "handoff",
   "export_name_set",
   "export_name_delete",
+  "flaky_clear",
   "set_push_policy",
   "release_cherry_pick",
   "session_delegate",
@@ -469,25 +482,25 @@ export const RPC_MUTATING_OPS: ReadonlyArray<RpcMethod> = [
 export const RPC_ALLOWED_FIELDS: Record<RpcMethod, ReadonlyArray<string>> = {
   "read": ["path","at","blob_id","size","mime","is_binary","content_b64"],
   "list": ["dir","at","entries","next_cursor"],
-  "stat": ["path","kind","size","id","mode","purged"],
-  "show": ["rev","tree","description","by","parents","main_seq","change_id","timestamps","changed_paths"],
-  "diff": ["a","b","files","hunks","stats","truncated","next_cursor"],
-  "log": ["items","next_cursor"],
+  "stat": ["path","kind","size","id","mode","executable","purged","acl_epoch","purge_epoch","acl_domain_hash"],
+  "show": ["id","rev","tree","description","by","by_name","by_email","co_authors","parents","predecessors","main_seq","change_id","change_prefix","author_ns","commit_ns","timestamps","changed","changed_paths"],
+  "diff": ["a","b","files","changes","hunks","stats","truncated","next_cursor"],
+  "log": ["items","entries","truncated","next_cursor"],
   "blame": ["path","at","lines","start_line","end_line"],
-  "merge_base": ["rev","main_seq"],
+  "merge_base": ["rev","merge_base","main_seq"],
   "search": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","hits","total_hits","truncated","truncation_reason","next_cursor","next_cmd","indexed"],
   "symbols": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","symbols","truncated","truncation_reason","next_cursor","next_cmd"],
   "map": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","truncated","truncation_reason","next_cursor","next_cmd","packages","directories","hubs","owners","checks","compare_diff","graph_indexed"],
   "impact": ["schema_version","repo","at","coverage","unmounted_prefixes","index_tier","radar_status","byte_budget","bytes_returned","truncated","truncation_reason","next_cursor","next_cmd","nodes","edges","paths_found","affected_packages","affected_checks","owners","radar_warnings","hub_dampened","suppressed_ambiguous_count","graph_indexed"],
-  "status": ["repo","changes","main_seq","open_changes","next_cursor"],
+  "status": ["repo","changes","main_seq","open_changes","next_cursor","change_id","change_prefix","status","rev_id","description","owner","conflicts","approvals","approvals_satisfied","missing_approvals","checks","split_parent","imported_from","revisions","landing_mode"],
   "findings": ["change_id","rev","findings","checks"],
   "comments": ["threads","change_id","comments","next_cursor","attachments"],
   "thread_list": ["repo","items","truncated"],
   "thread_get": ["repo","num","uuid","kind","title","body","body_purged","by","via_agent","status","close_reason","labels","assignees","category","answer_post_seq","path_scope","linked_changes","attachments","posts","created_ns","updated_ns","closed_ns","closed_by"],
   "attachment_info": ["attachment_id","storage_kind","purged","filename","content_type","byte_len","sha256","blob_id","s3_key","uploaded_by","uploaded_ns","state","acl_path"],
-  "radar": ["overlaps","open_changes","local_active"],
+  "radar": ["active","overlaps","open_changes","local_active"],
   "resolve_prefix": ["change_ids"],
-  "export_name_list": ["names"],
+  "export_name_list": ["names","export_names"],
   "events_since": ["events","head_seq","resync_required"],
   "commit": ["rev","change_id","tree","description"],
   "change_create": ["change_id","k_to_z","head_rev","base_rev"],
@@ -499,11 +512,12 @@ export const RPC_ALLOWED_FIELDS: Record<RpcMethod, ReadonlyArray<string>> = {
   "undo_change": ["change_id","head_rev"],
   "resolve_conflict": ["change_id","head_rev","remaining_conflicts"],
   "drop_change": ["change_id","dropped"],
-  "approve": ["change_id","revision_id","verdict","approved_dirs","missing_dirs","ready"],
+  "approve": ["change_id","revision_id","verdict","approved_dirs","missing_dirs","ready","approval"],
   "check": ["change_id","passed","checks","affected_targets","affected_packages","dry_run"],
   "symbols_ingest": ["repo","rev_id","records_ingested","files_indexed"],
-  "submit": ["change_id","main_seq","landed_rev","landed_stack"],
-  "comment": ["comment_id","thread_id","created_ns"],
+  "submit": ["state","repo","change_id","rev","mode","queued","main_seq","landed_rev","landed_stack"],
+  "comment": ["comment_id","comment_seq","thread_id","created_ns"],
+  "comment_resolve": ["repo","change_id","thread_id","resolved","status","updated_ns"],
   "thread_create": ["repo","num","uuid","kind","status","title","by","via_agent","created_ns"],
   "thread_edit": ["repo","num","uuid","kind","title","by","via_agent","status","close_reason","labels","assignees","category","answer_post_seq","path_scope","linked_changes","created_ns","updated_ns","closed_ns","closed_by"],
   "thread_post_create": ["repo","num","post_seq","by","via_agent","created_ns"],
@@ -517,33 +531,47 @@ export const RPC_ALLOWED_FIELDS: Record<RpcMethod, ReadonlyArray<string>> = {
   "handoff": ["change_id","target","status"],
   "export_name_set": ["repo","name","change_id"],
   "export_name_delete": ["repo","name","deleted"],
-  "set_push_policy": ["repo","allow_direct_push"],
+  "flaky_clear": ["repo","check_name","cleared"],
+  "set_push_policy": ["repo","allow_direct_push","push_policy"],
   "release_cherry_pick": ["repo","release_name","main_seq","rev"],
   "session_delegate": ["session_id","session_token","expires_ns"],
-  "reload_acls": ["reloaded","acl_domain_hash"],
+  "reload_acls": ["acl_epoch","reloaded","acl_domain_hash"],
   "purge_blob": ["purged","epoch","blob_id","scrubbed_chunks"],
 };
 
 export type SseEventName =
-  | "main_advanced"
-  | "change_updated"
-  | "check_finished"
-  | "workspace_conflict"
-  | "review_comment"
-  | "handoff"
+  | "change_landed"
+  | "change_failed_check"
+  | "approval_requested"
+  | "change_conflicted"
+  | "review_commented"
+  | "handoff_requested"
+  | "post_submit_culprit"
   | "issue_created"
   | "issue_updated"
   | "issue_commented"
   | "discussion_created"
+  | "discussion_updated"
   | "discussion_commented"
   | "attachment_purged"
   | "purge_epoch_advanced"
+  | "radar_updated"
+  | "landing_queue_updated"
+  | "approval_recorded"
+  | "check_completed"
   | "resync_required";
+
+export type Verdict = "approve" | "reject" | "request_changes";
 
 export interface BatchItem<M extends RpcMethod = RpcMethod> {
   id: string;
   method: M;
   args: RpcMethodArgsMap[M];
   fields?: string[];
+}
+
+export interface BatchRequest<M extends RpcMethod = RpcMethod> {
+  v: 1;
+  ops: Array<BatchItem<M>>;
 }
 

@@ -18,23 +18,51 @@ use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::config::ValidatedWebConfig;
+use crate::etag::EpochTombWatchCache;
 use crate::rate_limit::{RateLimiter, SseLease};
 use crate::security::{
-    ApiHttpError, AuthChannel, ExtractedAuth, HttpBoxBody, apply_common_security_headers,
-    check_host_header, enforce_same_origin_headers, extract_auth,
+    ApiHttpError, AuthChannel, ExtractedAuth, HttpBoxBody, SessionLifecycleTracker,
+    apply_common_security_headers, check_host_header, enforce_same_origin_headers, extract_auth,
 };
 use crate::upstream::UpstreamGateway;
+
+/// Canonical 20 SSE event names matching `wot_proto::schema` and `web/src/api/client.ts`.
+pub const CANONICAL_SSE_EVENTS: &[&str] = &[
+    "change_landed",
+    "change_failed_check",
+    "approval_requested",
+    "change_conflicted",
+    "review_commented",
+    "handoff_requested",
+    "post_submit_culprit",
+    "issue_created",
+    "issue_updated",
+    "issue_commented",
+    "discussion_created",
+    "discussion_updated",
+    "discussion_commented",
+    "attachment_purged",
+    "purge_epoch_advanced",
+    "radar_updated",
+    "landing_queue_updated",
+    "approval_recorded",
+    "check_completed",
+    "resync_required",
+];
 
 const SSE_CHANNEL_BOUND: usize = 32;
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// Handle `GET /api/v1/events`.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_events_sse(
     headers: &HeaderMap,
     uri: &Uri,
     cfg: &ValidatedWebConfig,
     limiter: &RateLimiter,
+    session_tracker: &SessionLifecycleTracker,
+    epoch_watch: EpochTombWatchCache,
     upstream: Arc<dyn UpstreamGateway>,
     poll_interval: Option<Duration>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
@@ -48,6 +76,7 @@ pub async fn handle_events_sse(
         })?;
 
     if auth.channel == AuthChannel::Web {
+        session_tracker.validate_and_touch(&auth.token)?;
         enforce_same_origin_headers(headers, cfg)?;
     }
 
@@ -76,6 +105,7 @@ pub async fn handle_events_sse(
         params,
         initial_page,
         lease,
+        epoch_watch,
         poll,
     ));
 
@@ -152,6 +182,7 @@ fn parse_sse_query(headers: &HeaderMap, uri: &Uri) -> SseQueryParams {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sse_loop(
     tx: mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
     upstream: Arc<dyn UpstreamGateway>,
@@ -159,12 +190,21 @@ async fn run_sse_loop(
     params: SseQueryParams,
     initial_page: crate::upstream::UpstreamEventsPage,
     _lease: SseLease,
+    epoch_watch: EpochTombWatchCache,
     poll_interval: Duration,
 ) {
     let mut cursor_seq = params.after_seq;
     let mut last_keepalive = Instant::now();
 
-    if !emit_events_page(&tx, &params.events_filter, &mut cursor_seq, initial_page).await {
+    if !emit_events_page(
+        &tx,
+        &params.events_filter,
+        &mut cursor_seq,
+        &epoch_watch,
+        initial_page,
+    )
+    .await
+    {
         return;
     }
 
@@ -183,7 +223,7 @@ async fn run_sse_loop(
                 {
                     Ok(page) => {
                         let emitted = !page.events.is_empty() || page.resync_required;
-                        if !emit_events_page(&tx, &params.events_filter, &mut cursor_seq, page).await {
+                        if !emit_events_page(&tx, &params.events_filter, &mut cursor_seq, &epoch_watch, page).await {
                             break;
                         }
                         if emitted {
@@ -209,6 +249,7 @@ async fn emit_events_page(
     tx: &mpsc::Sender<Result<Frame<Bytes>, Infallible>>,
     events_filter: &Option<HashSet<String>>,
     cursor_seq: &mut u64,
+    epoch_watch: &EpochTombWatchCache,
     page: crate::upstream::UpstreamEventsPage,
 ) -> bool {
     if page.resync_required {
@@ -232,7 +273,13 @@ async fn emit_events_page(
         let name = ev
             .get("event")
             .and_then(|v| v.as_str())
-            .unwrap_or("change_updated");
+            .unwrap_or("change_landed");
+        if matches!(name, "attachment_purged" | "purge_epoch_advanced") {
+            let ep = ev.get("epoch").and_then(|v| v.as_u64());
+            let bid = ev.get("blob_id").and_then(|v| v.as_str());
+            let aid = ev.get("attachment_id").and_then(|v| v.as_str());
+            epoch_watch.record_purge(ep, bid, aid);
+        }
         if let Some(allowed) = events_filter
             && !allowed.contains(name)
         {

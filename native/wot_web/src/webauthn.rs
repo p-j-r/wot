@@ -3,9 +3,9 @@
 //! via `ring::signature`, with strict `BE=0` default owner policy and monotonic
 //! `signCount` rollback protection (§4.4, §6.3–6.4).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64U};
@@ -29,13 +29,29 @@ pub const FLAG_AT: u8 = 0x40;
 
 const CHALLENGE_TTL: Duration = Duration::from_secs(120);
 const MAX_CHALLENGES: usize = 8192;
+const MAX_ROLLBACK_AUDIT_EVENTS: usize = 1024;
 const MAX_CBOR_DEPTH: usize = 16;
+const ED25519_SPKI_DER_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChallengeKind {
     Register,
     Login,
     StepUp,
+}
+
+impl ChallengeKind {
+    #[must_use]
+    pub const fn ceremony_label(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Login => "login",
+            Self::StepUp => "stepup",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -46,15 +62,34 @@ pub struct PendingChallenge {
     pub expected_origin: String,
     pub user_id: Option<String>,
     pub action_digest: Option<String>,
+    pub brain_spki_sha256: [u8; 32],
+    pub nonce32: [u8; 32],
+    pub exp_ns: u64,
     pub created_at: Instant,
+}
+
+/// Audit event recorded on monotonic `signCount` rollback / suspected credential clone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebAuthnAuditEvent {
+    pub event: &'static str,
+    pub cred_id_sha256: String,
+    pub user_id: Option<String>,
+    pub ceremony: ChallengeKind,
+    pub stored_sign_count: u32,
+    pub presented_sign_count: u32,
+    pub timestamp_ns: u64,
+    pub upstream_revoked: bool,
 }
 
 #[derive(Debug, Default)]
 struct ChallengeState {
     entries: HashMap<String, PendingChallenge>,
+    revoked_cred_shas: HashSet<String>,
+    audit_events: VecDeque<WebAuthnAuditEvent>,
 }
 
-/// Bounded single-use WebAuthn challenge manager (120s TTL, max 8,192 entries).
+/// Bounded single-use WebAuthn challenge manager (120s TTL, max 8,192 entries)
+/// plus local fail-closed `signCount` rollback quarantine & audit log.
 #[derive(Debug, Clone)]
 pub struct WebAuthnManager {
     rng: Arc<SystemRandom>,
@@ -83,10 +118,20 @@ impl WebAuthnManager {
         user_id: Option<String>,
         action_digest: Option<String>,
     ) -> Result<(String, PendingChallenge), ApiHttpError> {
-        let mut raw_chal = [0u8; 32];
+        let normalized_action_digest = action_digest
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if kind == ChallengeKind::StepUp && normalized_action_digest.is_none() {
+            return Err(ApiHttpError::from_wire(
+                WireErrorCode::HardwareKeyRequired,
+                "Step-up WebAuthn challenge requires a non-empty action_digest.",
+            ));
+        }
+
+        let mut nonce32 = [0u8; 32];
         let mut raw_id = [0u8; 16];
         self.rng
-            .fill(&mut raw_chal)
+            .fill(&mut nonce32)
             .and_then(|()| self.rng.fill(&mut raw_id))
             .map_err(|_| {
                 ApiHttpError::edge(
@@ -99,15 +144,31 @@ impl WebAuthnManager {
             })?;
 
         let challenge_id = format!("wa_{}", hex::encode(raw_id));
-        let challenge_b64u = B64U.encode(raw_chal);
         let rp_id = effective_rp_id(cfg);
+        let expected_origin = cfg.public_origin.clone();
+        let brain_spki_sha256 = derive_brain_spki_sha256(cfg);
+        let exp_ns = current_unix_ns().saturating_add(CHALLENGE_TTL.as_nanos() as u64);
+        let bound_digest = compute_bound_challenge_bytes(
+            &brain_spki_sha256,
+            &rp_id,
+            &expected_origin,
+            kind,
+            user_id.as_deref(),
+            normalized_action_digest.as_deref(),
+            &nonce32,
+            exp_ns,
+        );
+        let challenge_b64u = B64U.encode(bound_digest);
         let pending = PendingChallenge {
             kind,
             challenge_b64u,
             rp_id,
-            expected_origin: cfg.raw.public_origin.clone(),
+            expected_origin,
             user_id,
-            action_digest,
+            action_digest: normalized_action_digest,
+            brain_spki_sha256,
+            nonce32,
+            exp_ns,
             created_at: Instant::now(),
         };
 
@@ -126,6 +187,63 @@ impl WebAuthnManager {
         }
         g.entries.insert(challenge_id.clone(), pending.clone());
         Ok((challenge_id, pending))
+    }
+
+    /// Quarantine/revoke a credential locally on `signCount` rollback and record an audit entry.
+    pub fn record_sign_count_rollback(
+        &self,
+        cred_id_sha256: &str,
+        user_id: Option<&str>,
+        ceremony: ChallengeKind,
+        stored_sign_count: u32,
+        presented_sign_count: u32,
+        upstream_revoked: bool,
+    ) -> WebAuthnAuditEvent {
+        let ts_ns = current_unix_ns();
+        let cred_norm = cred_id_sha256.trim().to_ascii_lowercase();
+        let ev = WebAuthnAuditEvent {
+            event: "webauthn_sign_count_rollback",
+            cred_id_sha256: cred_norm.clone(),
+            user_id: user_id.map(ToOwned::to_owned),
+            ceremony,
+            stored_sign_count,
+            presented_sign_count,
+            timestamp_ns: ts_ns,
+            upstream_revoked,
+        };
+        tracing::warn!(
+            target: "wot_web::audit",
+            event = ev.event,
+            cred_id_sha256 = %ev.cred_id_sha256,
+            user_id = ?ev.user_id,
+            ceremony = ev.ceremony.ceremony_label(),
+            stored_sign_count,
+            presented_sign_count,
+            upstream_revoked,
+            "WebAuthn signCount rollback detected; credential revoked and quarantined"
+        );
+        let mut g = self.state.lock().expect("webauthn challenge mutex poisoned");
+        g.revoked_cred_shas.insert(cred_norm);
+        if g.audit_events.len() >= MAX_ROLLBACK_AUDIT_EVENTS {
+            g.audit_events.pop_front();
+        }
+        g.audit_events.push_back(ev.clone());
+        ev
+    }
+
+    /// Check whether `cred_id_sha256` was quarantined due to a prior `signCount` rollback.
+    #[must_use]
+    pub fn is_cred_revoked_locally(&self, cred_id_sha256: &str) -> bool {
+        let norm = cred_id_sha256.trim().to_ascii_lowercase();
+        let g = self.state.lock().expect("webauthn challenge mutex poisoned");
+        g.revoked_cred_shas.contains(&norm)
+    }
+
+    /// Snapshot recorded WebAuthn security audit events (such as `signCount` rollbacks).
+    #[must_use]
+    pub fn audit_events(&self) -> Vec<WebAuthnAuditEvent> {
+        let g = self.state.lock().expect("webauthn challenge mutex poisoned");
+        g.audit_events.iter().cloned().collect()
     }
 
     pub fn consume_challenge(
@@ -186,12 +304,155 @@ pub fn effective_rp_id(cfg: &ValidatedWebConfig) -> String {
     }
 }
 
+/// Derive 32-byte `brain_spki_sha256` from configured `brain_ed25519_pubkey` (X.509 Ed25519 SPKI DER)
+/// or deterministic local socket/origin domain binding when connected over local IPC.
+#[must_use]
+pub fn derive_brain_spki_sha256(cfg: &ValidatedWebConfig) -> [u8; 32] {
+    let raw = cfg.raw.upstream.brain_ed25519_pubkey.trim();
+    if !raw.is_empty() {
+        let decoded = if raw.len() == 64 {
+            hex::decode(raw).ok()
+        } else {
+            B64.decode(raw).ok()
+        };
+        if let Some(bytes) = decoded
+            && bytes.len() == 32
+        {
+            let mut spki = Vec::with_capacity(ED25519_SPKI_DER_PREFIX.len() + 32);
+            spki.extend_from_slice(&ED25519_SPKI_DER_PREFIX);
+            spki.extend_from_slice(&bytes);
+            return Sha256::digest(&spki).into();
+        }
+    }
+    let mut h = Sha256::new();
+    h.update(b"wot-webauthn-local-spki-v1\0");
+    if let Some(sock) = cfg
+        .raw
+        .upstream
+        .wotd_unix_socket
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        h.update(sock.as_bytes());
+    } else {
+        h.update(cfg.public_origin.as_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Deterministically encode `SHA256(CBOR(["wot-webauthn-v1", brain_spki_sha256, rp_id, origin, ceremony, user_id, action_hash_opt, nonce32, exp_ns]))`
+/// per `WOT_WEB_FORGE_SPEC.md` §2.2.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_bound_challenge_bytes(
+    brain_spki_sha256: &[u8; 32],
+    rp_id: &str,
+    origin: &str,
+    kind: ChallengeKind,
+    user_id: Option<&str>,
+    action_digest: Option<&str>,
+    nonce32: &[u8; 32],
+    exp_ns: u64,
+) -> [u8; 32] {
+    let mut cbor = Vec::with_capacity(224);
+    cbor_encode_head(&mut cbor, 4, 9); // 9-element CBOR array
+    cbor_encode_tstr(&mut cbor, "wot-webauthn-v1");
+    cbor_encode_bstr(&mut cbor, brain_spki_sha256);
+    cbor_encode_tstr(&mut cbor, rp_id);
+    cbor_encode_tstr(&mut cbor, origin);
+    cbor_encode_tstr(&mut cbor, kind.ceremony_label());
+    match user_id {
+        Some(u) => cbor_encode_tstr(&mut cbor, u),
+        None => cbor.push(0xf6), // CBOR null
+    }
+    match action_digest {
+        Some(a) => cbor_encode_tstr(&mut cbor, a),
+        None => cbor.push(0xf6), // CBOR null
+    }
+    cbor_encode_bstr(&mut cbor, nonce32);
+    cbor_encode_head(&mut cbor, 0, exp_ns);
+    Sha256::digest(&cbor).into()
+}
+
+fn cbor_encode_head(out: &mut Vec<u8>, major: u8, val: u64) {
+    let m = major << 5;
+    if val < 24 {
+        out.push(m | (val as u8));
+    } else if val <= 0xff {
+        out.push(m | 24);
+        out.push(val as u8);
+    } else if val <= 0xffff {
+        out.push(m | 25);
+        out.extend_from_slice(&(val as u16).to_be_bytes());
+    } else if val <= 0xffff_ffff {
+        out.push(m | 26);
+        out.extend_from_slice(&(val as u32).to_be_bytes());
+    } else {
+        out.push(m | 27);
+        out.extend_from_slice(&val.to_be_bytes());
+    }
+}
+
+fn cbor_encode_bstr(out: &mut Vec<u8>, bytes: &[u8]) {
+    cbor_encode_head(out, 2, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+fn cbor_encode_tstr(out: &mut Vec<u8>, s: &str) {
+    cbor_encode_head(out, 3, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn current_unix_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
 /// Compute canonical action binding digest `sha256:<hex>` for step-up challenges.
 #[must_use]
 pub fn compute_action_digest(action: &serde_json::Value) -> String {
-    let canonical = serde_json::to_vec(action).unwrap_or_default();
+    let mut canonical = Vec::new();
+    write_canonical_json(action, &mut canonical);
     let digest = Sha256::digest(&canonical);
     format!("sha256:{}", hex::encode(digest))
+}
+
+fn write_canonical_json(val: &serde_json::Value, out: &mut Vec<u8>) {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(kb) = serde_json::to_vec(k) {
+                    out.extend_from_slice(&kb);
+                }
+                out.push(b':');
+                write_canonical_json(&map[k], out);
+            }
+            out.push(b'}');
+        }
+        serde_json::Value::Array(arr) => {
+            out.push(b'[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json(item, out);
+            }
+            out.push(b']');
+        }
+        _ => {
+            if let Ok(bytes) = serde_json::to_vec(val) {
+                out.extend_from_slice(&bytes);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +461,8 @@ struct ClientDataJson {
     typ: String,
     challenge: String,
     origin: String,
+    #[serde(rename = "crossOrigin", default)]
+    cross_origin: Option<bool>,
 }
 
 /// Parsed authenticatorData fields.
@@ -283,13 +546,50 @@ fn verify_client_data(
             format!("Expected WebAuthn ceremony `{expected_type}`, got `{}`.", parsed.typ),
         ));
     }
-    if parsed.challenge != chal.challenge_b64u {
+    if parsed.cross_origin == Some(true) {
+        return Err(ApiHttpError::from_wire(
+            WireErrorCode::Unauthenticated,
+            "Cross-origin WebAuthn ceremonies are forbidden.",
+        ));
+    }
+    if chal.kind == ChallengeKind::StepUp
+        && chal
+            .action_digest
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(ApiHttpError::from_wire(
+            WireErrorCode::HardwareKeyRequired,
+            "Step-up challenge is missing bound action_digest.",
+        ));
+    }
+    if current_unix_ns() > chal.exp_ns {
+        return Err(ApiHttpError::edge(
+            StatusCode::UNAUTHORIZED,
+            "challenge_expired",
+            "WebAuthn challenge has expired.",
+            false,
+            "restart_webauthn",
+        ));
+    }
+    let expected_bound = B64U.encode(compute_bound_challenge_bytes(
+        &chal.brain_spki_sha256,
+        &chal.rp_id,
+        &chal.expected_origin,
+        chal.kind,
+        chal.user_id.as_deref(),
+        chal.action_digest.as_deref(),
+        &chal.nonce32,
+        chal.exp_ns,
+    ));
+    if chal.challenge_b64u != expected_bound || parsed.challenge != expected_bound {
         return Err(ApiHttpError::from_wire(
             WireErrorCode::Unauthenticated,
             "WebAuthn challenge mismatch.",
         ));
     }
-    if parsed.origin != chal.expected_origin {
+    if parsed.origin.trim_end_matches('/') != chal.expected_origin.trim_end_matches('/') {
         return Err(ApiHttpError::from_wire(
             WireErrorCode::Unauthenticated,
             format!(
@@ -469,6 +769,27 @@ pub fn verify_registration(
     })
 }
 
+/// Failure reason from [`verify_assertion_detailed`], distinguishing cryptographically
+/// authenticated `signCount` rollback (clone detection) from other assertion failures.
+#[derive(Debug, Clone)]
+pub enum AssertionVerifyFailure {
+    SignCountRollback {
+        stored_sign_count: u32,
+        presented_sign_count: u32,
+        err: ApiHttpError,
+    },
+    Rejected(ApiHttpError),
+}
+
+impl AssertionVerifyFailure {
+    #[must_use]
+    pub fn into_http_error(self) -> ApiHttpError {
+        match self {
+            Self::SignCountRollback { err, .. } | Self::Rejected(err) => err,
+        }
+    }
+}
+
 /// Verify WebAuthn assertion (`authenticatorData` + `clientDataJSON` + `signature`),
 /// enforcing monotonic `signCount` rollback protection and optional `BE=0` hardware-only policy.
 #[allow(clippy::too_many_arguments)]
@@ -482,32 +803,65 @@ pub fn verify_assertion(
     enforce_hardware_be0: bool,
     chal: &PendingChallenge,
 ) -> Result<VerifiedAssertion, ApiHttpError> {
-    verify_client_data(client_data_bytes, "webauthn.get", chal)?;
-    let parsed = verify_auth_data_common(auth_data_bytes, &chal.rp_id, false)?;
+    verify_assertion_detailed(
+        auth_data_bytes,
+        client_data_bytes,
+        signature_bytes,
+        cose_pubkey_bytes,
+        stored_sign_count,
+        stored_backup_eligible,
+        enforce_hardware_be0,
+        chal,
+    )
+    .map_err(AssertionVerifyFailure::into_http_error)
+}
+
+/// Verify WebAuthn assertion returning [`AssertionVerifyFailure::SignCountRollback`] when
+/// a valid cryptographic signature presents a rolled-back `signCount`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_assertion_detailed(
+    auth_data_bytes: &[u8],
+    client_data_bytes: &[u8],
+    signature_bytes: &[u8],
+    cose_pubkey_bytes: &[u8],
+    stored_sign_count: u32,
+    stored_backup_eligible: bool,
+    enforce_hardware_be0: bool,
+    chal: &PendingChallenge,
+) -> Result<VerifiedAssertion, AssertionVerifyFailure> {
+    verify_client_data(client_data_bytes, "webauthn.get", chal)
+        .map_err(AssertionVerifyFailure::Rejected)?;
+    let parsed = verify_auth_data_common(auth_data_bytes, &chal.rp_id, false)
+        .map_err(AssertionVerifyFailure::Rejected)?;
 
     let client_hash: [u8; 32] = Sha256::digest(client_data_bytes).into();
     let mut signed_msg = Vec::with_capacity(auth_data_bytes.len() + 32);
     signed_msg.extend_from_slice(auth_data_bytes);
     signed_msg.extend_from_slice(&client_hash);
-    verify_cose_signature(cose_pubkey_bytes, &signed_msg, signature_bytes)?;
+    verify_cose_signature(cose_pubkey_bytes, &signed_msg, signature_bytes)
+        .map_err(AssertionVerifyFailure::Rejected)?;
 
     if stored_sign_count > 0 && parsed.sign_count <= stored_sign_count {
-        return Err(ApiHttpError::from_wire(
-            WireErrorCode::Unauthenticated,
-            format!(
-                "WebAuthn signCount rollback detected (new {} <= stored {}).",
-                parsed.sign_count, stored_sign_count
+        return Err(AssertionVerifyFailure::SignCountRollback {
+            stored_sign_count,
+            presented_sign_count: parsed.sign_count,
+            err: ApiHttpError::from_wire(
+                WireErrorCode::Unauthenticated,
+                format!(
+                    "WebAuthn signCount rollback detected (new {} <= stored {}); credential revoked.",
+                    parsed.sign_count, stored_sign_count
+                ),
             ),
-        ));
+        });
     }
 
     let backup_eligible = (parsed.flags & FLAG_BE) != 0;
     let backup_state = (parsed.flags & FLAG_BS) != 0;
     if enforce_hardware_be0 && (backup_eligible || stored_backup_eligible) {
-        return Err(ApiHttpError::from_wire(
+        return Err(AssertionVerifyFailure::Rejected(ApiHttpError::from_wire(
             WireErrorCode::HardwareKeyRequired,
             "Synced passkeys (BE=1) are disallowed for owner/purge actions; use a hardware-bound key (BE=0).",
-        ));
+        )));
     }
 
     let mut hw_flags = 0u8;

@@ -1,6 +1,6 @@
 import type { SseEventName } from "./api/client.ts";
 import { WotRpcClient, type WebSessionInfo } from "./api/rpcClient.ts";
-import { WotSseClient } from "./api/sseClient.ts";
+import { CANONICAL_SSE_EVENTS, WotSseClient } from "./api/sseClient.ts";
 import { renderAuthRedeemView } from "./views/authView.ts";
 import { renderChangesView, revsetForFilterChip, type ChangeFilterChip } from "./views/changesView.ts";
 import { renderCodeView, type CodeViewState } from "./views/codeView.ts";
@@ -12,22 +12,7 @@ import { performPasskeyRegistration } from "./views/webauthnSheet.ts";
 
 type NavTab = "code" | "changes" | "train" | "issues" | "discussions";
 
-const SUBSCRIBED_EVENTS: SseEventName[] = [
-  "main_advanced",
-  "change_updated",
-  "check_finished",
-  "workspace_conflict",
-  "review_comment",
-  "handoff",
-  "issue_created",
-  "issue_updated",
-  "issue_commented",
-  "discussion_created",
-  "discussion_commented",
-  "attachment_purged",
-  "purge_epoch_advanced",
-  "resync_required",
-];
+export const SUBSCRIBED_EVENTS: SseEventName[] = [...CANONICAL_SSE_EVENTS];
 
 export class WotForgeApp {
   private readonly root: HTMLElement;
@@ -64,7 +49,7 @@ export class WotForgeApp {
       this.repo,
       SUBSCRIBED_EVENTS,
       (ev) => {
-        if (ev.event === "main_advanced" && typeof ev.payload.main_seq === "number") {
+        if (ev.event === "change_landed" && typeof ev.payload.main_seq === "number") {
           this.mainSeq = ev.payload.main_seq;
         }
         void this.renderContentOnly();

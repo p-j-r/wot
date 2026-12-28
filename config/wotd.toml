@@ -1,5 +1,8 @@
 [server]
 api_socket_path = "/var/run/wotd/api.sock"
+# Local read/stream plane socket bound by `wot-engine` (set to "disabled" to turn off;
+# Windows defaults to `\\.\pipe\wot-engine-read-<sha256_prefix>` when unset).
+read_sock_path = "/var/lib/wotd/wot-engine-read.sock"
 listen_tls_addr = "0.0.0.0:9443"
 brain_ed25519_key_path = "/etc/wotd/brain.key"
 data_dir = "/var/lib/wotd"

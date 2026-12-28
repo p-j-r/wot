@@ -1,7 +1,17 @@
+# Example Wot Compute Node configuration (`wot-node --config config/node.toml`).
+#
+# Customize paths for your target OS before starting `wot-node`:
+#   - Linux/macOS: `/etc/wot-node/*`, `/var/lib/wot-node/*`, `/var/run/wot-node/sccache.sock`
+#   - Windows:     `C:\ProgramData\wot-node\*` and `\\.\pipe\wot-node-sccache`
+# Pair the machine's Ed25519 `device_key_path` public key on `wotd` via `wot admin machine pair`
+# and pin `wotd`'s Ed25519 public key in `brain_ed25519_pubkey` below.
+
 [node]
 machine_id = "worker-linux-01"
 brain_addr = "127.0.0.1:9443"
-brain_ed25519_pubkey = ""
+# REQUIRED before starting `wot-node`: 64-char hex or base64 32-byte Ed25519 public key of `wotd`.
+# (`wot-node` fails closed on startup until `brain_ed25519_pubkey` is configured.)
+# brain_ed25519_pubkey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 device_key_path = "/etc/wot-node/node.key"
 exec_signing_key_path = "/etc/wot-node/exec.key"
 staging_dir = "/var/lib/wot-node/staging"
@@ -12,4 +22,5 @@ cache_max_bytes = 21474836480
 workspace_soft_bytes = 4294967296
 workspace_hard_bytes = 17179869184
 quota_poll_ms = 1000
-real_git_bin = "/usr/bin/git"
+# Optional path to host `git` binary (defaults automatically to `/usr/bin/git` on Unix and `git.exe` on Windows).
+# real_git_bin = "/usr/bin/git"

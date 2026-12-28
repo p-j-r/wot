@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { createPrivateKey, createPublicKey, generateKeyPairSync, sign } from "node:crypto";
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { blake3Hex } from "./blake3.mjs";
 
 const MIME_BY_EXT = {
@@ -84,7 +85,18 @@ export function signDistDirectory(distDir, pemPrivateKey = process.env.WOT_WEB_M
   return { manifest, pubKeyHex, payload };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+export function isCliEntrypoint(importMetaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  try {
+    if (importMetaUrl === pathToFileURL(resolve(argv1)).href) return true;
+    if (importMetaUrl === pathToFileURL(argv1).href) return true;
+    return importMetaUrl === pathToFileURL(realpathSync(argv1)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isCliEntrypoint(import.meta.url, process.argv[1])) {
   const distDir = process.argv[2] ?? join(process.cwd(), "dist");
   const res = signDistDirectory(distDir);
   console.log(`Signed ${Object.keys(res.manifest.assets).length} assets (pubkey: ${res.pubKeyHex})`);

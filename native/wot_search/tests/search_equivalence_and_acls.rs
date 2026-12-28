@@ -930,3 +930,155 @@ fn bounded_search_caps_limit_truncates_lines_and_early_stops() {
     assert!(long_out.hits[0].line_text.len() <= MAX_LINE_TEXT_BYTES + 3);
     assert!(long_out.hits[0].line_text.ends_with("..."));
 }
+
+#[test]
+fn extended_path_globs_support_char_classes_braces_and_bounded_limits() {
+    use wot_search::search_bounded;
+
+    let dir = tempdir().unwrap();
+    let store = LooseStore::open(dir.path()).unwrap();
+    let repo = "glob-repo";
+
+    let mut files = BTreeMap::new();
+    files.insert("Cargo.toml".into(), b"GLOB_NEEDLE root manifest\n".to_vec());
+    files.insert("src/alpha.rs".into(), b"GLOB_NEEDLE alpha\n".to_vec());
+    files.insert("src/beta.rs".into(), b"GLOB_NEEDLE beta\n".to_vec());
+    files.insert("src/9num.rs".into(), b"GLOB_NEEDLE digit\n".to_vec());
+    files.insert(
+        "crates/core/src/mod_a.rs".into(),
+        b"GLOB_NEEDLE core mod_a\n".to_vec(),
+    );
+    files.insert(
+        "crates/core/Cargo.toml".into(),
+        b"GLOB_NEEDLE core toml\n".to_vec(),
+    );
+    files.insert(
+        "crates/web/src/view.ts".into(),
+        b"GLOB_NEEDLE web ts\n".to_vec(),
+    );
+
+    let tree_id = write_tree_from_map(&store, &files);
+    let rev_id = commit_revision(&store, tree_id, vec![], ChangeId::new_v7(), "glob seed");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 1).unwrap();
+    wot_search::index_main_landing(&store, repo, 1, rev_id, None, &tree_id).unwrap();
+
+    let mut acls = AclRules::default();
+    acls.add_rule(repo, "", ["*"], ["*"]);
+
+    // 1. Character class `[a-z]`: matches `src/alpha.rs` and `src/beta.rs`, excluding `src/9num.rs`.
+    let cc = search_bounded(
+        &store,
+        &acls,
+        "alice",
+        repo,
+        "GLOB_NEEDLE",
+        &AtSelector::Main(1),
+        Some(&["src/[a-z]*.rs".to_owned()]),
+        Some(10),
+        None,
+    )
+    .unwrap();
+    let cc_paths: Vec<&str> = cc.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(cc_paths, vec!["src/alpha.rs", "src/beta.rs"]);
+
+    // 2. Brace alternation `{rs,toml}` + `**/`: matches all `.rs` and `.toml` files across depths, excluding `.ts`.
+    let braces = search_bounded(
+        &store,
+        &acls,
+        "alice",
+        repo,
+        "GLOB_NEEDLE",
+        &AtSelector::Main(1),
+        Some(&["**/*.{rs,toml}".to_owned()]),
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert_eq!(braces.total_hits, 6);
+    assert!(braces.hits.iter().all(|h| !h.path.ends_with(".ts")));
+
+    // 3. Nested brace + char-class glob with bounded `limit = 1` early-stops cleanly inside `wot_search`.
+    let nested_bounded = search_bounded(
+        &store,
+        &acls,
+        "alice",
+        repo,
+        "GLOB_NEEDLE",
+        &AtSelector::Main(1),
+        Some(&["{src/[a-z]*.rs,crates/core/**/*.{rs,toml}}".to_owned()]),
+        Some(2),
+        None,
+    )
+    .unwrap();
+    assert_eq!(nested_bounded.hits.len(), 2);
+    assert!(nested_bounded.truncated);
+}
+
+#[test]
+fn index_main_seq_prunes_retained_checkpoints_to_four() {
+    use wot_search::{
+        MAX_RETAINED_CHECKPOINTS, SUBKEY_DELTA_PREFIX, diff_trees_for_search, index_main_seq,
+        read_checkpoint_meta, read_retained_checkpoint_history, search_bounded, trigram_key,
+    };
+    use wot_store::{KvPartition, StoreBackend, WriteBatch};
+
+    let dir = tempdir().unwrap();
+    let store = LooseStore::open(dir.path()).unwrap();
+    let repo = "ckpt-prune-repo";
+
+    let mut batch = WriteBatch::new();
+    let mut prev_tree: Option<wot_proto::ObjectId> = None;
+    let mut prev_rev: Option<wot_proto::ObjectId> = None;
+
+    // Stage 505 landings in a single WriteBatch (exercising both in-batch and checkpoint history pruning).
+    for seq in 1..=505u64 {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "tracked.rs".to_owned(),
+            format!("pub fn step_{seq}() {{ /* CKPT_COMMON_TOKEN */ }}\n").into_bytes(),
+        );
+        let tree_id = write_tree_from_map(&store, &files);
+        let parents = prev_rev.into_iter().collect();
+        let rev_id = commit_revision(&store, tree_id, parents, ChangeId::new_v7(), "step");
+        put_main_seq_entry(&store, repo, seq, &rev_id, &tree_id, seq as i64).unwrap();
+
+        let diff = diff_trees_for_search(&store, prev_tree.as_ref(), &tree_id).unwrap();
+        index_main_seq(&store, &mut batch, repo, seq, rev_id, &tree_id, &diff).unwrap();
+        prev_tree = Some(tree_id);
+        prev_rev = Some(rev_id);
+    }
+    store.kv_write_batch(batch).unwrap();
+
+    let history = read_retained_checkpoint_history(&store, repo).unwrap();
+    assert_eq!(history.len(), MAX_RETAINED_CHECKPOINTS);
+    let retained_seqs: Vec<u64> = history.iter().map(|m| m.checkpoint_seq).collect();
+    assert_eq!(retained_seqs, vec![200, 300, 400, 500]);
+
+    let latest = read_checkpoint_meta(&store, repo).unwrap().unwrap();
+    assert_eq!(latest.checkpoint_seq, 500);
+
+    let deltas = store
+        .kv_prefix_scan(
+            KvPartition::Derived,
+            &trigram_key(repo, &[SUBKEY_DELTA_PREFIX]),
+        )
+        .unwrap();
+    assert_eq!(deltas.len(), 5);
+
+    let mut acls = AclRules::default();
+    acls.add_rule(repo, "", ["*"], ["*"]);
+    let hit = search_bounded(
+        &store,
+        &acls,
+        "alice",
+        repo,
+        "step_505",
+        &AtSelector::Main(505),
+        None,
+        Some(10),
+        None,
+    )
+    .unwrap();
+    assert!(hit.used_trigram_index);
+    assert_eq!(hit.hits.len(), 1);
+}

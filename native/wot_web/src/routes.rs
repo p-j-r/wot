@@ -2,14 +2,16 @@
 //! streaming blobs (`<= 1 MiB` chunks), and fail-closed CSRF/Origin/ACL checks.
 
 use std::convert::Infallible;
-use std::net::SocketAddr;
+use std::io::{Read as _, Write as _};
+use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64U;
 use bytes::Bytes;
-use http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, VARY};
+use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, ORIGIN, VARY};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body::Frame as BodyFrame;
 use http_body_util::{BodyExt, StreamBody};
@@ -18,32 +20,35 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
+use uuid::Uuid;
 use wot_model::{validate_repo_id, validate_repo_path};
 use wot_proto::schema::{
     RpcChannel, build_api_schema_ir, find_op_spec, generate_json_schema, validate_batch_plan,
+    validate_field_mask,
 };
 use wot_proto::{AtSelector, BatchReadItem, ObjectId, WireErrorCode};
 
 use crate::config::ValidatedWebConfig;
-use crate::etag::{BlobAuthzState, EtagDecision, evaluate_conditional_blob};
+use crate::etag::{BlobAuthzState, EpochTombWatchCache, EtagDecision, evaluate_conditional_blob};
 use crate::rate_limit::RateLimiter;
 use crate::security::{
-    ApiHttpError, AuthChannel, ExtractedAuth, HttpBoxBody, apply_common_security_headers,
-    apply_sandbox_blob_headers, check_host_header, enforce_binary_mutation_guards,
-    enforce_json_mutation_guards, extract_auth, format_session_cookie, full_box_body,
-    json_error_response, json_ok_response, read_bounded_body, resolve_client_ip,
-    set_cookie_header, sniff_mime_and_disposition,
+    ApiHttpError, AuthChannel, ExtractedAuth, HttpBoxBody, SessionLifecycleTracker,
+    apply_common_security_headers, apply_sandbox_blob_headers_with_origin, check_host_header,
+    enforce_binary_mutation_guards, enforce_json_mutation_guards, enforce_same_origin_headers,
+    extract_auth, format_session_cookie, full_box_body, json_error_response, json_ok_response,
+    read_bounded_body, resolve_client_ip, set_cookie_header, sniff_mime_and_disposition,
 };
 use crate::sse::{handle_events_sse, simple_percent_decode};
 use crate::static_assets::StaticAssetStore;
 use crate::upstream::UpstreamGateway;
 use crate::webauthn::{
-    ChallengeKind, WebAuthnManager, compute_action_digest, decode_b64u_or_b64, effective_rp_id,
-    verify_assertion, verify_registration,
+    AssertionVerifyFailure, ChallengeKind, WebAuthnManager, compute_action_digest,
+    decode_b64u_or_b64, effective_rp_id, verify_assertion_detailed, verify_registration,
 };
 
 const DEFAULT_BLOB_CHUNK_BYTES: usize = 1024 * 1024;
 const INLINE_ATTACHMENT_STAGE_THRESHOLD: usize = 2 * 1024 * 1024;
+const SMALL_UPLOAD_MEM_CAP: usize = 256 * 1024;
 const MAX_AUTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_BATCH_REPLY_BYTES: usize = 4 * 1024 * 1024;
 const BATCH_DEADLINE: Duration = Duration::from_secs(10);
@@ -56,6 +61,8 @@ pub struct WebGatewayState {
     pub cfg: ValidatedWebConfig,
     pub upstream: Arc<dyn UpstreamGateway>,
     pub limiter: RateLimiter,
+    pub session_tracker: SessionLifecycleTracker,
+    pub epoch_watch: EpochTombWatchCache,
     pub static_assets: Option<StaticAssetStore>,
     pub webauthn: WebAuthnManager,
     pub s3_media: Option<Arc<S3MediaService>>,
@@ -72,6 +79,8 @@ impl WebGatewayState {
         static_assets: Option<StaticAssetStore>,
     ) -> Self {
         let limiter = RateLimiter::new(cfg.raw.rate_limit.clone(), cfg.raw.max_sse_per_user);
+        let session_tracker = SessionLifecycleTracker::from_auth_config(&cfg.raw.auth);
+        let epoch_watch = EpochTombWatchCache::new();
         let schema_bytes = serde_json::to_vec(&generate_json_schema())
             .map(Bytes::from)
             .unwrap_or_else(|_| Bytes::from_static(b"{}"));
@@ -79,6 +88,8 @@ impl WebGatewayState {
             cfg,
             upstream,
             limiter,
+            session_tracker,
+            epoch_watch,
             static_assets,
             webauthn: WebAuthnManager::new(),
             s3_media: None,
@@ -103,6 +114,8 @@ struct RpcHttpEnvelope {
     op: String,
     #[serde(default)]
     args: Value,
+    #[serde(default)]
+    fields: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,7 +238,11 @@ async fn handle_inner(
                 "web_login_redeem",
                 None,
                 None,
-                json!({ "code": parsed.code }),
+                json!({
+                    "code": parsed.code,
+                    "ttl_secs": state.cfg.raw.auth.session_ttl_secs,
+                    "max_sessions_per_user": state.cfg.raw.auth.max_sessions_per_user,
+                }),
             )
             .await?;
 
@@ -239,9 +256,16 @@ async fn handle_inner(
                 )
             })?;
         let csrf = redeemed.get("csrf_token").cloned().unwrap_or(Value::String(String::new()));
-        let expires_ns = redeemed.get("expires_ns").cloned().unwrap_or(json!(0));
+        let expires_ns = clamp_session_expires_ns(
+            redeemed.get("expires_ns").and_then(Value::as_i64),
+            state.cfg.raw.auth.session_ttl_secs,
+        );
         let hw_flags = redeemed.get("hw_flags").cloned().unwrap_or(json!(0));
         let user = redeemed.get("user").cloned().unwrap_or(json!({}));
+        state.session_tracker.register_minted(
+            sess_tok,
+            user.get("user_id").and_then(Value::as_str),
+        );
 
         // Session token lives strictly inside HttpOnly cookie; NEVER return it in JSON body.
         let mut resp = json_ok_response(
@@ -265,20 +289,30 @@ async fn handle_inner(
     if method == Method::GET && path == "/api/v1/auth/me" {
         check_host_header(&headers, &uri, &state.cfg)?;
         state.limiter.check_ip_unauth(client_ip)?;
-        let auth = require_auth(&headers, &state.cfg)?;
+        let auth = require_auth(&headers, state)?;
         let me = state
             .upstream
             .call_control("auth_me", Some(auth.channel), Some(&auth.token), json!({}))
             .await?;
+        if auth.channel == AuthChannel::Web
+            && let Some(uid) = me
+                .get("user")
+                .and_then(|u| u.get("user_id"))
+                .and_then(Value::as_str)
+        {
+            state.session_tracker.bind_user(&auth.token, uid);
+            state.session_tracker.validate_and_touch(&auth.token)?;
+        }
         return Ok(json_ok_response(StatusCode::OK, &me));
     }
 
     if method == Method::POST && (path == "/api/v1/auth/logout" || path == "/api/v1/auth/logout_all") {
         state.limiter.check_ip_auth(client_ip)?;
-        let auth = require_auth(&headers, &state.cfg)?;
+        let auth = require_auth(&headers, state)?;
         enforce_json_mutation_guards(&headers, &uri, &state.cfg, Some(&auth), true)?;
         let _ = read_bounded_body(body, MAX_AUTH_BODY_BYTES).await?;
-        let op = if path.ends_with("logout_all") {
+        let is_all = path.ends_with("logout_all");
+        let op = if is_all {
             "web_logout_all"
         } else {
             "web_logout"
@@ -287,6 +321,13 @@ async fn handle_inner(
             .upstream
             .call_control(op, Some(auth.channel), Some(&auth.token), json!({}))
             .await?;
+        if auth.channel == AuthChannel::Web {
+            if is_all {
+                state.session_tracker.revoke_all_for_token(&auth.token);
+            } else {
+                state.session_tracker.revoke_token(&auth.token);
+            }
+        }
         let mut resp = json_ok_response(StatusCode::OK, &out);
         let cleared = format_session_cookie(&state.cfg, "", 0);
         set_cookie_header(resp.headers_mut(), &cleared);
@@ -294,8 +335,12 @@ async fn handle_inner(
     }
 
     if method == Method::POST && path == "/api/v1/rpc" {
-        let auth = require_auth(&headers, &state.cfg)?;
-        enforce_json_mutation_guards(&headers, &uri, &state.cfg, Some(&auth), true)?;
+        let opt_auth = extract_and_validate_optional_auth(&headers, client_ip, state)?;
+        if let Some(ref auth) = opt_auth {
+            enforce_json_mutation_guards(&headers, &uri, &state.cfg, Some(auth), true)?;
+        } else {
+            enforce_anonymous_json_read_guards(&headers, &uri, &state.cfg)?;
+        }
         let bytes = read_bounded_body(body, state.cfg.raw.max_rpc_body_bytes).await?;
         let env: RpcHttpEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
             ApiHttpError::edge(
@@ -336,14 +381,40 @@ async fn handle_inner(
                 format!("Operation `{op_name}` is restricted to internal/CLI channels."),
             ));
         }
+        if opt_auth.is_none() && (spec.mutating || spec.requires_user_session) {
+            return Err(ApiHttpError::from_wire(
+                WireErrorCode::Unauthenticated,
+                format!("Authentication required for operation `{op_name}`."),
+            ));
+        }
+
+        let projected_fields = validate_field_mask(spec, env.fields.as_deref()).map_err(|msg| {
+            ApiHttpError::edge(
+                StatusCode::BAD_REQUEST,
+                "path_invalid",
+                msg,
+                false,
+                "fix_field_mask",
+            )
+        })?;
 
         let cost = spec.batch_cost.unwrap_or(5);
-        state.limiter.check_user_rpc_weighted(&auth.token, cost)?;
+        if let Some(ref auth) = opt_auth {
+            state.limiter.check_user_rpc_weighted(&auth.token, cost)?;
+        }
 
-        let data = state
+        let mut data = state
             .upstream
-            .call_control(op_name, Some(auth.channel), Some(&auth.token), env.args)
+            .call_control(
+                op_name,
+                opt_auth.as_ref().map(|a| a.channel),
+                opt_auth.as_ref().map(|a| a.token.as_str()),
+                env.args,
+            )
             .await?;
+        if env.fields.is_some() {
+            apply_field_projection(&mut data, &projected_fields);
+        }
 
         let reply_json = json!({
             "v": 1,
@@ -365,8 +436,12 @@ async fn handle_inner(
     }
 
     if method == Method::POST && path == "/api/v1/batch" {
-        let auth = require_auth(&headers, &state.cfg)?;
-        enforce_json_mutation_guards(&headers, &uri, &state.cfg, Some(&auth), true)?;
+        let opt_auth = extract_and_validate_optional_auth(&headers, client_ip, state)?;
+        if let Some(ref auth) = opt_auth {
+            enforce_json_mutation_guards(&headers, &uri, &state.cfg, Some(auth), true)?;
+        } else {
+            enforce_anonymous_json_read_guards(&headers, &uri, &state.cfg)?;
+        }
         let bytes = read_bounded_body(body, state.cfg.raw.max_rpc_body_bytes).await?;
         let env: BatchHttpEnvelope = serde_json::from_slice(&bytes).map_err(|e| {
             ApiHttpError::edge(
@@ -455,13 +530,31 @@ async fn handle_inner(
                 "split_batch",
             ));
         }
-        state
-            .limiter
-            .check_user_rpc_weighted(&auth.token, total_cost)?;
+        if let Some(ref auth) = opt_auth {
+            state
+                .limiter
+                .check_user_rpc_weighted(&auth.token, total_cost)?;
+        }
 
+        let item_projections: Vec<(String, Option<Vec<String>>)> = env
+            .ops
+            .iter()
+            .map(|item| {
+                let mask = item.fields.as_deref().and_then(|req_fields| {
+                    find_op_spec(&ir, &item.method)
+                        .and_then(|spec| validate_field_mask(spec, Some(req_fields)).ok())
+                });
+                (item.id.clone(), mask)
+            })
+            .collect();
+
+        let (batch_channel, batch_token) = match opt_auth.as_ref() {
+            Some(a) => (a.channel, a.token.as_str()),
+            None => (AuthChannel::WebBearer, ""),
+        };
         let batch_fut = state
             .upstream
-            .call_read_batch(auth.channel, &auth.token, env.ops);
+            .call_read_batch(batch_channel, batch_token, env.ops);
         let data = match tokio::time::timeout(BATCH_DEADLINE, batch_fut).await {
             Ok(res) => res?,
             Err(_) => {
@@ -475,10 +568,11 @@ async fn handle_inner(
             }
         };
 
-        let results = data
+        let mut results = data
             .get("results")
             .cloned()
             .unwrap_or_else(|| data.clone());
+        apply_batch_results_projection(&mut results, &item_projections);
         let reply_json = json!({
             "v": 1,
             "results": results,
@@ -502,6 +596,8 @@ async fn handle_inner(
             &uri,
             &state.cfg,
             &state.limiter,
+            &state.session_tracker,
+            state.epoch_watch.clone(),
             Arc::clone(&state.upstream),
             state.sse_poll_interval,
         )
@@ -511,7 +607,7 @@ async fn handle_inner(
     if method == Method::GET
         && let Some(repo_seg) = path.strip_prefix("/api/v1/blobs/")
     {
-        return handle_blob_get(&headers, &uri, repo_seg, state).await;
+        return handle_blob_get(&headers, &uri, client_ip, repo_seg, state).await;
     }
 
     if method == Method::POST && path == "/api/v1/uploads" {
@@ -549,7 +645,7 @@ async fn handle_inner(
         && let Some((repo_seg, id_seg)) = rest.split_once('/')
         && !id_seg.contains('/')
     {
-        return handle_attachment_get(&headers, &uri, repo_seg, id_seg, state).await;
+        return handle_attachment_get(&headers, &uri, client_ip, repo_seg, id_seg, state).await;
     }
 
     if path.starts_with("/api/") {
@@ -563,7 +659,10 @@ async fn handle_inner(
         check_host_header(&headers, &uri, &state.cfg)?;
         state.limiter.check_ip_unauth(client_ip)?;
         if let Some(assets) = &state.static_assets {
-            return Ok(assets.serve_http_path(path));
+            return Ok(assets.serve_http_path_with_sandbox(
+                path,
+                state.cfg.blob_sandbox_origin.as_deref(),
+            ));
         }
     }
 
@@ -573,26 +672,140 @@ async fn handle_inner(
     ))
 }
 
-fn require_auth(headers: &HeaderMap, cfg: &ValidatedWebConfig) -> Result<ExtractedAuth, ApiHttpError> {
-    extract_auth(headers, &cfg.raw.auth.cookie_name, cfg.raw.auth.allow_bearer_header)?.ok_or_else(
-        || {
-            ApiHttpError::from_wire(
-                WireErrorCode::Unauthenticated,
-                "Authentication required.",
-            )
-        },
-    )
+fn require_auth(
+    headers: &HeaderMap,
+    state: &WebGatewayState,
+) -> Result<ExtractedAuth, ApiHttpError> {
+    let auth = extract_auth(
+        headers,
+        &state.cfg.raw.auth.cookie_name,
+        state.cfg.raw.auth.allow_bearer_header,
+    )?
+    .ok_or_else(|| {
+        ApiHttpError::from_wire(WireErrorCode::Unauthenticated, "Authentication required.")
+    })?;
+    if auth.channel == AuthChannel::Web {
+        state.session_tracker.validate_and_touch(&auth.token)?;
+    }
+    Ok(auth)
+}
+
+fn extract_and_validate_optional_auth(
+    headers: &HeaderMap,
+    client_ip: IpAddr,
+    state: &WebGatewayState,
+) -> Result<Option<ExtractedAuth>, ApiHttpError> {
+    let opt = extract_auth(
+        headers,
+        &state.cfg.raw.auth.cookie_name,
+        state.cfg.raw.auth.allow_bearer_header,
+    )?;
+    match opt {
+        Some(auth) => {
+            if auth.channel == AuthChannel::Web {
+                state.session_tracker.validate_and_touch(&auth.token)?;
+            }
+            Ok(Some(auth))
+        }
+        None => {
+            if !state.cfg.raw.auth.allow_anonymous_read {
+                return Err(ApiHttpError::from_wire(
+                    WireErrorCode::Unauthenticated,
+                    "Authentication required.",
+                ));
+            }
+            state.limiter.check_ip_unauth(client_ip)?;
+            Ok(None)
+        }
+    }
+}
+
+fn enforce_anonymous_json_read_guards(
+    headers: &HeaderMap,
+    uri: &Uri,
+    cfg: &ValidatedWebConfig,
+) -> Result<(), ApiHttpError> {
+    check_host_header(headers, uri, cfg)?;
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    if !mime.eq_ignore_ascii_case("application/json") {
+        return Err(ApiHttpError::edge(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Expected Content-Type: application/json.",
+            false,
+            "set_json_content_type",
+        ));
+    }
+    if headers.contains_key(ORIGIN) {
+        enforce_same_origin_headers(headers, cfg)?;
+    }
+    Ok(())
+}
+
+fn clamp_session_expires_ns(upstream_expires_ns: Option<i64>, ttl_secs: u64) -> i64 {
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0i64, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX));
+    let max_ns = now_ns.saturating_add(i64::try_from(ttl_secs).unwrap_or(43_200).saturating_mul(1_000_000_000));
+    match upstream_expires_ns {
+        Some(exp) if exp > 0 => exp.min(max_ns),
+        _ => max_ns,
+    }
+}
+
+fn apply_field_projection(data: &mut Value, allowed_fields: &[String]) {
+    if let Some(obj) = data.as_object_mut() {
+        obj.retain(|k, _| allowed_fields.iter().any(|f| f == k));
+    }
+}
+
+fn apply_batch_results_projection(
+    results: &mut Value,
+    item_projections: &[(String, Option<Vec<String>>)],
+) {
+    let Some(arr) = results.as_array_mut() else {
+        return;
+    };
+    for (idx, entry) in arr.iter_mut().enumerate() {
+        let Some(entry_obj) = entry.as_object_mut() else {
+            continue;
+        };
+        let id_opt = entry_obj.get("id").and_then(Value::as_str);
+        let mask_opt = match id_opt {
+            Some(id) => item_projections
+                .iter()
+                .find(|(pid, _)| pid == id)
+                .and_then(|(_, m)| m.as_ref()),
+            None => item_projections.get(idx).and_then(|(_, m)| m.as_ref()),
+        };
+        if let Some(mask) = mask_opt
+            && let Some(data_val) = entry_obj.get_mut("data")
+        {
+            apply_field_projection(data_val, mask);
+        }
+    }
 }
 
 async fn handle_blob_get(
     headers: &HeaderMap,
     uri: &Uri,
+    client_ip: IpAddr,
     repo_raw: &str,
     state: &Arc<WebGatewayState>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
     check_host_header(headers, uri, &state.cfg)?;
-    let auth = require_auth(headers, &state.cfg)?;
-    state.limiter.check_user_sensitive_read(&auth.token)?;
+    let opt_auth = extract_and_validate_optional_auth(headers, client_ip, state)?;
+    if let Some(ref auth) = opt_auth {
+        state.limiter.check_user_sensitive_read(&auth.token)?;
+    }
+    let (auth_channel, auth_token) = match opt_auth.as_ref() {
+        Some(a) => (a.channel, a.token.clone()),
+        None => (AuthChannel::WebBearer, String::new()),
+    };
 
     let repo = simple_percent_decode(repo_raw);
     if repo.is_empty()
@@ -635,17 +848,23 @@ async fn handle_blob_get(
 
     let stat = state
         .upstream
-        .stat_blob(auth.channel, &auth.token, &repo, &repo_path, &at)
+        .stat_blob(auth_channel, &auth_token, &repo, &repo_path, &at)
         .await?;
+
+    let blob_id_str = stat.id.to_string();
+    let effective_acl_epoch = state.epoch_watch.observe_acl_epoch(stat.acl_epoch);
+    let effective_purge_epoch = state.epoch_watch.observe_purge_epoch(stat.purge_epoch);
+    let is_purged = stat.purged || state.epoch_watch.is_blob_purged(&blob_id_str);
 
     let decision = evaluate_conditional_blob(
         headers,
         &BlobAuthzState {
-            blob_id: stat.id.to_string(),
+            blob_id: blob_id_str,
             acl_allowed: stat.acl_allowed,
-            acl_epoch: stat.acl_epoch,
-            purged: stat.purged,
-            purge_epoch: stat.purge_epoch,
+            acl_epoch: effective_acl_epoch,
+            purged: is_purged,
+            purge_epoch: effective_purge_epoch,
+            acl_domain_hash: stat.acl_domain_hash.clone(),
         },
     )?;
 
@@ -677,8 +896,8 @@ async fn handle_blob_get(
                 state
                     .upstream
                     .stream_blob_chunk(
-                        auth.channel,
-                        &auth.token,
+                        auth_channel,
+                        &auth_token,
                         &repo,
                         stat.id,
                         0,
@@ -702,8 +921,8 @@ async fn handle_blob_get(
                 let _ = tx.send(Ok(BodyFrame::data(first.data))).await;
 
                 let upstream = Arc::clone(&state.upstream);
-                let channel = auth.channel;
-                let token = auth.token.clone();
+                let channel = auth_channel;
+                let token = auth_token;
                 let repo_own = repo.clone();
                 let blob_id = stat.id;
                 let total_len = first.total_len.max(stat.size);
@@ -755,7 +974,12 @@ async fn handle_blob_get(
                 h.insert(ETAG, hv);
             }
             h.insert(VARY, HeaderValue::from_static("Authorization, Cookie"));
-            apply_sandbox_blob_headers(h, &sniffed, &stat.filename);
+            apply_sandbox_blob_headers_with_origin(
+                h,
+                &sniffed,
+                &stat.filename,
+                state.cfg.blob_sandbox_origin.as_deref(),
+            );
             Ok(resp)
         }
     }
@@ -763,9 +987,9 @@ async fn handle_blob_get(
 
 fn require_browser_cookie_auth(
     headers: &HeaderMap,
-    cfg: &ValidatedWebConfig,
+    state: &WebGatewayState,
 ) -> Result<ExtractedAuth, ApiHttpError> {
-    let auth = require_auth(headers, cfg)?;
+    let auth = require_auth(headers, state)?;
     if auth.channel != AuthChannel::Web {
         return Err(ApiHttpError::from_wire(
             WireErrorCode::UserSessionRequired,
@@ -787,7 +1011,7 @@ async fn handle_webauthn_route(
 
     match path {
         "/api/v1/auth/webauthn/register/begin" => {
-            let auth = require_browser_cookie_auth(headers, &state.cfg)?;
+            let auth = require_browser_cookie_auth(headers, state)?;
             enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
             let _ = read_bounded_body(body, MAX_AUTH_BODY_BYTES).await?;
             let me = state
@@ -862,7 +1086,7 @@ async fn handle_webauthn_route(
         }
 
         "/api/v1/auth/webauthn/register/finish" => {
-            let auth = require_browser_cookie_auth(headers, &state.cfg)?;
+            let auth = require_browser_cookie_auth(headers, state)?;
             enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
             let raw = read_bounded_body(body, MAX_AUTH_BODY_BYTES).await?;
             let req_body: WebauthnRegisterFinishBody = serde_json::from_slice(&raw).map_err(|e| {
@@ -981,6 +1205,12 @@ async fn handle_webauthn_route(
             let signature = decode_b64u_or_b64(&req_body.signature)?;
 
             let cred_sha256 = hex::encode(Sha256::digest(&cred_id));
+            if state.webauthn.is_cred_revoked_locally(&cred_sha256) {
+                return Err(ApiHttpError::from_wire(
+                    WireErrorCode::Unauthenticated,
+                    "WebAuthn credential has been revoked.",
+                ));
+            }
             let cred_rec = state
                 .upstream
                 .call_control(
@@ -996,6 +1226,10 @@ async fn handle_webauthn_route(
                     "WebAuthn credential has been revoked.",
                 ));
             }
+            let cred_user_id = cred_rec
+                .get("user_id")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
             let cose_b64 = cred_rec
                 .get("cose_pubkey_b64")
                 .and_then(Value::as_str)
@@ -1023,7 +1257,7 @@ async fn handle_webauthn_route(
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let verified = verify_assertion(
+            let verified = match verify_assertion_detailed(
                 &auth_data,
                 &client_data,
                 &signature,
@@ -1032,7 +1266,27 @@ async fn handle_webauthn_route(
                 stored_be,
                 false,
                 &chal,
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(AssertionVerifyFailure::SignCountRollback {
+                    stored_sign_count,
+                    presented_sign_count,
+                    err,
+                }) => {
+                    revoke_and_audit_sign_count_rollback(
+                        state,
+                        None,
+                        &cred_sha256,
+                        cred_user_id.as_deref(),
+                        ChallengeKind::Login,
+                        stored_sign_count,
+                        presented_sign_count,
+                    )
+                    .await;
+                    return Err(err);
+                }
+                Err(AssertionVerifyFailure::Rejected(err)) => return Err(err),
+            };
 
             let _ = state
                 .upstream
@@ -1058,6 +1312,8 @@ async fn handle_webauthn_route(
                         "cred_id_sha256": cred_sha256,
                         "hw_flags": verified.hw_flags,
                         "action_note": "webauthn_login",
+                        "ttl_secs": state.cfg.raw.auth.session_ttl_secs,
+                        "max_sessions_per_user": state.cfg.raw.auth.max_sessions_per_user,
                     }),
                 )
                 .await?;
@@ -1070,13 +1326,25 @@ async fn handle_webauthn_route(
                         "Upstream webauthn_session_mint omitted session_token.",
                     )
                 })?;
+            let user_val = minted.get("user").cloned().unwrap_or(json!({}));
+            state.session_tracker.register_minted(
+                sess_tok,
+                user_val
+                    .get("user_id")
+                    .and_then(Value::as_str)
+                    .or(cred_user_id.as_deref()),
+            );
+            let expires_ns = clamp_session_expires_ns(
+                minted.get("expires_ns").and_then(Value::as_i64),
+                state.cfg.raw.auth.session_ttl_secs,
+            );
             let mut resp = json_ok_response(
                 StatusCode::OK,
                 &json!({
-                    "expires_ns": minted.get("expires_ns").cloned().unwrap_or(json!(0)),
+                    "expires_ns": expires_ns,
                     "csrf_token": minted.get("csrf_token").cloned().unwrap_or(json!("")),
                     "hw_flags": minted.get("hw_flags").cloned().unwrap_or(json!(verified.hw_flags)),
-                    "user": minted.get("user").cloned().unwrap_or(json!({})),
+                    "user": user_val,
                 }),
             );
             let cookie =
@@ -1086,7 +1354,7 @@ async fn handle_webauthn_route(
         }
 
         "/api/v1/auth/webauthn/stepup/begin" => {
-            let auth = require_browser_cookie_auth(headers, &state.cfg)?;
+            let auth = require_browser_cookie_auth(headers, state)?;
             enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
             let raw = read_bounded_body(body, MAX_AUTH_BODY_BYTES).await?;
             let req_body: WebauthnStepupBeginBody = serde_json::from_slice(&raw).map_err(|e| {
@@ -1161,7 +1429,7 @@ async fn handle_webauthn_route(
         }
 
         "/api/v1/auth/webauthn/stepup/finish" => {
-            let auth = require_browser_cookie_auth(headers, &state.cfg)?;
+            let auth = require_browser_cookie_auth(headers, state)?;
             enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
             let raw = read_bounded_body(body, MAX_AUTH_BODY_BYTES).await?;
             let req_body: WebauthnAssertionFinishBody = serde_json::from_slice(&raw).map_err(|e| {
@@ -1211,6 +1479,12 @@ async fn handle_webauthn_route(
             let signature = decode_b64u_or_b64(&req_body.signature)?;
 
             let cred_sha256 = hex::encode(Sha256::digest(&cred_id));
+            if state.webauthn.is_cred_revoked_locally(&cred_sha256) {
+                return Err(ApiHttpError::from_wire(
+                    WireErrorCode::Unauthenticated,
+                    "Passkey credential has been revoked.",
+                ));
+            }
             let cred_rec = state
                 .upstream
                 .call_control(
@@ -1264,7 +1538,7 @@ async fn handle_webauthn_route(
                 .raw
                 .auth
                 .webauthn_allow_synced_passkeys_for_owner_actions;
-            let verified = verify_assertion(
+            let verified = match verify_assertion_detailed(
                 &auth_data,
                 &client_data,
                 &signature,
@@ -1273,7 +1547,27 @@ async fn handle_webauthn_route(
                 stored_be,
                 enforce_be0,
                 &chal,
-            )?;
+            ) {
+                Ok(v) => v,
+                Err(AssertionVerifyFailure::SignCountRollback {
+                    stored_sign_count,
+                    presented_sign_count,
+                    err,
+                }) => {
+                    revoke_and_audit_sign_count_rollback(
+                        state,
+                        Some(&auth),
+                        &cred_sha256,
+                        Some(caller_uid),
+                        ChallengeKind::StepUp,
+                        stored_sign_count,
+                        presented_sign_count,
+                    )
+                    .await;
+                    return Err(err);
+                }
+                Err(AssertionVerifyFailure::Rejected(err)) => return Err(err),
+            };
 
             let _ = state
                 .upstream
@@ -1317,13 +1611,322 @@ async fn handle_webauthn_route(
     }
 }
 
+async fn revoke_and_audit_sign_count_rollback(
+    state: &WebGatewayState,
+    auth: Option<&ExtractedAuth>,
+    cred_sha256: &str,
+    user_id: Option<&str>,
+    ceremony: ChallengeKind,
+    stored_sign_count: u32,
+    presented_sign_count: u32,
+) {
+    let revoke_res = state
+        .upstream
+        .call_control(
+            "webauthn_cred_revoke",
+            auth.map(|a| a.channel),
+            auth.map(|a| a.token.as_str()),
+            json!({
+                "cred_id_sha256": cred_sha256,
+                "user_id": user_id,
+                "reason": "sign_count_rollback",
+                "stored_sign_count": stored_sign_count,
+                "presented_sign_count": presented_sign_count,
+            }),
+        )
+        .await;
+    let upstream_revoked = if revoke_res.is_ok() {
+        true
+    } else {
+        let _ = state
+            .upstream
+            .call_control(
+                "webauthn_cred_update_sign_count",
+                None,
+                None,
+                json!({
+                    "cred_id_sha256": cred_sha256,
+                    "sign_count": presented_sign_count,
+                    "backup_state": false,
+                    "rollback_detected": true,
+                }),
+            )
+            .await;
+        false
+    };
+    let _ = state.webauthn.record_sign_count_rollback(
+        cred_sha256,
+        user_id,
+        ceremony,
+        stored_sign_count,
+        presented_sign_count,
+        upstream_revoked,
+    );
+}
+
+enum UploadStorage {
+    Memory(Vec<u8>),
+    SpoolFile(TempUploadSpoolFile),
+}
+
+struct TempUploadSpoolFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl Drop for TempUploadSpoolFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct StreamedUpload {
+    storage: UploadStorage,
+    total_len: u64,
+    normalized_mime: String,
+    blake3_raw: [u8; 32],
+    sha256_str: String,
+}
+
+impl StreamedUpload {
+    fn into_vec(self) -> Result<Vec<u8>, ApiHttpError> {
+        match self.storage {
+            UploadStorage::Memory(v) => Ok(v),
+            UploadStorage::SpoolFile(spool) => std::fs::read(&spool.path).map_err(|e| {
+                ApiHttpError::edge(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "enospc",
+                    format!("Failed reading spooled upload: {e}"),
+                    true,
+                    "retry",
+                )
+            }),
+        }
+    }
+}
+
+fn create_temp_upload_spool(initial: &[u8]) -> Result<TempUploadSpoolFile, ApiHttpError> {
+    let dir = std::env::temp_dir();
+    let path = dir.join(format!("wot-web-upload-{}.spool", Uuid::now_v7()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(|e| {
+        ApiHttpError::edge(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "enospc",
+            format!("Failed creating upload spool file: {e}"),
+            true,
+            "free_storage_or_retry",
+        )
+    })?;
+    if !initial.is_empty()
+        && let Err(e) = file.write_all(initial)
+    {
+        let _ = std::fs::remove_file(&path);
+        return Err(ApiHttpError::edge(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "enospc",
+            format!("Failed writing upload spool file: {e}"),
+            true,
+            "free_storage_or_retry",
+        ));
+    }
+    Ok(TempUploadSpoolFile { path, file })
+}
+
+fn validate_sniffed_upload_mime(
+    head: &[u8],
+    filename: &str,
+    inline_mimes: &[String],
+    allowed_mimes: &[String],
+) -> Result<String, ApiHttpError> {
+    let sniffed = sniff_mime_and_disposition(head, filename, inline_mimes);
+    let normalized_mime = sniffed
+        .mime
+        .split(';')
+        .next()
+        .unwrap_or(sniffed.mime)
+        .trim()
+        .to_owned();
+    let mime_allowed = allowed_mimes
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&normalized_mime));
+    if !mime_allowed {
+        return Err(ApiHttpError::edge(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            format!("Detected media type `{normalized_mime}` is not in allowed_mime_types."),
+            false,
+            "upload_allowed_media_type",
+        ));
+    }
+    Ok(normalized_mime)
+}
+
+async fn stream_bounded_upload(
+    headers: &HeaderMap,
+    mut body: hyper::body::Incoming,
+    max_bytes: usize,
+    filename: &str,
+    inline_mimes: &[String],
+    allowed_mimes: &[String],
+) -> Result<StreamedUpload, ApiHttpError> {
+    if let Some(cl_raw) = headers.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok())
+        && let Ok(declared_len) = cl_raw.trim().parse::<u64>()
+    {
+        if declared_len == 0 {
+            return Err(ApiHttpError::edge(
+                StatusCode::BAD_REQUEST,
+                "path_invalid",
+                "Attachment upload body cannot be empty.",
+                false,
+                "attach_nonempty_file",
+            ));
+        }
+        if declared_len > max_bytes as u64 {
+            return Err(ApiHttpError::edge(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("Request body exceeds max {max_bytes} bytes."),
+                false,
+                "reduce_payload",
+            ));
+        }
+    }
+
+    let mut total_len = 0usize;
+    let mut head_buf = Vec::with_capacity(4096);
+    let mut validated_mime: Option<String> = None;
+    let mut blake3_hasher = blake3::Hasher::new();
+    let mut sha256_hasher = Sha256::new();
+    let mut storage = UploadStorage::Memory(Vec::new());
+
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| {
+            ApiHttpError::edge(
+                StatusCode::BAD_REQUEST,
+                "path_invalid",
+                format!("Failed reading HTTP upload stream: {e}"),
+                false,
+                "fix_request",
+            )
+        })?;
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        let next_total = total_len.saturating_add(data.len());
+        if next_total > max_bytes {
+            return Err(ApiHttpError::edge(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload_too_large",
+                format!("Request body exceeds max {max_bytes} bytes."),
+                false,
+                "reduce_payload",
+            ));
+        }
+        total_len = next_total;
+
+        if head_buf.len() < 4096 {
+            let need = (4096 - head_buf.len()).min(data.len());
+            head_buf.extend_from_slice(&data[..need]);
+            if head_buf.len() >= 4096 && validated_mime.is_none() {
+                validated_mime = Some(validate_sniffed_upload_mime(
+                    &head_buf,
+                    filename,
+                    inline_mimes,
+                    allowed_mimes,
+                )?);
+            }
+        }
+
+        blake3_hasher.update(&data);
+        sha256_hasher.update(&data);
+
+        match &mut storage {
+            UploadStorage::Memory(mem) => {
+                if mem.len() + data.len() <= SMALL_UPLOAD_MEM_CAP {
+                    mem.extend_from_slice(&data);
+                } else {
+                    let mut spool = create_temp_upload_spool(mem)?;
+                    mem.clear();
+                    mem.shrink_to_fit();
+                    spool.file.write_all(&data).map_err(|e| {
+                        ApiHttpError::edge(
+                            StatusCode::INSUFFICIENT_STORAGE,
+                            "enospc",
+                            format!("Failed writing upload spool chunk: {e}"),
+                            true,
+                            "free_storage_or_retry",
+                        )
+                    })?;
+                    storage = UploadStorage::SpoolFile(spool);
+                }
+            }
+            UploadStorage::SpoolFile(spool) => {
+                spool.file.write_all(&data).map_err(|e| {
+                    ApiHttpError::edge(
+                        StatusCode::INSUFFICIENT_STORAGE,
+                        "enospc",
+                        format!("Failed writing upload spool chunk: {e}"),
+                        true,
+                        "free_storage_or_retry",
+                    )
+                })?;
+            }
+        }
+    }
+
+    if total_len == 0 {
+        return Err(ApiHttpError::edge(
+            StatusCode::BAD_REQUEST,
+            "path_invalid",
+            "Attachment upload body cannot be empty.",
+            false,
+            "attach_nonempty_file",
+        ));
+    }
+    let normalized_mime = match validated_mime {
+        Some(m) => m,
+        None => validate_sniffed_upload_mime(&head_buf, filename, inline_mimes, allowed_mimes)?,
+    };
+    if let UploadStorage::SpoolFile(spool) = &mut storage {
+        spool.file.flush().map_err(|e| {
+            ApiHttpError::edge(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "enospc",
+                format!("Failed flushing upload spool file: {e}"),
+                true,
+                "free_storage_or_retry",
+            )
+        })?;
+    }
+
+    let blake3_raw = *blake3_hasher.finalize().as_bytes();
+    let sha256_raw: [u8; 32] = sha256_hasher.finalize().into();
+    Ok(StreamedUpload {
+        storage,
+        total_len: total_len as u64,
+        normalized_mime,
+        blake3_raw,
+        sha256_str: format!("sha256:{}", hex::encode(sha256_raw)),
+    })
+}
+
 async fn handle_attachment_upload(
     headers: &HeaderMap,
     uri: &Uri,
     body: hyper::body::Incoming,
     state: &Arc<WebGatewayState>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
-    let auth = require_auth(headers, &state.cfg)?;
+    let auth = require_auth(headers, state)?;
     enforce_binary_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
 
     let (mut repo_raw, mut filename_raw) = (None, None);
@@ -1357,52 +1960,26 @@ async fn handle_attachment_upload(
     }
 
     let max_bytes = state.cfg.raw.media.max_attachment_bytes;
-    let payload = read_bounded_body(body, max_bytes).await?;
-    if payload.is_empty() {
-        return Err(ApiHttpError::edge(
-            StatusCode::BAD_REQUEST,
-            "path_invalid",
-            "Attachment upload body cannot be empty.",
-            false,
-            "attach_nonempty_file",
-        ));
-    }
-    state
-        .limiter
-        .check_user_upload(&auth.token, payload.len() as u64)?;
-
-    let head = &payload[..payload.len().min(4096)];
-    let sniffed = sniff_mime_and_disposition(
-        head,
+    let upload = stream_bounded_upload(
+        headers,
+        body,
+        max_bytes,
         &filename,
         &state.cfg.raw.media.inline_mime_types,
-    );
-    let normalized_mime = sniffed
-        .mime
-        .split(';')
-        .next()
-        .unwrap_or(sniffed.mime)
-        .trim();
-    let mime_allowed = state
-        .cfg
-        .raw
-        .media
-        .allowed_mime_types
-        .iter()
-        .any(|m| m.eq_ignore_ascii_case(normalized_mime));
-    if !mime_allowed {
-        return Err(ApiHttpError::edge(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "unsupported_media_type",
-            format!("Detected media type `{normalized_mime}` is not in allowed_mime_types."),
-            false,
-            "upload_allowed_media_type",
-        ));
-    }
+        &state.cfg.raw.media.allowed_mime_types,
+    )
+    .await?;
 
+    state
+        .limiter
+        .check_user_upload(&auth.token, upload.total_len)?;
+
+    let total_len = upload.total_len;
+    let normalized_mime = upload.normalized_mime.clone();
     let use_s3_proxy = state.s3_media.as_ref().is_some_and(|_| {
         let b = state.cfg.raw.media.backend.trim();
-        b == "s3" || (b == "hybrid" && payload.len() > state.cfg.raw.media.s3_threshold_bytes)
+        b == "s3"
+            || (b == "hybrid" && (total_len as usize) > state.cfg.raw.media.s3_threshold_bytes)
     });
 
     let staged = if use_s3_proxy {
@@ -1417,7 +1994,7 @@ async fn handle_attachment_upload(
                     "repo": repo,
                     "filename": filename,
                     "content_type": normalized_mime,
-                    "byte_len": payload.len() as u64,
+                    "byte_len": total_len,
                     "s3_prefix": s3.s3_prefix(),
                 }),
             )
@@ -1443,9 +2020,27 @@ async fn handle_attachment_upload(
             })?
             .to_owned();
         let att_id_16 = parse_att_id_16(&att_id_str)?;
-        let (meta_bytes, sha256_str, byte_len) = s3
-            .encrypt_and_put_object(&repo, att_id_16, &s3_key, payload)
-            .await?;
+        let (meta_bytes, sha256_str, byte_len) = match upload.storage {
+            UploadStorage::Memory(mem) => {
+                s3.encrypt_and_put_object(&repo, att_id_16, &s3_key, Bytes::from(mem))
+                    .await?
+            }
+            UploadStorage::SpoolFile(spool) => {
+                let res = s3
+                    .encrypt_and_put_file(
+                        &repo,
+                        att_id_16,
+                        &s3_key,
+                        spool.path.clone(),
+                        total_len,
+                        upload.blake3_raw,
+                        upload.sha256_str,
+                    )
+                    .await;
+                drop(spool);
+                res?
+            }
+        };
         use base64::Engine as _;
         let meta_b64 = base64::engine::general_purpose::STANDARD.encode(&meta_bytes);
         state
@@ -1463,7 +2058,8 @@ async fn handle_attachment_upload(
                 }),
             )
             .await?
-    } else if payload.len() <= INLINE_ATTACHMENT_STAGE_THRESHOLD {
+    } else if (total_len as usize) <= INLINE_ATTACHMENT_STAGE_THRESHOLD {
+        let inline_bytes = upload.into_vec()?;
         state
             .upstream
             .call_control_with_payload(
@@ -1475,7 +2071,7 @@ async fn handle_attachment_upload(
                     "filename": filename,
                     "content_type": normalized_mime,
                 }),
-                payload.to_vec(),
+                inline_bytes,
             )
             .await?
     } else {
@@ -1489,7 +2085,7 @@ async fn handle_attachment_upload(
                     "repo": repo,
                     "filename": filename,
                     "content_type": normalized_mime,
-                    "total_len": payload.len() as u64,
+                    "total_len": total_len,
                 }),
             )
             .await?;
@@ -1504,24 +2100,69 @@ async fn handle_attachment_upload(
             })?
             .to_owned();
         let chunk_cap = DEFAULT_BLOB_CHUNK_BYTES;
-        let mut offset = 0usize;
-        while offset < payload.len() {
-            let end = (offset + chunk_cap).min(payload.len());
-            let _ = state
-                .upstream
-                .call_control_with_payload(
-                    "attachment_upload_chunk",
-                    Some(auth.channel),
-                    Some(&auth.token),
-                    json!({
-                        "repo": repo,
-                        "stage_id": stage_id,
-                        "offset": offset as u64,
-                    }),
-                    payload[offset..end].to_vec(),
-                )
-                .await?;
-            offset = end;
+        match upload.storage {
+            UploadStorage::Memory(mem) => {
+                let mut offset = 0usize;
+                while offset < mem.len() {
+                    let end = (offset + chunk_cap).min(mem.len());
+                    let _ = state
+                        .upstream
+                        .call_control_with_payload(
+                            "attachment_upload_chunk",
+                            Some(auth.channel),
+                            Some(&auth.token),
+                            json!({
+                                "repo": repo,
+                                "stage_id": stage_id,
+                                "offset": offset as u64,
+                            }),
+                            mem[offset..end].to_vec(),
+                        )
+                        .await?;
+                    offset = end;
+                }
+            }
+            UploadStorage::SpoolFile(spool) => {
+                let mut reader = std::fs::File::open(&spool.path).map_err(|e| {
+                    ApiHttpError::edge(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "enospc",
+                        format!("Failed reading upload spool: {e}"),
+                        true,
+                        "retry",
+                    )
+                })?;
+                let mut chunk_buf = vec![0u8; chunk_cap];
+                let mut offset = 0u64;
+                while offset < total_len {
+                    let want = ((total_len - offset) as usize).min(chunk_cap);
+                    reader.read_exact(&mut chunk_buf[..want]).map_err(|e| {
+                        ApiHttpError::edge(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "enospc",
+                            format!("Failed reading upload spool chunk: {e}"),
+                            true,
+                            "retry",
+                        )
+                    })?;
+                    let _ = state
+                        .upstream
+                        .call_control_with_payload(
+                            "attachment_upload_chunk",
+                            Some(auth.channel),
+                            Some(&auth.token),
+                            json!({
+                                "repo": repo,
+                                "stage_id": stage_id,
+                                "offset": offset,
+                            }),
+                            chunk_buf[..want].to_vec(),
+                        )
+                        .await?;
+                    offset += want as u64;
+                }
+                drop(spool);
+            }
         }
         state
             .upstream
@@ -1543,13 +2184,24 @@ async fn handle_attachment_upload(
 async fn handle_attachment_get(
     headers: &HeaderMap,
     uri: &Uri,
+    client_ip: IpAddr,
     repo_raw: &str,
     id_raw: &str,
     state: &Arc<WebGatewayState>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
     check_host_header(headers, uri, &state.cfg)?;
-    let auth = require_auth(headers, &state.cfg)?;
-    state.limiter.check_user_sensitive_read(&auth.token)?;
+    let opt_auth = extract_and_validate_optional_auth(headers, client_ip, state)?;
+    if let Some(ref auth) = opt_auth {
+        state.limiter.check_user_sensitive_read(&auth.token)?;
+    }
+    let (auth_channel, auth_token) = match opt_auth.as_ref() {
+        Some(a) => (Some(a.channel), Some(a.token.clone())),
+        None => (None, None),
+    };
+    let (stream_channel, stream_token) = match opt_auth.as_ref() {
+        Some(a) => (a.channel, a.token.clone()),
+        None => (AuthChannel::WebBearer, String::new()),
+    };
 
     let repo = simple_percent_decode(repo_raw);
     validate_repo_id(&repo).map_err(|e| {
@@ -1567,8 +2219,8 @@ async fn handle_attachment_get(
         .upstream
         .call_control(
             "attachment_info",
-            Some(auth.channel),
-            Some(&auth.token),
+            auth_channel,
+            auth_token.as_deref(),
             json!({
                 "repo": repo,
                 "attachment_id": att_id,
@@ -1576,7 +2228,9 @@ async fn handle_attachment_get(
         )
         .await?;
 
-    if info.get("purged").and_then(Value::as_bool).unwrap_or(false) {
+    if info.get("purged").and_then(Value::as_bool).unwrap_or(false)
+        || state.epoch_watch.is_attachment_purged(&att_id)
+    {
         return Err(ApiHttpError::from_wire(
             WireErrorCode::Purged,
             "Attachment has been physically purged.",
@@ -1594,8 +2248,8 @@ async fn handle_attachment_get(
             .upstream
             .call_control(
                 "attachment_s3_read_meta",
-                Some(auth.channel),
-                Some(&auth.token),
+                auth_channel,
+                auth_token.as_deref(),
                 json!({
                     "repo": repo,
                     "attachment_id": att_id,
@@ -1649,7 +2303,12 @@ async fn handle_attachment_get(
         *resp.status_mut() = StatusCode::OK;
         let h = resp.headers_mut();
         h.insert(VARY, HeaderValue::from_static("Authorization, Cookie"));
-        apply_sandbox_blob_headers(h, &sniffed, &filename);
+        apply_sandbox_blob_headers_with_origin(
+            h,
+            &sniffed,
+            &filename,
+            state.cfg.blob_sandbox_origin.as_deref(),
+        );
         h.insert(
             hyper::header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
@@ -1669,6 +2328,12 @@ async fn handle_attachment_get(
                 "Attachment does not have a readable CAS blob.",
             )
         })?;
+    if state.epoch_watch.is_blob_purged(blob_str) {
+        return Err(ApiHttpError::from_wire(
+            WireErrorCode::Purged,
+            "Attachment blob has been physically purged.",
+        ));
+    }
     let blob_id: ObjectId = blob_str.parse().map_err(|_| {
         ApiHttpError::from_wire(WireErrorCode::MissingObject, "Invalid attachment blob digest.")
     })?;
@@ -1690,8 +2355,8 @@ async fn handle_attachment_get(
         state
             .upstream
             .stream_blob_chunk(
-                auth.channel,
-                &auth.token,
+                stream_channel,
+                &stream_token,
                 &repo,
                 blob_id,
                 0,
@@ -1714,8 +2379,8 @@ async fn handle_attachment_get(
         let _ = tx.send(Ok(BodyFrame::data(first.data))).await;
 
         let upstream = Arc::clone(&state.upstream);
-        let channel = auth.channel;
-        let token = auth.token.clone();
+        let channel = stream_channel;
+        let token = stream_token;
         let repo_own = repo.clone();
         let expected_len = first.total_len.max(total_len);
 
@@ -1760,7 +2425,12 @@ async fn handle_attachment_get(
     *resp.status_mut() = StatusCode::OK;
     let h = resp.headers_mut();
     h.insert(VARY, HeaderValue::from_static("Authorization, Cookie"));
-    apply_sandbox_blob_headers(h, &sniffed, &filename);
+    apply_sandbox_blob_headers_with_origin(
+        h,
+        &sniffed,
+        &filename,
+        state.cfg.blob_sandbox_origin.as_deref(),
+    );
     Ok(resp)
 }
 
@@ -1770,7 +2440,7 @@ async fn handle_s3_direct_init(
     body: hyper::body::Incoming,
     state: &Arc<WebGatewayState>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
-    let auth = require_auth(headers, &state.cfg)?;
+    let auth = require_auth(headers, state)?;
     enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
     let Some(s3) = &state.s3_media else {
         return Err(ApiHttpError::edge(
@@ -1903,7 +2573,7 @@ async fn handle_s3_direct_complete(
     body: hyper::body::Incoming,
     state: &Arc<WebGatewayState>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
-    let auth = require_auth(headers, &state.cfg)?;
+    let auth = require_auth(headers, state)?;
     enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
     let Some(s3) = &state.s3_media else {
         return Err(ApiHttpError::edge(
@@ -1983,7 +2653,7 @@ async fn handle_attachment_purge(
     body: hyper::body::Incoming,
     state: &Arc<WebGatewayState>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
-    let auth = require_auth(headers, &state.cfg)?;
+    let auth = require_auth(headers, state)?;
     enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
     let _ = read_bounded_body(body, MAX_AUTH_BODY_BYTES).await?;
     let repo = simple_percent_decode(repo_raw);
@@ -1998,10 +2668,10 @@ async fn handle_attachment_purge(
         ));
     }
 
-    let purged = state
+    let info = state
         .upstream
         .call_control(
-            "attachment_s3_purge",
+            "attachment_info",
             Some(auth.channel),
             Some(&auth.token),
             json!({
@@ -2010,13 +2680,238 @@ async fn handle_attachment_purge(
             }),
         )
         .await?;
+    let blob_id_opt = info
+        .get("blob_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let already_purged = info.get("purged").and_then(Value::as_bool).unwrap_or(false);
+    let backend = state.cfg.raw.media.backend.trim();
 
-    if let Some(s3) = &state.s3_media {
-        s3.active_streams().cancel(&att_id);
-        let _ = s3
-            .drain_purge_outbox(&*state.upstream, auth.channel, &auth.token)
-            .await;
-    }
+    let purged = match backend {
+        "cas" => {
+            if let Some(ref blob_id) = blob_id_opt {
+                let mut res = state
+                    .upstream
+                    .call_control(
+                        "purge",
+                        Some(auth.channel),
+                        Some(&auth.token),
+                        json!({
+                            "repo": repo,
+                            "blob_id": blob_id,
+                            "attachment_id": att_id,
+                        }),
+                    )
+                    .await?;
+                let ep = state.epoch_watch.record_purge(
+                    res.get("epoch").and_then(Value::as_u64),
+                    Some(blob_id),
+                    Some(&att_id),
+                );
+                if let Some(obj) = res.as_object_mut() {
+                    obj.insert("repo".to_owned(), json!(repo));
+                    obj.insert("attachment_id".to_owned(), json!(att_id));
+                    obj.insert("blob_id".to_owned(), json!(blob_id));
+                    obj.insert("purged".to_owned(), json!(true));
+                    obj.insert("epoch".to_owned(), json!(ep));
+                }
+                res
+            } else if already_purged {
+                let ep = state.epoch_watch.record_purge(None, None, Some(&att_id));
+                json!({
+                    "repo": repo,
+                    "attachment_id": att_id,
+                    "purged": true,
+                    "epoch": ep,
+                })
+            } else {
+                return Err(ApiHttpError::from_wire(
+                    WireErrorCode::NotFound,
+                    "CAS attachment has no associated blob_id to purge.",
+                ));
+            }
+        }
+        "hybrid" => {
+            let cas_res = if let Some(ref blob_id) = blob_id_opt {
+                Some(
+                    state
+                        .upstream
+                        .call_control(
+                            "purge",
+                            Some(auth.channel),
+                            Some(&auth.token),
+                            json!({
+                                "repo": repo,
+                                "blob_id": blob_id,
+                                "attachment_id": att_id,
+                            }),
+                        )
+                        .await?,
+                )
+            } else {
+                None
+            };
+
+            let s3_call = state
+                .upstream
+                .call_control(
+                    "attachment_s3_purge",
+                    Some(auth.channel),
+                    Some(&auth.token),
+                    json!({
+                        "repo": repo,
+                        "attachment_id": att_id,
+                    }),
+                )
+                .await;
+
+            let s3_res = match (&cas_res, s3_call) {
+                (_, Ok(v)) => Some(v),
+                (Some(_), Err(e))
+                    if e.status == StatusCode::NOT_FOUND || e.code == "path_invalid" =>
+                {
+                    None
+                }
+                (_, Err(e)) => return Err(e),
+            };
+
+            let mut extra_blob_id = blob_id_opt;
+            if cas_res.is_none()
+                && let Some(s3_bid) = s3_res
+                    .as_ref()
+                    .and_then(|v| v.get("blob_id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let _ = state
+                    .upstream
+                    .call_control(
+                        "purge",
+                        Some(auth.channel),
+                        Some(&auth.token),
+                        json!({
+                            "repo": repo,
+                            "blob_id": s3_bid,
+                            "attachment_id": att_id,
+                        }),
+                    )
+                    .await?;
+                extra_blob_id = Some(s3_bid.to_owned());
+            }
+
+            if let Some(s3) = &state.s3_media {
+                s3.active_streams().cancel(&att_id);
+                let _ = s3
+                    .drain_purge_outbox(&*state.upstream, auth.channel, &auth.token)
+                    .await;
+            }
+
+            let cas_ep = cas_res
+                .as_ref()
+                .and_then(|v| v.get("epoch"))
+                .and_then(Value::as_u64);
+            let s3_ep = s3_res
+                .as_ref()
+                .and_then(|v| v.get("epoch"))
+                .and_then(Value::as_u64);
+            let max_ep = match (cas_ep, s3_ep) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let synced_ep = state.epoch_watch.record_purge(
+                max_ep,
+                extra_blob_id.as_deref(),
+                Some(&att_id),
+            );
+            let mut out = json!({
+                "repo": repo,
+                "attachment_id": att_id,
+                "purged": true,
+                "epoch": synced_ep,
+                "cas_purged": cas_res.is_some() || extra_blob_id.is_some(),
+                "s3_purged": s3_res.is_some(),
+            });
+            if let Some(bid) = extra_blob_id {
+                out["blob_id"] = json!(bid);
+            }
+            if let Some(s3_key) = s3_res
+                .as_ref()
+                .and_then(|v| v.get("s3_key"))
+                .cloned()
+            {
+                out["s3_key"] = s3_key;
+            }
+            out
+        }
+        _ => {
+            let mut res = state
+                .upstream
+                .call_control(
+                    "attachment_s3_purge",
+                    Some(auth.channel),
+                    Some(&auth.token),
+                    json!({
+                        "repo": repo,
+                        "attachment_id": att_id,
+                    }),
+                )
+                .await?;
+            let effective_blob = blob_id_opt.or_else(|| {
+                res.get("blob_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            });
+            let mut gc_epoch = None;
+            if let Some(ref bid) = effective_blob
+                && let Ok(gc_res) = state
+                    .upstream
+                    .call_control(
+                        "purge",
+                        Some(auth.channel),
+                        Some(&auth.token),
+                        json!({
+                            "repo": repo,
+                            "blob_id": bid,
+                            "attachment_id": att_id,
+                        }),
+                    )
+                    .await
+            {
+                gc_epoch = gc_res.get("epoch").and_then(Value::as_u64);
+            }
+            if let Some(s3) = &state.s3_media {
+                s3.active_streams().cancel(&att_id);
+                let _ = s3
+                    .drain_purge_outbox(&*state.upstream, auth.channel, &auth.token)
+                    .await;
+            }
+            let s3_ep = res.get("epoch").and_then(Value::as_u64);
+            let best_ep = match (gc_epoch, s3_ep) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            let synced_ep = state.epoch_watch.record_purge(
+                best_ep,
+                effective_blob.as_deref(),
+                Some(&att_id),
+            );
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("purged".to_owned(), json!(true));
+                obj.insert("epoch".to_owned(), json!(synced_ep));
+            }
+            res
+        }
+    };
+
     Ok(json_ok_response(StatusCode::OK, &purged))
 }
 
@@ -2026,7 +2921,7 @@ async fn handle_s3_reap_orphans(
     body: hyper::body::Incoming,
     state: &Arc<WebGatewayState>,
 ) -> Result<Response<HttpBoxBody>, ApiHttpError> {
-    let auth = require_auth(headers, &state.cfg)?;
+    let auth = require_auth(headers, state)?;
     enforce_json_mutation_guards(headers, uri, &state.cfg, Some(&auth), true)?;
     let req_bytes = read_bounded_body(body, MAX_AUTH_BODY_BYTES).await?;
     let min_age: Option<u64> = if req_bytes.is_empty() {

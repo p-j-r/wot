@@ -166,14 +166,19 @@ export class WotRpcClient {
     op: M,
     args: RpcMethodArgsMap[M],
     reqId = crypto.randomUUID(),
+    fields?: string[],
   ): Promise<Record<string, unknown>> {
+    const bodyObj: Record<string, unknown> = { v: 1, req_id: reqId, op, args };
+    if (fields && fields.length > 0) {
+      bodyObj.fields = fields;
+    }
     const envelope = await this.rawFetch("/api/v1/rpc", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "X-Wot-CSRF": this.csrfToken,
       },
-      body: JSON.stringify({ v: 1, req_id: reqId, op, args }),
+      body: JSON.stringify(bodyObj),
     });
     return (envelope.data as Record<string, unknown>) ?? {};
   }

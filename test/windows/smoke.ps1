@@ -11,17 +11,20 @@ if (-not [System.IO.Path]::IsPathRooted($TargetDir)) {
 }
 
 function Resolve-Bin([string]$Name) {
-    $candidates = @(
-        (Join-Path $RepoRoot "apps\wot_core\priv\bin\$Name.exe"),
-        (Join-Path $TargetDir "release\$Name.exe"),
-        (Join-Path $TargetDir "debug\$Name.exe")
-    )
+    $privBin = Join-Path $RepoRoot "apps\wot_core\priv\bin\$Name.exe"
+    $relBin = Join-Path $TargetDir "release\$Name.exe"
+    $dbgBin = Join-Path $TargetDir "debug\$Name.exe"
+    $candidates = if ($env:WOT_USE_PRIV_BIN -eq "1") {
+        @($privBin, $relBin, $dbgBin)
+    } else {
+        @($relBin, $privBin, $dbgBin)
+    }
     foreach ($c in $candidates) {
         if (Test-Path -LiteralPath $c -PathType Leaf) {
             return $c
         }
     }
-    throw "Required Windows binary '$Name.exe' not found in apps/wot_core/priv/bin or $TargetDir\{release,debug}."
+    throw "Required Windows binary '$Name.exe' not found in $TargetDir\{release,debug} or apps/wot_core/priv/bin."
 }
 
 $WotBin = Resolve-Bin "wot"
@@ -178,6 +181,25 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Installed wot.exe --version failed" }
     & $InstShim --version | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Installed wot-git-shim.exe --version failed" }
+
+    # Verify atomic rename-aside upgrade while wot.exe is held open with FILE_SHARE_READ | FILE_SHARE_DELETE
+    # (simulating a running background `wot.exe _daemon` on Windows).
+    $lockStream = [System.IO.File]::Open(
+        $InstWot,
+        [System.IO.FileMode]::Open,
+        [System.IO.FileAccess]::Read,
+        ([System.IO.FileShare]::Read -bor [System.IO.FileShare]::Delete)
+    )
+    try {
+        & $Installer -FromArchive $ZipPath -Prefix $PrefixDir -NoPath | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "install.ps1 atomic upgrade failed while wot.exe handle was open (exit=$LASTEXITCODE)"
+        }
+        & $InstWot --version | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Upgraded wot.exe --version failed while previous handle remained open" }
+    } finally {
+        $lockStream.Dispose()
+    }
 
     # 5. Single-entry User PATH under Set-StrictMode -Version Latest (PS 5.1 + pwsh)
     $origUserPath = [Environment]::GetEnvironmentVariable("Path", "User")

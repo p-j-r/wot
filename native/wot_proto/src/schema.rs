@@ -252,8 +252,8 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             &["dir", "at", "entries", "next_cursor"],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
-                p("dir", true, RpcParamKind::String, "Canonical directory path"),
-                p("at", true, RpcParamKind::AtSelector, "Target revision selector"),
+                p("dir", false, RpcParamKind::String, "Canonical directory path (defaults to repo root)"),
+                p("at", false, RpcParamKind::AtSelector, "Target revision selector (defaults to main@tip)"),
                 p("cursor", false, RpcParamKind::String, "Opaque pagination cursor"),
                 p("limit", false, RpcParamKind::Integer, "Page size cap (max 500)"),
             ],
@@ -265,14 +265,35 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             false,
             RpcChannel::Shared,
-            &["path", "kind", "size", "id"],
-            &["path", "kind", "size", "id", "mode", "purged"],
+            &[
+                "path",
+                "kind",
+                "size",
+                "id",
+                "executable",
+                "purged",
+                "acl_epoch",
+                "purge_epoch",
+                "acl_domain_hash",
+            ],
+            &[
+                "path",
+                "kind",
+                "size",
+                "id",
+                "mode",
+                "executable",
+                "purged",
+                "acl_epoch",
+                "purge_epoch",
+                "acl_domain_hash",
+            ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("path", true, RpcParamKind::String, "Canonical path"),
                 p("at", true, RpcParamKind::AtSelector, "Target revision selector"),
             ],
-            "Return entry kind, object digest, and size metadata.",
+            "Return entry kind, object digest, size, and epoch metadata.",
         ),
         read_op(
             "show",
@@ -280,8 +301,8 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             false,
             RpcChannel::Shared,
-            &["rev", "tree", "description", "by", "parents", "main_seq"],
             &[
+                "id",
                 "rev",
                 "tree",
                 "description",
@@ -289,7 +310,28 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
                 "parents",
                 "main_seq",
                 "change_id",
+                "change_prefix",
+                "changed",
+                "changed_paths",
+            ],
+            &[
+                "id",
+                "rev",
+                "tree",
+                "description",
+                "by",
+                "by_name",
+                "by_email",
+                "co_authors",
+                "parents",
+                "predecessors",
+                "main_seq",
+                "change_id",
+                "change_prefix",
+                "author_ns",
+                "commit_ns",
                 "timestamps",
+                "changed",
                 "changed_paths",
             ],
             vec![
@@ -304,12 +346,12 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::Shared,
-            &["a", "b", "files", "truncated", "next_cursor"],
-            &["a", "b", "files", "hunks", "stats", "truncated", "next_cursor"],
+            &["a", "b", "files", "changes", "truncated", "next_cursor"],
+            &["a", "b", "files", "changes", "hunks", "stats", "truncated", "next_cursor"],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
-                p("a", true, RpcParamKind::AtSelector, "Base selector"),
-                p("b", true, RpcParamKind::AtSelector, "Target selector"),
+                p("a", false, RpcParamKind::AtSelector, "Base selector (defaults to main@tip)"),
+                p("b", false, RpcParamKind::AtSelector, "Target selector (defaults to main@tip)"),
                 p("paths", false, RpcParamKind::StringArray, "Optional path filter"),
                 p("cursor", false, RpcParamKind::String, "Opaque hunk cursor"),
                 p("max_bytes", false, RpcParamKind::Integer, "Bounded diff byte budget"),
@@ -322,8 +364,8 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::Shared,
-            &["items", "next_cursor"],
-            &["items", "next_cursor"],
+            &["items", "entries", "next_cursor"],
+            &["items", "entries", "truncated", "next_cursor"],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("revset_or_path", false, RpcParamKind::String, "Revset expression or path"),
@@ -356,8 +398,8 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             false,
             RpcChannel::Shared,
-            &["rev"],
-            &["rev", "main_seq"],
+            &["rev", "merge_base"],
+            &["rev", "merge_base", "main_seq"],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("a", true, RpcParamKind::AtSelector, "First selector"),
@@ -610,11 +652,50 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::Shared,
-            &["repo", "changes", "main_seq", "next_cursor"],
-            &["repo", "changes", "main_seq", "open_changes", "next_cursor"],
+            &[
+                "repo",
+                "changes",
+                "main_seq",
+                "next_cursor",
+                "change_id",
+                "change_prefix",
+                "status",
+                "rev_id",
+                "description",
+                "owner",
+                "conflicts",
+                "approvals",
+                "approvals_satisfied",
+                "missing_approvals",
+                "checks",
+                "landing_mode",
+            ],
+            &[
+                "repo",
+                "changes",
+                "main_seq",
+                "open_changes",
+                "next_cursor",
+                "change_id",
+                "change_prefix",
+                "status",
+                "rev_id",
+                "description",
+                "owner",
+                "conflicts",
+                "approvals",
+                "approvals_satisfied",
+                "missing_approvals",
+                "checks",
+                "split_parent",
+                "imported_from",
+                "revisions",
+                "landing_mode",
+            ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("change_id", false, RpcParamKind::Uuid, "Optional single change filter"),
+                p("revset", false, RpcParamKind::String, "Optional revset filter expression"),
                 p("cursor", false, RpcParamKind::String, "Opaque pagination cursor"),
                 p("limit", false, RpcParamKind::Integer, "Page size cap"),
             ],
@@ -719,11 +800,11 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             false,
             RpcChannel::Shared,
-            &["overlaps", "open_changes"],
-            &["overlaps", "open_changes", "local_active"],
+            &["active", "overlaps", "open_changes", "local_active"],
+            &["active", "overlaps", "open_changes", "local_active"],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
-                p("paths", true, RpcParamKind::StringArray, "Paths to check for overlap"),
+                p("paths", false, RpcParamKind::StringArray, "Paths to check for overlap"),
             ],
             "Detect ACL-visible overlapping active work across open changes and workspaces.",
         ),
@@ -747,8 +828,8 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             false,
             RpcChannel::Shared,
-            &["names"],
-            &["names"],
+            &["names", "export_names"],
+            &["names", "export_names"],
             vec![p("repo", true, RpcParamKind::String, "Repository identifier")],
             "List configured mutable Git export names for a repository.",
         ),
@@ -916,13 +997,21 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::Shared,
-            &["change_id", "revision_id", "verdict", "approved_dirs", "ready"],
-            &["change_id", "revision_id", "verdict", "approved_dirs", "missing_dirs", "ready"],
+            &["change_id", "revision_id", "verdict", "approved_dirs", "ready", "approval"],
+            &[
+                "change_id",
+                "revision_id",
+                "verdict",
+                "approved_dirs",
+                "missing_dirs",
+                "ready",
+                "approval",
+            ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("change_id", true, RpcParamKind::Uuid, "Change UUID"),
                 p("revision_id", true, RpcParamKind::ObjectId, "Exact revision being approved"),
-                p("verdict", true, RpcParamKind::String, "approve | request_changes"),
+                p("verdict", true, RpcParamKind::String, "approve | reject | request_changes"),
             ],
             "Record scoped directory owner approval on a specific revision.",
         ),
@@ -977,8 +1066,28 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::Shared,
-            &["change_id", "main_seq", "landed_rev"],
-            &["change_id", "main_seq", "landed_rev", "landed_stack"],
+            &[
+                "state",
+                "repo",
+                "change_id",
+                "rev",
+                "mode",
+                "queued",
+                "main_seq",
+                "landed_rev",
+                "landed_stack",
+            ],
+            &[
+                "state",
+                "repo",
+                "change_id",
+                "rev",
+                "mode",
+                "queued",
+                "main_seq",
+                "landed_rev",
+                "landed_stack",
+            ],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("change_id", true, RpcParamKind::Uuid, "Change UUID"),
@@ -992,8 +1101,8 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             false,
             false,
             RpcChannel::Shared,
-            &["comment_id", "thread_id"],
-            &["comment_id", "thread_id", "created_ns"],
+            &["comment_id", "comment_seq", "thread_id"],
+            &["comment_id", "comment_seq", "thread_id", "created_ns"],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("change_id", true, RpcParamKind::Uuid, "Change UUID"),
@@ -1005,6 +1114,21 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
                 p("upload_ids", false, RpcParamKind::StringArray, "Single-use upload lease IDs"),
             ],
             "Post an inline review comment or reply on a change revision.",
+        ),
+        write_op(
+            "comment_resolve",
+            false,
+            false,
+            RpcChannel::Shared,
+            &["change_id", "thread_id", "resolved", "status"],
+            &["repo", "change_id", "thread_id", "resolved", "status", "updated_ns"],
+            vec![
+                p("repo", true, RpcParamKind::String, "Repository identifier"),
+                p("change_id", true, RpcParamKind::Uuid, "Change UUID"),
+                p("thread_id", true, RpcParamKind::Uuid, "Review comment thread UUID"),
+                p("resolved", false, RpcParamKind::Boolean, "Target resolution state (default true)"),
+            ],
+            "Resolve or reopen an inline review comment thread on a change.",
         ),
         write_op(
             "thread_create",
@@ -1229,12 +1353,25 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             "Remove a Git bridge export alias.",
         ),
         write_op(
+            "flaky_clear",
+            true,
+            true,
+            RpcChannel::Shared,
+            &["repo", "check_name", "cleared"],
+            &["repo", "check_name", "cleared"],
+            vec![
+                p("repo", true, RpcParamKind::String, "Repository identifier"),
+                p("check_name", true, RpcParamKind::String, "Quarantined check name to clear"),
+            ],
+            "Clear a quarantined flaky check (admin/owner action).",
+        ),
+        write_op(
             "set_push_policy",
             true,
             true,
             RpcChannel::Shared,
             &["repo", "allow_direct_push"],
-            &["repo", "allow_direct_push"],
+            &["repo", "allow_direct_push", "push_policy"],
             vec![
                 p("repo", true, RpcParamKind::String, "Repository identifier"),
                 p("allow_direct_push", true, RpcParamKind::Boolean, "Allow direct pushes"),
@@ -1273,8 +1410,8 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
             true,
             true,
             RpcChannel::InternalOrCli,
-            &["reloaded", "acl_domain_hash"],
-            &["reloaded", "acl_domain_hash"],
+            &["acl_epoch", "reloaded", "acl_domain_hash"],
+            &["acl_epoch", "reloaded", "acl_domain_hash"],
             vec![],
             "Reload server-configured ACLs on the central brain.",
         ),
@@ -1363,99 +1500,251 @@ pub fn build_api_schema_ir() -> ApiSchemaIr {
 
     let sse_events = vec![
         SseEventSpec {
-            event: "main_advanced".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "main_seq".to_owned(), "rev".to_owned()],
+            event: "change_landed".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "revision_id".to_owned(),
+                "main_seq".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
-            description: "Emitted when main advances after landing.".to_owned(),
+            description: "Emitted when a change lands and advances main.".to_owned(),
         },
         SseEventSpec {
-            event: "change_updated".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "change_id".to_owned(), "rev".to_owned(), "status".to_owned()],
+            event: "change_failed_check".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "revision_id".to_owned(),
+                "check_name".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
-            description: "Emitted when an open change is created, amended, rebased, or dropped.".to_owned(),
+            description: "Emitted when a required verification check fails on a change.".to_owned(),
         },
         SseEventSpec {
-            event: "check_finished".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "change_id".to_owned(), "check_name".to_owned(), "passed".to_owned()],
+            event: "approval_requested".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
-            description: "Emitted when a verification check finishes.".to_owned(),
+            description: "Emitted when landing requires scoped directory owner approval.".to_owned(),
         },
         SseEventSpec {
-            event: "workspace_conflict".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "change_id".to_owned(), "paths".to_owned()],
+            event: "change_conflicted".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "revision_id".to_owned(),
+                "paths".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
-            description: "Emitted when a rebase or merge introduces structured conflicts.".to_owned(),
+            description: "Emitted when a commit, rebase, or merge records structured conflicts.".to_owned(),
         },
         SseEventSpec {
-            event: "review_comment".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "change_id".to_owned(), "thread_id".to_owned(), "author".to_owned()],
+            event: "review_commented".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "thread_id".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
-            description: "Emitted when a review comment is posted.".to_owned(),
+            description: "Emitted when an inline review comment or reply is posted.".to_owned(),
         },
         SseEventSpec {
-            event: "handoff".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "change_id".to_owned(), "target".to_owned()],
+            event: "handoff_requested".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "from_principal".to_owned(),
+                "to_principal".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
-            description: "Emitted when change ownership is handed off.".to_owned(),
+            description: "Emitted when change ownership / next-step responsibility is handed off.".to_owned(),
+        },
+        SseEventSpec {
+            event: "post_submit_culprit".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "culprit_seq".to_owned(),
+                "check_name".to_owned(),
+            ],
+            acl_scoped: true,
+            redacted_for_non_owners: false,
+            description: "Emitted when post-submit bisection identifies a culprit main_seq.".to_owned(),
         },
         SseEventSpec {
             event: "issue_created".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "num".to_owned(), "uuid".to_owned(), "title".to_owned(), "by".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "num".to_owned(),
+                "uuid".to_owned(),
+                "title".to_owned(),
+                "by".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
             description: "Emitted when an issue is created or promoted from a discussion.".to_owned(),
         },
         SseEventSpec {
             event: "issue_updated".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "num".to_owned(), "status".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "num".to_owned(),
+                "status".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
-            description: "Emitted when an issue is edited, linked, closed, reopened, or auto-closed on land.".to_owned(),
+            description: "Emitted when an issue is edited, linked, closed, reopened, locked, or auto-closed on land.".to_owned(),
         },
         SseEventSpec {
             event: "issue_commented".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "num".to_owned(), "post_seq".to_owned(), "by".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "num".to_owned(),
+                "post_seq".to_owned(),
+                "by".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
             description: "Emitted when a post is added to an issue.".to_owned(),
         },
         SseEventSpec {
             event: "discussion_created".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "num".to_owned(), "uuid".to_owned(), "title".to_owned(), "by".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "num".to_owned(),
+                "uuid".to_owned(),
+                "title".to_owned(),
+                "by".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
             description: "Emitted when a discussion thread is created.".to_owned(),
         },
         SseEventSpec {
+            event: "discussion_updated".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "num".to_owned(),
+                "status".to_owned(),
+            ],
+            acl_scoped: true,
+            redacted_for_non_owners: false,
+            description: "Emitted when a discussion is edited, linked, closed, reopened, or locked.".to_owned(),
+        },
+        SseEventSpec {
             event: "discussion_commented".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "num".to_owned(), "post_seq".to_owned(), "by".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "num".to_owned(),
+                "post_seq".to_owned(),
+                "by".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: false,
             description: "Emitted when a discussion receives a reply or accepted answer.".to_owned(),
         },
         SseEventSpec {
             event: "attachment_purged".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "attachment_id".to_owned(), "epoch".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "attachment_id".to_owned(),
+                "epoch".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: true,
             description: "Emitted when an attachment is physically purged to 410 Gone.".to_owned(),
         },
         SseEventSpec {
             event: "purge_epoch_advanced".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "repo".to_owned(), "epoch".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "epoch".to_owned(),
+            ],
             acl_scoped: true,
             redacted_for_non_owners: true,
             description: "Emitted when a purge epoch advances (blob_id redacted for non-owners).".to_owned(),
         },
         SseEventSpec {
+            event: "radar_updated".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "paths".to_owned(),
+            ],
+            acl_scoped: true,
+            redacted_for_non_owners: false,
+            description: "Emitted when overlapping active work changes across open changes or workspaces.".to_owned(),
+        },
+        SseEventSpec {
+            event: "landing_queue_updated".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "state".to_owned(),
+                "mode".to_owned(),
+            ],
+            acl_scoped: true,
+            redacted_for_non_owners: false,
+            description: "Emitted when a change enters, advances, or exits the Landing Train.".to_owned(),
+        },
+        SseEventSpec {
+            event: "approval_recorded".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "revision_id".to_owned(),
+                "verdict".to_owned(),
+                "by".to_owned(),
+            ],
+            acl_scoped: true,
+            redacted_for_non_owners: false,
+            description: "Emitted when an owner review verdict (approve | reject | request_changes) is recorded.".to_owned(),
+        },
+        SseEventSpec {
+            event: "check_completed".to_owned(),
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "repo".to_owned(),
+                "change_id".to_owned(),
+                "revision_id".to_owned(),
+                "check_name".to_owned(),
+                "passed".to_owned(),
+            ],
+            acl_scoped: true,
+            redacted_for_non_owners: false,
+            description: "Emitted when a verification check finishes.".to_owned(),
+        },
+        SseEventSpec {
             event: "resync_required".to_owned(),
-            payload_fields: vec!["event_seq".to_owned(), "oldest_retained_seq".to_owned()],
+            payload_fields: vec![
+                "event_seq".to_owned(),
+                "oldest_retained_seq".to_owned(),
+            ],
             acl_scoped: false,
             redacted_for_non_owners: false,
             description: "Control notice emitted when requested Last-Event-ID is older than replay ring.".to_owned(),
@@ -1630,13 +1919,19 @@ pub fn generate_json_schema() -> Value {
             "RpcArgs": op_defs,
             "BatchRequest": {
                 "type": "object",
-                "required": ["items"],
+                "additionalProperties": false,
+                "required": ["v", "ops"],
                 "properties": {
-                    "items": {
+                    "v": {
+                        "type": "integer",
+                        "const": ir.wire_protocol_version
+                    },
+                    "ops": {
                         "type": "array",
                         "maxItems": ir.max_batch_items,
                         "items": {
                             "type": "object",
+                            "additionalProperties": false,
                             "required": ["id", "method"],
                             "properties": {
                                 "id": { "type": "string", "minLength": 1 },
@@ -1751,8 +2046,11 @@ pub fn generate_typescript_sdk() -> String {
     }
     out.push('\n');
 
+    out.push_str("export type Verdict = \"approve\" | \"reject\" | \"request_changes\";\n\n");
     out.push_str("export interface BatchItem<M extends RpcMethod = RpcMethod> {\n");
-    out.push_str("  id: string;\n  method: M;\n  args: RpcMethodArgsMap[M];\n  fields?: string[];\n}\n");
+    out.push_str("  id: string;\n  method: M;\n  args: RpcMethodArgsMap[M];\n  fields?: string[];\n}\n\n");
+    out.push_str("export interface BatchRequest<M extends RpcMethod = RpcMethod> {\n");
+    out.push_str(&format!("  v: {};\n  ops: Array<BatchItem<M>>;\n}}\n", ir.wire_protocol_version));
     out
 }
 
@@ -1811,11 +2109,109 @@ mod tests {
         assert_eq!(js["version"], API_SCHEMA_VERSION);
         assert_eq!(js["$defs"]["WireErrorCode"]["enum"].as_array().unwrap().len(), 26);
 
+        let batch_req = &js["$defs"]["BatchRequest"];
+        assert_eq!(batch_req["additionalProperties"], json!(false));
+        assert_eq!(batch_req["required"], json!(["v", "ops"]));
+        assert_eq!(batch_req["properties"]["v"]["const"], json!(1));
+        assert_eq!(batch_req["properties"]["ops"]["maxItems"], json!(MAX_BATCH_ITEMS));
+        assert!(batch_req["properties"].get("items").is_none());
+
         let ts = generate_typescript_sdk();
         assert!(ts.contains("export type WireErrorCode ="));
         assert!(ts.contains("export interface RpcMethodArgsMap {"));
+        assert!(ts.contains("export interface BatchRequest<"));
         assert!(ts.contains("hardware_key_required"));
         assert!(ts.contains("purge_epoch_advanced"));
+        assert!(ts.contains("\"change_landed\""));
+        assert!(ts.contains("\"discussion_updated\""));
+        assert!(!ts.contains("\"main_advanced\""));
+        assert!(!ts.contains("\"change_updated\""));
+        assert!(!ts.contains("\"check_finished\""));
+        assert!(!ts.contains("\"workspace_conflict\""));
+        assert!(!ts.contains("\"review_comment\""));
+    }
+
+    #[test]
+    fn canonical_sse_vocabulary_and_synced_allowed_fields() {
+        let ir = build_api_schema_ir();
+        let sse_names: HashSet<&str> = ir.sse_events.iter().map(|e| e.event.as_str()).collect();
+        for required_ev in [
+            "change_landed",
+            "change_failed_check",
+            "approval_requested",
+            "change_conflicted",
+            "review_commented",
+            "handoff_requested",
+            "post_submit_culprit",
+            "issue_created",
+            "issue_updated",
+            "discussion_created",
+            "discussion_updated",
+            "purge_epoch_advanced",
+            "radar_updated",
+            "landing_queue_updated",
+            "approval_recorded",
+            "check_completed",
+        ] {
+            assert!(sse_names.contains(required_ev), "missing SSE event `{required_ev}`");
+        }
+        for stale_ev in [
+            "main_advanced",
+            "change_updated",
+            "check_finished",
+            "workspace_conflict",
+            "review_comment",
+            "handoff",
+        ] {
+            assert!(!sse_names.contains(stale_ev), "stale SSE event `{stale_ev}` still present");
+        }
+
+        let check_fields = |method: &str, expected: &[&str]| {
+            let spec = find_op_spec(&ir, method).unwrap_or_else(|| panic!("missing op `{method}`"));
+            for f in expected {
+                assert!(
+                    spec.allowed_fields.iter().any(|a| a == f),
+                    "op `{method}` missing allowed_field `{f}`"
+                );
+            }
+        };
+
+        check_fields("flaky_clear", &["repo", "check_name", "cleared"]);
+        check_fields("set_push_policy", &["repo", "allow_direct_push"]);
+        check_fields("stat", &["acl_epoch", "purge_epoch", "acl_domain_hash", "purged"]);
+        check_fields("reload_acls", &["acl_epoch", "reloaded", "acl_domain_hash"]);
+        check_fields(
+            "submit",
+            &[
+                "state",
+                "repo",
+                "change_id",
+                "rev",
+                "mode",
+                "queued",
+                "main_seq",
+                "landed_rev",
+                "landed_stack",
+            ],
+        );
+        check_fields("radar", &["active", "overlaps", "open_changes", "local_active"]);
+        check_fields("session_delegate", &["session_id", "session_token", "expires_ns"]);
+        check_fields("show", &["changed_paths", "changed"]);
+        check_fields("status", &["rev_id", "changes", "next_cursor"]);
+        check_fields("log", &["items", "entries", "next_cursor"]);
+        check_fields("comment_resolve", &["change_id", "thread_id", "resolved", "status"]);
+
+        let approve_spec = find_op_spec(&ir, "approve").unwrap();
+        let verdict_param = approve_spec.params.iter().find(|p| p.name == "verdict").unwrap();
+        assert!(verdict_param.description.contains("reject"));
+
+        let list_spec = find_op_spec(&ir, "list").unwrap();
+        assert!(!list_spec.params.iter().find(|p| p.name == "dir").unwrap().required);
+        assert!(!list_spec.params.iter().find(|p| p.name == "at").unwrap().required);
+
+        let diff_spec = find_op_spec(&ir, "diff").unwrap();
+        assert!(!diff_spec.params.iter().find(|p| p.name == "a").unwrap().required);
+        assert!(!diff_spec.params.iter().find(|p| p.name == "b").unwrap().required);
     }
 
     #[test]

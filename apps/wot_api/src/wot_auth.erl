@@ -30,7 +30,9 @@
     webauthn_cred_get/1,
     webauthn_cred_list/1,
     webauthn_cred_revoke/2,
+    webauthn_cred_revoke_gateway/2,
     webauthn_cred_update_sign_count/3,
+    webauthn_cred_active/2,
     webauthn_session_mint/3,
     webauthn_stepup_record/3,
     revoke_all_user_sessions/1,
@@ -42,6 +44,8 @@
     authenticate_machine_pubkey/1,
     machine_has_capability/2,
     check_owner_action/4,
+    check_owner_actions/4,
+    check_hw_for_repo/2,
     user_add/4,
     user_add/5,
     user_set_login_key/3,
@@ -56,15 +60,24 @@
     reload_tokens_file/0,
     reload_tokens_file/1,
     get_acl_epoch/0,
+    get_acls_map/0,
+    get_acl_groups/0,
     check_acl_read/3,
     check_acl_write/3,
     has_repo_access/2,
     is_repo_restricted/1,
     acl_domain_hash/2,
+    repo_protected_paths/1,
+    is_root_owner/2,
+    evaluate_change_owners/4,
     check_no_agent_token/1,
     set_hardware_key_policy/2,
     principal_string/1,
-    caller_principal_json/1
+    caller_principal_map/1,
+    caller_principal_json/1,
+    caller_to_principal/1,
+    is_user_own_session/1,
+    caller_user_id/1
 ]).
 
 -ifdef(TEST).
@@ -90,10 +103,14 @@
 -define(TAB_META, wot_auth_meta).
 -define(TAB_TOKENS_FILE, wot_auth_tokens_file).
 -define(TAB_WEB_CODES, wot_auth_web_codes).
+-define(TAB_STEPUPS, wot_auth_stepups).
 
 -define(AUTH_DOMAIN, <<"wot-auth-v1">>).
 -define(LOGIN_NAMESPACE, <<"wot-login-v1">>).
 -define(SK_FLAG_UP, 16#01).
+-define(SK_FLAG_UV, 16#04).
+-define(WEBAUTHN_FLAG_BE, 16#08).
+-define(STEPUP_TTL_NS, 120000000000).             %% 120 seconds
 -define(CHALLENGE_TTL_NS, 120000000000).          %% 120 seconds
 -define(MAX_CHALLENGES, 4096).
 -define(DEFAULT_SESSION_TTL_NS, 43200000000000).  %% 12 hours
@@ -278,21 +295,21 @@ challenge_signing_bytes(ChallengeId0) ->
 -spec build_signin_tuple_cbor(binary(), binary(), binary(), binary(), binary(), integer()) -> binary().
 build_signin_tuple_cbor(Domain, BrainSpki, UserId, PubKeyBin, Nonce, ExpNs) ->
     PubItem = case unicode:characters_to_binary(PubKeyBin, utf8, utf8) of
-        PubKeyBin when byte_size(PubKeyBin) =/= 32 -> {text, PubKeyBin};
+        PubKeyBin when byte_size(PubKeyBin) =/= 32 -> PubKeyBin;
         _ -> {bytes, PubKeyBin}
     end,
     SpkiItem = case byte_size(BrainSpki) of
         32 -> {bytes, BrainSpki};
-        _ -> {text, BrainSpki}
+        _ -> BrainSpki
     end,
-    iolist_to_binary(cbor_encode_val({array, [
-        {text, Domain},
+    wot_cbor:encode([
+        Domain,
         SpkiItem,
-        {text, UserId},
+        UserId,
         PubItem,
         {bytes, Nonce},
-        {sint, ExpNs}
-    ]})).
+        ExpNs
+    ]).
 
 %% @doc Verify a login challenge response (`auth_verify`), supporting BOTH:
 %%   1. Raw Ed25519 signature (`crypto:verify(eddsa, none, ...)` over canonical sign-in tuple)
@@ -457,6 +474,17 @@ webauthn_cred_revoke(CallerOrTok, CredShaHex0) ->
         {ok, _} = ensure_started(),
         gen_server:call(?MODULE, {webauthn_cred_revoke, Ctx, to_bin(CredShaHex0)})
     end).
+
+-spec webauthn_cred_revoke_gateway(binary() | string(), binary() | string() | undefined) ->
+    {ok, map()} | {error, term()}.
+webauthn_cred_revoke_gateway(CredShaHex0, ReasonOpt) ->
+    {ok, _} = ensure_started(),
+    ReasonBin = case maybe_bin(ReasonOpt) of
+        undefined -> <<"sign_count_rollback">>;
+        <<>> -> <<"sign_count_rollback">>;
+        R -> R
+    end,
+    gen_server:call(?MODULE, {webauthn_cred_revoke_gateway, to_bin(CredShaHex0), ReasonBin}).
 
 -spec webauthn_cred_update_sign_count(binary() | string(), non_neg_integer(), boolean()) ->
     {ok, map()} | {error, term()}.
@@ -691,6 +719,26 @@ check_owner_action(TokenBin, Repo, Scope, ActionName) when is_binary(TokenBin) -
         {error, _} = Err -> Err
     end;
 check_owner_action(CallerCtx, Repo0, Scope, ActionName) when is_map(CallerCtx) ->
+    check_owner_actions(CallerCtx, Repo0, [Scope], ActionName);
+check_owner_action(_, _, _, _) ->
+    {error, unauthenticated}.
+
+%% @doc Atomic multi-scope owner-action check: verifies ownership of ALL `Scopes`
+%% (`lists:all`) before checking/consuming HW freshness or single-use WebAuthn step-up once.
+-spec check_owner_actions(
+    map() | binary(),
+    binary() | string() | undefined,
+    [brain | root | {dir, binary() | string()}],
+    atom() | binary() | string()
+) -> ok | {error, user_session_required | acl_denied | hardware_key_required | unauthenticated | audit_failed}.
+check_owner_actions(TokenBin, Repo, Scopes, ActionName) when is_binary(TokenBin), is_list(Scopes) ->
+    case authenticate_token(TokenBin) of
+        {ok, Ctx} -> check_owner_actions(Ctx, Repo, Scopes, ActionName);
+        {error, _} = Err -> Err
+    end;
+check_owner_actions(CallerCtx, Repo0, [], ActionName) when is_map(CallerCtx) ->
+    check_owner_actions(CallerCtx, Repo0, [root], ActionName);
+check_owner_actions(CallerCtx, Repo0, Scopes, ActionName) when is_map(CallerCtx), is_list(Scopes) ->
     {ok, _} = ensure_started(),
     Kind = maps:get(principal_kind, CallerCtx, undefined),
     Via = maps:get(via, CallerCtx, []),
@@ -704,7 +752,11 @@ check_owner_action(CallerCtx, Repo0, Scope, ActionName) when is_map(CallerCtx) -
                     Err;
                 {ok, UserRec, NowNs} ->
                     RepoOpt = maybe_bin(Repo0),
-                    case has_scope_permission(UserRec, RepoOpt, Scope) of
+                    AllOwned = lists:all(
+                        fun(Scope) -> has_scope_permission(UserRec, RepoOpt, Scope) end,
+                        Scopes
+                    ),
+                    case AllOwned of
                         false ->
                             {error, acl_denied};
                         true ->
@@ -713,13 +765,30 @@ check_owner_action(CallerCtx, Repo0, Scope, ActionName) when is_map(CallerCtx) -
                                 {error, _} = HwErr ->
                                     HwErr;
                                 ok ->
-                                    maybe_audit_owner_action(CallerCtx, RepoOpt, Scope, ActionName)
+                                    audit_owner_scopes(CallerCtx, RepoOpt, Scopes, ActionName)
                             end
                     end
             end
     end;
-check_owner_action(_, _, _, _) ->
+check_owner_actions(_, _, _, _) ->
     {error, unauthenticated}.
+
+%% @doc Check live hardware-key / single-use WebAuthn step-up freshness for `Repo0`
+%% using `wot_auth`'s authoritative ETS policy (used by `wot_gc:purge/3`).
+-spec check_hw_for_repo(map(), binary() | string() | undefined) ->
+    ok | {error, hardware_key_required}.
+check_hw_for_repo(CallerCtx, Repo0) when is_map(CallerCtx) ->
+    RepoOpt = maybe_bin(Repo0),
+    {HwReq, FreshSecs} = hardware_policy_for(RepoOpt),
+    check_hw_freshness(HwReq, FreshSecs, CallerCtx, erlang:system_time(nanosecond)).
+
+audit_owner_scopes(_CallerCtx, _RepoOpt, [], _ActionName) ->
+    ok;
+audit_owner_scopes(CallerCtx, RepoOpt, [Scope | Rest], ActionName) ->
+    case maybe_audit_owner_action(CallerCtx, RepoOpt, Scope, ActionName) of
+        ok -> audit_owner_scopes(CallerCtx, RepoOpt, Rest, ActionName);
+        {error, _} = Err -> Err
+    end.
 
 %%--------------------------------------------------------------------
 %% Brain-Owner User, Machine & ACL Management (§9.1, §21.2)
@@ -997,7 +1066,7 @@ acl_domain_hash(Repo0, Path0) ->
         }
         || {Pfx, R} <- WithNormPfx
     ],
-    Encoded = wot_ref:cbor_encode([Repo, Epoch, RulesCbor]),
+    Encoded = wot_cbor:encode([Repo, Epoch, RulesCbor]),
     wot_ref:blake3_hash(Encoded).
 
 expand_acl_principals(Items, Groups) ->
@@ -1037,78 +1106,129 @@ set_user_email_for_test(UserId0, Email0) ->
 -endif.
 
 %% @doc Format a caller context as canonical §19.1 principal string (`user:alice`, `session:s1<user:alice`, `machine:m1`).
--spec principal_string(map()) -> binary().
+-spec principal_string(term()) -> binary().
 principal_string(#{principal_kind := machine, machine_id := Mid}) ->
     <<"machine:", (to_bin(Mid))/binary>>;
+principal_string(#{<<"principal_kind">> := Kind, <<"machine_id">> := Mid})
+  when Kind =:= machine; Kind =:= <<"machine">>; Kind =:= <<"Machine">>; Kind =:= 2 ->
+    <<"machine:", (to_bin(Mid))/binary>>;
 principal_string(Ctx) when is_map(Ctx) ->
-    UserId = to_bin(maps:get(user_id, Ctx, <<"unknown">>)),
+    UserId = case caller_user_id(Ctx) of
+        undefined -> <<"unknown">>;
+        <<>> -> <<"unknown">>;
+        U -> U
+    end,
     Root = case UserId of
         <<"@brain">> -> <<"@brain">>;
         _ -> <<"user:", UserId/binary>>
     end,
-    Via = maps:get(via, Ctx, []),
+    Via = get_opt(Ctx, <<"via">>, via, []),
     case Via of
         [] ->
             Root;
-        _ ->
+        _ when is_list(Via) ->
             Hops = [format_via_hop(H) || H <- lists:reverse(Via)],
-            iolist_to_binary(lists:join(<<"<">>, Hops ++ [Root]))
-    end.
+            iolist_to_binary(lists:join(<<"<">>, Hops ++ [Root]));
+        _ ->
+            Root
+    end;
+principal_string(Bin) when is_binary(Bin) ->
+    Bin;
+principal_string(Other) ->
+    to_bin(Other).
 
 format_via_hop({user, Id}) -> <<"user:", (to_bin(Id))/binary>>;
 format_via_hop({agent_session, Id}) -> <<"session:", (to_bin(Id))/binary>>;
-format_via_hop({machine, Id}) -> <<"machine:", (to_bin(Id))/binary>>.
+format_via_hop({machine, Id}) -> <<"machine:", (to_bin(Id))/binary>>;
+format_via_hop(#{<<"kind">> := K, <<"id">> := Id}) -> format_via_hop_kind(K, Id);
+format_via_hop(#{kind := K, id := Id}) -> format_via_hop_kind(K, Id).
+
+format_via_hop_kind(K, Id) ->
+    case normalize_principal_kind_wire(K) of
+        <<"AgentSession">> -> <<"session:", (to_bin(Id))/binary>>;
+        <<"Machine">> -> <<"machine:", (to_bin(Id))/binary>>;
+        _ -> <<"user:", (to_bin(Id))/binary>>
+    end.
+
+-spec is_user_own_session(term()) -> boolean().
+is_user_own_session(Caller) when is_map(Caller) ->
+    Kind = get_opt(Caller, <<"principal_kind">>, principal_kind, undefined),
+    Via = get_opt(Caller, <<"via">>, via, []),
+    Source = get_opt(Caller, <<"source">>, source, session),
+    IsUserKind = (Kind =:= user) orelse (Kind =:= <<"user">>) orelse (Kind =:= <<"User">>) orelse (Kind =:= 0),
+    IsTokensFile = (Source =:= tokens_file) orelse (Source =:= <<"tokens_file">>),
+    IsUserKind andalso (Via =:= []) andalso (not IsTokensFile);
+is_user_own_session(<<"user:", Rest/binary>>) ->
+    binary:match(Rest, <<"<">>) =:= nomatch;
+is_user_own_session(Caller) when is_binary(Caller) ->
+    try json:decode(Caller) of
+        Map when is_map(Map) -> is_user_own_session(Map);
+        _ -> false
+    catch
+        _:_ -> false
+    end;
+is_user_own_session(_) ->
+    false.
+
+-spec caller_user_id(term()) -> binary() | undefined.
+caller_user_id(Caller) when is_map(Caller) ->
+    case get_opt(Caller, <<"user_id">>, user_id, undefined) of
+        undefined -> undefined;
+        null -> undefined;
+        V -> to_bin(V)
+    end;
+caller_user_id(<<"user:", Uid/binary>>) ->
+    case binary:split(Uid, <<"<">>) of
+        [First] -> First;
+        Parts -> lists:last(Parts)
+    end;
+caller_user_id(Caller) when is_binary(Caller) ->
+    try json:decode(Caller) of
+        Map when is_map(Map) -> caller_user_id(Map);
+        _ -> undefined
+    catch
+        _:_ -> undefined
+    end;
+caller_user_id(_) ->
+    undefined.
 
 %% @doc Serialize an authenticated `CallerCtx` into the exact JSON map shape
 %% accepted by `wot_model::SessionContext`.
 -spec caller_principal_map(map()) -> map().
 caller_principal_map(Ctx) when is_map(Ctx) ->
-    KindStr = case maps:get(principal_kind, Ctx, user) of
-        user -> <<"User">>;
-        agent_session -> <<"AgentSession">>;
-        machine -> <<"Machine">>
-    end,
-    UserId = to_bin(maps:get(user_id, Ctx, <<>>)),
+    KindStr = normalize_principal_kind_wire(get_opt(Ctx, <<"principal_kind">>, principal_kind, user)),
+    UserId = to_bin(get_opt(Ctx, <<"user_id">>, user_id, <<>>)),
     {UserName, UserEmail} = case lookup_user_rec(UserId) of
-        {ok, U} -> {U#user_rec.display_name, U#user_rec.email};
+        {ok, U} ->
+            {U#user_rec.display_name, U#user_rec.email};
         not_found ->
-            {to_bin(maps:get(user_name, Ctx, UserId)),
-             to_bin(maps:get(user_email, Ctx, <<>>))}
-    end,
-    ViaJson = [
-        #{
-            <<"kind">> => case K of
-                user -> <<"User">>;
-                agent_session -> <<"AgentSession">>;
-                machine -> <<"Machine">>
+            DefEmail = case UserId of
+                <<>> -> <<>>;
+                _ -> <<UserId/binary, "@wot.local">>
             end,
-            <<"id">> => to_bin(Id)
-        }
-        || {K, Id} <- maps:get(via, Ctx, [])
-    ],
-    Grant0 = maps:get(grant, Ctx, wot_grant:full_user_grant()),
-    Grant = case KindStr of
-        <<"User">> when ViaJson =:= [] -> Grant0;
-        _ -> Grant0#{allow_owners_approval => false}
+            {to_bin(get_opt(Ctx, <<"user_name">>, user_name, UserId)),
+             to_bin(get_opt(Ctx, <<"user_email">>, user_email, DefEmail))}
     end,
-    FpBin = case maps:get(login_key_fp, Ctx, <<0:256>>) of
-        B when is_binary(B), byte_size(B) =:= 32 -> B;
-        _ -> <<0:256>>
-    end,
+    ViaRaw = get_opt(Ctx, <<"via">>, via, []),
+    ViaJson = normalize_via_wire(ViaRaw),
+    AllowOwnDefault = (KindStr =:= <<"User">>) andalso (ViaJson =:= []),
+    GrantJson = normalize_grant_wire(get_opt(Ctx, <<"grant">>, grant, undefined), AllowOwnDefault),
+    FpList = normalize_fp32_wire(get_opt(Ctx, <<"login_key_fp">>, login_key_fp, <<0:256>>)),
     NowNs = erlang:system_time(nanosecond),
-    ExpNs = maps:get(expires_ns, Ctx, NowNs + ?DEFAULT_SESSION_TTL_NS),
-    LoginNs = maps:get(login_ns, Ctx, NowNs),
-    HwFlags = maps:get(hw_flags, Ctx, 0),
+    ExpNs = get_opt(Ctx, <<"expires_ns">>, expires_ns, NowNs + ?DEFAULT_SESSION_TTL_NS),
+    Revoked = get_opt(Ctx, <<"revoked">>, revoked, false) =:= true,
+    LoginNs = get_opt(Ctx, <<"login_ns">>, login_ns, NowNs),
+    HwFlags = get_opt(Ctx, <<"hw_flags">>, hw_flags, 0),
     #{
         <<"principal_kind">> => KindStr,
         <<"user_id">> => UserId,
         <<"user_name">> => UserName,
         <<"user_email">> => UserEmail,
         <<"via">> => ViaJson,
-        <<"grant">> => wot_grant:to_json_map(Grant),
+        <<"grant">> => GrantJson,
         <<"expires_ns">> => ExpNs,
-        <<"revoked">> => false,
-        <<"login_key_fp">> => binary_to_list(FpBin),
+        <<"revoked">> => Revoked,
+        <<"login_key_fp">> => FpList,
         <<"login_ns">> => LoginNs,
         <<"hw_flags">> => HwFlags
     }.
@@ -1118,6 +1238,118 @@ caller_principal_map(Ctx) when is_map(Ctx) ->
 -spec caller_principal_json(map()) -> binary().
 caller_principal_json(Ctx) when is_map(Ctx) ->
     iolist_to_binary(json:encode(caller_principal_map(Ctx))).
+
+%% @doc Coerce any caller representation (`CallerCtx` map, `"token:..."`,
+%% `"token_sha256:..."`, `"user:..."`, raw JSON, string, or proplist) into
+%% the `caller_principal` binary expected by `wot-engine`.
+-spec caller_to_principal(term()) -> binary().
+caller_to_principal(<<"token:", _/binary>> = Bin) ->
+    Bin;
+caller_to_principal(<<"token_sha256:", _/binary>> = Bin) ->
+    Bin;
+caller_to_principal(<<"{", _/binary>> = JsonBin) ->
+    JsonBin;
+caller_to_principal(Caller) when is_list(Caller) ->
+    case io_lib:printable_unicode_list(Caller) of
+        true -> caller_to_principal(unicode:characters_to_binary(Caller));
+        false -> caller_to_principal(maps:from_list(Caller))
+    end;
+caller_to_principal(Caller) when is_map(Caller) ->
+    case get_opt(Caller, <<"token">>, token, undefined) of
+        Tok when is_binary(Tok), Tok =/= <<>> ->
+            <<"token:", Tok/binary>>;
+        _ ->
+            Uid = get_opt(Caller, <<"user_id">>, user_id, <<"anonymous">>),
+            caller_principal_json(Caller#{user_id => to_bin(Uid)})
+    end;
+caller_to_principal(<<"user:", Uid/binary>>) ->
+    caller_principal_json(#{principal_kind => user, user_id => Uid});
+caller_to_principal(Bin) when is_binary(Bin) ->
+    Bin.
+
+normalize_principal_kind_wire(0) -> <<"User">>;
+normalize_principal_kind_wire(user) -> <<"User">>;
+normalize_principal_kind_wire(<<"user">>) -> <<"User">>;
+normalize_principal_kind_wire(<<"User">>) -> <<"User">>;
+normalize_principal_kind_wire(1) -> <<"AgentSession">>;
+normalize_principal_kind_wire(agent_session) -> <<"AgentSession">>;
+normalize_principal_kind_wire(<<"agent_session">>) -> <<"AgentSession">>;
+normalize_principal_kind_wire(<<"AgentSession">>) -> <<"AgentSession">>;
+normalize_principal_kind_wire(2) -> <<"Machine">>;
+normalize_principal_kind_wire(machine) -> <<"Machine">>;
+normalize_principal_kind_wire(<<"machine">>) -> <<"Machine">>;
+normalize_principal_kind_wire(<<"Machine">>) -> <<"Machine">>;
+normalize_principal_kind_wire(_) -> <<"User">>.
+
+normalize_via_wire(List) when is_list(List) ->
+    lists:map(
+        fun
+            (V) when is_map(V) ->
+                #{
+                    <<"kind">> => normalize_principal_kind_wire(get_opt(V, <<"kind">>, kind, agent_session)),
+                    <<"id">> => to_bin(get_opt(V, <<"id">>, id, <<>>))
+                };
+            ({K, Id}) ->
+                #{
+                    <<"kind">> => normalize_principal_kind_wire(K),
+                    <<"id">> => to_bin(Id)
+                }
+        end,
+        List
+    );
+normalize_via_wire(_) ->
+    [].
+
+normalize_grant_wire(undefined, AllowOwnCap) ->
+    G0 = wot_grant:full_user_grant(),
+    G1 = case AllowOwnCap of
+        true -> G0;
+        false -> G0#{allow_owners_approval => false}
+    end,
+    wot_grant:to_json_map(G1);
+normalize_grant_wire(G, AllowOwnCap) when is_map(G) ->
+    case maps:is_key(<<"ro_prefixes">>, G) orelse maps:is_key(ro_prefixes, G) of
+        true ->
+            Repos = case get_opt(G, <<"repos">>, repos, all) of
+                all -> <<"All">>;
+                <<"all">> -> <<"All">>;
+                <<"All">> -> <<"All">>;
+                {allow, RList} when is_list(RList) -> #{<<"Allow">> => [to_bin(R) || R <- RList]};
+                RList when is_list(RList) -> #{<<"Allow">> => [to_bin(R) || R <- RList]};
+                #{<<"Allow">> := _} = M -> M
+            end,
+            Ro = [to_bin(P) || P <- get_opt(G, <<"ro_prefixes">>, ro_prefixes, [<<>>])],
+            Rw = [to_bin(P) || P <- get_opt(G, <<"rw_prefixes">>, rw_prefixes, [<<>>])],
+            Deny = [to_bin(P) || P <- get_opt(G, <<"deny_prefixes">>, deny_prefixes, [])],
+            RawAllowOwn = get_opt(G, <<"allow_owners_approval">>, allow_owners_approval, AllowOwnCap) =:= true,
+            Base = #{
+                <<"repos">> => Repos,
+                <<"ro_prefixes">> => Ro,
+                <<"rw_prefixes">> => Rw,
+                <<"deny_prefixes">> => Deny,
+                <<"allow_owners_approval">> => (AllowOwnCap andalso RawAllowOwn)
+            },
+            case get_opt(G, <<"cli_allow">>, cli_allow, undefined) of
+                undefined -> Base;
+                null -> Base;
+                all -> Base;
+                CliList when is_list(CliList) -> Base#{<<"cli_allow">> => [to_bin(C) || C <- CliList]}
+            end;
+        false ->
+            GNorm = wot_grant:normalize(G),
+            GClamped = case AllowOwnCap of
+                true -> GNorm;
+                false -> GNorm#{allow_owners_approval => false}
+            end,
+            wot_grant:to_json_map(GClamped)
+    end.
+
+normalize_fp32_wire(Bin) when is_binary(Bin), byte_size(Bin) =:= 32 ->
+    binary_to_list(Bin);
+normalize_fp32_wire(List) when is_list(List), length(List) =:= 32 ->
+    List;
+normalize_fp32_wire(_) ->
+    lists:duplicate(32, 0).
 
 %%--------------------------------------------------------------------
 %% gen_server Callbacks
@@ -1135,6 +1367,8 @@ init(Opts) ->
 
 handle_call({set_hardware_key_policy, Required, FreshSecs}, _From, State) ->
     ets:insert(?TAB_META, {hw_policy, Required, FreshSecs}),
+    application:set_env(wot_core, hardware_key_for_owner_actions, Required),
+    application:set_env(wot_core, hardware_login_fresh_secs, FreshSecs),
     {reply, ok, State};
 
 handle_call({load_and_cache_user, UserId}, _From, State) ->
@@ -1188,6 +1422,10 @@ handle_call({webauthn_cred_list, CallerCtx}, _From, State) ->
 
 handle_call({webauthn_cred_revoke, CallerCtx, CredShaHex}, _From, State) ->
     Res = do_webauthn_cred_revoke(CallerCtx, CredShaHex),
+    {reply, Res, State};
+
+handle_call({webauthn_cred_revoke_gateway, CredShaHex, ReasonBin}, _From, State) ->
+    Res = do_webauthn_cred_revoke_gateway(CredShaHex, ReasonBin),
     {reply, Res, State};
 
 handle_call({webauthn_cred_update_sign_count, CredShaHex, NewCount, BackupState}, _From, State) ->
@@ -1246,6 +1484,7 @@ handle_maybe_test_call(reset_for_test, State) ->
     ets:delete_all_objects(?TAB_META),
     ets:delete_all_objects(?TAB_TOKENS_FILE),
     ets:delete_all_objects(?TAB_WEB_CODES),
+    ets:delete_all_objects(?TAB_STEPUPS),
     InitialOwners = load_initial_config(State#state.opts),
     seed_initial_owners(InitialOwners),
     {reply, ok, State#state{challenge_buckets = #{}}};
@@ -1276,6 +1515,7 @@ handle_cast(_Msg, State) ->
 handle_info(gc_expired_sessions, #state{challenge_buckets = Buckets0} = State) ->
     NowNs = erlang:system_time(nanosecond),
     gc_expired_sessions_now(NowNs),
+    gc_expired_stepups_now(NowNs),
     Cutoff = NowNs - ?CHALLENGE_WINDOW_NS,
     Buckets1 = maps:filter(
         fun(_K, TsList) ->
@@ -1311,6 +1551,7 @@ init_ets_tables() ->
     ensure_table(?TAB_META, [named_table, protected, set, {read_concurrency, true}]),
     ensure_table(?TAB_TOKENS_FILE, [named_table, protected, set, {read_concurrency, true}]),
     ensure_table(?TAB_WEB_CODES, [named_table, protected, set, {keypos, #web_code_rec.code_sha256}]),
+    ensure_table(?TAB_STEPUPS, [named_table, public, set, {read_concurrency, true}, {write_concurrency, true}]),
     ok.
 
 ensure_table(Name, Opts) ->
@@ -1344,6 +1585,8 @@ load_initial_config(Opts) ->
         )
     ),
     ets:insert(?TAB_META, {hw_policy, HwReq, FreshSecs}),
+    application:set_env(wot_core, hardware_key_for_owner_actions, HwReq),
+    application:set_env(wot_core, hardware_login_fresh_secs, FreshSecs),
     case ets:lookup(?TAB_META, acl_epoch) of
         [] -> ets:insert(?TAB_META, {acl_epoch, 0});
         _ -> ok
@@ -1684,7 +1927,8 @@ do_mint_delegated(ParentCtx, NarrowedGrant, TtlSecs) ->
                             ets:insert(?TAB_SESSIONS, Rec),
                             {ok, #{
                                 <<"session_token">> => Token,
-                                <<"session_id">> => SessionId
+                                <<"session_id">> => SessionId,
+                                <<"expires_ns">> => ChildExp
                             }};
                         {error, _} = PersistErr ->
                             PersistErr
@@ -1838,15 +2082,19 @@ verify_sshsig_erlang(PubKeyOpenSsh, ExpectedNs, Message, SigInput) ->
           HashLen:32/big, HashAlg:HashLen/binary,
           SigLen:32/big, SigBlob:SigLen/binary>> = RawSshSig,
         true = (Namespace =:= ExpectedNs),
-        true = (HashAlg =:= <<"sha256">>),
+        {ErlHashAlg, ExpectedHashBytes} = case HashAlg of
+            <<"sha256">> -> {sha256, 32};
+            <<"sha512">> -> {sha512, 64}
+        end,
         true = crypto:hash_equals(ExpectedPubBlob, EmbPubBlob),
-        MsgHash = crypto:hash(sha256, Message),
+        MsgHash = crypto:hash(ErlHashAlg, Message),
+        ExpectedHashBytes = byte_size(MsgHash),
         InnerSigned = <<
             "SSHSIG",
             NsLen:32/big, Namespace/binary,
             ResLen:32/big, Reserved/binary,
-            6:32/big, "sha256",
-            32:32/big, MsgHash:32/binary
+            HashLen:32/big, HashAlg/binary,
+            ExpectedHashBytes:32/big, MsgHash/binary
         >>,
         verify_sshsig_alg(EmbPubBlob, SigBlob, InnerSigned)
     catch
@@ -2334,16 +2582,21 @@ handle_reload_acls(CallerStr, AclsPath) ->
                                     case kv_persist_put(
                                         <<"purge_epochs">>,
                                         <<0:8, "wot_auth_acl_epoch">>,
-                                        iolist_to_binary(cbor_encode_val({uint, NewEpoch}))
+                                        wot_cbor:encode(NewEpoch)
                                     ) of
                                         ok ->
                                             ets:insert(?TAB_META, {acls_map, AclsMap}),
                                             ets:insert(?TAB_META, {acl_epoch, NewEpoch}),
+                                            DomainHash = wot_ref:format_blake3(acl_domain_hash(<<>>, <<>>)),
                                             broadcast_auth_invalidation(acl_reloaded, #{
                                                 <<"acl_epoch">> => NewEpoch,
                                                 <<"acls_map">> => AclsMap
                                             }),
-                                            {ok, #{<<"acl_epoch">> => NewEpoch}};
+                                            {ok, #{
+                                                <<"acl_epoch">> => NewEpoch,
+                                                <<"reloaded">> => true,
+                                                <<"acl_domain_hash">> => DomainHash
+                                            }};
                                         {error, _} = PersistErr ->
                                             PersistErr
                                     end
@@ -2478,26 +2731,44 @@ has_scope_permission(#user_rec{} = User, RepoOpt, {dir, DirPath0}) ->
     end.
 
 load_repo_owners_policy(Repo) ->
-    case ets:lookup(?TAB_META, {repo_policy, Repo}) of
-        [{_, TestPolicy}] ->
-            normalize_test_repo_policy(TestPolicy);
-        [] ->
-            read_tip_owners_from_engine(Repo)
+    case ets:whereis(?TAB_META) of
+        undefined ->
+            read_tip_owners_from_engine(Repo);
+        _ ->
+            case ets:lookup(?TAB_META, {repo_policy, Repo}) of
+                [{_, TestPolicy}] ->
+                    normalize_test_repo_policy(TestPolicy);
+                [] ->
+                    read_tip_owners_from_engine(Repo)
+            end
     end.
 
 normalize_test_repo_policy(Map) ->
-    HasRoot = maps:is_key(root_owners, Map),
-    RootOwners = [to_bin(O) || O <- maps:get(root_owners, Map, [])],
-    DirMap0 = maps:get(dir_owners, Map, #{}),
+    HasRoot = maps:is_key(root_owners, Map) orelse maps:is_key(<<"root_owners">>, Map),
+    RootOwners = [to_bin(O) || O <- get_opt(Map, <<"root_owners">>, root_owners, [])],
+    DefaultAuto = to_bin(get_opt(Map, <<"auto_approve_if">>, auto_approve_if, <<"none">>)),
+    DefaultSelf = get_opt(Map, <<"self_approve">>, self_approve, true) =:= true,
+    ProtPaths = [to_bin(P) || P <- get_opt(Map, <<"protected_paths">>, protected_paths, [])],
+    HwFlag = (get_opt(Map, <<"hardware_key_for_owner_actions">>, hardware_key_for_owner_actions, false) =:= true)
+        orelse (get_opt(Map, <<"require_hardware_key_for_owner_actions">>, require_hardware_key_for_owner_actions, false) =:= true),
+    DirMap0 = get_opt(Map, <<"dir_owners">>, dir_owners, #{}),
     DirMap = maps:fold(
         fun(K, V, Acc) ->
             NormK = trim_slashes(to_bin(K)),
             Rule = case is_map(V) of
                 true ->
-                    #{
-                        owners => [to_bin(O) || O <- maps:get(owners, V, [])],
-                        inherit => maps:get(inherit, V, true) =:= true
-                    };
+                    R0 = #{
+                        owners => [to_bin(O) || O <- get_opt(V, <<"owners">>, owners, [])],
+                        inherit => get_opt(V, <<"inherit">>, inherit, true) =:= true
+                    },
+                    R1 = case get_opt(V, <<"auto_approve_if">>, auto_approve_if, undefined) of
+                        undefined -> R0;
+                        A -> R0#{auto_approve_if => to_bin(A)}
+                    end,
+                    case get_opt(V, <<"self_approve">>, self_approve, undefined) of
+                        undefined -> R1;
+                        S -> R1#{self_approve => (S =:= true)}
+                    end;
                 false when is_list(V) ->
                     #{owners => [to_bin(O) || O <- V], inherit => true}
             end,
@@ -2507,52 +2778,102 @@ normalize_test_repo_policy(Map) ->
         DirMap0
     ),
     FullDirMap = case HasRoot of
-        true -> maps:merge(#{<<>> => #{owners => RootOwners, inherit => true}}, DirMap);
-        false -> DirMap
+        true ->
+            RootRule0 = maps:get(<<>>, DirMap, #{owners => RootOwners, inherit => true}),
+            DirMap#{<<>> => RootRule0#{owners => RootOwners}};
+        false ->
+            DirMap
     end,
     #{
         has_root_owners => HasRoot,
         root_owners => RootOwners,
         dir_rules => FullDirMap,
-        hardware_key_for_owner_actions => maps:get(hardware_key_for_owner_actions, Map, false) =:= true
+        hardware_key_for_owner_actions => HwFlag,
+        auto_approve_if => DefaultAuto,
+        self_approve => DefaultSelf,
+        protected_paths => ProtPaths
     }.
 
 read_tip_owners_from_engine(<<>>) ->
-    #{has_root_owners => false, root_owners => [], dir_rules => #{}, hardware_key_for_owner_actions => false};
+    empty_repo_owners_policy();
 read_tip_owners_from_engine(Repo) ->
-    case whereis(wot_engine_port) of
+    case resolve_live_engine_port() of
         undefined ->
-            #{has_root_owners => false, root_owners => [], dir_rules => #{}, hardware_key_for_owner_actions => false};
+            empty_repo_owners_policy();
         Port ->
             RootRule = engine_read_owners_toml(Port, Repo, <<"OWNERS">>),
-            HwRepo = engine_read_repo_hw_flag(Port, Repo),
+            RepoCfg = engine_read_repo_config(Port, Repo),
+            Base = #{
+                hardware_key_for_owner_actions => maps:get(hardware_key_for_owner_actions, RepoCfg, false),
+                auto_approve_if => maps:get(auto_approve_if, RepoCfg, <<"none">>),
+                self_approve => maps:get(self_approve, RepoCfg, true),
+                protected_paths => maps:get(protected_paths, RepoCfg, [])
+            },
             case RootRule of
                 {ok, #{owners := Owners} = R} ->
-                    #{
+                    Base#{
                         has_root_owners => true,
                         root_owners => Owners,
-                        dir_rules => #{<<>> => R, port_repo => {Port, Repo}},
-                        hardware_key_for_owner_actions => HwRepo
+                        dir_rules => #{<<>> => R, port_repo => {Port, Repo}}
                     };
                 error ->
-                    #{
+                    Base#{
                         has_root_owners => false,
                         root_owners => [],
-                        dir_rules => #{port_repo => {Port, Repo}},
-                        hardware_key_for_owner_actions => HwRepo
+                        dir_rules => #{port_repo => {Port, Repo}}
                     }
             end
     end.
 
-collect_dir_owners(DirPath, #{dir_rules := DirRules}) ->
-    Prefixes = ancestor_chain_bottom_up(DirPath),
-    collect_chain_owners(Prefixes, DirRules, false, []).
+empty_repo_owners_policy() ->
+    #{
+        has_root_owners => false,
+        root_owners => [],
+        dir_rules => #{},
+        hardware_key_for_owner_actions => false,
+        auto_approve_if => <<"none">>,
+        self_approve => true,
+        protected_paths => []
+    }.
 
-collect_chain_owners([], _DirRules, false, _Acc) ->
-    none;
-collect_chain_owners([], _DirRules, true, Acc) ->
-    {some, lists:usort(Acc)};
-collect_chain_owners([Dir | ParentDirs], DirRules, FoundAny, Acc) ->
+resolve_live_engine_port() ->
+    Target = application:get_env(wot_core, engine_port, wot_engine_port),
+    case Target of
+        Pid when is_pid(Pid) ->
+            case erlang:is_process_alive(Pid) of
+                true -> Pid;
+                false -> undefined
+            end;
+        Name when is_atom(Name) ->
+            whereis(Name);
+        _ ->
+            whereis(wot_engine_port)
+    end.
+
+collect_dir_owners(DirPath, Policy) ->
+    case collect_dir_rule_details(DirPath, Policy) of
+        #{has_explicit := false} ->
+            none;
+        #{has_explicit := true, raw_owners := RawOwners} ->
+            {some, lists:usort(RawOwners)}
+    end.
+
+collect_dir_rule_details(DirPath, #{dir_rules := DirRules} = Policy) ->
+    Prefixes = ancestor_chain_bottom_up(DirPath),
+    DefaultAuto = maps:get(auto_approve_if, Policy, <<"none">>),
+    DefaultSelf = maps:get(self_approve, Policy, true),
+    {RawOwners, AutoOpt, SelfOpt, FoundAny} =
+        collect_chain_rule_details(Prefixes, DirRules, false, [], undefined, undefined),
+    #{
+        has_explicit => FoundAny,
+        raw_owners => RawOwners,
+        auto_approve_if => case AutoOpt of undefined -> DefaultAuto; A -> A end,
+        self_approve => case SelfOpt of undefined -> DefaultSelf; S -> S end
+    }.
+
+collect_chain_rule_details([], _DirRules, FoundAny, Acc, AutoOpt, SelfOpt) ->
+    {Acc, AutoOpt, SelfOpt, FoundAny};
+collect_chain_rule_details([Dir | ParentDirs], DirRules, FoundAny, Acc, AutoOpt, SelfOpt) ->
     RuleOpt = case maps:find(Dir, DirRules) of
         {ok, R} when is_map(R) ->
             {ok, R};
@@ -2569,14 +2890,22 @@ collect_chain_owners([Dir | ParentDirs], DirRules, FoundAny, Acc) ->
             end
     end,
     case RuleOpt of
-        {ok, #{owners := Owners, inherit := Inherit}} ->
+        {ok, #{owners := Owners, inherit := Inherit} = Rule} ->
+            Auto1 = case AutoOpt of
+                undefined -> maps:get(auto_approve_if, Rule, undefined);
+                _ -> AutoOpt
+            end,
+            Self1 = case SelfOpt of
+                undefined -> maps:get(self_approve, Rule, undefined);
+                _ -> SelfOpt
+            end,
             NewAcc = Owners ++ Acc,
             case Inherit of
-                true -> collect_chain_owners(ParentDirs, DirRules, true, NewAcc);
-                false -> {some, lists:usort(NewAcc)}
+                true -> collect_chain_rule_details(ParentDirs, DirRules, true, NewAcc, Auto1, Self1);
+                false -> {NewAcc, Auto1, Self1, true}
             end;
         error ->
-            collect_chain_owners(ParentDirs, DirRules, FoundAny, Acc)
+            collect_chain_rule_details(ParentDirs, DirRules, FoundAny, Acc, AutoOpt, SelfOpt)
     end.
 
 ancestor_chain_bottom_up(<<>>) ->
@@ -2594,36 +2923,67 @@ build_ancestors(Segs, Acc) ->
 
 engine_read_owners_toml(Port, Repo, Path) ->
     case engine_read_tip_file(Port, Repo, Path) of
-        {ok, Bytes} ->
-            case tomerl:parse(unicode:characters_to_list(Bytes)) of
+        {ok, Bytes} when Bytes =/= <<>> ->
+            case tomerl:parse(Bytes) of
                 {ok, Map} when is_map(Map) ->
                     Owners = [to_bin(O) || O <- maps:get(<<"owners">>, Map, [])],
                     Inherit = maps:get(<<"inherit">>, Map, true) =:= true,
-                    {ok, #{owners => Owners, inherit => Inherit}};
+                    R0 = #{owners => Owners, inherit => Inherit},
+                    R1 = case maps:find(<<"auto_approve_if">>, Map) of
+                        {ok, A} -> R0#{auto_approve_if => to_bin(A)};
+                        error -> R0
+                    end,
+                    R2 = case maps:find(<<"self_approve">>, Map) of
+                        {ok, S} when is_boolean(S) -> R1#{self_approve => S};
+                        _ -> R1
+                    end,
+                    {ok, R2};
                 _ ->
                     error
             end;
-        error ->
+        _ ->
             error
     end.
 
-engine_read_repo_hw_flag(Port, Repo) ->
+engine_read_repo_config(Port, Repo) ->
     case engine_read_tip_file(Port, Repo, <<".wot/config.toml">>) of
-        {ok, B1} -> extract_toml_hw_flag(B1) =:= true;
-        error -> false
-    end.
-
-extract_toml_hw_flag(Bytes) ->
-    case tomerl:parse(unicode:characters_to_list(Bytes)) of
-        {ok, Map} when is_map(Map) ->
-            Access = maps:get(<<"access">>, Map, #{}),
-            case maps:find(<<"hardware_key_for_owner_actions">>, Access) of
-                {ok, B} when is_boolean(B) -> B;
-                _ -> undefined
+        {ok, Bytes} when Bytes =/= <<>> ->
+            case tomerl:parse(Bytes) of
+                {ok, Map} when is_map(Map) ->
+                    Access = maps:get(<<"access">>, Map, #{}),
+                    Ws = maps:get(<<"workspace">>, Map, #{}),
+                    HwFlag = case maps:find(<<"hardware_key_for_owner_actions">>, Access) of
+                        {ok, B} when is_boolean(B) -> B;
+                        _ -> false
+                    end,
+                    AutoIf = to_bin(maps:get(<<"auto_approve_if">>, Access, <<"none">>)),
+                    SelfApp = maps:get(<<"self_approve">>, Access, true) =:= true,
+                    RawProt = maps:get(
+                        <<"protected_paths">>,
+                        Map,
+                        maps:get(<<"protected_paths">>, Ws, maps:get(<<"protected_paths">>, Access, []))
+                    ),
+                    Prot = [to_bin(P) || P <- RawProt, is_binary(P) orelse is_list(P) orelse is_atom(P)],
+                    #{
+                        hardware_key_for_owner_actions => HwFlag,
+                        auto_approve_if => AutoIf,
+                        self_approve => SelfApp,
+                        protected_paths => Prot
+                    };
+                _ ->
+                    default_repo_config_map()
             end;
         _ ->
-            undefined
+            default_repo_config_map()
     end.
+
+default_repo_config_map() ->
+    #{
+        hardware_key_for_owner_actions => false,
+        auto_approve_if => <<"none">>,
+        self_approve => true,
+        protected_paths => []
+    }.
 
 engine_read_tip_file(Port, Repo, Path) ->
     NowNs = erlang:system_time(nanosecond),
@@ -2646,9 +3006,14 @@ engine_read_tip_file(Port, Repo, Path) ->
         <<"args">> => #{<<"repo">> => Repo, <<"path">> => Path, <<"at">> => <<"main@tip">>}
     },
     case wot_port:call(Port, Req, <<>>, 5000) of
+        {ok, #{<<"ok">> := true, <<"data">> := RespData}, FirstPayload, []}
+          when is_binary(FirstPayload), byte_size(FirstPayload) > 0 ->
+            IsBao = maps:get(<<"encoding">>, RespData, undefined) =:= <<"bao_v1">>,
+            {ok, extract_bao_packet_data(RespData, FirstPayload, IsBao)};
         {ok, #{<<"ok">> := true, <<"data">> := RespData}, _FirstPayload, ExtraFrames} ->
             IsBao = maps:get(<<"encoding">>, RespData, undefined) =:= <<"bao_v1">>
-                orelse maps:is_key(<<"root">>, RespData),
+                orelse maps:is_key(<<"root">>, RespData)
+                orelse maps:is_key(<<"chunks">>, RespData),
             DataChunks = [extract_bao_packet_data(FrameHdr, P, IsBao) || {FrameHdr, P} <- ExtraFrames],
             {ok, iolist_to_binary(DataChunks)};
         _ ->
@@ -2664,15 +3029,18 @@ extract_bao_packet_data(FrameHdr, Raw, DefaultBao) ->
     case UseBao of
         true ->
             case Raw of
-                <<_Flag:8, _ChunkIdx:64/big, ProofLen:32/big, _Proof:ProofLen/binary, Data/binary>> -> Data;
-                _ -> Raw
+                <<Flag:8, _ChunkIdx:64/big, ProofLen:32/big, _Proof:ProofLen/binary, Data/binary>>
+                  when Flag =:= 0 orelse Flag =:= 1 ->
+                    Data;
+                _ ->
+                    Raw
             end;
         false ->
             Raw
     end.
 
 user_matches_owners(UserId, OwnersList) ->
-    Groups = maps:get(<<"groups">>, get_acls_map(), #{}),
+    Groups = get_acl_groups(),
     lists:any(
         fun
             (<<"*">>) ->
@@ -2686,10 +3054,303 @@ user_matches_owners(UserId, OwnersList) ->
         OwnersList
     ).
 
+%% @doc Return merged custom protected-path globs for `Repo` from `.wot/config.toml`,
+%% test `repo_policy` overrides, and live `acls_map` ETS (`repos.<repo>.protected_paths`).
+-spec repo_protected_paths(binary() | string()) -> [binary()].
+repo_protected_paths(<<>>) ->
+    [];
+repo_protected_paths("") ->
+    [];
+repo_protected_paths(Repo0) ->
+    Repo = to_bin(Repo0),
+    Policy = load_repo_owners_policy(Repo),
+    FromPolicy = [to_bin(P) || P <- maps:get(protected_paths, Policy, [])],
+    AclsMap = get_acls_map(),
+    FromAcls = case maps:get(<<"repos">>, AclsMap, #{}) of
+        #{Repo := RepoEntry} when is_map(RepoEntry) ->
+            [to_bin(P) || P <- maps:get(<<"protected_paths">>, RepoEntry, [])];
+        _ ->
+            []
+    end,
+    lists:usort(FromPolicy ++ FromAcls).
+
+%% @doc Check whether `Caller` is an active direct user session holding root `OWNERS`
+%% (or `brain_owner` fallback when no root `OWNERS` exists, §9.1).
+-spec is_root_owner(binary() | string(), term()) -> boolean().
+is_root_owner(Repo0, Caller) ->
+    case is_user_own_session(Caller) of
+        false ->
+            false;
+        true ->
+            case caller_user_id(Caller) of
+                undefined ->
+                    false;
+                <<>> ->
+                    false;
+                Uid ->
+                    Repo = to_bin(Repo0),
+                    case load_repo_owners_policy(Repo) of
+                        #{has_root_owners := true, root_owners := RootOwners} ->
+                            user_matches_owners(Uid, RootOwners);
+                        _ ->
+                            is_brain_owner_caller(Uid, Caller)
+                    end
+            end
+    end.
+
+is_brain_owner_caller(Uid, Caller) ->
+    case ets:whereis(?TAB_USERS) of
+        undefined ->
+            explicit_brain_owner_flag(Caller, true);
+        _ ->
+            case ets:lookup(?TAB_USERS, Uid) of
+                [#user_rec{brain_owner = IsOwner, disabled = Disabled}] ->
+                    (IsOwner =:= true) andalso (Disabled =/= true);
+                [] ->
+                    explicit_brain_owner_flag(Caller, false)
+            end
+    end.
+
+explicit_brain_owner_flag(Caller, Default) when is_map(Caller) ->
+    get_opt(Caller, <<"brain_owner">>, brain_owner, Default) =:= true;
+explicit_brain_owner_flag(_, Default) ->
+    Default.
+
+active_brain_owner_ids(Caller) ->
+    FromEts = case ets:whereis(?TAB_USERS) of
+        undefined ->
+            [];
+        _ ->
+            ets:foldl(
+                fun
+                    (#user_rec{user_id = Uid, brain_owner = true, disabled = false}, Acc) ->
+                        [Uid | Acc];
+                    (_, Acc) ->
+                        Acc
+                end,
+                [],
+                ?TAB_USERS
+            )
+    end,
+    case {FromEts, caller_user_id(Caller)} of
+        {[], Uid} when is_binary(Uid), Uid =/= <<>> ->
+            case explicit_brain_owner_flag(Caller, false) of
+                true -> [Uid];
+                false -> []
+            end;
+        _ ->
+            lists:usort(FromEts)
+    end.
+
+%% @doc Consolidated `OWNERS` + `.wot/config.toml` + live `acls_map` ETS evaluator
+%% for `wot_change:check_owners/4` and `wot_land` / `wot_api_srv` landing gates.
+-spec evaluate_change_owners(
+    binary() | string(),
+    [binary() | string()],
+    map() | binary() | undefined,
+    term()
+) -> {ok, map()}.
+evaluate_change_owners(Repo0, Paths, DiffRev, Caller) ->
+    Repo = to_bin(Repo0),
+    NormPaths = [trim_leading_slash(to_bin(P)) || P <- Paths],
+    Policy = load_repo_owners_policy(Repo),
+    CustomGlobs = repo_protected_paths(Repo),
+    Groups = get_acl_groups(),
+    BrainOwners = active_brain_owner_ids(Caller),
+    {UserApprovers, AgentApproved, Blocked} = extract_change_approvals(DiffRev),
+    ChecksPassed = extract_change_checks_passed(DiffRev),
+    RevBy = extract_change_rev_by(DiffRev),
+    ProtectedList = [P || P <- NormPaths, wot_change:is_protected_path(P, CustomGlobs)],
+    Missing = lists:filtermap(
+        fun(Path) ->
+            Protected = wot_change:is_protected_path(Path, CustomGlobs),
+            DirPath = path_parent_dir_for_owners(Path),
+            Details = collect_dir_rule_details(DirPath, Policy),
+            ReqOwners = case maps:get(has_explicit, Details, false) of
+                false ->
+                    BrainOwners;
+                true ->
+                    expand_acl_principals(maps:get(raw_owners, Details, []), Groups)
+            end,
+            AutoIf = maps:get(auto_approve_if, Details, <<"none">>),
+            SelfApp = maps:get(self_approve, Details, true),
+            OwnerOk = effective_change_owner_ok(ReqOwners, UserApprovers, SelfApp, RevBy),
+            AutoOk = case {Protected, AutoIf} of
+                {true, _} -> false;
+                {false, <<"checks_pass">>} -> ChecksPassed;
+                {false, <<"coordinator">>} -> AgentApproved;
+                _ -> false
+            end,
+            SelfOk = can_caller_self_approve(Caller, RevBy, ReqOwners, SelfApp),
+            case (OwnerOk orelse AutoOk orelse SelfOk) andalso (not Blocked) of
+                true ->
+                    false;
+                false ->
+                    {true, #{
+                        <<"path">> => Path,
+                        <<"required_owners">> => ReqOwners,
+                        <<"protected">> => Protected,
+                        <<"auto_approve_if">> => AutoIf
+                    }}
+            end
+        end,
+        NormPaths
+    ),
+    {ok, #{
+        <<"satisfied">> => (Missing =:= []) andalso (not Blocked),
+        <<"missing">> => Missing,
+        <<"protected_paths">> => ProtectedList
+    }}.
+
+trim_leading_slash(<<"/", Rest/binary>>) -> trim_leading_slash(Rest);
+trim_leading_slash(Bin) -> Bin.
+
+path_parent_dir_for_owners(Path) ->
+    case binary:split(Path, <<"/">>, [global]) of
+        [] -> <<>>;
+        [_File] -> <<>>;
+        Parts -> trim_slashes(iolist_to_binary(lists:join(<<"/">>, lists:droplast(Parts))))
+    end.
+
+extract_change_approvals(DiffRev) when is_map(DiffRev) ->
+    List = get_opt(DiffRev, <<"approvals">>, approvals, []),
+    lists:foldl(
+        fun
+            (A, {Users, AgOk, Blk}) when is_map(A) ->
+                Verdict = string:lowercase(to_bin(get_opt(A, <<"verdict">>, verdict, <<"approve">>))),
+                ByP = to_bin(get_opt(A, <<"by_principal">>, by_principal, <<>>)),
+                case Verdict of
+                    <<"approve">> ->
+                        case ByP of
+                            <<"user:", User/binary>> ->
+                                case binary:match(User, <<"<">>) of
+                                    nomatch -> {[User | Users], AgOk, Blk};
+                                    _ -> {Users, true, Blk}
+                                end;
+                            _ ->
+                                {Users, true, Blk}
+                        end;
+                    V when V =:= <<"reject">>; V =:= <<"request_changes">>; V =:= <<"requestchanges">> ->
+                        {Users, AgOk, true};
+                    _ ->
+                        {Users, AgOk, Blk}
+                end;
+            (_, Acc) ->
+                Acc
+        end,
+        {[], false, false},
+        List
+    );
+extract_change_approvals(_) ->
+    {[], false, false}.
+
+extract_change_checks_passed(DiffRev) when is_map(DiffRev) ->
+    case get_opt(DiffRev, <<"checks_passed">>, checks_passed, undefined) of
+        true -> true;
+        false -> false;
+        undefined ->
+            Runs = get_opt(DiffRev, <<"checks">>, checks, []),
+            (Runs =/= []) andalso lists:all(
+                fun(R) when is_map(R) -> get_opt(R, <<"passed">>, passed, false) =:= true;
+                   (_) -> false
+                end,
+                Runs
+            )
+    end;
+extract_change_checks_passed(_) ->
+    false.
+
+extract_change_rev_by(DiffRev) when is_map(DiffRev) ->
+    get_opt(DiffRev, <<"by">>, by, undefined);
+extract_change_rev_by(_) ->
+    undefined.
+
+effective_change_owner_ok(ReqOwners, UserApprovers, SelfApp, RevBy) ->
+    DirectAuthor = case SelfApp of
+        false -> direct_rev_author_uid(RevBy);
+        true -> undefined
+    end,
+    Eligible = case DirectAuthor of
+        undefined -> UserApprovers;
+        AuthorUid -> [U || U <- UserApprovers, U =/= AuthorUid]
+    end,
+    case ReqOwners of
+        [] ->
+            false;
+        _ ->
+            lists:any(
+                fun
+                    (<<"*">>) -> Eligible =/= [];
+                    (O) -> lists:member(O, Eligible)
+                end,
+                ReqOwners
+            )
+    end.
+
+direct_rev_author_uid(#{<<"user_id">> := Uid, <<"via">> := []}) ->
+    to_bin(Uid);
+direct_rev_author_uid(#{user_id := Uid, via := []}) ->
+    to_bin(Uid);
+direct_rev_author_uid(#{<<"user_id">> := Uid} = M) when not is_map_key(<<"via">>, M) ->
+    to_bin(Uid);
+direct_rev_author_uid(#{user_id := Uid} = M) when not is_map_key(via, M) ->
+    to_bin(Uid);
+direct_rev_author_uid(<<"user:", Rest/binary>>) ->
+    case binary:match(Rest, <<"<">>) of
+        nomatch -> Rest;
+        _ -> undefined
+    end;
+direct_rev_author_uid(_) ->
+    undefined.
+
+can_caller_self_approve(Caller, RevBy, ReqOwners, SelfApproveEnabled) ->
+    case SelfApproveEnabled andalso is_user_own_session(Caller) of
+        false ->
+            false;
+        true ->
+            CallerUid = caller_user_id(Caller),
+            InOwners = case {CallerUid, ReqOwners} of
+                {undefined, _} -> false;
+                {_, []} -> false;
+                _ -> lists:member(CallerUid, ReqOwners) orelse lists:member(<<"*">>, ReqOwners)
+            end,
+            RevDirectOk = case RevBy of
+                undefined -> true;
+                #{<<"user_id">> := Uid, <<"via">> := Via} ->
+                    (to_bin(Uid) =:= CallerUid) andalso (Via =:= []);
+                #{<<"user_id">> := Uid} ->
+                    to_bin(Uid) =:= CallerUid;
+                #{user_id := Uid, via := Via} ->
+                    (to_bin(Uid) =:= CallerUid) andalso (Via =:= []);
+                #{user_id := Uid} ->
+                    to_bin(Uid) =:= CallerUid;
+                Bin when is_binary(Bin) ->
+                    Bin =:= <<"user:", CallerUid/binary>>;
+                _ ->
+                    false
+            end,
+            InOwners andalso RevDirectOk
+    end.
+
 hardware_policy_for(RepoOpt) ->
-    {BrainReq, FreshSecs} = case ets:lookup(?TAB_META, hw_policy) of
-        [{hw_policy, R, S}] -> {R, S};
-        [] -> {false, ?DEFAULT_HW_FRESH_SECS}
+    DefaultReq = application:get_env(
+        wot_core,
+        hardware_key_for_owner_actions,
+        application:get_env(wot_api, hardware_key_for_owner_actions, false)
+    ) =:= true,
+    DefaultFresh = application:get_env(
+        wot_core,
+        hardware_login_fresh_secs,
+        application:get_env(wot_api, hardware_login_fresh_secs, ?DEFAULT_HW_FRESH_SECS)
+    ),
+    {BrainReq, FreshSecs} = case ets:whereis(?TAB_META) of
+        undefined ->
+            {DefaultReq, DefaultFresh};
+        _ ->
+            case ets:lookup(?TAB_META, hw_policy) of
+                [{hw_policy, R, S}] -> {R, S};
+                [] -> {DefaultReq, DefaultFresh}
+            end
     end,
     RepoReq = case RepoOpt of
         undefined -> false;
@@ -2703,14 +3364,121 @@ hardware_policy_for(RepoOpt) ->
 check_hw_freshness(false, _FreshSecs, _CallerCtx, _NowNs) ->
     ok;
 check_hw_freshness(true, FreshSecs, CallerCtx, NowNs) ->
-    HwFlags = maps:get(hw_flags, CallerCtx, 0),
-    LoginNs = maps:get(login_ns, CallerCtx, 0),
-    HasUp = (HwFlags band ?SK_FLAG_UP) =/= 0,
+    ReqDigest = maps:get(action_digest, CallerCtx, maps:get(<<"action_digest">>, CallerCtx, undefined)),
+    case is_binary(ReqDigest) andalso ReqDigest =/= <<>> of
+        true ->
+            consume_stepup_for_caller(CallerCtx, ReqDigest, NowNs);
+        false ->
+            case session_hw_satisfies_policy(FreshSecs, CallerCtx, NowNs) of
+                true ->
+                    ok;
+                false ->
+                    consume_stepup_for_caller(CallerCtx, undefined, NowNs)
+            end
+    end.
+
+session_hw_satisfies_policy(FreshSecs, CallerCtx, NowNs) ->
+    HwFlags = maps:get(hw_flags, CallerCtx, maps:get(<<"hw_flags">>, CallerCtx, 0)),
+    LoginNs = maps:get(login_ns, CallerCtx, maps:get(<<"login_ns">>, CallerCtx, 0)),
     MaxAgeNs = FreshSecs * 1000000000,
     IsFresh = NowNs >= LoginNs andalso (NowNs - LoginNs) =< MaxAgeNs,
-    case HasUp andalso IsFresh of
-        true -> ok;
-        false -> {error, hardware_key_required}
+    AuthMethod = maps:get(auth_method_u8, CallerCtx, maps:get(<<"auth_method_u8">>, CallerCtx, 0)),
+    ChannelU8 = maps:get(channel_u8, CallerCtx, maps:get(<<"channel_u8">>, CallerCtx, 0)),
+    FlagsOk = case AuthMethod =:= 1 orelse ChannelU8 =:= 1 of
+        true ->
+            NeedMask = ?SK_FLAG_UP bor ?SK_FLAG_UV,
+            AllowSynced = allow_synced_passkeys_for_owner_actions(),
+            ((HwFlags band NeedMask) =:= NeedMask)
+                andalso (AllowSynced orelse ((HwFlags band ?WEBAUTHN_FLAG_BE) =:= 0))
+                andalso webauthn_session_cred_be_ok(AuthMethod, CallerCtx, AllowSynced);
+        false ->
+            (HwFlags band ?SK_FLAG_UP) =/= 0
+    end,
+    FlagsOk andalso IsFresh.
+
+webauthn_session_cred_be_ok(1, CallerCtx, false) ->
+    UserId = to_bin(maps:get(user_id, CallerCtx, maps:get(<<"user_id">>, CallerCtx, <<>>))),
+    Fp = maps:get(login_key_fp, CallerCtx, <<>>),
+    case is_binary(Fp) andalso byte_size(Fp) =:= 32 andalso UserId =/= <<>> of
+        false ->
+            false;
+        true ->
+            PK = webauthn_primary_key(UserId, Fp),
+            case engine_kv_get(<<"webauthn_creds">>, PK) of
+                {ok, Bin} ->
+                    case decode_webauthn_cred_cbor(Bin) of
+                        {ok, #{revoked := false, backup_eligible := false}} -> true;
+                        _ -> false
+                    end;
+                _ ->
+                    false
+            end
+    end;
+webauthn_session_cred_be_ok(_, _CallerCtx, _AllowSynced) ->
+    true.
+
+allow_synced_passkeys_for_owner_actions() ->
+    application:get_env(wot_api, webauthn_allow_synced_passkeys_for_owner_actions, false) =:= true.
+
+consume_stepup_for_caller(CallerCtx, ExpectedDigestOpt, NowNs) ->
+    TokenSha = maps:get(token_sha256, CallerCtx, maps:get(<<"token_sha256">>, CallerCtx, undefined)),
+    case is_binary(TokenSha) andalso byte_size(TokenSha) =:= 32 andalso ets:whereis(?TAB_STEPUPS) =/= undefined of
+        false ->
+            {error, hardware_key_required};
+        true ->
+            case ets:lookup(?TAB_STEPUPS, TokenSha) of
+                [{TokenSha, #{
+                    action_digest := StoredDigest,
+                    hw_flags := HwFlags,
+                    expires_ns := ExpNs
+                }} = Entry] ->
+                    case NowNs > ExpNs of
+                        true ->
+                            ets:delete_object(?TAB_STEPUPS, Entry),
+                            {error, hardware_key_required};
+                        false ->
+                            NeedMask = ?SK_FLAG_UP bor ?SK_FLAG_UV,
+                            AllowSynced = allow_synced_passkeys_for_owner_actions(),
+                            FlagsOk = ((HwFlags band NeedMask) =:= NeedMask)
+                                andalso (AllowSynced orelse ((HwFlags band ?WEBAUTHN_FLAG_BE) =:= 0)),
+                            DigestOk = is_valid_stepup_digest(StoredDigest) andalso
+                                ((ExpectedDigestOpt =:= undefined) orelse
+                                 (byte_size(ExpectedDigestOpt) =:= byte_size(StoredDigest) andalso
+                                  crypto:hash_equals(ExpectedDigestOpt, StoredDigest))),
+                            case FlagsOk andalso DigestOk of
+                                true ->
+                                    ets:delete_object(?TAB_STEPUPS, Entry),
+                                    ok;
+                                false ->
+                                    {error, hardware_key_required}
+                            end
+                    end;
+                _ ->
+                    {error, hardware_key_required}
+            end
+    end.
+
+is_valid_stepup_digest(Digest) when is_binary(Digest), byte_size(Digest) > 7 ->
+    binary:match(Digest, <<"sha256:">>) =:= {0, 7};
+is_valid_stepup_digest(_) ->
+    false.
+
+gc_expired_stepups_now(NowNs) ->
+    case ets:whereis(?TAB_STEPUPS) of
+        undefined ->
+            ok;
+        Tab ->
+            ets:foldl(
+                fun
+                    ({Key, #{expires_ns := ExpNs}}, Acc) when NowNs > ExpNs ->
+                        ets:delete(Tab, Key),
+                        Acc;
+                    (_, Acc) ->
+                        Acc
+                end,
+                ok,
+                Tab
+            )
     end.
 
 maybe_audit_owner_action(CallerCtx, RepoOpt, Scope, ActionName) ->
@@ -2736,10 +3504,35 @@ format_scope({dir, P}) -> <<"dir:", (to_bin(P))/binary>>.
 %% `acls.toml` Longest-Prefix Evaluation (§9.1, §22.1)
 %%--------------------------------------------------------------------
 
+%% @doc Return the live `acls_map` from `wot_auth_meta` ETS without disk re-reads.
+-spec get_acls_map() -> map().
 get_acls_map() ->
-    {ok, _} = ensure_started(),
+    case ets:whereis(?TAB_META) of
+        undefined ->
+            case whereis(?MODULE) of
+                Pid when is_pid(Pid) ->
+                    case ets:whereis(?TAB_META) of
+                        undefined -> #{};
+                        _ -> lookup_acls_map_ets()
+                    end;
+                undefined ->
+                    #{}
+            end;
+        _ ->
+            lookup_acls_map_ets()
+    end.
+
+lookup_acls_map_ets() ->
     case ets:lookup(?TAB_META, acls_map) of
         [{acls_map, M}] when is_map(M) -> M;
+        _ -> #{}
+    end.
+
+%% @doc Return live `[groups]` map from `wot_auth_meta` ETS `acls_map`.
+-spec get_acl_groups() -> map().
+get_acl_groups() ->
+    case maps:get(<<"groups">>, get_acls_map(), #{}) of
+        G when is_map(G) -> G;
         _ -> #{}
     end.
 
@@ -2842,19 +3635,28 @@ resolve_parent_ctx(_) ->
 %% `wot-engine` Deterministic CBOR Persistence (`users`, `sessions`, `machines`)
 %%--------------------------------------------------------------------
 
+lookup_user_rec(<<>>) ->
+    not_found;
+lookup_user_rec(<<"@brain">>) ->
+    not_found;
 lookup_user_rec(UserId) ->
-    case ets:lookup(?TAB_USERS, UserId) of
-        [#user_rec{} = U] ->
-            {ok, U};
-        [] ->
-            Self = whereis(?MODULE),
-            case self() =:= Self of
-                true ->
-                    load_and_cache_user(UserId);
-                false ->
-                    case Self of
-                        Pid when is_pid(Pid) -> gen_server:call(Pid, {load_and_cache_user, UserId});
-                        undefined -> load_user_from_engine(UserId)
+    case ets:whereis(?TAB_USERS) of
+        undefined ->
+            load_user_from_engine(UserId);
+        _ ->
+            case ets:lookup(?TAB_USERS, UserId) of
+                [#user_rec{} = U] ->
+                    {ok, U};
+                [] ->
+                    Self = whereis(?MODULE),
+                    case self() =:= Self of
+                        true ->
+                            load_and_cache_user(UserId);
+                        false ->
+                            case Self of
+                                Pid when is_pid(Pid) -> gen_server:call(Pid, {load_and_cache_user, UserId});
+                                undefined -> load_user_from_engine(UserId)
+                            end
                     end
             end
     end.
@@ -2946,17 +3748,17 @@ persist_session_to_engine(#session_rec{} = S) ->
     Cbor = encode_session_cbor(S),
     case kv_persist_put(<<"sessions">>, S#session_rec.token_sha256, Cbor) of
         ok ->
-            MetaPairs0 = [{0, {text, S#session_rec.session_id}}],
-            MetaPairs = case S#session_rec.parent_sha256 of
+            Meta0 = #{0 => S#session_rec.session_id},
+            Meta = case S#session_rec.parent_sha256 of
                 ParentSha when is_binary(ParentSha), byte_size(ParentSha) =:= 32 ->
-                    [{1, {bytes, ParentSha}} | MetaPairs0];
+                    Meta0#{1 => {bytes, ParentSha}};
                 _ ->
-                    MetaPairs0
+                    Meta0
             end,
             kv_persist_put(
                 <<"purge_epochs">>,
                 <<0:8, "wot_auth_sess/", (S#session_rec.token_sha256)/binary>>,
-                cbor_encode_int_map(MetaPairs)
+                wot_cbor:encode(Meta)
             );
         {error, _} = Err ->
             Err
@@ -3055,7 +3857,7 @@ hydrate_from_engine() ->
             end),
             case engine_kv_get(<<"purge_epochs">>, <<0:8, "wot_auth_acl_epoch">>) of
                 {ok, EpochBin} ->
-                    try cbor_decode_exact(EpochBin) of
+                    try wot_cbor:decode(EpochBin) of
                         Epoch when is_integer(Epoch) ->
                             ets:insert(?TAB_META, {acl_epoch, max(get_acl_epoch(), Epoch)});
                         _ ->
@@ -3114,13 +3916,13 @@ engine_kv_get(Part, KeyBin) ->
 %% Matches `UserRecord::encode` in `native/wot_vcs/src/traits.rs`:
 %% `{0: display_name_tstr, 1: email_tstr, 2: login_keys [bstr], 3: brain_owner_bool, 4: disabled_bool}`
 encode_user_cbor(#user_rec{} = U) ->
-    cbor_encode_int_map([
-        {0, {text, U#user_rec.display_name}},
-        {1, {text, U#user_rec.email}},
-        {2, {array, [{bytes, K} || K <- U#user_rec.login_keys]}},
-        {3, {bool, U#user_rec.brain_owner}},
-        {4, {bool, U#user_rec.disabled}}
-    ]).
+    wot_cbor:encode(#{
+        0 => U#user_rec.display_name,
+        1 => U#user_rec.email,
+        2 => [{bytes, K} || K <- U#user_rec.login_keys],
+        3 => U#user_rec.brain_owner,
+        4 => U#user_rec.disabled
+    }).
 
 load_user_from_engine(UserId) ->
     case engine_kv_get(<<"users">>, UserId) of
@@ -3130,14 +3932,16 @@ load_user_from_engine(UserId) ->
 
 decode_user_cbor(UserId, Bin) ->
     try
-        {map, Pairs} = cbor_decode_exact(Bin),
-        M = maps:from_list(Pairs),
-        {text, Name} = maps:get(0, M),
-        {text, Email} = maps:get(1, M),
-        {array, KeyItems} = maps:get(2, M),
-        Keys = [K || {bytes, K} <- KeyItems],
-        {bool, BrainOwner} = maps:get(3, M),
-        {bool, Disabled} = maps:get(4, M),
+        M = wot_cbor:decode(Bin),
+        true = is_map(M),
+        Name = maps:get(0, M),
+        Email = maps:get(1, M),
+        KeyItems = maps:get(2, M),
+        BrainOwner = maps:get(3, M),
+        Disabled = maps:get(4, M),
+        true = is_binary(Name) andalso is_binary(Email) andalso is_list(KeyItems)
+            andalso is_boolean(BrainOwner) andalso is_boolean(Disabled),
+        Keys = [K || {bytes, K} <- lists:map(fun({bytes, _} = X) -> X end, KeyItems)],
         {ok, #user_rec{
             user_id = UserId,
             display_name = Name,
@@ -3161,38 +3965,32 @@ encode_session_cbor(#session_rec{} = S) ->
         agent_session -> 1
     end,
     GrantBytes = wot_grant:encode_cbor(S#session_rec.grant),
-    Base0 = [
-        {0, {uint, KindU8}},
-        {1, {text, S#session_rec.user_id}},
-        {3, {bytes, GrantBytes}},
-        {4, {sint, S#session_rec.expires_ns}},
-        {5, {bool, S#session_rec.revoked}},
-        {6, {bytes, S#session_rec.login_key_fp}},
-        {7, {sint, S#session_rec.login_ns}},
-        {8, {uint, S#session_rec.hw_flags}}
-    ],
+    Base0 = #{
+        0 => KindU8,
+        1 => S#session_rec.user_id,
+        3 => {bytes, GrantBytes},
+        4 => S#session_rec.expires_ns,
+        5 => S#session_rec.revoked,
+        6 => {bytes, S#session_rec.login_key_fp},
+        7 => S#session_rec.login_ns,
+        8 => S#session_rec.hw_flags
+    },
     Base1 = case S#session_rec.auth_method_u8 of
         0 -> Base0;
-        AM -> [{9, {uint, AM}} | Base0]
+        AM -> Base0#{9 => AM}
     end,
     Base2 = case S#session_rec.channel_u8 of
         0 -> Base1;
-        CH -> [{10, {uint, CH}} | Base1]
+        CH -> Base1#{10 => CH}
     end,
-    Pairs = case S#session_rec.via of
+    Map = case S#session_rec.via of
         [] ->
             Base2;
         Via ->
-            ViaCbor = {array, [
-                {int_map, [
-                    {0, {uint, via_kind_u8(K)}},
-                    {1, {text, to_bin(Id)}}
-                ]}
-                || {K, Id} <- Via
-            ]},
-            [{2, ViaCbor} | Base2]
+            ViaCbor = [#{0 => via_kind_u8(K), 1 => to_bin(Id)} || {K, Id} <- Via],
+            Base2#{2 => ViaCbor}
     end,
-    cbor_encode_int_map(Pairs).
+    wot_cbor:encode(Map).
 
 load_session_from_engine(TokenSha) ->
     case engine_kv_get(<<"sessions">>, TokenSha) of
@@ -3202,25 +4000,26 @@ load_session_from_engine(TokenSha) ->
 
 decode_session_cbor(TokenSha, Bin) ->
     try
-        {map, Pairs} = cbor_decode_exact(Bin),
-        M = maps:from_list(Pairs),
+        M = wot_cbor:decode(Bin),
+        true = is_map(M),
         Kind = case maps:get(0, M) of
             0 -> user;
             1 -> agent_session
         end,
-        {text, UserId} = maps:get(1, M),
+        UserId = maps:get(1, M),
+        true = is_binary(UserId),
         Via = case maps:find(2, M) of
             error -> [];
-            {ok, {array, VItems}} ->
+            {ok, VItems} when is_list(VItems) ->
                 lists:map(
-                    fun({map, VP}) ->
-                        VM = maps:from_list(VP),
+                    fun(VM) when is_map(VM) ->
                         VK = case maps:get(0, VM) of
                             0 -> user;
                             1 -> agent_session;
                             2 -> machine
                         end,
-                        {text, VId} = maps:get(1, VM),
+                        VId = maps:get(1, VM),
+                        true = is_binary(VId),
                         {VK, VId}
                     end,
                     VItems
@@ -3233,12 +4032,15 @@ decode_session_cbor(TokenSha, Bin) ->
                 G
         end,
         ExpNs = maps:get(4, M),
-        {bool, Revoked} = maps:get(5, M),
+        Revoked = maps:get(5, M),
         {bytes, Fp} = maps:get(6, M),
         LoginNs = maps:get(7, M),
         HwFlags = maps:get(8, M),
         AuthMethod = maps:get(9, M, 0),
         Channel = maps:get(10, M, 0),
+        true = is_integer(ExpNs) andalso is_boolean(Revoked)
+            andalso is_integer(LoginNs) andalso is_integer(HwFlags)
+            andalso is_integer(AuthMethod) andalso is_integer(Channel),
         {SessId, ParentSha} = load_session_chain_meta(TokenSha),
         {ok, #session_rec{
             token_sha256 = TokenSha,
@@ -3265,10 +4067,10 @@ load_session_chain_meta(TokenSha) ->
     case engine_kv_get(<<"purge_epochs">>, <<0:8, "wot_auth_sess/", TokenSha/binary>>) of
         {ok, Bin} ->
             try
-                {map, Pairs} = cbor_decode_exact(Bin),
-                M = maps:from_list(Pairs),
+                M = wot_cbor:decode(Bin),
+                true = is_map(M),
                 SessId = case maps:find(0, M) of
-                    {ok, {text, Id}} -> Id;
+                    {ok, Id} when is_binary(Id) -> Id;
                     _ -> DefaultId
                 end,
                 ParentSha = case maps:find(1, M) of
@@ -3286,13 +4088,13 @@ load_session_chain_meta(TokenSha) ->
 %% Matches `MachineRecord::encode` in `native/wot_vcs/src/traits.rs`:
 %% `{0: device_pubkey(32), 1: capabilities [tstr], 2: paired_by_user_id_tstr, 3: paired_ns_i64, 4: revoked_bool}`
 encode_machine_cbor(#machine_rec{} = M) ->
-    cbor_encode_int_map([
-        {0, {bytes, M#machine_rec.device_pubkey}},
-        {1, {array, [{text, C} || C <- M#machine_rec.capabilities]}},
-        {2, {text, M#machine_rec.paired_by_user_id}},
-        {3, {sint, M#machine_rec.paired_ns}},
-        {4, {bool, M#machine_rec.revoked}}
-    ]).
+    wot_cbor:encode(#{
+        0 => {bytes, M#machine_rec.device_pubkey},
+        1 => [to_bin(C) || C <- M#machine_rec.capabilities],
+        2 => M#machine_rec.paired_by_user_id,
+        3 => M#machine_rec.paired_ns,
+        4 => M#machine_rec.revoked
+    }).
 
 load_machine_from_engine(MachineId) ->
     case engine_kv_get(<<"machines">>, MachineId) of
@@ -3302,14 +4104,16 @@ load_machine_from_engine(MachineId) ->
 
 decode_machine_cbor(MachineId, Bin) ->
     try
-        {map, Pairs} = cbor_decode_exact(Bin),
-        M = maps:from_list(Pairs),
+        M = wot_cbor:decode(Bin),
+        true = is_map(M),
         {bytes, Pub} = maps:get(0, M),
-        {array, CapItems} = maps:get(1, M),
-        Caps = [C || {text, C} <- CapItems],
-        {text, PairedBy} = maps:get(2, M),
+        CapItems = maps:get(1, M),
+        PairedBy = maps:get(2, M),
         PairedNs = maps:get(3, M),
-        {bool, Revoked} = maps:get(4, M),
+        Revoked = maps:get(4, M),
+        true = is_list(CapItems) andalso is_binary(PairedBy)
+            andalso is_integer(PairedNs) andalso is_boolean(Revoked),
+        Caps = lists:map(fun(C) when is_binary(C) -> C end, CapItems),
         {ok, #machine_rec{
             machine_id = MachineId,
             device_pubkey = Pub,
@@ -3325,97 +4129,6 @@ decode_machine_cbor(MachineId, Bin) ->
 via_kind_u8(user) -> 0;
 via_kind_u8(agent_session) -> 1;
 via_kind_u8(machine) -> 2.
-
-%%--------------------------------------------------------------------
-%% Minimal RFC 8949 Deterministic CBOR Helpers
-%%--------------------------------------------------------------------
-
-cbor_encode_int_map(Pairs) ->
-    EncodedPairs = lists:map(
-        fun({K, V}) ->
-            KB = iolist_to_binary(cbor_encode_val({uint, K})),
-            VB = iolist_to_binary(cbor_encode_val(V)),
-            {KB, VB}
-        end,
-        Pairs
-    ),
-    Sorted = lists:sort(fun({KA, _}, {KB, _}) -> KA =< KB end, EncodedPairs),
-    Head = cbor_head(5, length(Sorted)),
-    iolist_to_binary([Head | [[KA, VA] || {KA, VA} <- Sorted]]).
-
-cbor_encode_val({uint, N}) when is_integer(N), N >= 0 ->
-    cbor_head(0, N);
-cbor_encode_val({sint, N}) when is_integer(N), N >= 0 ->
-    cbor_head(0, N);
-cbor_encode_val({sint, N}) when is_integer(N), N < 0 ->
-    cbor_head(1, -1 - N);
-cbor_encode_val({bytes, Bin}) when is_binary(Bin) ->
-    [cbor_head(2, byte_size(Bin)), Bin];
-cbor_encode_val({text, Bin}) when is_binary(Bin) ->
-    [cbor_head(3, byte_size(Bin)), Bin];
-cbor_encode_val({bool, false}) ->
-    <<16#f4>>;
-cbor_encode_val({bool, true}) ->
-    <<16#f5>>;
-cbor_encode_val({array, Items}) when is_list(Items) ->
-    [cbor_head(4, length(Items)) | [cbor_encode_val(I) || I <- Items]];
-cbor_encode_val({int_map, Pairs}) when is_list(Pairs) ->
-    cbor_encode_int_map(Pairs).
-
-cbor_head(Major, N) when N < 24 ->
-    <<Major:3, N:5>>;
-cbor_head(Major, N) when N =< 16#ff ->
-    <<Major:3, 24:5, N:8/big>>;
-cbor_head(Major, N) when N =< 16#ffff ->
-    <<Major:3, 25:5, N:16/big>>;
-cbor_head(Major, N) when N =< 16#ffffffff ->
-    <<Major:3, 26:5, N:32/big>>;
-cbor_head(Major, N) ->
-    <<Major:3, 27:5, N:64/big>>.
-
-cbor_decode_exact(Bin) ->
-    {Val, <<>>} = cbor_decode_item(Bin),
-    Val.
-
-cbor_decode_item(<<Major:3, Ai:5, Rest0/binary>>) ->
-    {Arg, Rest} = cbor_decode_arg(Ai, Rest0),
-    case Major of
-        0 -> {Arg, Rest};
-        1 -> {-1 - Arg, Rest};
-        2 ->
-            <<B:Arg/binary, Tail/binary>> = Rest,
-            {{bytes, B}, Tail};
-        3 ->
-            <<T:Arg/binary, Tail/binary>> = Rest,
-            {{text, T}, Tail};
-        4 ->
-            {Items, Tail} = cbor_decode_n(Arg, Rest, []),
-            {{array, Items}, Tail};
-        5 ->
-            {Pairs, Tail} = cbor_decode_pairs(Arg, Rest, []),
-            {{map, Pairs}, Tail};
-        7 when Ai =:= 20 -> {{bool, false}, Rest};
-        7 when Ai =:= 21 -> {{bool, true}, Rest}
-    end.
-
-cbor_decode_arg(Ai, Rest) when Ai < 24 -> {Ai, Rest};
-cbor_decode_arg(24, <<N:8/big, Rest/binary>>) -> {N, Rest};
-cbor_decode_arg(25, <<N:16/big, Rest/binary>>) -> {N, Rest};
-cbor_decode_arg(26, <<N:32/big, Rest/binary>>) -> {N, Rest};
-cbor_decode_arg(27, <<N:64/big, Rest/binary>>) -> {N, Rest}.
-
-cbor_decode_n(0, Rest, Acc) ->
-    {lists:reverse(Acc), Rest};
-cbor_decode_n(N, Rest, Acc) ->
-    {Item, Rest1} = cbor_decode_item(Rest),
-    cbor_decode_n(N - 1, Rest1, [Item | Acc]).
-
-cbor_decode_pairs(0, Rest, Acc) ->
-    {lists:reverse(Acc), Rest};
-cbor_decode_pairs(N, Rest, Acc) ->
-    {K, Rest1} = cbor_decode_item(Rest),
-    {V, Rest2} = cbor_decode_item(Rest1),
-    cbor_decode_pairs(N - 1, Rest2, [{K, V} | Acc]).
 
 %%--------------------------------------------------------------------
 %% Miscellaneous Internal Helpers
@@ -3577,10 +4290,11 @@ webauthn_cred_active(UserId, Fp) ->
     Key = <<(byte_size(UserId)):16/big, UserId/binary, Fp/binary>>,
     case engine_kv_get(<<"webauthn_creds">>, Key) of
         {ok, Bin} ->
-            try
-                {map, Pairs} = cbor_decode_exact(Bin),
-                M = maps:from_list(Pairs),
-                maps:get(4, M, {bool, false}) =/= {bool, true}
+            try wot_cbor:decode(Bin) of
+                M when is_map(M) ->
+                    maps:get(4, M, false) =/= true;
+                _ ->
+                    false
             catch
                 _:_ -> false
             end;
@@ -4011,45 +4725,46 @@ webauthn_reverse_key(CredSha256) ->
     <<16#F2, CredSha256:32/binary>>.
 
 encode_webauthn_cred_cbor(M) ->
-    Base0 = [
-        {0, {bytes, maps:get(cred_id, M)}},
-        {1, {bytes, maps:get(cose_pubkey, M)}},
-        {2, {uint, maps:get(sign_count, M, 0)}},
-        {3, {bool, maps:get(backup_eligible, M, false)}},
-        {4, {bool, maps:get(revoked, M, false)}},
-        {5, {text, maps:get(label, M, <<"Passkey">>)}},
-        {6, {sint, maps:get(created_ns, M)}}
-    ],
+    Base0 = #{
+        0 => {bytes, maps:get(cred_id, M)},
+        1 => {bytes, maps:get(cose_pubkey, M)},
+        2 => maps:get(sign_count, M, 0),
+        3 => maps:get(backup_eligible, M, false) =:= true,
+        4 => maps:get(revoked, M, false) =:= true,
+        5 => to_bin(maps:get(label, M, <<"Passkey">>)),
+        6 => maps:get(created_ns, M),
+        10 => maps:get(backup_state, M, false) =:= true
+    },
     Base1 = case maps:get(last_used_ns, M, undefined) of
-        LU when is_integer(LU) -> Base0 ++ [{7, {sint, LU}}];
+        LU when is_integer(LU) -> Base0#{7 => LU};
         _ -> Base0
     end,
     Base2 = case maps:get(aaguid, M, undefined) of
-        A when is_binary(A), byte_size(A) > 0 -> Base1 ++ [{8, {bytes, A}}];
+        A when is_binary(A), byte_size(A) > 0 -> Base1#{8 => {bytes, A}};
         _ -> Base1
     end,
     Base3 = case maps:get(transports, M, []) of
         Ts when is_list(Ts), Ts =/= [] ->
-            Base2 ++ [{9, {array, [{text, to_bin(T)} || T <- Ts]}}];
+            Base2#{9 => [to_bin(T) || T <- Ts]};
         _ ->
             Base2
     end,
-    Base4 = Base3 ++ [{10, {bool, maps:get(backup_state, M, false)}}],
-    cbor_encode_int_map(Base4).
+    wot_cbor:encode(Base3).
 
 decode_webauthn_cred_cbor(Bin) ->
     try
-        {map, Pairs} = cbor_decode_exact(Bin),
-        M = maps:from_list(Pairs),
+        M = wot_cbor:decode(Bin),
+        true = is_map(M),
         {bytes, CredId} = maps:get(0, M),
         {bytes, CosePk} = maps:get(1, M),
         SignCount = maps:get(2, M),
-        true = is_integer(SignCount) andalso SignCount >= 0,
-        {bool, BackupEligible} = maps:get(3, M),
-        {bool, Revoked} = maps:get(4, M),
-        {text, Label} = maps:get(5, M),
+        BackupEligible = maps:get(3, M),
+        Revoked = maps:get(4, M),
+        Label = maps:get(5, M),
         CreatedNs = maps:get(6, M),
-        true = is_integer(CreatedNs),
+        true = is_integer(SignCount) andalso SignCount >= 0
+            andalso is_boolean(BackupEligible) andalso is_boolean(Revoked)
+            andalso is_binary(Label) andalso is_integer(CreatedNs),
         LastUsedNs = case maps:get(7, M, undefined) of
             LU when is_integer(LU) -> LU;
             _ -> undefined
@@ -4059,11 +4774,11 @@ decode_webauthn_cred_cbor(Bin) ->
             _ -> undefined
         end,
         Transports = case maps:get(9, M, undefined) of
-            {array, Items} -> [T || {text, T} <- Items];
+            Items when is_list(Items) -> lists:map(fun(T) when is_binary(T) -> T end, Items);
             _ -> []
         end,
-        BackupState = case maps:get(10, M, {bool, false}) of
-            {bool, BS} -> BS;
+        BackupState = case maps:get(10, M, false) of
+            BS when is_boolean(BS) -> BS;
             _ -> false
         end,
         {ok, #{
@@ -4254,9 +4969,49 @@ do_webauthn_cred_revoke(CallerCtx, CredShaHex) ->
                                 {error, audit_failed} = Err -> Err;
                                 ok ->
                                     case kv_persist_put(<<"webauthn_creds">>, PK, encode_webauthn_cred_cbor(RecMap1)) of
-                                        ok -> {ok, #{<<"revoked">> => true, <<"cred_id_sha256">> => hex_encode(CredSha)}};
+                                        ok ->
+                                            broadcast_auth_invalidation(user_updated, #{<<"user_id">> => UserId}),
+                                            {ok, #{<<"revoked">> => true, <<"cred_id_sha256">> => hex_encode(CredSha)}};
                                         {error, _} = Err2 -> Err2
                                     end
+                            end
+                    end
+            end
+    end.
+
+do_webauthn_cred_revoke_gateway(CredShaHex, ReasonBin) ->
+    case decode_hex32(CredShaHex) of
+        error ->
+            {error, path_invalid};
+        {ok, CredSha} ->
+            case lookup_webauthn_cred_by_sha_raw(CredSha) of
+                not_found ->
+                    {error, not_found};
+                {ok, UserId, PK, RecMap} ->
+                    RecMap1 = RecMap#{revoked => true},
+                    AuditKind = case ReasonBin of
+                        <<"sign_count_rollback">> -> <<"webauthn_sign_count_rollback">>;
+                        _ -> <<"webauthn_cred_revoked">>
+                    end,
+                    case wot_audit:log_event(
+                        AuditKind,
+                        <<"user:", UserId/binary>>,
+                        undefined,
+                        #{
+                            <<"cred_id_sha256">> => hex_encode(CredSha),
+                            <<"reason">> => ReasonBin,
+                            <<"revoked">> => true
+                        }
+                    ) of
+                        {error, audit_failed} = Err ->
+                            Err;
+                        ok ->
+                            case kv_persist_put(<<"webauthn_creds">>, PK, encode_webauthn_cred_cbor(RecMap1)) of
+                                ok ->
+                                    broadcast_auth_invalidation(user_updated, #{<<"user_id">> => UserId}),
+                                    {ok, #{<<"revoked">> => true, <<"cred_id_sha256">> => hex_encode(CredSha)}};
+                                {error, _} = Err2 ->
+                                    Err2
                             end
                     end
             end
@@ -4273,9 +5028,27 @@ do_webauthn_cred_update_sign_count(CredShaHex, NewCount, BackupState)
                     {error, not_found};
                 {ok, _UserId, _PK, #{revoked := true}} ->
                     {error, unauthenticated};
-                {ok, _UserId, PK, #{sign_count := OldCount} = RecMap} ->
+                {ok, UserId, PK, #{sign_count := OldCount} = RecMap} ->
                     case (OldCount > 0) andalso (NewCount =< OldCount) of
                         true ->
+                            NowNs = erlang:system_time(nanosecond),
+                            RecMapRevoked = RecMap#{
+                                revoked => true,
+                                last_used_ns => NowNs
+                            },
+                            _ = kv_persist_put(<<"webauthn_creds">>, PK, encode_webauthn_cred_cbor(RecMapRevoked)),
+                            _ = wot_audit:log_event(
+                                <<"webauthn_sign_count_rollback">>,
+                                <<"user:", UserId/binary>>,
+                                undefined,
+                                #{
+                                    <<"cred_id_sha256">> => hex_encode(CredSha),
+                                    <<"stored_sign_count">> => OldCount,
+                                    <<"presented_sign_count">> => NewCount,
+                                    <<"revoked">> => true
+                                }
+                            ),
+                            broadcast_auth_invalidation(user_updated, #{<<"user_id">> => UserId}),
                             {error, unauthenticated};
                         false ->
                             NowNs = erlang:system_time(nanosecond),
@@ -4377,31 +5150,40 @@ do_webauthn_stepup_record(CallerCtx, HwFlags, ActionDigest)
             {error, unauthenticated};
         {ok, #session_rec{revoked = true}} ->
             {error, unauthenticated};
-        {ok, #session_rec{user_id = UserId} = Rec} ->
-            NowNs = erlang:system_time(nanosecond),
-            Rec1 = Rec#session_rec{
-                hw_flags = HwFlags,
-                login_ns = NowNs
-            },
-            case wot_audit:log_event(
-                <<"webauthn_stepup">>,
-                <<"user:", UserId/binary>>,
-                undefined,
-                #{<<"hw_flags">> => HwFlags, <<"action_digest">> => ActionDigest}
-            ) of
-                {error, audit_failed} = Err ->
-                    Err;
-                ok ->
-                    case persist_session_to_engine(Rec1) of
+        {ok, #session_rec{user_id = UserId}} ->
+            NeedMask = ?SK_FLAG_UP bor ?SK_FLAG_UV,
+            AllowSynced = allow_synced_passkeys_for_owner_actions(),
+            FlagsOk = ((HwFlags band NeedMask) =:= NeedMask)
+                andalso (AllowSynced orelse ((HwFlags band ?WEBAUTHN_FLAG_BE) =:= 0)),
+            case FlagsOk andalso is_valid_stepup_digest(ActionDigest) of
+                false ->
+                    {error, hardware_key_required};
+                true ->
+                    NowNs = erlang:system_time(nanosecond),
+                    ExpNs = NowNs + ?STEPUP_TTL_NS,
+                    case wot_audit:log_event(
+                        <<"webauthn_stepup">>,
+                        <<"user:", UserId/binary>>,
+                        undefined,
+                        #{<<"hw_flags">> => HwFlags, <<"action_digest">> => ActionDigest}
+                    ) of
+                        {error, audit_failed} = Err ->
+                            Err;
                         ok ->
-                            ets:insert(?TAB_SESSIONS, Rec1),
+                            StepupEntry = #{
+                                action_digest => ActionDigest,
+                                hw_flags => HwFlags,
+                                recorded_ns => NowNs,
+                                expires_ns => ExpNs
+                            },
+                            ets:insert(?TAB_STEPUPS, {TokenSha, StepupEntry}),
                             {ok, #{
                                 <<"ok">> => true,
                                 <<"hw_flags">> => HwFlags,
-                                <<"login_ns">> => NowNs
-                            }};
-                        {error, _} = PersistErr ->
-                            PersistErr
+                                <<"action_digest">> => ActionDigest,
+                                <<"login_ns">> => NowNs,
+                                <<"expires_ns">> => ExpNs
+                            }}
                     end
             end
     end;

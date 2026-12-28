@@ -43,10 +43,7 @@
     unix_listener_init/2
 ]).
 
--define(MAX_CONTROL_FRAME, 4194304).  %% 4 MiB (§21.1)
--define(MAX_STREAM_CHUNK, 1048576).   %% 1 MiB (§21.1)
 -define(MAX_FOLLOWUP_FRAMES, 256).    %% 256 chunks / <=256 MiB per streamed request
--define(ETF_VERSION, 131).            %% Erlang External Term Format magic byte
 -define(PT_TLS_PORT, {wot_api_sup, tls_port}).
 -define(PT_UNIX_PATH, {wot_api_sup, unix_socket_path}).
 -define(PT_BRAIN_CERT, {wot_api_sup, brain_cert_info}).
@@ -826,87 +823,21 @@ sock_close({ssl, S}) -> _ = ssl:close(S), ok;
 sock_close({tcp, S}) -> _ = gen_tcp:close(S), ok.
 
 %%--------------------------------------------------------------------
-%% §2.2 Frame Encoder & Zero-Alloc-Before-Validation Decoder
+%% §2.2 Frame Encoder & Zero-Alloc-Before-Validation Decoder (`wot_frame`)
 %%--------------------------------------------------------------------
 
-%% @doc Encode `{JsonHeaderMap, RawPayload}` as:
-%% `<<FrameLen:32/big, JsonLen:32/big, Json:JsonLen/binary, RawPayload/binary>>`.
+%% @doc Encode `{JsonHeaderMap, RawPayload}` via `wot_frame:encode/2`.
 -spec encode_frame(map(), binary()) -> binary().
-encode_frame(HeaderMap, RawPayload) when is_map(HeaderMap), is_binary(RawPayload) ->
-    RawLen = byte_size(RawPayload),
-    if
-        RawLen > ?MAX_STREAM_CHUNK ->
-            erlang:error({frame_too_large, stream_chunk, RawLen});
-        true ->
-            JsonBin = iolist_to_binary(json:encode(HeaderMap)),
-            JsonLen = byte_size(JsonBin),
-            FrameLen = 4 + JsonLen + RawLen,
-            if
-                JsonLen =:= 0 ->
-                    erlang:error({invalid_frame, empty_json});
-                FrameLen > ?MAX_CONTROL_FRAME ->
-                    erlang:error({frame_too_large, control_frame, FrameLen});
-                true ->
-                    <<FrameLen:32/big, JsonLen:32/big, JsonBin/binary, RawPayload/binary>>
-            end
-    end.
+encode_frame(HeaderMap, RawPayload) ->
+    wot_frame:encode(HeaderMap, RawPayload).
 
-%% @doc Incremental §2.2 frame decoder. Rejects `<<131, ...>>` Erlang External
-%% Term Format and oversized `FrameLen` / `RawPayload` immediately before reading
-%% or copying body bytes.
+%% @doc Incremental §2.2 frame decoder via `wot_frame:decode/1`.
 -spec decode_frame(binary()) ->
     {ok, map(), binary(), binary()} |
     more |
     {error, erlang_etf | frame_too_large | invalid_frame}.
-decode_frame(<<>>) ->
-    more;
-decode_frame(<<?ETF_VERSION, _/binary>>) ->
-    {error, erlang_etf};
-decode_frame(Buf) when byte_size(Buf) < 4 ->
-    more;
-decode_frame(<<FrameLen:32/big, Rest4/binary>>) ->
-    if
-        FrameLen > ?MAX_CONTROL_FRAME ->
-            {error, frame_too_large};
-        FrameLen < 4 ->
-            {error, invalid_frame};
-        true ->
-            decode_after_frame_len(FrameLen, Rest4)
-    end.
-
-decode_after_frame_len(_FrameLen, <<?ETF_VERSION, _/binary>>) ->
-    {error, erlang_etf};
-decode_after_frame_len(_FrameLen, Rest4) when byte_size(Rest4) < 4 ->
-    more;
-decode_after_frame_len(FrameLen, <<JsonLen:32/big, Rest8/binary>>) ->
-    if
-        JsonLen =:= 0 orelse (4 + JsonLen) > FrameLen ->
-            {error, invalid_frame};
-        true ->
-            RawLen = FrameLen - 4 - JsonLen,
-            if
-                RawLen > ?MAX_STREAM_CHUNK ->
-                    {error, frame_too_large};
-                true ->
-                    decode_frame_body(JsonLen, RawLen, FrameLen - 4, Rest8)
-            end
-    end.
-
-decode_frame_body(_JsonLen, _RawLen, _BodyNeed, <<?ETF_VERSION, _/binary>>) ->
-    {error, erlang_etf};
-decode_frame_body(_JsonLen, _RawLen, BodyNeed, Rest8) when byte_size(Rest8) < BodyNeed ->
-    more;
-decode_frame_body(JsonLen, RawLen, _BodyNeed, Rest8) ->
-    <<JsonBin:JsonLen/binary, RawPayload:RawLen/binary, Tail/binary>> = Rest8,
-    try json:decode(JsonBin) of
-        Map when is_map(Map) ->
-            {ok, Map, RawPayload, Tail};
-        _ ->
-            {error, invalid_frame}
-    catch
-        _:_ ->
-            {error, invalid_frame}
-    end.
+decode_frame(Bin) ->
+    wot_frame:decode(Bin).
 
 %%--------------------------------------------------------------------
 %% Configuration Resolution Helpers

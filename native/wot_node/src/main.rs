@@ -15,18 +15,16 @@ use wot_cache_mount::WorkspaceMode;
 use wot_cache_mount::sccache_proxy::BuildContext;
 use wot_model::DelegationGrant;
 use wot_proto::{
-    Frame, FrameLimits, MachineCapability, WireErrorCode, WireOp, WireReply, WireRequest,
+    Frame, FrameLimits, MachineCapability, ObjectId, WireErrorCode, WireOp, WireReply, WireRequest,
     read_frame,
 };
-#[cfg(unix)]
-use wot_proto::ObjectId;
 use wot_node::{MtlsBrainClient, NodeConfig, WotNode, WsOpenParams};
 
 #[derive(Debug, Parser)]
 #[command(name = "wot-node", about = "Wot compute-host cache, workspace, and sandbox daemon")]
 struct Cli {
     /// Path to `config/node.toml`.
-    #[arg(long, default_value = "/etc/wot-node/node.toml")]
+    #[arg(long, default_value_os_t = wot_node::default_node_config_path())]
     config: PathBuf,
 
     /// Machine capabilities granted at pairing (`host`, `sign_results`).
@@ -87,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let _poller = node.quota().spawn_poller(|_| {});
+    let _poller = node.spawn_quota_poller();
 
     #[cfg(unix)]
     let _sccache_srv = {
@@ -116,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
         let req_id = req.req_id.clone();
-        let reply_frame = dispatch_op(&node, req, limits).await;
+        let reply_frame = dispatch_op(&node, req, &frame.raw_payload, limits).await;
         match reply_frame {
             Ok(f) => f.write_to(&mut stdout, limits)?,
             Err(e) => {
@@ -141,6 +139,7 @@ fn parse_ws_open_grant(grant: serde_json::Value) -> Result<DelegationGrant, wot_
 async fn dispatch_op(
     node: &WotNode,
     req: WireRequest,
+    raw_payload: &[u8],
     limits: FrameLimits,
 ) -> Result<Frame, wot_node::NodeError> {
     let req_id = req.req_id.clone();
@@ -230,6 +229,70 @@ async fn dispatch_op(
             let b64 = base64::engine::general_purpose::STANDARD.encode(&cbor);
             serde_json::json!({ "signed_action_result_cbor_b64": b64 })
         }
+        WireOp::SccacheGet {
+            key_hex,
+            input_root,
+        } => {
+            if !(8..=128).contains(&key_hex.len())
+                || !key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(wot_node::NodeError::Wire {
+                    code: WireErrorCode::PathInvalid,
+                    message: "invalid sccache `key_hex`".into(),
+                });
+            }
+            match node.shared_sccache().get(&input_root, &key_hex) {
+                Some(bytes) => {
+                    let reply = WireReply::ok(
+                        &req_id,
+                        serde_json::json!({
+                            "hit": true,
+                            "bytes": bytes.len(),
+                        }),
+                    );
+                    return Ok(Frame::from_header(&reply, bytes, limits)?);
+                }
+                None => serde_json::json!({ "hit": false }),
+            }
+        }
+        WireOp::SccachePut {
+            key_hex,
+            input_root,
+            acl_domain_hash,
+            data_b64,
+            ..
+        } => {
+            if !(8..=128).contains(&key_hex.len())
+                || !key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(wot_node::NodeError::Wire {
+                    code: WireErrorCode::PathInvalid,
+                    message: "invalid sccache `key_hex`".into(),
+                });
+            }
+            let domain = acl_domain_hash.or(input_root).unwrap_or(ObjectId::ZERO);
+            let bytes: Vec<u8> = if !raw_payload.is_empty() {
+                raw_payload.to_vec()
+            } else if let Some(b64_str) = data_b64 {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64_str.as_bytes())
+                    .map_err(|e| wot_node::NodeError::Wire {
+                        code: WireErrorCode::PathInvalid,
+                        message: format!("invalid data_b64: {e}"),
+                    })?
+            } else {
+                Vec::new()
+            };
+            node.shared_sccache()
+                .put(&domain, &key_hex, &bytes)
+                .map_err(wot_node::NodeError::CacheMount)?;
+            serde_json::json!({
+                "stored": true,
+                "bytes": bytes.len(),
+                "acl_domain_hash": domain,
+            })
+        }
         other => {
             let reply: WireReply<serde_json::Value> = WireReply::err_code(
                 &req_id,
@@ -274,6 +337,7 @@ mod tests {
             quota_poll_ms: 1000,
             real_git_bin: PathBuf::from("git"),
             workspaces_dir: Some(td.join("ws")),
+            protected_paths: Vec::new(),
         };
         let brain = Arc::new(LoopbackBrain::new());
         let client = Arc::new(InProcessBrainClient::new(brain));
@@ -300,7 +364,7 @@ mod tests {
                     grant: bad_grant,
                 },
             );
-            let err = dispatch_op(&node, req, FrameLimits::default())
+            let err = dispatch_op(&node, req, &[], FrameLimits::default())
                 .await
                 .unwrap_err();
             assert_eq!(err.wire_code(), WireErrorCode::GrantDenied);

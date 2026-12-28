@@ -21,7 +21,10 @@ use wot_proto::ObjectId;
 use wot_store::{KvPartition, StoreBackend, WriteBatch};
 
 use crate::changes::{TreeCache, diff_trees};
-use crate::import::{read_main_seq, read_map_entry};
+use crate::import::{
+    read_main_seq, read_map_entry, stage_advance_main_ref, stage_change_id_index,
+    stage_ensure_repo_record,
+};
 use crate::meta::{
     ObjKind, RawTreeEntry, canonical_extra_for_commit, default_mode, derive_change_id_from,
     encode_commit, encode_tree, format_message_with_trailers, format_name_email, format_tz,
@@ -91,6 +94,10 @@ pub enum RefLease {
     Create,
     /// `--force-with-lease=<ref>:<oid>`: the ref must currently be exactly this (may rewind).
     Expect(GitOid),
+    /// `--force-with-lease` without an explicit old OID: allows creating or fast-forwarding, or
+    /// non-fast-forward updating only when the target ref currently sits at a git OID known to Wot
+    /// for this repository (`GitMap` or an exported `MainSeq` revision).
+    ForceWithLease,
     /// Plain safe push: the current value must be an ancestor of the new tip.
     FastForward,
 }
@@ -754,6 +761,36 @@ pub fn export(
                 }
                 Some(*want)
             }
+            RefLease::ForceWithLease => {
+                if let Some(cur) = current
+                    && cur != tip_git_oid
+                    && !is_git_ancestor(&sink.reader(), &cur, &tip_git_oid)?
+                {
+                    let known_to_repo = read_map_entry(store, &opts.repo_id, &cur)?.is_some()
+                        || read_main_seq(store, &opts.repo_id)?.into_iter().any(|(_, rev, _, _)| {
+                            compute_git_oid_for_options(store, opts, &rev).ok() == Some(cur)
+                                || compute_git_oid_for_options(
+                                    store,
+                                    &ExportOptions {
+                                        include_wot_rev_trailer: !opts.include_wot_rev_trailer,
+                                        ..opts.clone()
+                                    },
+                                    &rev,
+                                )
+                                .ok()
+                                    == Some(cur)
+                        });
+                    if !known_to_repo {
+                        return Err(GitError::LeaseRejected(format!(
+                            "{} is at unseen commit {} (not known to `{}`); fetch/import before --force-with-lease",
+                            opts.ref_name,
+                            oid_hex(&cur),
+                            opts.repo_id
+                        )));
+                    }
+                }
+                current
+            }
             RefLease::FastForward => {
                 if let Some(cur) = current
                     && cur != tip_git_oid
@@ -859,11 +896,12 @@ pub fn reconcile_direct_push(
     let mut seed = host_rev.as_bytes().to_vec();
     seed.extend_from_slice(main_tip.as_bytes());
     let secs = now_ns.div_euclid(1_000_000_000);
+    let merge_cid = derive_change_id_from(&seed);
     let merge = RevisionObject {
         tree: *merged_tree,
         parents: vec![*host_rev, main_tip],
         changed,
-        change_id: derive_change_id_from(&seed),
+        change_id: merge_cid,
         description: format!(
             "Reconcile direct push into main@{g}\n\nParent 1 is the host push; the overtaken change(s) were reopened.\n"
         ),
@@ -888,6 +926,16 @@ pub fn reconcile_direct_push(
         main_seq_key(repo, seq)?,
         main_seq_value(&merge_rev, merged_tree, now_ns),
     );
+    stage_change_id_index(&mut batch, repo, &merge_cid);
+    stage_advance_main_ref(
+        store,
+        &mut batch,
+        repo,
+        merge_rev,
+        now_ns,
+        &format!("reconcile_direct_push main@{seq}"),
+    )?;
+    stage_ensure_repo_record(store, &mut batch, repo)?;
     store.kv_write_batch(batch)?;
     Ok(ReconcileOutcome::Merged(ReconcilePlan {
         merge_rev,

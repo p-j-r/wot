@@ -2,7 +2,10 @@
 //! XFF proxy allowlisting, CSP/sandbox headers, magic-byte MIME sniffing,
 //! and canonical 26-code + edge error mapping.
 
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
@@ -13,13 +16,14 @@ use http::header::{
 use http::{HeaderMap, HeaderName, HeaderValue, Response, StatusCode};
 use http_body::Body;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
+use ring::hmac;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use wot_proto::WireErrorCode;
 use wot_proto::schema::map_wire_error;
 
-use crate::config::ValidatedWebConfig;
+use crate::config::{ValidatedWebConfig, WebAuthConfig};
 
 pub type HttpBoxBody = BoxBody<Bytes, std::convert::Infallible>;
 
@@ -207,34 +211,14 @@ pub fn compute_csrf_token(session_token: &str) -> String {
     hex::encode(mac)
 }
 
-/// Standard RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
+/// Standard RFC 2104 HMAC-SHA256 backed by `ring::hmac`.
 #[must_use]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    const BLOCK_LEN: usize = 64;
-    let mut key_block = [0u8; BLOCK_LEN];
-    if key.len() > BLOCK_LEN {
-        let hashed: [u8; 32] = Sha256::digest(key).into();
-        key_block[..32].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad = [0x36u8; BLOCK_LEN];
-    let mut opad = [0x5cu8; BLOCK_LEN];
-    for i in 0..BLOCK_LEN {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(data);
-    let inner_digest: [u8; 32] = inner.finalize().into();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_digest);
-    outer.finalize().into()
+    let signing_key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let tag = hmac::sign(&signing_key, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
 }
 
 /// Constant-time comparison between incoming `X-Wot-CSRF` and expected CSRF token.
@@ -561,6 +545,12 @@ pub fn json_error_response(err: ApiHttpError) -> Response<HttpBoxBody> {
     let h = resp.headers_mut();
     h.insert(CONTENT_TYPE, HeaderValue::from_static("application/json; charset=utf-8"));
     h.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if err.status == StatusCode::GONE {
+        h.insert(
+            HeaderName::from_static("clear-site-data"),
+            HeaderValue::from_static("\"cache\""),
+        );
+    }
     if let Some(secs) = err.retry_after_secs
         && let Ok(hv) = HeaderValue::from_str(&secs.to_string())
     {
@@ -601,16 +591,30 @@ pub fn apply_common_security_headers(headers: &mut HeaderMap) {
     );
 }
 
-/// Apply UI shell CSP (`frame-ancestors 'none'`, Trusted Types).
+/// Apply UI shell CSP (`frame-ancestors 'none'`, Trusted Types `wot-ui`).
 pub fn apply_ui_csp_headers(headers: &mut HeaderMap) {
+    apply_ui_csp_headers_with_sandbox(headers, None);
+}
+
+/// Apply UI shell CSP with optional isolated `blob_sandbox_origin` allowed for preview assets/frames.
+pub fn apply_ui_csp_headers_with_sandbox(
+    headers: &mut HeaderMap,
+    blob_sandbox_origin: Option<&str>,
+) {
     apply_common_security_headers(headers);
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'; require-trusted-types-for 'script'",
+    let sandbox_clean = blob_sandbox_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let csp = match sandbox_clean {
+        Some(origin) => format!(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: {origin}; connect-src 'self'; frame-src 'self' blob: {origin}; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types wot-ui"
         ),
-    );
+        None => "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob:; connect-src 'self'; frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'self'; require-trusted-types-for 'script'; trusted-types wot-ui".to_owned(),
+    };
+    if let Ok(hv) = HeaderValue::from_str(&csp) {
+        headers.insert(CONTENT_SECURITY_POLICY, hv);
+    }
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
@@ -620,14 +624,43 @@ pub fn apply_sandbox_blob_headers(
     sniffed: &SniffedMime,
     filename: &str,
 ) {
+    apply_sandbox_blob_headers_with_origin(headers, sniffed, filename, None);
+}
+
+/// Apply sandboxed CSP on served raw blobs and attachments, binding `blob_sandbox_origin` when configured.
+pub fn apply_sandbox_blob_headers_with_origin(
+    headers: &mut HeaderMap,
+    sniffed: &SniffedMime,
+    filename: &str,
+    blob_sandbox_origin: Option<&str>,
+) {
     apply_common_security_headers(headers);
     headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    headers.insert(
-        CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "sandbox; default-src 'none'; style-src 'none'; script-src 'none'; object-src 'none'; frame-ancestors 'none'",
-        ),
-    );
+    let sandbox_clean = blob_sandbox_origin
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(origin) = sandbox_clean {
+        let csp = format!(
+            "sandbox; default-src 'none'; style-src 'none'; script-src 'none'; object-src 'none'; frame-ancestors {origin}"
+        );
+        if let Ok(hv) = HeaderValue::from_str(&csp) {
+            headers.insert(CONTENT_SECURITY_POLICY, hv);
+        }
+        if let Ok(hv) = HeaderValue::from_str(origin) {
+            headers.insert(HeaderName::from_static("x-wot-blob-sandbox-origin"), hv);
+        }
+        headers.insert(
+            HeaderName::from_static("cross-origin-resource-policy"),
+            HeaderValue::from_static("cross-origin"),
+        );
+    } else {
+        headers.insert(
+            CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(
+                "sandbox; default-src 'none'; style-src 'none'; script-src 'none'; object-src 'none'; frame-ancestors 'none'",
+            ),
+        );
+    }
     if let Ok(hv) = HeaderValue::from_str(sniffed.mime) {
         headers.insert(CONTENT_TYPE, hv);
     }
@@ -685,5 +718,200 @@ where
 pub fn set_cookie_header(headers: &mut HeaderMap, cookie_value: &str) {
     if let Ok(hv) = HeaderValue::from_str(cookie_value) {
         headers.append(SET_COOKIE, hv);
+    }
+}
+
+const MAX_TRACKED_WEB_SESSIONS: usize = 65_536;
+
+#[derive(Debug, Clone)]
+struct TrackedWebSession {
+    user_id: Option<String>,
+    created_at: Instant,
+    last_active: Instant,
+}
+
+#[derive(Debug, Default)]
+struct SessionTrackerState {
+    sessions: HashMap<[u8; 32], TrackedWebSession>,
+    evicted: HashSet<[u8; 32]>,
+}
+
+/// Gateway-enforced browser session lifecycle tracker enforcing `session_ttl_secs`,
+/// `session_idle_secs`, and `max_sessions_per_user` LRU eviction on `AuthChannel::Web`.
+#[derive(Debug, Clone)]
+pub struct SessionLifecycleTracker {
+    ttl: Duration,
+    idle: Duration,
+    max_per_user: usize,
+    inner: Arc<Mutex<SessionTrackerState>>,
+}
+
+impl SessionLifecycleTracker {
+    #[must_use]
+    pub fn from_auth_config(cfg: &WebAuthConfig) -> Self {
+        Self {
+            ttl: Duration::from_secs(cfg.session_ttl_secs.max(1)),
+            idle: Duration::from_secs(cfg.session_idle_secs.max(1)),
+            max_per_user: cfg.max_sessions_per_user.max(1),
+            inner: Arc::new(Mutex::new(SessionTrackerState::default())),
+        }
+    }
+
+    fn hash_token(token: &str) -> [u8; 32] {
+        Sha256::digest(token.as_bytes()).into()
+    }
+
+    /// Register a newly minted browser cookie session and enforce `max_sessions_per_user` LRU cap.
+    pub fn register_minted(&self, token: &str, user_id: Option<&str>) {
+        let key = Self::hash_token(token);
+        let now = Instant::now();
+        let mut g = self.inner.lock().expect("session tracker mutex poisoned");
+        self.prune_expired_locked(&mut g, now);
+        g.evicted.remove(&key);
+        let uid_clean = user_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        g.sessions.insert(
+            key,
+            TrackedWebSession {
+                user_id: uid_clean.clone(),
+                created_at: now,
+                last_active: now,
+            },
+        );
+        if let Some(uid) = uid_clean {
+            self.enforce_user_cap_locked(&mut g, &uid);
+        }
+    }
+
+    /// Associate a known `user_id` with an active browser session and enforce `max_sessions_per_user`.
+    pub fn bind_user(&self, token: &str, user_id: &str) {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return;
+        }
+        let key = Self::hash_token(token);
+        let now = Instant::now();
+        let mut g = self.inner.lock().expect("session tracker mutex poisoned");
+        if g.evicted.contains(&key) {
+            return;
+        }
+        let entry = g.sessions.entry(key).or_insert(TrackedWebSession {
+            user_id: Some(uid.to_owned()),
+            created_at: now,
+            last_active: now,
+        });
+        entry.user_id = Some(uid.to_owned());
+        entry.last_active = now;
+        self.enforce_user_cap_locked(&mut g, uid);
+    }
+
+    /// Validate a browser cookie session against eviction, absolute TTL, and idle timeout,
+    /// updating `last_active` on valid requests.
+    pub fn validate_and_touch(&self, token: &str) -> Result<(), ApiHttpError> {
+        let key = Self::hash_token(token);
+        let now = Instant::now();
+        let mut g = self.inner.lock().expect("session tracker mutex poisoned");
+        if g.evicted.contains(&key) {
+            return Err(ApiHttpError::from_wire(
+                WireErrorCode::Unauthenticated,
+                "Web session has expired or was evicted.",
+            ));
+        }
+        if let Some(rec) = g.sessions.get_mut(&key) {
+            if now.duration_since(rec.created_at) >= self.ttl {
+                g.sessions.remove(&key);
+                Self::record_evicted_locked(&mut g, key);
+                return Err(ApiHttpError::from_wire(
+                    WireErrorCode::Unauthenticated,
+                    "Web session exceeded configured session_ttl_secs.",
+                ));
+            }
+            if now.duration_since(rec.last_active) >= self.idle {
+                g.sessions.remove(&key);
+                Self::record_evicted_locked(&mut g, key);
+                return Err(ApiHttpError::from_wire(
+                    WireErrorCode::Unauthenticated,
+                    "Web session expired due to idle timeout.",
+                ));
+            }
+            rec.last_active = now;
+            return Ok(());
+        }
+        if g.sessions.len() >= MAX_TRACKED_WEB_SESSIONS {
+            self.prune_expired_locked(&mut g, now);
+        }
+        g.sessions.insert(
+            key,
+            TrackedWebSession {
+                user_id: None,
+                created_at: now,
+                last_active: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Explicitly revoke one browser cookie session (`POST /api/v1/auth/logout`).
+    pub fn revoke_token(&self, token: &str) {
+        let key = Self::hash_token(token);
+        let mut g = self.inner.lock().expect("session tracker mutex poisoned");
+        g.sessions.remove(&key);
+        Self::record_evicted_locked(&mut g, key);
+    }
+
+    /// Explicitly revoke all tracked browser sessions belonging to the user of `token`
+    /// (`POST /api/v1/auth/logout_all`).
+    pub fn revoke_all_for_token(&self, token: &str) {
+        let key = Self::hash_token(token);
+        let mut g = self.inner.lock().expect("session tracker mutex poisoned");
+        let uid_opt = g.sessions.remove(&key).and_then(|r| r.user_id);
+        Self::record_evicted_locked(&mut g, key);
+        if let Some(uid) = uid_opt {
+            let matching: Vec<[u8; 32]> = g
+                .sessions
+                .iter()
+                .filter(|(_, r)| r.user_id.as_deref() == Some(uid.as_str()))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in matching {
+                g.sessions.remove(&k);
+                Self::record_evicted_locked(&mut g, k);
+            }
+        }
+    }
+
+    fn enforce_user_cap_locked(&self, g: &mut SessionTrackerState, user_id: &str) {
+        let mut user_sessions: Vec<([u8; 32], Instant)> = g
+            .sessions
+            .iter()
+            .filter(|(_, r)| r.user_id.as_deref() == Some(user_id))
+            .map(|(k, r)| (*k, r.last_active))
+            .collect();
+        if user_sessions.len() <= self.max_per_user {
+            return;
+        }
+        user_sessions.sort_by_key(|(_, last_active)| *last_active);
+        let excess = user_sessions.len() - self.max_per_user;
+        for (old_key, _) in user_sessions.into_iter().take(excess) {
+            g.sessions.remove(&old_key);
+            Self::record_evicted_locked(g, old_key);
+        }
+    }
+
+    fn prune_expired_locked(&self, g: &mut SessionTrackerState, now: Instant) {
+        let ttl = self.ttl;
+        let idle = self.idle;
+        g.sessions.retain(|_, rec| {
+            now.duration_since(rec.created_at) < ttl && now.duration_since(rec.last_active) < idle
+        });
+    }
+
+    fn record_evicted_locked(g: &mut SessionTrackerState, key: [u8; 32]) {
+        if g.evicted.len() >= MAX_TRACKED_WEB_SESSIONS {
+            g.evicted.clear();
+        }
+        g.evicted.insert(key);
     }
 }

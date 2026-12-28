@@ -34,7 +34,6 @@ use crate::daemon::{
     is_conflict_sidecar_path, protected_matcher_for_repo, read_file_nofollow,
     read_ws_change_and_base,
 };
-use crate::watcher::DEFAULT_SCRATCH_PATHS;
 use crate::ws_sync::{
     create_native_symlink, inspect_tree_purge_and_missing, is_opaque_subtree, set_exec_mode,
     under_prefix,
@@ -83,9 +82,20 @@ pub struct CheckpointDetail {
     pub diff: Option<Vec<CheckpointDiffEntry>>,
 }
 
+fn default_checkpoint_restore_action() -> String {
+    "checkpoint_restore".to_owned()
+}
+
 /// Result returned by [`checkpoint_restore`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointRestoreReport {
+    pub dry_run: bool,
+    #[serde(default = "default_checkpoint_restore_action")]
+    pub action: String,
+    #[serde(default)]
+    pub would_mutate: bool,
+    #[serde(default)]
+    pub summary: String,
     pub name: String,
     pub ws_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,7 +105,6 @@ pub struct CheckpointRestoreReport {
     pub unchanged_count: usize,
     pub ignored_preserved_count: usize,
     pub symlink_fallbacks: Vec<String>,
-    pub dry_run: bool,
 }
 
 /// Validate a caller-supplied checkpoint name (`<namespace>/<id>`, ASCII safe, no traversal).
@@ -248,7 +257,7 @@ fn check_repo_scope(caller: &SessionContext, repo_id: &str) -> Result<()> {
 
 fn effective_scratch_paths(scratch_paths: &[String]) -> Vec<String> {
     if scratch_paths.is_empty() {
-        DEFAULT_SCRATCH_PATHS.iter().map(|s| (*s).to_owned()).collect()
+        wot_derived::owners::default_scratch_paths()
     } else {
         scratch_paths.to_vec()
     }
@@ -853,7 +862,26 @@ pub fn checkpoint_restore(
         }
     }
 
+    let would_mutate = !written_paths.is_empty() || !to_delete.is_empty();
+    let summary = if dry_run {
+        format!(
+            "would restore checkpoint `{name}` ({} written, {} deleted)",
+            written_paths.len(),
+            to_delete.len()
+        )
+    } else {
+        format!(
+            "restored checkpoint `{name}` ({} written, {} deleted)",
+            written_paths.len(),
+            to_delete.len()
+        )
+    };
+
     Ok(CheckpointRestoreReport {
+        dry_run,
+        action: "checkpoint_restore".to_owned(),
+        would_mutate,
+        summary,
         name: name.to_owned(),
         ws_id: ws_id.to_owned(),
         tree_id: (!agent).then_some(decoded.tree_id),
@@ -862,7 +890,6 @@ pub fn checkpoint_restore(
         unchanged_count,
         ignored_preserved_count,
         symlink_fallbacks,
-        dry_run,
     })
 }
 

@@ -10,6 +10,7 @@ on:
           - quick
           - small
           - medium
+          - large
         default: small
         required: false
       vs_git:
@@ -34,9 +35,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Install protobuf compiler
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable

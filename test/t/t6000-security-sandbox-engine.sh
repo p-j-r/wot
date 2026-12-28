@@ -261,26 +261,10 @@ test_expect_success PYTHON3 'wot-engine --store exercises §2.2 frames, store_ve
   (cd "$ENGINE_WS" && wot st) &&
   ENGINE_STORE="$ENGINE_WS/.wot-ws/local_store" &&
 
-  python3 -c "import json, struct, subprocess, sys
+  python3 -c "import struct, sys
+from wot_engine_helper import decode_frames, encode_frame, engine_run_raw
 
 store_dir = sys.argv[1]
-
-def encode_frame(hdr_obj, payload=b\"\"):
-    hdr = json.dumps(hdr_obj).encode(\"utf-8\")
-    return struct.pack(\">II\", 4 + len(hdr) + len(payload), len(hdr)) + hdr + payload
-
-def decode_frames(buf):
-    frames = []
-    pos = 0
-    while pos < len(buf):
-        assert pos + 8 <= len(buf), f\"truncated frame header at {pos}\"
-        flen, jlen = struct.unpack(\">II\", buf[pos:pos+8])
-        assert pos + 4 + flen <= len(buf), f\"truncated frame body at {pos}\"
-        hdr = json.loads(buf[pos+8:pos+8+jlen].decode(\"utf-8\"))
-        payload = buf[pos+8+jlen:pos+4+flen]
-        frames.append((hdr, payload))
-        pos += 4 + flen
-    return frames
 
 # 1. Valid store_verify frame -> ok=True, objects_scanned > 0, refs_checked > 0
 req_verify = encode_frame({
@@ -291,8 +275,7 @@ req_verify = encode_frame({
     \"unreachable\": False,
     \"full\": True
 })
-p1 = subprocess.run([\"wot-engine\", \"--store\", store_dir], input=req_verify, capture_output=True)
-assert p1.returncode == 0, f\"store_verify exited {p1.returncode}: {p1.stderr.decode()}\"
+p1 = engine_run_raw(store_dir, req_verify)
 r1 = decode_frames(p1.stdout)
 assert len(r1) == 1, r1
 h1, _ = r1[0]
@@ -303,7 +286,7 @@ assert h1[\"data\"][\"error_count\"] == 0, h1
 
 # 2. ETF byte 131 (<<131, ...>>) must abort fail-closed after emitting one error reply; trailing frame must not run.
 etf_stream = req_verify + b\"\\x83h\\x02d\\x00\\x02oka\\x01\" + req_verify
-p2 = subprocess.run([\"wot-engine\", \"--store\", store_dir], input=etf_stream, capture_output=True)
+p2 = engine_run_raw(store_dir, etf_stream, check=False)
 assert p2.returncode != 0, \"ETF 131 must fail-closed with non-zero exit\"
 r2 = decode_frames(p2.stdout)
 assert len(r2) == 2, f\"expected 2 replies (ok + abort), got {len(r2)}: {r2}\"
@@ -315,7 +298,7 @@ assert \"131\" in r2[1][0][\"err\"][\"msg\"] or \"Erlang\" in r2[1][0][\"err\"][
 # 3. Oversized control frame (>4 MiB) must abort fail-closed before allocation with frame_too_large.
 oversized_len = 4 * 1024 * 1024 + 1
 oversized_stream = req_verify + struct.pack(\">I\", oversized_len) + b\"\\x00\" * 64 + req_verify
-p3 = subprocess.run([\"wot-engine\", \"--store\", store_dir], input=oversized_stream, capture_output=True)
+p3 = engine_run_raw(store_dir, oversized_stream, check=False)
 assert p3.returncode != 0, \"oversized frame must fail-closed with non-zero exit\"
 r3 = decode_frames(p3.stdout)
 assert len(r3) == 2, f\"expected 2 replies (ok + frame_too_large), got {len(r3)}: {r3}\"
@@ -324,8 +307,7 @@ assert r3[1][0][\"ok\"] is False and r3[1][0][\"req_id\"] == \"\", r3[1]
 assert r3[1][0][\"err\"][\"code\"] == \"frame_too_large\", r3[1]
 
 # 4. Store remains healthy after protocol aborts.
-p4 = subprocess.run([\"wot-engine\", \"--store\", store_dir], input=req_verify, capture_output=True)
-assert p4.returncode == 0
+p4 = engine_run_raw(store_dir, req_verify)
 r4 = decode_frames(p4.stdout)
 assert len(r4) == 1 and r4[0][0][\"ok\"] is True and r4[0][0][\"data\"][\"ok\"] is True
 " "$ENGINE_STORE"

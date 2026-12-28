@@ -269,29 +269,159 @@ impl From<std::io::Error> for CliError {
                 WireErrorCode::Enospc,
                 format!("Disk space or storage quota exhausted: {err}"),
                 Vec::new(),
-                "Free disk space and retry your command.",
+                "wot verify --local",
+            ),
+            ErrorKind::NotFound => Self::from_wire(
+                WireErrorCode::NotFound,
+                format!("File or path not found: {err}"),
+                Vec::new(),
+                "wot st",
             ),
             ErrorKind::PermissionDenied => Self::from_wire(
-                WireErrorCode::AclDenied,
+                WireErrorCode::GrantDenied,
                 format!("Filesystem permission denied: {err}"),
                 Vec::new(),
-                "Check file permissions or run 'wot auth status'.",
+                "wot auth status",
             ),
-            ErrorKind::TimedOut | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => {
-                Self::from_wire(
-                    WireErrorCode::BrainUnreachable,
-                    format!("Transport connection failed: {err}"),
-                    Vec::new(),
-                    "wot _daemon",
-                )
-            }
-            _ => Self::domain(
+            ErrorKind::AlreadyExists => Self::from_wire(
+                WireErrorCode::CasMismatch,
+                format!("File or path already exists: {err}"),
+                Vec::new(),
+                "wot st",
+            ),
+            ErrorKind::TimedOut
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::UnexpectedEof
+            | ErrorKind::BrokenPipe => Self::from_wire(
+                WireErrorCode::BrainUnreachable,
+                format!("Transport connection failed: {err}"),
+                Vec::new(),
+                "wot _daemon",
+            ),
+            _ => Self::from_wire(
+                WireErrorCode::PathInvalid,
                 format!("I/O error: {err}"),
                 Vec::new(),
                 "wot st",
             ),
         }
     }
+}
+
+/// Inspect raw process arguments (prior to full Clap subcommand parsing) to determine whether
+/// top-level `--json` error output was requested, stopping at `--` and skipping value tokens of
+/// value-taking flags so `-m "--json"` or `-- --json` never triggers JSON error mode.
+pub fn raw_argv_requests_json<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut iter = args.into_iter();
+    let _ = iter.next(); // skip argv[0]
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.as_ref().to_str() else {
+            continue;
+        };
+        if s == "--" {
+            break;
+        }
+        if s == "--json" || s == "--json=true" || s == "--json=1" {
+            return true;
+        }
+        if flag_consumes_next_value(s) {
+            let _ = iter.next();
+        }
+    }
+    false
+}
+
+fn flag_consumes_next_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-m" | "--message"
+            | "-e"
+            | "--regex"
+            | "--first-message"
+            | "--second-message"
+            | "-b"
+            | "--body"
+            | "-t"
+            | "--title"
+            | "--desc"
+            | "--description"
+            | "--reason"
+            | "--config"
+            | "--ws"
+            | "--repo"
+            | "--fields"
+            | "-r"
+            | "--rev"
+            | "--revset"
+            | "-p"
+            | "--path"
+            | "--paths"
+            | "-s"
+            | "--symbol"
+            | "-o"
+            | "--out"
+            | "--file"
+            | "--onto"
+            | "--from"
+            | "--into"
+            | "--to"
+            | "--compare"
+            | "--cursor"
+            | "--limit"
+            | "--depth"
+            | "--detail"
+            | "--direction"
+            | "--kind"
+            | "--role"
+            | "-l"
+            | "--label"
+            | "-a"
+            | "--assignee"
+            | "-c"
+            | "--category"
+            | "--origin"
+            | "--ssh-key"
+            | "--user"
+            | "--brain"
+            | "--store"
+            | "--check"
+            | "--prefix"
+            | "--restore"
+            | "--ingest"
+            | "--expected-rev"
+            | "--verdict"
+            | "--thread"
+            | "--line"
+            | "--attach"
+            | "--upload-id"
+            | "--filename"
+            | "--path-scope"
+            | "--reply-to"
+            | "--for"
+            | "--grant"
+            | "--ttl-secs"
+            | "--old-kek-id"
+            | "--base"
+            | "--budget-tokens"
+            | "--plain-ws"
+            | "--idle-timeout-secs"
+            | "--until"
+            | "--owner"
+            | "--owner-name"
+            | "--owner-email"
+            | "--ref"
+            | "--at"
+            | "--expect"
+            | "--object-format"
+            | "--start-line"
+            | "--end-line"
+            | "--hunk"
+    )
 }
 
 /// Suggest an actionable next command for a [`WireErrorCode`] (§8.3 item 4, §7.4).

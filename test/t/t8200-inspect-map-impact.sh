@@ -3,64 +3,11 @@ TEST_DESCRIPTION='Architecture map, blast-radius impact, dry-run affected checks
 . "$(dirname "$0")/test-lib.sh"
 
 start_sparse_ws_daemon() {
-  local ws_dir="$1"
-  local repo_id="$2"
-  local toml="$ws_dir/.wot-ws/workspace.toml"
-  python3 - "$toml" "$ws_dir" "$repo_id" <<\PYEOF || return 1
-import json, os, sys
-toml_path, ws_dir, repo_id = sys.argv[1:4]
-txt = open(toml_path, "r", encoding="utf-8").read()
-ws_id = [l.split('"')[1] for l in txt.splitlines() if l.startswith("ws_id")][0]
-txt = txt.replace('mode = "plain"', 'mode = "sparse"\nsparse_paths = ["crates/core/"]')
-open(toml_path, "w", encoding="utf-8").write(txt)
-with open(os.path.join(ws_dir, ".wot-ws", "workspaces.json"), "w", encoding="utf-8") as f:
-    json.dump([{
-        "ws_id": ws_id,
-        "repo_id": repo_id,
-        "ws_root": ws_dir,
-        "sparse_paths": ["crates/core/"],
-        "unmounted_prefixes": ["crates/unmounted_billing/"],
-        "scratch_paths": [],
-        "main_seq": 1,
-    }], f)
-PYEOF
-  (
-    cd "$ws_dir" &&
-    WOT_LOCAL_STORE_DIR="$ws_dir/.wot-ws/local_store" exec wot _daemon </dev/null >/dev/null 2>&1 &
-    echo $! >"$ws_dir/.wot-ws/daemon.pid"
-  ) &&
-  DAEMON_PID="$(cat "$ws_dir/.wot-ws/daemon.pid")" &&
-  python3 - "$ws_dir/.wot-ws/daemon.cookie" <<\PYEOF
-import os, sys, time
-cookie = sys.argv[1]
-for _ in range(100):
-    if os.path.exists(cookie):
-        sys.exit(0)
-    time.sleep(0.05)
-sys.exit(1)
-PYEOF
+  start_ws_daemon "$1" "$2" "crates/core/" "crates/unmounted_billing/"
 }
 
 stop_sparse_ws_daemon() {
-  if [ -n "${DAEMON_PID:-}" ]; then
-    kill -TERM "$DAEMON_PID" 2>/dev/null || kill "$DAEMON_PID" 2>/dev/null || true
-    python3 - "$DAEMON_PID" <<\PYEOF
-import os, signal, sys, time
-pid = int(sys.argv[1])
-for i in range(100):
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        sys.exit(0)
-    if i == 50:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            sys.exit(0)
-    time.sleep(0.05)
-PYEOF
-    DAEMON_PID=""
-  fi
+  stop_ws_daemon
 }
 
 test_expect_success PYTHON3 'multi-package workspace: backwards-compatible wot inspect, wot inspect --map, and --compare main@1' '
@@ -180,33 +127,7 @@ test_expect_success PYTHON3 'multi-package workspace: backwards-compatible wot i
     " &&
 
     # 3. Land main@2 + derive_step via wot-engine, then verify wot inspect --map --compare main@1
-    python3 - .wot-ws/local_store "$c1_uuid" <<-\PYEOF &&
-	import json, struct, subprocess, sys
-	store_dir, cid = sys.argv[1], sys.argv[2]
-	session_ctx = json.dumps({
-	    "principal_kind": "User", "user_id": "alice", "user_name": "Alice Author", "user_email": "alice@example.com",
-	    "via": [], "grant": {"repos": "All", "ro_prefixes": [""], "rw_prefixes": [""], "deny_prefixes": [], "cli_allow": None, "allow_owners_approval": True},
-	    "expires_ns": 4000000000000000000, "revoked": False, "login_key_fp": [0]*32, "login_ns": 1, "hw_flags": 0
-	})
-	def enc(o):
-	    b = json.dumps(o).encode("utf-8")
-	    return struct.pack(">II", 4 + len(b), len(b)) + b
-	def dec(buf):
-	    out, p = [], 0
-	    while p + 8 <= len(buf):
-	        fl, jl = struct.unpack(">II", buf[p:p+8])
-	        out.append(json.loads(buf[p+8:p+8+jl].decode("utf-8")))
-	        p += 8 + fl - 4
-	    return out
-	frames = b"".join([
-	    enc({"v": 1, "req_id": "1", "op": "api_call", "method": "land", "caller_principal": session_ctx, "args": {"repo": "arch_repo", "change_id": cid}}),
-	    enc({"v": 1, "req_id": "2", "op": "derive_step", "repo": "arch_repo", "main_seq": 2}),
-	])
-	p = subprocess.run(["wot-engine", "--store", store_dir], input=frames, capture_output=True, timeout=15)
-	assert p.returncode == 0, p.stderr.decode()
-	rs = dec(p.stdout)
-	assert len(rs) == 2 and rs[0]["ok"] and rs[1]["ok"], rs
-	PYEOF
+    test_engine_land_and_derive .wot-ws/local_store arch_repo "$c1_uuid" 2 &&
 
     wot --json inspect --map -r main@2 --compare main@1 >"$TRASH_DIRECTORY/map_cmp.json" &&
     test_json_check "$TRASH_DIRECTORY/map_cmp.json" "
@@ -378,33 +299,7 @@ test_expect_success PYTHON3 'purge_blob scrubs trigram, SCIP, and code-graph der
     c_sec="$(wot --json st | python3 -c "import json,sys; print(json.load(sys.stdin)[\"current_change_id\"])")" &&
 
     # Land main@2 + derive_step to populate derived trigram & code-graph partitions
-    python3 - .wot-ws/local_store "$c_sec" <<-\PYEOF &&
-	import json, struct, subprocess, sys
-	store_dir, cid = sys.argv[1], sys.argv[2]
-	session_ctx = json.dumps({
-	    "principal_kind": "User", "user_id": "alice", "user_name": "Alice Author", "user_email": "alice@example.com",
-	    "via": [], "grant": {"repos": "All", "ro_prefixes": [""], "rw_prefixes": [""], "deny_prefixes": [], "cli_allow": None, "allow_owners_approval": True},
-	    "expires_ns": 4000000000000000000, "revoked": False, "login_key_fp": [0]*32, "login_ns": 1, "hw_flags": 0
-	})
-	def enc(o):
-	    b = json.dumps(o).encode("utf-8")
-	    return struct.pack(">II", 4 + len(b), len(b)) + b
-	def dec(buf):
-	    out, p = [], 0
-	    while p + 8 <= len(buf):
-	        fl, jl = struct.unpack(">II", buf[p:p+8])
-	        out.append(json.loads(buf[p+8:p+8+jl].decode("utf-8")))
-	        p += 8 + fl - 4
-	    return out
-	frames = b"".join([
-	    enc({"v": 1, "req_id": "1", "op": "api_call", "method": "land", "caller_principal": session_ctx, "args": {"repo": "purge_code_repo", "change_id": cid}}),
-	    enc({"v": 1, "req_id": "2", "op": "derive_step", "repo": "purge_code_repo", "main_seq": 2}),
-	])
-	p = subprocess.run(["wot-engine", "--store", store_dir], input=frames, capture_output=True, timeout=15)
-	assert p.returncode == 0, p.stderr.decode()
-	rs = dec(p.stdout)
-	assert len(rs) == 2 and rs[0]["ok"] and rs[1]["ok"], rs
-	PYEOF
+    test_engine_land_and_derive .wot-ws/local_store purge_code_repo "$c_sec" 2 &&
 
     # Also warm SCIP symbols at main@2 before purging
     wot --json search "UltraSecretPurgeToken" -r main@2 >"$TRASH_DIRECTORY/pre_search.json" &&
@@ -421,59 +316,30 @@ test_expect_success PYTHON3 'purge_blob scrubs trigram, SCIP, and code-graph der
 
     # Purge secret/vault.rs blob via wot-engine and inspect KvPartition::Derived directly via kv_scan
     python3 - .wot-ws/local_store <<-\PYEOF &&
-	import base64, json, struct, subprocess, sys
+	import base64, sys
+	from wot_engine_helper import DEFAULT_SESSION_CTX, engine_call
 	store_dir = sys.argv[1]
-	session_ctx = json.dumps({
-	    "principal_kind": "User", "user_id": "alice", "user_name": "Alice Author", "user_email": "alice@example.com",
-	    "via": [], "grant": {"repos": "All", "ro_prefixes": [""], "rw_prefixes": [""], "deny_prefixes": [], "cli_allow": None, "allow_owners_approval": True},
-	    "expires_ns": 4000000000000000000, "revoked": False, "login_key_fp": [0]*32, "login_ns": 1, "hw_flags": 0
-	})
-	def enc(o):
-	    b = json.dumps(o).encode("utf-8")
-	    return struct.pack(">II", 4 + len(b), len(b)) + b
-	def dec(buf):
-	    out, p = [], 0
-	    while p + 8 <= len(buf):
-	        fl, jl = struct.unpack(">II", buf[p:p+8])
-	        out.append(json.loads(buf[p+8:p+8+jl].decode("utf-8")))
-	        p += 8 + fl - 4
-	    return out
 
-	p_list = subprocess.run(
-	    ["wot-engine", "--store", store_dir],
-	    input=enc({
-	        "v": 1, "req_id": "ls-sec", "op": "api_call", "method": "list",
-	        "caller_principal": session_ctx,
-	        "args": {"repo": "purge_code_repo", "dir": "secret", "at": "main@2"},
-	    }),
-	    capture_output=True,
-	    timeout=15,
-	)
-	assert p_list.returncode == 0, p_list.stderr.decode()
-	entries = dec(p_list.stdout)[0]["data"]["entries"]
+	ls_rep = engine_call(store_dir, {
+	    "v": 1, "req_id": "ls-sec", "op": "api_call", "method": "list",
+	    "caller_principal": DEFAULT_SESSION_CTX,
+	    "args": {"repo": "purge_code_repo", "dir": "secret", "at": "main@2"},
+	})
+	entries = ls_rep["data"]["entries"]
 	blob_id = next(e["id"] for e in entries if e["name"] == "vault.rs")
 	raw_blob_bytes = bytes.fromhex(blob_id.split(":", 1)[1])
 
-	p_purge = subprocess.run(
-	    ["wot-engine", "--store", store_dir],
-	    input=b"".join([
-	        enc({
-	            "v": 1, "req_id": "purge-sec", "op": "purge_blob",
-	            "repo": "purge_code_repo", "blob_id": blob_id,
-	            "epoch": 1, "purged_ns": 1700000000000000000,
-	        }),
-	        enc({
-	            "v": 1, "req_id": "scan-derived", "op": "kv_scan",
-	            "part": "derived", "prefix_b64": "", "limit": 1000,
-	        }),
-	    ]),
-	    capture_output=True,
-	    timeout=15,
-	)
-	assert p_purge.returncode == 0, p_purge.stderr.decode()
-	rs = dec(p_purge.stdout)
-	assert rs[0]["ok"] is True, rs[0]
-	assert rs[1]["ok"] is True, rs[1]
+	rs = engine_call(store_dir, [
+	    {
+	        "v": 1, "req_id": "purge-sec", "op": "purge_blob",
+	        "repo": "purge_code_repo", "blob_id": blob_id,
+	        "epoch": 1, "purged_ns": 1700000000000000000,
+	    },
+	    {
+	        "v": 1, "req_id": "scan-derived", "op": "kv_scan",
+	        "part": "derived", "prefix_b64": "", "limit": 1000,
+	    },
+	])
 	for row in rs[1]["data"]["entries"]:
 	    kb = base64.b64decode(row["key_b64"])
 	    vb = base64.b64decode(row["val_b64"])

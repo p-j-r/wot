@@ -126,6 +126,7 @@ test_expect_success 'offline plain sync and inspect exit 5 with Run: fix message
 test_expect_success PYTHON3,OPENSSL_ED25519 'budget/quota wire error (enospc) maps to CLI exit code 4' '
   python3 - "$WOT_STATE_DIR" "$TRASH_DIRECTORY/enospc.toml" <<\PYEOF
 import hashlib, json, os, socket, ssl, struct, subprocess, sys, threading
+from wot_engine_helper import encode_frame
 
 state_dir, cfg_path = sys.argv[1], sys.argv[2]
 work_dir = os.path.dirname(cfg_path)
@@ -224,9 +225,7 @@ def serve_once():
                 "ok": False,
                 "err": {"code": "enospc", "msg": "brain disk quota exceeded"},
             }
-            rb = json.dumps(reply).encode("utf-8")
-            frame = struct.pack(">II", 4 + len(rb), len(rb)) + rb
-            tls.sendall(frame)
+            tls.sendall(encode_frame(reply))
             try:
                 tls.unwrap()
             except OSError:
@@ -258,7 +257,7 @@ test_expect_success PYTHON3 'dry-run mode preserves workspace stack state withou
     wot st >/dev/null &&
     wot --json graph >"$TRASH_DIRECTORY/before_dry.json" &&
     wot --json fold --dry-run >"$TRASH_DIRECTORY/dry.json" &&
-    test_json_check "$TRASH_DIRECTORY/dry.json" "data[\"dry_run\"][\"would_mutate\"] is False" &&
+    test_json_check "$TRASH_DIRECTORY/dry.json" "data[\"dry_run\"] is True and data[\"would_mutate\"] is True" &&
     wot --json graph >"$TRASH_DIRECTORY/after_dry.json" &&
     test_cmp "$TRASH_DIRECTORY/before_dry.json" "$TRASH_DIRECTORY/after_dry.json" &&
     test_assert_clean_wot_language "$TRASH_DIRECTORY/dry.json"

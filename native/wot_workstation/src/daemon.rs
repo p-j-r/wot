@@ -45,7 +45,7 @@ use wot_vcs::{
 use crate::ipc::{ActivityTracker, IpcPayloadHandler, IpcReplyFrame, IpcServer, IpcServerHandle};
 use crate::local_ops::{WsStateRecord, read_ws_state, write_ws_state};
 use crate::watcher::{
-    DEFAULT_SCRATCH_PATHS, WorkspaceLockRegistry, WorkspaceWatcher,
+    WorkspaceLockRegistry, WorkspaceWatcher,
     path_has_unresolved_conflict_markers,
 };
 use crate::ws_sync::{RemoteBrain, handle_ws_cmd};
@@ -137,99 +137,105 @@ pub fn write_base_rev_if_changed(
     Ok(())
 }
 
-/// Merge `DEFAULT_SCRATCH_PATHS` with any `[workspace].scratch_paths` declared in
-/// `<ws_root>/.wot/config.toml` (deduplicated, preserving order), also returning an optional
-/// human-readable warning when `.wot/config.toml` exists on disk but could not be parsed.
+/// Validated `.wot/config.toml` workspace & check hints inspected from `<ws_root>/.wot/config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoWorkspaceHints {
+    pub scratch_paths: Vec<String>,
+    pub warm_seed: Option<String>,
+    pub disk_budget: Option<String>,
+    pub disk_budget_bytes: Option<u64>,
+    pub landing_mode: String,
+    pub registry_allowlist: Vec<String>,
+    pub warning: Option<String>,
+}
+
+/// Inspect `<ws_root>/.wot/config.toml` safely (refusing symlinks/reparse points), returning
+/// merged `scratch_paths` alongside validated `warm_seed`, `disk_budget` (plus parsed bytes),
+/// `landing_mode`, and `registry_allowlist`.
 #[must_use]
-pub fn load_repo_scratch_paths_with_warning(ws_root: &Path) -> (Vec<String>, Option<String>) {
-    let mut out: Vec<String> = DEFAULT_SCRATCH_PATHS
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
+pub fn load_repo_workspace_hints(ws_root: &Path) -> RepoWorkspaceHints {
+    let fallback = |warning: Option<String>| RepoWorkspaceHints {
+        scratch_paths: wot_derived::owners::default_scratch_paths(),
+        warm_seed: None,
+        disk_budget: None,
+        disk_budget_bytes: None,
+        landing_mode: wot_derived::owners::LandingMode::Train.as_str().to_owned(),
+        registry_allowlist: Vec::new(),
+        warning,
+    };
     let wot_dir = ws_root.join(".wot");
     match fs::symlink_metadata(&wot_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return fallback(None),
         Err(e) => {
-            return (
-                out,
-                Some(format!(
-                    "could not inspect .wot directory (falling back to default scratch_paths): {e}"
-                )),
-            );
+            return fallback(Some(format!(
+                "could not inspect .wot directory (falling back to default scratch_paths): {e}"
+            )));
         }
         Ok(meta) => {
             if is_symlink_or_reparse_meta(&meta) {
-                return (
-                    out,
-                    Some(
-                        "ignoring .wot/config.toml: .wot is a symlink (falling back to default scratch_paths)"
-                            .to_owned(),
-                    ),
-                );
+                return fallback(Some(
+                    "ignoring .wot/config.toml: .wot is a symlink (falling back to default scratch_paths)"
+                        .to_owned(),
+                ));
             }
             if !meta.is_dir() {
-                return (
-                    out,
-                    Some(
-                        "ignoring .wot/config.toml: .wot is not a directory (falling back to default scratch_paths)"
-                            .to_owned(),
-                    ),
-                );
+                return fallback(Some(
+                    "ignoring .wot/config.toml: .wot is not a directory (falling back to default scratch_paths)"
+                        .to_owned(),
+                ));
             }
         }
     }
 
     let cfg_path = wot_dir.join("config.toml");
     match fs::symlink_metadata(&cfg_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (out, None),
-        Err(e) => (
-            out,
-            Some(format!(
-                "could not inspect .wot/config.toml (falling back to default scratch_paths): {e}"
-            )),
-        ),
-        Ok(cm) if is_symlink_or_reparse_meta(&cm) => (
-            out,
-            Some(
-                "ignoring .wot/config.toml: file is a symlink (falling back to default scratch_paths)"
-                    .to_owned(),
-            ),
-        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fallback(None),
+        Err(e) => fallback(Some(format!(
+            "could not inspect .wot/config.toml (falling back to default scratch_paths): {e}"
+        ))),
+        Ok(cm) if is_symlink_or_reparse_meta(&cm) => fallback(Some(
+            "ignoring .wot/config.toml: file is a symlink (falling back to default scratch_paths)"
+                .to_owned(),
+        )),
         Ok(_) => match read_file_nofollow(&cfg_path) {
-            Err(e) => (
-                out,
-                Some(format!(
-                    "could not read .wot/config.toml (falling back to default scratch_paths): {e}"
-                )),
-            ),
+            Err(e) => fallback(Some(format!(
+                "could not read .wot/config.toml (falling back to default scratch_paths): {e}"
+            ))),
             Ok(raw) => match std::str::from_utf8(&raw) {
-                Err(e) => (
-                    out,
-                    Some(format!(
-                        "invalid UTF-8 in .wot/config.toml (falling back to default scratch_paths): {e}"
-                    )),
-                ),
+                Err(e) => fallback(Some(format!(
+                    "invalid UTF-8 in .wot/config.toml (falling back to default scratch_paths): {e}"
+                ))),
                 Ok(text) => match wot_derived::owners::RepoConfig::from_toml_layers(Some(text), None) {
                     Ok(repo_cfg) => {
-                        for p in repo_cfg.workspace.scratch_paths {
-                            let trimmed = p.trim();
-                            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed)
-                            {
-                                out.push(trimmed.to_owned());
-                            }
+                        let disk_budget_bytes =
+                            repo_cfg.workspace.disk_budget_bytes().ok().flatten();
+                        let scratch_paths = repo_cfg.workspace.effective_scratch_paths();
+                        RepoWorkspaceHints {
+                            scratch_paths,
+                            warm_seed: repo_cfg.workspace.warm_seed,
+                            disk_budget: repo_cfg.workspace.disk_budget,
+                            disk_budget_bytes,
+                            landing_mode: repo_cfg.checks.landing_mode,
+                            registry_allowlist: repo_cfg.checks.registry_allowlist,
+                            warning: None,
                         }
-                        (out, None)
                     }
-                    Err(e) => (
-                        out,
-                        Some(format!(
-                            "invalid .wot/config.toml (falling back to default scratch_paths): {e}"
-                        )),
-                    ),
+                    Err(e) => fallback(Some(format!(
+                        "invalid .wot/config.toml (falling back to default scratch_paths): {e}"
+                    ))),
                 },
             },
         },
     }
+}
+
+/// Merge `DEFAULT_SCRATCH_PATHS` with any `[workspace].scratch_paths` declared in
+/// `<ws_root>/.wot/config.toml` (deduplicated, preserving order), also returning an optional
+/// human-readable warning when `.wot/config.toml` exists on disk but could not be parsed.
+#[must_use]
+pub fn load_repo_scratch_paths_with_warning(ws_root: &Path) -> (Vec<String>, Option<String>) {
+    let hints = load_repo_workspace_hints(ws_root);
+    (hints.scratch_paths, hints.warning)
 }
 
 fn is_symlink_or_reparse_meta(meta: &fs::Metadata) -> bool {
@@ -663,6 +669,8 @@ pub struct WorkstationDaemon {
     /// The conflicts in the tree each workspace was last on, so that a clean `wot st` does not
     /// have to load every directory of it.
     conflicts: Mutex<HashMap<String, TreeConflicts>>,
+    /// Background `QuotaMonitor` poller (`UserWorkstation` soft warnings only, stopped on drop).
+    quota_poller: Mutex<Option<wot_cache_mount::PollerHandle>>,
 }
 
 impl std::fmt::Debug for WorkstationDaemon {
@@ -707,7 +715,27 @@ impl WorkstationDaemon {
             prompts_dir,
             staged_uploads: Mutex::new(HashMap::new()),
             conflicts: Mutex::new(HashMap::new()),
+            quota_poller: Mutex::new(None),
         })
+    }
+
+    fn ensure_quota_poller(&self) {
+        let mut guard = self
+            .quota_poller
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let handle = self.quota_monitor.spawn_poller(|report| {
+                if matches!(report.verdict, wot_cache_mount::QuotaVerdict::SoftExceeded) {
+                    tracing::warn!(
+                        ws_id = %report.ws_id,
+                        used_bytes = report.used_bytes,
+                        "workspace exceeded soft disk quota warning threshold"
+                    );
+                }
+            });
+            *guard = Some(handle);
+        }
     }
 
     /// Workstation configuration.
@@ -814,6 +842,7 @@ impl WorkstationDaemon {
             &reg.ws_root,
             None,
         );
+        self.ensure_quota_poller();
 
         let lock = self.locks.get(&reg.ws_id);
         let watcher = WorkspaceWatcher::new(
@@ -920,6 +949,7 @@ impl WorkstationDaemon {
             rt.base_entries = Arc::new(base_entries);
             rt.symlink_fallbacks = symlink_fallbacks;
             rt.main_seq = main_seq;
+            rt.watcher.force_full_scan();
             PersistedWorkspaceRuntime {
                 unmounted_prefixes: rt.unmounted_prefixes.clone(),
                 acl_deny_prefixes: rt.acl_deny_prefixes.clone(),
@@ -1338,7 +1368,11 @@ impl WorkstationDaemon {
         }
 
         // Start from `tip_rev.tree`, applying disk changes while respecting open conflict guards.
-        let mut next_base = scan.unchanged;
+        let mut next_base = if scan.unchanged.is_empty() && disk_changes.is_empty() {
+            (*base_entries).clone()
+        } else {
+            scan.unchanged
+        };
         // What to change in the tree: a new entry, or `None` to remove the path.
         let mut edits: BTreeMap<String, Option<TreeEntry>> = BTreeMap::new();
         let mut changed_files = Vec::new();
@@ -1731,19 +1765,33 @@ impl WorkstationDaemon {
                         args,
                     } => {
                         maybe_register_ws_from_args(&d, &args);
-                        match dispatch_local_api_call(
-                            &d,
-                            &effective_caller,
-                            &method,
-                            args,
-                            &raw_payload,
-                        ) {
-                            Ok((data, stream_chunks)) => IpcReplyFrame {
-                                reply: wot_proto::WireReply::ok(req_id, data),
-                                raw_payload: Vec::new(),
-                                stream_chunks,
-                            },
-                            Err(e) => IpcReplyFrame::err(req_id, e.to_wire()),
+                        if method == "scm_describe" {
+                            match crate::scm_server::scm_describe(
+                                &d,
+                                &effective_caller,
+                                b.as_deref(),
+                                &args,
+                            )
+                            .await
+                            {
+                                Ok(data) => IpcReplyFrame::ok(req_id, data),
+                                Err(e) => IpcReplyFrame::err(req_id, e.to_wire()),
+                            }
+                        } else {
+                            match dispatch_local_api_call(
+                                &d,
+                                &effective_caller,
+                                &method,
+                                args,
+                                &raw_payload,
+                            ) {
+                                Ok((data, stream_chunks)) => IpcReplyFrame {
+                                    reply: wot_proto::WireReply::ok(req_id, data),
+                                    raw_payload: Vec::new(),
+                                    stream_chunks,
+                                },
+                                Err(e) => IpcReplyFrame::err(req_id, e.to_wire()),
+                            }
                         }
                     }
                     WireOp::StoreVerify {
@@ -1753,12 +1801,8 @@ impl WorkstationDaemon {
                         roots,
                         overrides,
                     } => {
-                        if effective_caller.principal_kind != PrincipalKind::User {
-                            return IpcReplyFrame::err_code(
-                                req_id,
-                                WireErrorCode::GrantDenied,
-                                "store verification requires a user session (agent tokens are not permitted)",
-                            );
+                        if let Err(e) = check_api_cli_allow(&effective_caller, "verify") {
+                            return IpcReplyFrame::err(req_id, e.to_wire());
                         }
                         let mut opts = wot_store::VerifyOptions {
                             strict,
@@ -1848,6 +1892,9 @@ fn check_api_cli_allow(caller: &SessionContext, method: &str) -> Result<()> {
             | "stage_upload_finish" => allow.contains(method) || allow.contains("commit"),
             "checkpoint_create" | "checkpoint_list" | "checkpoint_show" | "checkpoint_restore"
             | "checkpoint_delete" => allow.contains(method) || allow.contains("checkpoint"),
+            "ws_blame" => allow.contains(method) || allow.contains("blame"),
+            "ws_revert" => allow.contains(method) || allow.contains("revert"),
+            "scm_describe" => allow.contains(method) || allow.contains("desc"),
             other => allow.contains(other),
         };
         if !allowed {
@@ -2093,6 +2140,91 @@ fn dispatch_local_api_call(
                 .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `name`"))?;
             let deleted = crate::checkpoints::checkpoint_delete(daemon, caller, name)?;
             Ok((json!({ "name": name, "deleted": deleted }), Vec::new()))
+        }
+        "ws_blame" => {
+            let ws_root = if let Some(r) = args
+                .get("ws_root")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                PathBuf::from(r)
+            } else {
+                let ws_id = args.get("ws_id").and_then(|v| v.as_str()).unwrap_or("default");
+                daemon.workspace_info(ws_id)?.ws_root
+            };
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `path`"))?;
+            let rev = args.get("rev").and_then(|v| v.as_str());
+            let start_line = args
+                .get("start_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| {
+                    u32::try_from(n).map_err(|_| {
+                        WorkstationError::domain(WireErrorCode::PathInvalid, "invalid `start_line`")
+                    })
+                })
+                .transpose()?;
+            let end_line = args
+                .get("end_line")
+                .and_then(|v| v.as_u64())
+                .map(|n| {
+                    u32::try_from(n).map_err(|_| {
+                        WorkstationError::domain(WireErrorCode::PathInvalid, "invalid `end_line`")
+                    })
+                })
+                .transpose()?;
+            let lines = crate::scm_server::scm_blame_at(
+                daemon, caller, &ws_root, path, rev, start_line, end_line,
+            )?;
+            let first_ln = start_line.or_else(|| lines.first().map(|l| l.line_no));
+            let last_ln = end_line.or_else(|| lines.last().map(|l| l.line_no));
+            Ok((
+                json!({
+                    "path": path,
+                    "rev": rev.unwrap_or("@"),
+                    "start_line": first_ln,
+                    "end_line": last_ln,
+                    "lines": lines,
+                }),
+                Vec::new(),
+            ))
+        }
+        "ws_revert" => {
+            let ws_root = if let Some(r) = args
+                .get("ws_root")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                PathBuf::from(r)
+            } else {
+                let ws_id = args.get("ws_id").and_then(|v| v.as_str()).unwrap_or("default");
+                daemon.workspace_info(ws_id)?.ws_root
+            };
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| WorkstationError::domain(WireErrorCode::PathInvalid, "missing `path`"))?;
+            let all = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let hunk_idx = args
+                .get("hunk_idx")
+                .and_then(|v| v.as_u64())
+                .map(|n| {
+                    usize::try_from(n).map_err(|_| {
+                        WorkstationError::domain(WireErrorCode::PathInvalid, "invalid `hunk_idx`")
+                    })
+                })
+                .transpose()?;
+            if all || hunk_idx.is_none() {
+                let rep = crate::scm_server::scm_revert_file(daemon, caller, &ws_root, path)?;
+                Ok((serde_json::to_value(rep)?, Vec::new()))
+            } else if let Some(idx) = hunk_idx {
+                let rep = crate::scm_server::scm_revert_hunk(daemon, caller, &ws_root, path, idx)?;
+                Ok((serde_json::to_value(rep)?, Vec::new()))
+            } else {
+                unreachable!()
+            }
         }
         _ => {
             let _ws_guard = args
@@ -3381,7 +3513,7 @@ mod tests {
         let (fallback_paths, cfg_warn) = load_repo_scratch_paths_with_warning(&ws);
         assert_eq!(
             fallback_paths,
-            DEFAULT_SCRATCH_PATHS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
+            wot_derived::owners::default_scratch_paths()
         );
         assert!(
             cfg_warn

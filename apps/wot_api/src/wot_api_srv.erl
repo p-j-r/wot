@@ -135,11 +135,19 @@ dispatch_stream(Caller0, Method0, Args0, Payload, ExtraInFrames)
                     maps:get(<<"action_note">>, Args, undefined)
                 )
             end);
+        <<"webauthn_cred_revoke">> when is_map(Caller0), map_get(principal_kind, Caller0) =:= web_gateway ->
+            dispatch_gateway_webauthn(Caller0, fun() ->
+                wot_auth:webauthn_cred_revoke_gateway(
+                    maps:get(<<"cred_id_sha256">>, Args, <<>>),
+                    maps:get(<<"reason">>, Args, <<"sign_count_rollback">>)
+                )
+            end);
         _ ->
             case authenticate_caller(Caller0) of
                 {error, _} = AuthErr ->
                     AuthErr;
-                {ok, CallerCtx} ->
+                {ok, CallerCtx0} ->
+                    CallerCtx = maybe_attach_action_digest(Caller0, Args, CallerCtx0),
                     dispatch_authenticated(CallerCtx, Method, Args, Payload, ExtraInFrames)
             end
     end.
@@ -167,7 +175,8 @@ handle_wire_request(ConnCaller, Transport, HeaderMap, RawPayload, ExtraInFrames)
                             case resolve_wire_caller(ConnCaller, Transport, NormOp, HeaderMap) of
                                 {error, ErrReason} ->
                                     [wire_err_frame(ReqId, ErrReason)];
-                                {ok, EffectiveCaller} ->
+                                {ok, EffectiveCaller0} ->
+                                    EffectiveCaller = maybe_attach_wire_meta(HeaderMap, Args, EffectiveCaller0),
                                     format_wire_reply(
                                         ReqId,
                                         dispatch_stream(EffectiveCaller, NormOp, Args, RawPayload, ExtraInFrames)
@@ -379,11 +388,17 @@ verify_live_ctx(Ctx) ->
                             {error, unauthenticated};
                         {ok, #{<<"login_key_fps">> := ActiveFps}} ->
                             IsTokensFile = maps:get(source, Ctx, undefined) =:= tokens_file,
+                            AuthMethod = maps:get(auth_method_u8, Ctx, 0),
                             case maps:get(login_key_fp, Ctx, <<0:256>>) of
                                 <<0:256>> when IsTokensFile ->
                                     {ok, Ctx};
                                 <<0:256>> ->
                                     {error, unauthenticated};
+                                Fp when is_binary(Fp), byte_size(Fp) =:= 32, AuthMethod =:= 1 ->
+                                    case wot_auth:webauthn_cred_active(Uid, Fp) of
+                                        true -> {ok, Ctx};
+                                        false -> {error, unauthenticated}
+                                    end;
                                 Fp when is_binary(Fp), byte_size(Fp) =:= 32 ->
                                     HexFp = string:lowercase(binary:encode_hex(Fp)),
                                     case lists:member(HexFp, ActiveFps) of
@@ -455,7 +470,8 @@ check_caller_authorization(CallerCtx, Method, Args, Mutating) ->
                         false ->
                             case maps:find(grant, CallerCtx) of
                                 {ok, Grant} when is_map(Grant) ->
-                                    case wot_grant:check_call(Grant, Method, Args) of
+                                    ArgsForGrant = maybe_enrich_thread_kind_for_grant(Method, Args),
+                                    case wot_grant:check_call(Grant, Method, ArgsForGrant) of
                                         {error, _} = Err ->
                                             Err;
                                         ok ->
@@ -510,6 +526,7 @@ is_owner_action_op(<<"machine_list">>) -> true;
 is_owner_action_op(<<"reload_acls">>) -> true;
 is_owner_action_op(<<"purge">>) -> true;
 is_owner_action_op(<<"purge_blob">>) -> true;
+is_owner_action_op(<<"attachment_purge">>) -> true;
 is_owner_action_op(<<"attachment_s3_purge">>) -> true;
 is_owner_action_op(<<"attachment_s3_purge_outbox_list">>) -> true;
 is_owner_action_op(<<"attachment_s3_purge_outbox_ack">>) -> true;
@@ -579,7 +596,7 @@ check_machine_capability_for_op(MachineCtx, Method) ->
 
 touches_any_protected_path(Method, Args) ->
     Repo = maps:get(<<"repo">>, Args, <<>>),
-    ServerProtected = wot_change:repo_protected_paths(Repo),
+    ServerProtected = wot_auth:repo_protected_paths(Repo),
     Paths = extract_touched_paths(Method, Args),
     lists:any(fun(P) -> wot_grant:is_protected_path(P, ServerProtected) end, Paths).
 
@@ -811,7 +828,7 @@ route_operation(CallerCtx, Method, Args, _Payload, _Extra)
         {error, _} = Err ->
             Err;
         ok ->
-            CoreCaller = prepare_core_caller(CallerCtx),
+            CoreCaller = (prepare_core_caller(CallerCtx))#{hw_verified => true},
             case wot_gc:purge(Repo, BlobId, CoreCaller) of
                 {ok, Data} ->
                     case wot_audit:log_event(
@@ -835,40 +852,15 @@ route_operation(CallerCtx, Method, Args, _Payload, _Extra)
             end
     end;
 
-route_operation(CallerCtx, <<"attachment_s3_purge">>, Args, _Payload, _Extra) ->
+route_operation(CallerCtx, Method, Args, _Payload, _Extra)
+  when Method =:= <<"attachment_s3_purge">>; Method =:= <<"attachment_purge">> ->
     Repo = maps:get(<<"repo">>, Args, <<>>),
     AttId = maps:get(<<"attachment_id">>, Args, <<>>),
     case wot_auth:check_owner_action(CallerCtx, Repo, root, attachment_s3_purge) of
         {error, _} = Err ->
             Err;
         ok ->
-            BrainEpoch = case whereis(wot_gc) of
-                Pid when is_pid(Pid) -> wot_gc:purge_epoch();
-                undefined -> 0
-            end,
-            Args1 = Args#{<<"epoch">> => BrainEpoch},
-            case call_engine_api(CallerCtx, <<"attachment_s3_purge">>, Args1, <<>>) of
-                {ok, Data} when is_map(Data) ->
-                    case wot_audit:log_event(
-                        <<"attachment_s3_purge">>,
-                        wot_auth:principal_string(CallerCtx),
-                        Repo,
-                        #{<<"attachment_id">> => AttId, <<"epoch">> => maps:get(<<"epoch">>, Data, 0)}
-                    ) of
-                        ok ->
-                            _ = wot_events:emit(attachment_purged, #{
-                                repo => Repo,
-                                attachment_id => AttId,
-                                epoch => maps:get(<<"epoch">>, Data, 0),
-                                purged_ns => maps:get(<<"purged_ns">>, Data, 0),
-                                affected_paths => []
-                            }),
-                            {ok, Data};
-                        {error, _} = AuditErr -> AuditErr
-                    end;
-                Err ->
-                    Err
-            end
+            handle_attachment_purge(CallerCtx, Repo, AttId, Args)
     end;
 
 route_operation(CallerCtx, <<"attachment_s3_purge_outbox_ack">>, Args, _Payload, _Extra) ->
@@ -914,23 +906,43 @@ route_operation(CallerCtx, <<"submit">>, Args, _Payload, _Extra) ->
     ExpRev = maps:get(<<"expected_revision_id">>, Args, <<>>),
     Stack = maps:get(<<"stack">>, Args, false),
     CoreCaller = prepare_core_caller(CallerCtx),
-    Res = case whereis(wot_land) of
+    {UsedLandTrain, Res} = case whereis(wot_land) of
         Pid when is_pid(Pid) ->
-            wot_land:submit(Repo, ChangeId, ExpRev, Stack, CoreCaller);
+            {true, wot_land:submit(Repo, ChangeId, ExpRev, Stack, CoreCaller)};
         undefined ->
-            call_engine_api(CallerCtx, <<"submit">>, Args, <<>>)
+            {false, call_engine_api(CallerCtx, <<"submit">>, Args, <<>>)}
     end,
-    maybe_emit_submit_event(CallerCtx, Repo, ChangeId, ExpRev, Res),
+    case {UsedLandTrain, Res} of
+        {true, {ok, _}} ->
+            ok;
+        _ ->
+            maybe_emit_submit_event(CallerCtx, Repo, ChangeId, ExpRev, Res)
+    end,
     Res;
+
+route_operation(CallerCtx, <<"land">>, Args, _Payload, _Extra) ->
+    handle_direct_land(CallerCtx, Args);
 
 route_operation(CallerCtx, <<"status">>, Args, _Payload, _Extra) ->
     Repo = maps:get(<<"repo">>, Args, <<>>),
-    ChangeId = maps:get(<<"change_id">>, Args, <<>>),
+    ChangeId = to_bin(maps:get(<<"change_id">>, Args, <<>>)),
+    HasListParams = (maps:get(<<"cursor">>, Args, undefined) =/= undefined)
+        orelse (maps:get(<<"limit">>, Args, undefined) =/= undefined)
+        orelse (maps:get(<<"revset">>, Args, undefined) =/= undefined),
     case whereis(wot_land) of
+        Pid when is_pid(Pid), ChangeId =/= <<>>, not HasListParams ->
+            AclCaller = apply_repo_acls_to_grant(CallerCtx, <<"status">>, Args),
+            wot_land:status(Repo, ChangeId, prepare_core_caller(AclCaller));
         Pid when is_pid(Pid) ->
-            wot_land:status(Repo, ChangeId, prepare_core_caller(CallerCtx));
+            case call_repo_or_single_status(CallerCtx, Repo, ChangeId, Args) of
+                {ok, Data0} when is_map(Data0) ->
+                    ModeBin = atom_to_binary(wot_land:get_mode(Repo), utf8),
+                    {ok, Data0#{<<"landing_mode">> => ModeBin}};
+                Other ->
+                    Other
+            end;
         undefined ->
-            call_engine_api(CallerCtx, <<"status">>, Args, <<>>)
+            call_repo_or_single_status(CallerCtx, Repo, ChangeId, Args)
     end;
 
 route_operation(CallerCtx, <<"flaky_clear">>, Args, _Payload, _Extra) ->
@@ -1020,23 +1032,44 @@ route_operation(CallerCtx, <<"git_export">>, Args, _Payload, _Extra) ->
                         <<"force_with_lease">> => maps:get(<<"force_with_lease">>, Args, false) =:= true,
                         <<"remote_api">> => true
                     },
-                    call_engine_raw(Req, <<>>)
+                    case call_engine_raw(Req, <<>>) of
+                        {ok, Data} ->
+                            case wot_audit:log_event(
+                                <<"git_export">>,
+                                wot_auth:principal_string(CallerCtx),
+                                Repo,
+                                #{
+                                    <<"target">> => TargetBin,
+                                    <<"force_with_lease">> => maps:get(<<"force_with_lease">>, Args, false) =:= true
+                                }
+                            ) of
+                                ok -> {ok, Data};
+                                {error, _} = AuditErr -> AuditErr
+                            end;
+                        Other ->
+                            Other
+                    end
             end
     end;
 
 route_operation(CallerCtx, <<"release_cherry_pick">>, Args, _Payload, _Extra) ->
     Repo = maps:get(<<"repo">>, Args, <<>>),
     ReleaseName = maps:get(<<"release_name">>, Args, <<>>),
-    MainSeq = maps:get(<<"main_seq">>, Args, 0),
-    case wot_auth:check_owner_action(CallerCtx, Repo, root, release_cherry_pick) of
-        {error, _} = Err ->
-            Err;
-        ok ->
-            case whereis(wot_land) of
-                Pid when is_pid(Pid) ->
-                    wot_land:release_cherry_pick(Repo, ReleaseName, MainSeq, prepare_core_caller(CallerCtx));
-                undefined ->
-                    call_engine_api(CallerCtx, <<"release_cherry_pick">>, Args, <<>>)
+    MainSeq = maps:get(<<"main_seq">>, Args, undefined),
+    case is_integer(MainSeq) andalso MainSeq > 0 of
+        false ->
+            {error, {path_invalid, <<"main_seq must be a positive integer">>}};
+        true ->
+            case wot_auth:check_owner_action(CallerCtx, Repo, root, release_cherry_pick) of
+                {error, _} = Err ->
+                    Err;
+                ok ->
+                    case whereis(wot_land) of
+                        Pid when is_pid(Pid) ->
+                            wot_land:release_cherry_pick(Repo, ReleaseName, MainSeq, prepare_core_caller(CallerCtx));
+                        undefined ->
+                            call_engine_api(CallerCtx, <<"release_cherry_pick">>, Args, <<>>)
+                    end
             end
     end;
 
@@ -1140,11 +1173,12 @@ route_operation(CallerCtx, <<"export_name_delete">>, Args, _Payload, _Extra) ->
 route_operation(CallerCtx, <<"radar">>, Args, _Payload, _Extra) ->
     Repo = maps:get(<<"repo">>, Args, <<>>),
     Paths = [to_bin(P) || P <- to_list_safe(maps:get(<<"paths">>, Args, []))],
-    LocalActiveRaw = case whereis(wot_radar) of
+    MocksOn = radar_mocks_enabled(),
+    LocalActiveRaw = case MocksOn andalso whereis(wot_radar) of
         Pid when is_pid(Pid) ->
             {ok, Hits} = wot_radar:query(Repo, Paths),
             [normalize_json_keys(H) || H <- Hits];
-        undefined ->
+        _ ->
             []
     end,
     LocalActive = filter_radar_hits(CallerCtx, Repo, LocalActiveRaw),
@@ -1152,12 +1186,25 @@ route_operation(CallerCtx, <<"radar">>, Args, _Payload, _Extra) ->
         EPid when is_pid(EPid) ->
             case call_engine_api(CallerCtx, <<"radar">>, Args, <<>>) of
                 {ok, #{<<"active">> := EngineHits} = Data} when is_list(EngineHits) ->
-                    {ok, Data#{<<"active">> => LocalActive ++ EngineHits}};
+                    Combined = LocalActive ++ EngineHits,
+                    {ok, Data#{
+                        <<"active">> => Combined,
+                        <<"local_active">> => LocalActive,
+                        <<"overlaps">> => maps:get(<<"overlaps">>, Data, Combined),
+                        <<"open_changes">> => maps:get(<<"open_changes">>, Data, EngineHits)
+                    }};
                 Other ->
                     Other
             end;
+        undefined when MocksOn ->
+            {ok, #{
+                <<"active">> => LocalActive,
+                <<"local_active">> => LocalActive,
+                <<"overlaps">> => LocalActive,
+                <<"open_changes">> => []
+            }};
         undefined ->
-            {ok, #{<<"active">> => LocalActive}}
+            {error, brain_unreachable}
     end;
 
 %% ── Machines, Workspaces, Exec & Caches ─────────────────────────────
@@ -1402,9 +1449,34 @@ route_operation(CallerCtx, <<"stream_blob">>, Args, _Payload, _ExtraInFrames) ->
                 {ok, _} ->
                     {error, {acl_denied, <<"attachment blob digest mismatch">>}}
             end;
+        {R, <<>>, B} when is_binary(R), R =/= <<>>, is_binary(B), B =/= <<>> ->
+            case maps:get(via_gateway, CallerCtx, false) of
+                true ->
+                    CheckedCtx = apply_repo_acls_to_grant(CallerCtx, <<"read">>, Args),
+                    Req0 = #{
+                        <<"op">> => <<"stream_blob">>,
+                        <<"repo">> => R,
+                        <<"id">> => B,
+                        <<"caller_principal">> => wot_auth:caller_principal_json(CheckedCtx)
+                    },
+                    Req1 = case maps:get(<<"offset">>, Args, undefined) of
+                        Off when is_integer(Off), Off >= 0 -> Req0#{<<"offset">> => Off};
+                        _ -> Req0
+                    end,
+                    Req2 = case maps:get(<<"len">>, Args, undefined) of
+                        Len when is_integer(Len), Len > 0 -> Req1#{<<"len">> => min(Len, 1048576)};
+                        _ -> Req1#{<<"len">> => 1048576}
+                    end,
+                    call_engine_raw(Req2, <<>>);
+                false ->
+                    {error, {grant_denied, <<"stream_blob over client TLS requires repo and attachment_id">>}}
+            end;
         _ ->
             {error, {grant_denied, <<"stream_blob over client TLS requires repo and attachment_id">>}}
     end;
+
+route_operation(CallerCtx, <<"batch_read">>, Args, _Payload, _ExtraInFrames) ->
+    handle_batch_read(CallerCtx, Args);
 
 route_operation(CallerCtx, <<"impact">>, Args, Payload, _ExtraInFrames) ->
     maybe_derive_fence(Args),
@@ -1535,9 +1607,12 @@ emit_forge_event(Method, Args, Data) when is_map(Data) ->
         <<"thread_post_create">> ->
             issue_or_discussion_commented(Data, Args);
         <<"thread_accept_answer">> ->
-            discussion_commented;
+            discussion_updated;
         _ ->
-            issue_updated
+            case maps:get(<<"kind">>, Data, maps:get(<<"kind">>, Args, <<"issue">>)) of
+                <<"discussion">> -> discussion_updated;
+                _ -> issue_updated
+            end
     end,
     Payload = (Data#{
         repo => Repo,
@@ -1735,7 +1810,8 @@ check_approve_owner_action(CallerCtx, Repo, RevId) ->
         [] ->
             wot_auth:check_owner_action(CallerCtx, Repo, root, approve);
         Dirs ->
-            check_any_owned_dir(CallerCtx, Repo, Dirs)
+            Scopes = [{dir, Dir} || Dir <- Dirs],
+            wot_auth:check_owner_actions(CallerCtx, Repo, Scopes, approve)
     end.
 
 extract_rev_dirs(CallerCtx, Repo, RevId) ->
@@ -1744,12 +1820,21 @@ extract_rev_dirs(CallerCtx, Repo, RevId) ->
             [];
         _Port ->
             case call_engine_api(CallerCtx, <<"show">>, #{<<"repo">> => Repo, <<"rev">> => RevId}, <<>>) of
-                {ok, #{<<"changed">> := Changed}} when is_list(Changed) ->
-                    Dirs = [path_parent_dir(maps:get(<<"path">>, E, <<>>)) || E <- Changed, is_map(E)],
-                    lists:usort(Dirs);
+                {ok, ShowData} when is_map(ShowData) ->
+                    Paths = extract_show_paths(ShowData),
+                    lists:usort([path_parent_dir(P) || P <- Paths, P =/= <<>>]);
                 _ ->
                     []
             end
+    end.
+
+extract_show_paths(ShowData) when is_map(ShowData) ->
+    case maps:get(<<"changed_paths">>, ShowData, undefined) of
+        Ps when is_list(Ps), Ps =/= [] ->
+            [to_bin(P) || P <- Ps, P =/= undefined, P =/= null, to_bin(P) =/= <<>>];
+        _ ->
+            Changed = maps:get(<<"changed">>, ShowData, []),
+            [to_bin(maps:get(<<"path">>, E, <<>>)) || E <- Changed, is_map(E), maps:get(<<"path">>, E, <<>>) =/= <<>>]
     end.
 
 path_parent_dir(Path0) ->
@@ -1758,15 +1843,6 @@ path_parent_dir(Path0) ->
         [] -> <<>>;
         [_] -> <<>>;
         Parts -> iolist_to_binary(lists:join(<<"/">>, lists:droplast(Parts)))
-    end.
-
-check_any_owned_dir(CallerCtx, Repo, [Dir]) ->
-    wot_auth:check_owner_action(CallerCtx, Repo, {dir, Dir}, approve);
-check_any_owned_dir(CallerCtx, Repo, [Dir | Rest]) ->
-    case wot_auth:check_owner_action(CallerCtx, Repo, {dir, Dir}, approve) of
-        ok -> ok;
-        {error, acl_denied} -> check_any_owned_dir(CallerCtx, Repo, Rest);
-        {error, _} = Err -> Err
     end.
 
 %%--------------------------------------------------------------------
@@ -1836,6 +1912,312 @@ fetch_all_obj_chunks(ObjId, Idx, Total, Acc) ->
 
 ws_mocks_enabled() ->
     application:get_env(wot_api, ws_mock_enabled, false) =:= true.
+
+radar_mocks_enabled() ->
+    (application:get_env(wot_api, radar_mock_enabled, false) =:= true)
+        orelse ws_mocks_enabled()
+        orelse (application:get_env(wot_core, radar_mock_enabled, false) =:= true).
+
+handle_direct_land(CallerCtx, Args0) ->
+    Repo = to_bin(maps:get(<<"repo">>, Args0, <<>>)),
+    ChangeId = to_bin(maps:get(<<"change_id">>, Args0, <<>>)),
+    ExpRevOpt = first_nonempty_bin([
+        maps:get(<<"expected_revision_id">>, Args0, undefined),
+        maps:get(<<"expected_change_rev">>, Args0, undefined)
+    ]),
+    NormArgs0 = maps:remove(<<"expected_change_rev">>, Args0),
+    NormArgs = case ExpRevOpt of
+        undefined -> NormArgs0;
+        ExpBin -> NormArgs0#{<<"expected_revision_id">> => ExpBin}
+    end,
+    case precheck_direct_land(CallerCtx, Repo, ChangeId, ExpRevOpt) of
+        {error, _} = PreErr ->
+            ErrRev = case ExpRevOpt of undefined -> <<>>; ER -> ER end,
+            maybe_emit_submit_event(CallerCtx, Repo, ChangeId, ErrRev, PreErr),
+            PreErr;
+        {ok, ChangedPaths} ->
+            OpenIssuesBefore = list_open_repo_issue_nums(Repo),
+            Res = call_engine_api(CallerCtx, <<"land">>, NormArgs, <<>>),
+            case Res of
+                {ok, Data} when is_map(Data) ->
+                    Seq = maps:get(<<"main_seq">>, Data, 0),
+                    LandedRev = to_bin(maps:get(
+                        <<"rev_id">>,
+                        Data,
+                        case ExpRevOpt of undefined -> <<>>; ER2 -> ER2 end
+                    )),
+                    refresh_refs_after_direct_land(Repo, Seq, LandedRev),
+                    EffPaths = case ChangedPaths of
+                        [_ | _] -> ChangedPaths;
+                        [] ->
+                            case resolve_change_affected_paths(CallerCtx, Repo, LandedRev) of
+                                Ps when is_list(Ps) -> Ps;
+                                _ -> []
+                            end
+                    end,
+                    case wot_audit:log_event(
+                        <<"land">>,
+                        wot_auth:principal_string(CallerCtx),
+                        Repo,
+                        #{
+                            <<"change_id">> => ChangeId,
+                            <<"main_seq">> => Seq,
+                            <<"rev_id">> => LandedRev
+                        }
+                    ) of
+                        ok ->
+                            _ = wot_events:emit(change_landed, #{
+                                repo => Repo,
+                                change_id => ChangeId,
+                                revision_id => LandedRev,
+                                main_seq => Seq,
+                                affected_paths => EffPaths
+                            }),
+                            emit_direct_land_closed_issues(Repo, ChangeId, Seq, OpenIssuesBefore),
+                            {ok, Data};
+                        {error, _} = AuditErr ->
+                            AuditErr
+                    end;
+                {error, _} = Err ->
+                    ErrRev = case ExpRevOpt of undefined -> <<>>; ER3 -> ER3 end,
+                    maybe_emit_submit_event(CallerCtx, Repo, ChangeId, ErrRev, Err),
+                    Err;
+                Other ->
+                    Other
+            end
+    end.
+
+precheck_direct_land(CallerCtx, Repo, ChangeId, ExpRevOpt) ->
+    BrainCtx = internal_brain_caller_ctx(),
+    StatusRes = case whereis(wot_engine_port) of
+        undefined ->
+            undefined;
+        _ ->
+            call_engine_api(BrainCtx, <<"status">>, #{<<"repo">> => Repo, <<"change_id">> => ChangeId}, <<>>)
+    end,
+    case StatusRes of
+        {ok, StatusMap} when is_map(StatusMap) ->
+            TipRev = to_bin(maps:get(
+                <<"rev_id">>,
+                StatusMap,
+                maps:get(<<"head_rev">>, StatusMap, case ExpRevOpt of undefined -> <<>>; ER -> ER end)
+            )),
+            ChecksOnRev = to_list_safe(maps:get(<<"checks">>, StatusMap, [])),
+            Approvals = to_list_safe(maps:get(<<"approvals">>, StatusMap, [])),
+            {ChangedPaths, RevBy} = case TipRev of
+                <<>> ->
+                    {[], undefined};
+                _ ->
+                    case call_engine_api(BrainCtx, <<"show">>, #{<<"repo">> => Repo, <<"rev">> => TipRev}, <<>>) of
+                        {ok, ShowMap} when is_map(ShowMap) ->
+                            {extract_show_paths(ShowMap), maps:get(<<"by">>, ShowMap, undefined)};
+                        _ ->
+                            {[], undefined}
+                    end
+            end,
+            case check_direct_land_path_permissions(CallerCtx, Repo, ChangedPaths) of
+                {error, _} = PermErr ->
+                    PermErr;
+                ok ->
+                    PolicyRes = case whereis(wot_land) of
+                        Pid when is_pid(Pid) ->
+                            wot_land:check_direct_land_policy(Repo, ChecksOnRev, prepare_core_caller(CallerCtx));
+                        undefined ->
+                            case is_agent_caller(CallerCtx) of
+                                true -> {error, user_session_required};
+                                false -> ok
+                            end
+                    end,
+                    case PolicyRes of
+                        {error, _} = PolErr ->
+                            PolErr;
+                        ok ->
+                            DiffRev = #{
+                                <<"approvals">> => Approvals,
+                                <<"checks">> => ChecksOnRev,
+                                <<"by">> => RevBy
+                            },
+                            case wot_auth:evaluate_change_owners(Repo, ChangedPaths, DiffRev, CallerCtx) of
+                                {ok, #{<<"satisfied">> := true}} ->
+                                    {ok, ChangedPaths};
+                                _ ->
+                                    {error, {owners_approval_missing, <<"owner approval is missing; ask an owner to run `wot review`">>}}
+                            end
+                    end
+            end;
+        _ ->
+            %% Engine is offline or change is missing/invalid; still enforce push policy
+            %% for agent callers before delegating to engine error handling.
+            PolicyRes = case whereis(wot_land) of
+                Pid when is_pid(Pid) ->
+                    wot_land:check_direct_land_policy(Repo, [], prepare_core_caller(CallerCtx));
+                undefined ->
+                    case is_agent_caller(CallerCtx) of
+                        true -> {error, user_session_required};
+                        false -> ok
+                    end
+            end,
+            case PolicyRes of
+                {error, _} = PolErr -> PolErr;
+                ok -> {ok, []}
+            end
+    end.
+
+check_direct_land_path_permissions(CallerCtx, Repo, ChangedPaths) ->
+    UserId = maps:get(user_id, CallerCtx, <<>>),
+    AclDenied = (UserId =/= <<"@brain">>) andalso lists:any(
+        fun(P) -> not wot_auth:check_acl_write(Repo, UserId, P) end,
+        ChangedPaths
+    ),
+    case AclDenied of
+        true ->
+            {error, acl_denied};
+        false ->
+            case is_agent_caller(CallerCtx) of
+                false ->
+                    ok;
+                true ->
+                    Grant = maps:get(grant, CallerCtx, #{}),
+                    ServerProtected = wot_auth:repo_protected_paths(Repo),
+                    ProtOrGrantDenied = lists:any(
+                        fun(P) ->
+                            wot_grant:is_protected_path(P, ServerProtected)
+                                orelse (wot_grant:check_call(
+                                    Grant,
+                                    <<"commit">>,
+                                    #{<<"repo">> => Repo, <<"edits">> => [#{<<"path">> => P}]}
+                                ) =/= ok)
+                        end,
+                        ChangedPaths
+                    ),
+                    case ProtOrGrantDenied of
+                        true -> {error, grant_denied};
+                        false -> ok
+                    end
+            end
+    end.
+
+refresh_refs_after_direct_land(Repo, Seq, LandedRev) ->
+    case ets:whereis(wot_ref_writer_heads) of
+        undefined ->
+            ok;
+        Tab when is_integer(Seq), Seq > 0, LandedRev =/= <<>> ->
+            try
+                RevRaw = wot_ref:parse_blake3(LandedRev),
+                ets:insert(Tab, {{Repo, <<"main">>}, {Seq, RevRaw}})
+            catch
+                _:_ -> ok
+            end;
+        _ ->
+            ok
+    end,
+    case whereis(wot_ref_reg) of
+        Pid when is_pid(Pid), Repo =/= <<>> ->
+            _ = wot_ref:refresh(Repo, <<"main">>),
+            ok;
+        _ ->
+            ok
+    end.
+
+list_open_repo_issue_nums(Repo) ->
+    case whereis(wot_engine_port) of
+        undefined ->
+            [];
+        Port ->
+            Prefix = <<1:8, (byte_size(Repo)):16/big, Repo/binary>>,
+            PfxLen = byte_size(Prefix),
+            case wot_ref:engine_kv_scan(Port, <<"forge_items">>, Prefix, #{limit => 512}) of
+                {ok, Rows, _} ->
+                    lists:filtermap(
+                        fun
+                            ({Key, ValBin}) when byte_size(Key) =:= PfxLen + 8 ->
+                                <<_:PfxLen/binary, Num:64/big>> = Key,
+                                try wot_cbor:decode(ValBin) of
+                                    #{0 := 0, 5 := St} when St =:= 0; St =:= 1 ->
+                                        {true, Num};
+                                    _ ->
+                                        false
+                                catch
+                                    _:_ -> false
+                                end;
+                            (_) ->
+                                false
+                        end,
+                        Rows
+                    );
+                _ ->
+                    []
+            end
+    end.
+
+emit_direct_land_closed_issues(Repo, ChangeId, Seq, OpenIssuesBefore) ->
+    case whereis(wot_engine_port) of
+        undefined ->
+            ok;
+        Port ->
+            Prefix = <<1:8, (byte_size(Repo)):16/big, Repo/binary>>,
+            ClosedByEngine = lists:filter(
+                fun(Num) ->
+                    Key = <<Prefix/binary, Num:64/big>>,
+                    case wot_ref:engine_kv_get(Port, <<"forge_items">>, Key) of
+                        {ok, ValBin} when is_binary(ValBin) ->
+                            try wot_cbor:decode(ValBin) of
+                                #{0 := 0, 5 := 2} -> true;
+                                _ -> false
+                            catch
+                                _:_ -> false
+                            end;
+                        _ ->
+                            false
+                    end
+                end,
+                OpenIssuesBefore
+            ),
+            ExtraClosed = case call_engine_api(
+                internal_brain_caller_ctx(),
+                <<"forge_on_change_landed">>,
+                #{
+                    <<"repo">> => Repo,
+                    <<"change_id">> => ChangeId,
+                    <<"main_seq">> => Seq,
+                    <<"landed_ns">> => erlang:system_time(nanosecond)
+                },
+                <<>>
+            ) of
+                {ok, #{<<"closed_issues">> := Nums}} when is_list(Nums) -> Nums;
+                _ -> []
+            end,
+            lists:foreach(
+                fun(Num) ->
+                    _ = wot_events:emit(issue_updated, #{
+                        repo => Repo,
+                        num => Num,
+                        status => <<"closed">>,
+                        reason => <<"landed">>,
+                        main_seq => Seq,
+                        change_id => ChangeId,
+                        affected_paths => []
+                    })
+                end,
+                lists:usort(ClosedByEngine ++ ExtraClosed)
+            ),
+            ok
+    end.
+
+internal_brain_caller_ctx() ->
+    NowNs = erlang:system_time(nanosecond),
+    #{
+        principal_kind => user,
+        user_id => <<"@brain">>,
+        user_name => <<"Wot Brain">>,
+        user_email => <<"brain@wot.local">>,
+        via => [],
+        grant => wot_grant:full_user_grant(),
+        expires_ns => NowNs + 60000000000,
+        login_key_fp => <<0:256>>,
+        login_ns => NowNs,
+        hw_flags => 0
+    }.
 
 handle_ws_open(CallerCtx, Args) ->
     case ws_mocks_enabled() of
@@ -2118,11 +2500,11 @@ call_engine_api(CallerCtx0, Method, Args, Payload) ->
             },
             case call_engine_api_transport(Port, Method, Req, Payload, 30000) of
                 {ok, #{<<"ok">> := true, <<"data">> := Data}, <<>>, []} ->
-                    {ok, Data};
+                    {ok, enrich_engine_reply(Method, Args, Data)};
                 {ok, #{<<"ok">> := true, <<"data">> := Data}, FirstPayload, []} ->
-                    {ok, Data, FirstPayload};
+                    {ok, enrich_engine_reply(Method, Args, Data), FirstPayload};
                 {ok, #{<<"ok">> := true, <<"data">> := Data}, _FirstPayload, ExtraFrames} ->
-                    {ok, Data, ExtraFrames};
+                    {ok, enrich_engine_reply(Method, Args, Data), ExtraFrames};
                 {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->
                     {error, Err};
                 {error, _} = Err ->
@@ -2182,7 +2564,7 @@ is_read_plane_eligible_method(_) -> false.
 call_read_sock(SockPath, Method, Req, TimeoutMs) ->
     ReqId = new_read_req_id(),
     NormReq = Req#{<<"v">> => ?WIRE_VERSION, <<"req_id">> => ReqId},
-    try wot_port:encode_frame(NormReq, <<>>) of
+    try wot_frame:encode(NormReq, <<>>) of
         FrameBin ->
             case checkout_read_sock(SockPath) of
                 {ok, ReusedSock} ->
@@ -2290,7 +2672,7 @@ exchange_read_frames(Sock, SockPath, Method, ReqId, FrameBin, TimeoutMs) ->
 -spec recv_read_frame(gen_tcp:socket(), binary(), integer(), boolean()) ->
     {ok, map(), binary(), binary()} | {initial_recv_error, term()} | {error, term()}.
 recv_read_frame(Sock, Buf, DeadlineMs, IsInitial) ->
-    case wot_port:decode_frame_prefix(Buf) of
+    case wot_frame:decode_prefix(Buf) of
         {ok, {HdrMap, Payload}, Rest} ->
             {ok, HdrMap, Payload, Rest};
         {error, FrameErr} ->
@@ -2363,7 +2745,8 @@ apply_repo_acls_to_grant(CallerCtx, Method, Args)
         orelse Method =:= <<"radar">>
         orelse Method =:= <<"read">> orelse Method =:= <<"stat">>
         orelse Method =:= <<"sync_pull">> orelse Method =:= <<"comments">>
-        orelse Method =:= <<"status">> orelse Method =:= <<"merge_base">>
+        orelse Method =:= <<"status">> orelse Method =:= <<"land">>
+        orelse Method =:= <<"submit">> orelse Method =:= <<"merge_base">>
         orelse Method =:= <<"resolve_prefix">> orelse Method =:= <<"export_name_list">>
         orelse Method =:= <<"thread_create">> orelse Method =:= <<"thread_list">>
         orelse Method =:= <<"thread_get">> orelse Method =:= <<"thread_edit">>
@@ -2379,17 +2762,13 @@ apply_repo_acls_to_grant(CallerCtx, Method, Args)
         orelse Method =:= <<"attachment_s3_read_meta">>) ->
     Repo = maps:get(<<"repo">>, Args, undefined),
     UserId = maps:get(user_id, CallerCtx, undefined),
-    case {Repo, UserId, ets:whereis(wot_auth_meta)} of
-        {R, U, Tab} when is_binary(R), R =/= <<>>, is_binary(U), Tab =/= undefined ->
-            case ets:lookup(wot_auth_meta, acls_map) of
-                [{acls_map, AclsMap}] when is_map(AclsMap) ->
-                    ReposMap = maps:get(<<"repos">>, AclsMap, #{}),
-                    case maps:find(R, ReposMap) of
-                        {ok, #{<<"rules">> := Rules}} when is_list(Rules), Rules =/= [] ->
-                            narrow_grant_by_acl_rules(CallerCtx, R, U, Rules);
-                        _ ->
-                            CallerCtx
-                    end;
+    case {Repo, UserId} of
+        {R, U} when is_binary(R), R =/= <<>>, is_binary(U) ->
+            AclsMap = wot_auth:get_acls_map(),
+            ReposMap = maps:get(<<"repos">>, AclsMap, #{}),
+            case maps:find(R, ReposMap) of
+                {ok, #{<<"rules">> := Rules}} when is_list(Rules), Rules =/= [] ->
+                    narrow_grant_by_acl_rules(CallerCtx, R, U, Rules);
                 _ ->
                     CallerCtx
             end;
@@ -2464,20 +2843,25 @@ check_handoff_target_acls(CallerCtx, Repo, ChangeId, Target) ->
                     {error, acl_denied};
                 true ->
                     case call_engine_api(CallerCtx, <<"status">>, #{<<"repo">> => Repo, <<"change_id">> => ChangeId}, <<>>) of
-                        {ok, #{<<"rev_id">> := RevId}} ->
-                            case call_engine_api(CallerCtx, <<"show">>, #{<<"repo">> => Repo, <<"rev">> => RevId}, <<>>) of
-                                {ok, #{<<"changed">> := Changed}} when is_list(Changed) ->
-                                    Denied = lists:any(
-                                        fun(E) ->
-                                            P = maps:get(<<"path">>, E, <<>>),
-                                            (not wot_auth:check_acl_read(Repo, TargetUid, P)) orelse
-                                                (not wot_auth:check_acl_write(Repo, TargetUid, P))
-                                        end,
-                                        Changed
-                                    ),
-                                    case Denied of
-                                        true -> {error, acl_denied};
-                                        false -> ok
+                        {ok, StatusMap} when is_map(StatusMap) ->
+                            case maps:get(<<"rev_id">>, StatusMap, maps:get(<<"head_rev">>, StatusMap, undefined)) of
+                                RevId when is_binary(RevId), RevId =/= <<>> ->
+                                    case call_engine_api(CallerCtx, <<"show">>, #{<<"repo">> => Repo, <<"rev">> => RevId}, <<>>) of
+                                        {ok, ShowData} when is_map(ShowData) ->
+                                            Paths = extract_show_paths(ShowData),
+                                            Denied = lists:any(
+                                                fun(P) ->
+                                                    (not wot_auth:check_acl_read(Repo, TargetUid, P)) orelse
+                                                        (not wot_auth:check_acl_write(Repo, TargetUid, P))
+                                                end,
+                                                Paths
+                                            ),
+                                            case Denied of
+                                                true -> {error, acl_denied};
+                                                false -> ok
+                                            end;
+                                        _ ->
+                                            {error, acl_denied}
                                     end;
                                 _ ->
                                     {error, acl_denied}
@@ -2514,7 +2898,7 @@ verify_trusted_bundle_signature(<<"GRVBNDL1", Mlen:32/big, Rest/binary>>)
             <<SigBytes:Slen/binary, _/binary>> = Rest2,
             case byte_size(SigBytes) =:= 64 of
                 true ->
-                    try wot_ref:cbor_decode(ManifestBytes) of
+                    try wot_cbor:decode(ManifestBytes) of
                         #{0 := SourceBrainId} when is_binary(SourceBrainId) ->
                             Trusted = load_trusted_bundle_brains(),
                             case lists:keyfind(SourceBrainId, 1, Trusted) of
@@ -2606,11 +2990,11 @@ update_change_meta_verified(Repo, CidStr) ->
         Key = wot_ref:change_meta_key(Repo, Cid16),
         case wot_ref:engine_kv_get(<<"change_meta">>, Key) of
             {ok, ValBin} when is_binary(ValBin) ->
-                Meta = wot_ref:cbor_decode(ValBin),
+                Meta = wot_cbor:decode(ValBin),
                 case maps:find(6, Meta) of
                     {ok, ImpMap} when is_map(ImpMap) ->
                         Meta1 = Meta#{6 => ImpMap#{2 => true}},
-                        _ = wot_ref:engine_kv_put(<<"change_meta">>, Key, wot_ref:cbor_encode(Meta1)),
+                        _ = wot_ref:engine_kv_put(<<"change_meta">>, Key, wot_cbor:encode(Meta1)),
                         ok;
                     _ -> ok
                 end;
@@ -2716,7 +3100,7 @@ read_main_seq_from_engine_kv(EPid, Repo) ->
     Key = wot_ref:ref_heads_key(Repo, <<"main">>),
     case wot_ref:engine_kv_get(EPid, <<"ref_heads">>, Key) of
         {ok, ValBin} when is_binary(ValBin) ->
-            try wot_ref:cbor_decode(ValBin) of
+            try wot_cbor:decode(ValBin) of
                 #{1 := Seq} when is_integer(Seq), Seq >= 0 -> Seq;
                 _ -> 0
             catch
@@ -2849,36 +3233,421 @@ resolve_wire_caller(ConnCaller, Transport, OpBin, _HeaderMap)
   when OpBin =:= <<"webauthn_cred_get">>;
        OpBin =:= <<"webauthn_cred_update_sign_count">>;
        OpBin =:= <<"webauthn_session_mint">> ->
-    AllowGateway = (Transport =:= unix) orelse
-        (is_map(ConnCaller) andalso maps:get(principal_kind, ConnCaller, undefined) =:= machine),
+    AllowGateway = (Transport =:= unix) orelse is_active_gateway_machine(ConnCaller),
     case AllowGateway of
-        true -> {ok, #{principal_kind => web_gateway}};
+        true -> {ok, #{principal_kind => web_gateway, via_gateway => true}};
         false -> {error, unauthenticated}
+    end;
+resolve_wire_caller(ConnCaller, Transport, <<"webauthn_cred_revoke">>, HeaderMap) ->
+    case maps:get(<<"token">>, HeaderMap, undefined) of
+        Tok when is_binary(Tok), byte_size(Tok) > 0 ->
+            resolve_wire_token_caller(ConnCaller, Transport, HeaderMap, Tok);
+        _ ->
+            AllowGateway = (Transport =:= unix) orelse is_active_gateway_machine(ConnCaller),
+            case AllowGateway of
+                true -> {ok, #{principal_kind => web_gateway, via_gateway => true}};
+                false -> {error, unauthenticated}
+            end
     end;
 resolve_wire_caller(ConnCaller, Transport, _OpBin, HeaderMap) ->
     case maps:get(<<"token">>, HeaderMap, undefined) of
         Tok when is_binary(Tok), byte_size(Tok) > 0 ->
-            AllowWebChannel = (Transport =:= unix) orelse
-                (is_map(ConnCaller) andalso maps:get(principal_kind, ConnCaller, undefined) =:= machine),
-            case {maps:get(<<"channel">>, HeaderMap, undefined), AllowWebChannel} of
-                {<<"web">>, true} ->
-                    wot_auth:authenticate_token(Tok, web);
-                {<<"web">>, false} ->
-                    {error, unauthenticated};
-                {<<"web_bearer">>, true} ->
-                    wot_auth:authenticate_token(Tok, cli);
-                {<<"web_bearer">>, false} ->
-                    {error, unauthenticated};
-                _ when Transport =:= unix ->
-                    wot_auth:authenticate_unix_token(Tok);
-                _ ->
-                    wot_auth:authenticate_token(Tok, cli)
-            end;
+            resolve_wire_token_caller(ConnCaller, Transport, HeaderMap, Tok);
         _ when is_map(ConnCaller) ->
-            {ok, ConnCaller};
+            case maps:get(principal_kind, ConnCaller, undefined) of
+                machine ->
+                    case is_active_gateway_machine(ConnCaller) of
+                        true -> {ok, ConnCaller};
+                        false -> {error, unauthenticated}
+                    end;
+                _ ->
+                    {ok, ConnCaller}
+            end;
         _ ->
             {error, unauthenticated}
     end.
+
+resolve_wire_token_caller(ConnCaller, Transport, HeaderMap, Tok) ->
+    AllowWebChannel = (Transport =:= unix) orelse is_active_gateway_machine(ConnCaller),
+    Res = case {maps:get(<<"channel">>, HeaderMap, undefined), AllowWebChannel} of
+        {<<"web">>, true} ->
+            wot_auth:authenticate_token(Tok, web);
+        {<<"web">>, false} ->
+            {error, unauthenticated};
+        {<<"web_bearer">>, true} ->
+            wot_auth:authenticate_token(Tok, cli);
+        {<<"web_bearer">>, false} ->
+            {error, unauthenticated};
+        _ when Transport =:= unix ->
+            wot_auth:authenticate_unix_token(Tok);
+        _ ->
+            wot_auth:authenticate_token(Tok, cli)
+    end,
+    case {Res, AllowWebChannel} of
+        {{ok, Ctx}, true} when is_map(Ctx) ->
+            {ok, Ctx#{via_gateway => true}};
+        _ ->
+            Res
+    end.
+
+is_active_gateway_machine(ConnCaller) when is_map(ConnCaller) ->
+    case maps:get(principal_kind, ConnCaller, undefined) of
+        machine ->
+            Mid = to_bin(maps:get(machine_id, ConnCaller, <<>>)),
+            case Mid =/= <<>> andalso wot_auth:get_machine(Mid) of
+                {ok, #{<<"revoked">> := false}} -> true;
+                false -> false;
+                _ -> false
+            end;
+        _ ->
+            false
+    end;
+is_active_gateway_machine(_) ->
+    false.
+
+maybe_attach_wire_meta(HeaderMap, Args, CallerMap) when is_map(CallerMap) ->
+    Digest = first_nonempty_bin([
+        maps:get(<<"action_digest">>, HeaderMap, undefined),
+        maps:get(<<"stepup_action_digest">>, HeaderMap, undefined),
+        maps:get(<<"action_digest">>, Args, undefined),
+        maps:get(<<"stepup_action_digest">>, Args, undefined)
+    ]),
+    case Digest of
+        undefined -> CallerMap;
+        D -> CallerMap#{action_digest => D}
+    end;
+maybe_attach_wire_meta(_HeaderMap, _Args, CallerOther) ->
+    CallerOther.
+
+maybe_attach_action_digest(Caller0, Args, CallerCtx) when is_map(CallerCtx) ->
+    CallerDigest = case is_map(Caller0) of
+        true -> maps:get(action_digest, Caller0, maps:get(<<"action_digest">>, Caller0, undefined));
+        false -> undefined
+    end,
+    ViaGw = is_map(Caller0) andalso (maps:get(via_gateway, Caller0, false) =:= true),
+    Ctx1 = case ViaGw of
+        true -> CallerCtx#{via_gateway => true};
+        false -> CallerCtx
+    end,
+    Digest = first_nonempty_bin([
+        CallerDigest,
+        maps:get(<<"action_digest">>, Args, undefined),
+        maps:get(<<"stepup_action_digest">>, Args, undefined)
+    ]),
+    case Digest of
+        undefined -> Ctx1;
+        D -> Ctx1#{action_digest => D}
+    end.
+
+first_nonempty_bin([]) ->
+    undefined;
+first_nonempty_bin([B | _Rest]) when is_binary(B), B =/= <<>> ->
+    B;
+first_nonempty_bin([_ | Rest]) ->
+    first_nonempty_bin(Rest).
+
+maybe_enrich_thread_kind_for_grant(Method, Args)
+  when (Method =:= <<"thread_get">> orelse Method =:= <<"thread_post_create">> orelse Method =:= <<"thread_edit">>),
+       is_map(Args) ->
+    HasKind = (maps:get(<<"kind">>, Args, undefined) =/= undefined)
+        orelse (maps:get(<<"thread_kind">>, Args, undefined) =/= undefined),
+    Repo = maps:get(<<"repo">>, Args, <<>>),
+    Num = maps:get(<<"num">>, Args, undefined),
+    case (not HasKind) andalso is_binary(Repo) andalso Repo =/= <<>>
+         andalso is_integer(Num) andalso Num > 0
+         andalso whereis(wot_engine_port) =/= undefined of
+        false ->
+            Args;
+        true ->
+            BrainCtx = #{
+                principal_kind => user,
+                user_id => <<"@brain">>,
+                user_name => <<"Wot Brain">>,
+                user_email => <<"brain@wot.local">>,
+                via => [],
+                grant => wot_grant:full_user_grant()
+            },
+            case call_engine_api(BrainCtx, <<"thread_get">>, #{<<"repo">> => Repo, <<"num">> => Num}, <<>>) of
+                {ok, #{<<"kind">> := ActualKind}} when is_binary(ActualKind), ActualKind =/= <<>> ->
+                    Args#{<<"thread_kind">> => ActualKind};
+                _ ->
+                    Args
+            end
+    end;
+maybe_enrich_thread_kind_for_grant(_Method, Args) ->
+    Args.
+
+handle_attachment_purge(CallerCtx, Repo, AttId, Args) ->
+    BrainCtx = #{
+        principal_kind => user,
+        user_id => <<"@brain">>,
+        user_name => <<"Wot Brain">>,
+        user_email => <<"brain@wot.local">>,
+        via => [],
+        grant => wot_grant:full_user_grant()
+    },
+    CoreCaller = (prepare_core_caller(CallerCtx))#{hw_verified => true},
+    InfoRes = call_engine_api(BrainCtx, <<"attachment_info">>, #{<<"repo">> => Repo, <<"attachment_id">> => AttId}, <<>>),
+    case InfoRes of
+        {ok, Info} when is_map(Info) ->
+            StorageKind = to_bin(maps:get(<<"storage_kind">>, Info, <<>>)),
+            BlobId = to_bin(maps:get(<<"blob_id">>, Info, <<>>)),
+            S3Key = to_bin(maps:get(<<"s3_key">>, Info, <<>>)),
+            IsCasOnly = (StorageKind =:= <<"cas">>) orelse (BlobId =/= <<>> andalso S3Key =:= <<>> andalso StorageKind =/= <<"s3">>),
+            IsHybrid = (StorageKind =:= <<"s3">>) andalso (BlobId =/= <<>>),
+            case {IsCasOnly, IsHybrid} of
+                {true, _} ->
+                    case wot_gc:purge(Repo, BlobId, CoreCaller) of
+                        {ok, GcData} ->
+                            Epoch = maps:get(<<"epoch">>, GcData, current_purge_epoch_safe()),
+                            PurgedNs = erlang:system_time(nanosecond),
+                            OutData = GcData#{
+                                <<"repo">> => Repo,
+                                <<"attachment_id">> => AttId,
+                                <<"blob_id">> => BlobId,
+                                <<"storage_kind">> => <<"cas">>,
+                                <<"purged">> => true,
+                                <<"epoch">> => Epoch,
+                                <<"purged_ns">> => PurgedNs
+                            },
+                            finalize_attachment_purge_audit_and_event(CallerCtx, Repo, AttId, BlobId, Epoch, PurgedNs, OutData);
+                        {error, _} = GcErr ->
+                            GcErr
+                    end;
+                {false, true} ->
+                    case wot_gc:purge(Repo, BlobId, CoreCaller) of
+                        {ok, GcData} ->
+                            NewEpoch = maps:get(<<"epoch">>, GcData, current_purge_epoch_safe()),
+                            case call_engine_api(CallerCtx, <<"attachment_s3_purge">>, Args#{<<"epoch">> => NewEpoch}, <<>>) of
+                                {ok, S3Data} when is_map(S3Data) ->
+                                    FinalEpoch = max(NewEpoch, maps:get(<<"epoch">>, S3Data, NewEpoch)),
+                                    PurgedNs = maps:get(<<"purged_ns">>, S3Data, erlang:system_time(nanosecond)),
+                                    OutData = S3Data#{
+                                        <<"blob_id">> => BlobId,
+                                        <<"epoch">> => FinalEpoch,
+                                        <<"scrubbed_chunks">> => maps:get(<<"scrubbed_chunks">>, GcData, [])
+                                    },
+                                    finalize_attachment_purge_audit_and_event(CallerCtx, Repo, AttId, BlobId, FinalEpoch, PurgedNs, OutData);
+                                Err ->
+                                    Err
+                            end;
+                        {error, _} = GcErr ->
+                            GcErr
+                    end;
+                {false, false} ->
+                    purge_pure_s3_attachment(CallerCtx, Repo, AttId, Args)
+            end;
+        _ ->
+            purge_pure_s3_attachment(CallerCtx, Repo, AttId, Args)
+    end.
+
+purge_pure_s3_attachment(CallerCtx, Repo, AttId, Args) ->
+    BrainEpoch = case whereis(wot_gc) of
+        Pid when is_pid(Pid) ->
+            case wot_gc:advance_purge_epoch(Repo, AttId) of
+                {ok, NextE} -> NextE;
+                _ -> wot_gc:purge_epoch()
+            end;
+        undefined ->
+            0
+    end,
+    Args1 = Args#{<<"epoch">> => BrainEpoch},
+    case call_engine_api(CallerCtx, <<"attachment_s3_purge">>, Args1, <<>>) of
+        {ok, Data} when is_map(Data) ->
+            Epoch = max(BrainEpoch, maps:get(<<"epoch">>, Data, BrainEpoch)),
+            PurgedNs = maps:get(<<"purged_ns">>, Data, 0),
+            finalize_attachment_purge_audit_and_event(CallerCtx, Repo, AttId, <<>>, Epoch, PurgedNs, Data#{<<"epoch">> => Epoch});
+        Err ->
+            Err
+    end.
+
+finalize_attachment_purge_audit_and_event(CallerCtx, Repo, AttId, BlobId, Epoch, PurgedNs, OutData) ->
+    Detail0 = #{<<"attachment_id">> => AttId, <<"epoch">> => Epoch},
+    Detail = case BlobId of
+        <<>> -> Detail0;
+        _ -> Detail0#{<<"blob_id">> => BlobId}
+    end,
+    case wot_audit:log_event(
+        <<"attachment_s3_purge">>,
+        wot_auth:principal_string(CallerCtx),
+        Repo,
+        Detail
+    ) of
+        ok ->
+            Ev0 = #{
+                repo => Repo,
+                attachment_id => AttId,
+                epoch => Epoch,
+                purged_ns => PurgedNs,
+                affected_paths => []
+            },
+            Ev = case BlobId of
+                <<>> -> Ev0;
+                _ -> Ev0#{blob_id => BlobId}
+            end,
+            _ = wot_events:emit(attachment_purged, Ev),
+            {ok, OutData};
+        {error, _} = AuditErr ->
+            AuditErr
+    end.
+
+handle_batch_read(CallerCtx, Args) ->
+    Ops = to_list_safe(maps:get(<<"ops">>, Args, [])),
+    case length(Ops) > 16 of
+        true ->
+            {error, {path_invalid, <<"batch_read exceeds max 16 ops">>}};
+        false ->
+            Results = [execute_one_batch_read_item(CallerCtx, Item) || Item <- Ops],
+            {ok, #{<<"results">> => Results}}
+    end.
+
+execute_one_batch_read_item(CallerCtx, Item) when is_map(Item) ->
+    ItemId = to_bin(maps:get(<<"id">>, Item, <<>>)),
+    SubMethod = normalize_method(to_bin(maps:get(<<"method">>, Item, maps:get(<<"op">>, Item, <<>>)))),
+    SubArgs = case maps:get(<<"args">>, Item, #{}) of
+        M when is_map(M) -> M;
+        _ -> #{}
+    end,
+    Forbidden = (SubMethod =:= <<>>)
+        orelse wot_grant:is_mutating_method(SubMethod)
+        orelse is_owner_action_op(SubMethod)
+        orelse is_machine_only_op(SubMethod)
+        orelse (SubMethod =:= <<"batch_read">>),
+    case Forbidden of
+        true ->
+            {Code, Msg} = error_to_wire({path_invalid, <<"mutating or privileged operation forbidden in batch_read">>}),
+            #{<<"id">> => ItemId, <<"ok">> => false, <<"err">> => #{<<"code">> => Code, <<"msg">> => Msg}};
+        false ->
+            case dispatch_authenticated(CallerCtx, SubMethod, SubArgs, <<>>, []) of
+                {ok, Data} when is_map(Data) ->
+                    Projected = maybe_project_batch_fields(Data, maps:get(<<"fields">>, Item, undefined)),
+                    #{<<"id">> => ItemId, <<"ok">> => true, <<"data">> => Projected};
+                {ok, Data, _Extra} when is_map(Data) ->
+                    Projected = maybe_project_batch_fields(Data, maps:get(<<"fields">>, Item, undefined)),
+                    #{<<"id">> => ItemId, <<"ok">> => true, <<"data">> => Projected};
+                {error, Reason} ->
+                    {Code, Msg} = error_to_wire(Reason),
+                    #{<<"id">> => ItemId, <<"ok">> => false, <<"err">> => #{<<"code">> => Code, <<"msg">> => Msg}}
+            end
+    end;
+execute_one_batch_read_item(_CallerCtx, _BadItem) ->
+    #{<<"id">> => <<>>, <<"ok">> => false, <<"err">> => #{<<"code">> => <<"path_invalid">>, <<"msg">> => <<"invalid batch item">>}}.
+
+maybe_project_batch_fields(Data, Fields) when is_list(Fields), Fields =/= [] ->
+    Keys = [to_bin(F) || F <- Fields],
+    maps:with(Keys, Data);
+maybe_project_batch_fields(Data, _) ->
+    Data.
+
+enrich_engine_reply(<<"stat">>, Args, Data) when is_map(Data) ->
+    Repo = to_bin(maps:get(<<"repo">>, Args, <<>>)),
+    StatPath = to_bin(maps:get(<<"path">>, Args, maps:get(<<"path">>, Data, <<>>))),
+    AclEpoch = wot_auth:get_acl_epoch(),
+    PurgeEpoch = max(maps:get(<<"purge_epoch">>, Data, 0), current_purge_epoch_safe()),
+    DomainHash = wot_ref:format_blake3(wot_auth:acl_domain_hash(Repo, StatPath)),
+    ModeVal = maps:get(<<"mode">>, Data, 8#100644),
+    ExecBool = case maps:get(<<"executable">>, Data, undefined) of
+        B when is_boolean(B) -> B;
+        _ when is_integer(ModeVal) -> (ModeVal band 8#111) =/= 0;
+        _ when is_binary(ModeVal) -> (ModeVal =:= <<"100755">>) orelse (ModeVal =:= <<"0755">>);
+        _ -> false
+    end,
+    Data#{
+        <<"purged">> => maps:get(<<"purged">>, Data, false) =:= true,
+        <<"executable">> => ExecBool,
+        <<"mode">> => ModeVal,
+        <<"acl_epoch">> => max(maps:get(<<"acl_epoch">>, Data, 0), AclEpoch),
+        <<"purge_epoch">> => PurgeEpoch,
+        <<"acl_domain_hash">> => DomainHash
+    };
+enrich_engine_reply(<<"show">>, _Args, Data) when is_map(Data) ->
+    case maps:is_key(<<"changed_paths">>, Data) of
+        true ->
+            Data;
+        false ->
+            Data#{<<"changed_paths">> => extract_show_paths(Data)}
+    end;
+enrich_engine_reply(_Method, _Args, Data) ->
+    Data.
+
+current_purge_epoch_safe() ->
+    case whereis(wot_gc) of
+        Pid when is_pid(Pid) -> wot_gc:purge_epoch();
+        undefined -> 0
+    end.
+
+call_repo_or_single_status(CallerCtx, Repo, ChangeId, Args) ->
+    case call_engine_api(CallerCtx, <<"status">>, Args, <<>>) of
+        {error, #{<<"code">> := <<"path_invalid">>}} when ChangeId =:= <<>> ->
+            fallback_repo_status_list(CallerCtx, Repo, Args);
+        Other ->
+            Other
+    end.
+
+fallback_repo_status_list(CallerCtx, Repo, Args) ->
+    case call_engine_api(CallerCtx, <<"radar">>, #{<<"repo">> => Repo}, <<>>) of
+        {error, _} = Err ->
+            Err;
+        {ok, RadarMap} when is_map(RadarMap) ->
+            Active = maps:get(<<"active">>, RadarMap, []),
+            Cids = lists:usort([
+                to_bin(Cid)
+                || Entry <- Active,
+                   is_map(Entry),
+                   Cid <- [maps:get(<<"change_id">>, Entry, undefined)],
+                   is_binary(Cid),
+                   Cid =/= <<>>
+            ]),
+            Views = lists:filtermap(
+                fun(Cid) ->
+                    case call_engine_api(CallerCtx, <<"status">>, #{<<"repo">> => Repo, <<"change_id">> => Cid}, <<>>) of
+                        {ok, V} when is_map(V) -> {true, V};
+                        _ -> false
+                    end
+                end,
+                Cids
+            ),
+            case parse_status_offset_cursor(maps:get(<<"cursor">>, Args, undefined), length(Views)) of
+                {error, _} = CursorErr ->
+                    CursorErr;
+                {ok, Start} ->
+                    Sliced = lists:nthtail(Start, Views),
+                    Cap = case maps:get(<<"limit">>, Args, 50) of
+                        L when is_integer(L), L > 0 -> min(L, 200);
+                        _ -> 50
+                    end,
+                    {Page, NextCursor} = case length(Sliced) > Cap of
+                        true ->
+                            {P, _} = lists:split(Cap, Sliced),
+                            {P, <<"offset:", (integer_to_binary(Start + Cap))/binary>>};
+                        false ->
+                            {Sliced, null}
+                    end,
+                    {ok, #{
+                        <<"repo">> => Repo,
+                        <<"main_seq">> => 0,
+                        <<"changes">> => Page,
+                        <<"open_changes">> => Page,
+                        <<"next_cursor">> => NextCursor
+                    }}
+            end
+    end.
+
+parse_status_offset_cursor(undefined, _Total) ->
+    {ok, 0};
+parse_status_offset_cursor(null, _Total) ->
+    {ok, 0};
+parse_status_offset_cursor(<<>>, _Total) ->
+    {ok, 0};
+parse_status_offset_cursor(<<"offset:", Rest/binary>>, Total) ->
+    try binary_to_integer(Rest) of
+        N when N >= 0 -> {ok, min(N, Total)};
+        _ -> {error, {path_invalid, <<"invalid status cursor">>}}
+    catch
+        _:_ -> {error, {path_invalid, <<"invalid status cursor">>}}
+    end;
+parse_status_offset_cursor(_, _Total) ->
+    {error, {path_invalid, <<"invalid status cursor">>}}.
 
 format_wire_reply(ReqId, {ok, Data}) ->
     [{wire_ok_header(ReqId, Data), <<>>}];
@@ -3133,30 +3902,21 @@ can_caller_read_acl_glob(Repo, UserId, GlobBin) ->
 
 -spec has_readable_acl_rule_below(binary(), binary(), binary()) -> boolean().
 has_readable_acl_rule_below(Repo, UserId, DirPrefix) ->
-    case ets:whereis(wot_auth_meta) of
-        undefined ->
-            false;
-        _Tab ->
-            case ets:lookup(wot_auth_meta, acls_map) of
-                [{acls_map, AclsMap}] when is_map(AclsMap) ->
-                    ReposMap = maps:get(<<"repos">>, AclsMap, #{}),
-                    case maps:find(Repo, ReposMap) of
-                        {ok, #{<<"rules">> := Rules}} when is_list(Rules) ->
-                            lists:any(
-                                fun(Rule) ->
-                                    RulePfx = trim_slashes_bin(maps:get(<<"path_prefix">>, Rule, <<>>)),
-                                    RulePfx =/= <<>>
-                                        andalso prefix_covers_one(DirPrefix, RulePfx)
-                                        andalso wot_auth:check_acl_read(Repo, UserId, RulePfx)
-                                end,
-                                Rules
-                            );
-                        _ ->
-                            false
-                    end;
-                _ ->
-                    false
-            end
+    AclsMap = wot_auth:get_acls_map(),
+    ReposMap = maps:get(<<"repos">>, AclsMap, #{}),
+    case maps:find(Repo, ReposMap) of
+        {ok, #{<<"rules">> := Rules}} when is_list(Rules) ->
+            lists:any(
+                fun(Rule) ->
+                    RulePfx = trim_slashes_bin(maps:get(<<"path_prefix">>, Rule, <<>>)),
+                    RulePfx =/= <<>>
+                        andalso prefix_covers_one(DirPrefix, RulePfx)
+                        andalso wot_auth:check_acl_read(Repo, UserId, RulePfx)
+                end,
+                Rules
+            );
+        _ ->
+            false
     end.
 
 -spec check_paths_or_globs_list([term()], boolean(), boolean()) -> ok | {error, path_invalid}.
@@ -3694,17 +4454,30 @@ fuse_impact_radar(CallerCtx, Args, Data) ->
         R when is_binary(R), R =/= <<>> -> R;
         _ -> to_bin(maps:get(<<"repo">>, Data, <<>>))
     end,
-    ExpandedImpactedPaths = extract_impact_paths(Data, Args),
-    {RadarQueriedOk, LocalActiveRaw} = query_live_radar_for_impact(Repo, ExpandedImpactedPaths),
-    LocalActive = filter_radar_hits(CallerCtx, Repo, LocalActiveRaw),
     ExistingRaw = to_list_safe(maps:get(<<"radar_warnings">>, Data, [])),
     ExistingFiltered = filter_existing_impact_warnings(CallerCtx, Repo, ExistingRaw),
-    MergedWarnings = merge_radar_warnings(LocalActive, ExistingFiltered),
-    RadarStatus = resolve_impact_radar_status(RadarQueriedOk, Data),
-    Data#{
-        <<"radar_warnings">> => MergedWarnings,
-        <<"radar_status">> => RadarStatus
-    }.
+    case radar_mocks_enabled() of
+        false ->
+            MergedWarnings = merge_radar_warnings([], ExistingFiltered),
+            RadarStatus = case maps:get(<<"radar_status">>, Data, undefined) of
+                S when is_binary(S), S =/= <<>> -> S;
+                _ -> <<"ok">>
+            end,
+            Data#{
+                <<"radar_warnings">> => MergedWarnings,
+                <<"radar_status">> => RadarStatus
+            };
+        true ->
+            ExpandedImpactedPaths = extract_impact_paths(Data, Args),
+            {RadarQueriedOk, LocalActiveRaw} = query_live_radar_for_impact(Repo, ExpandedImpactedPaths),
+            LocalActive = filter_radar_hits(CallerCtx, Repo, LocalActiveRaw),
+            MergedWarnings = merge_radar_warnings(LocalActive, ExistingFiltered),
+            RadarStatus = resolve_impact_radar_status(RadarQueriedOk, Data),
+            Data#{
+                <<"radar_warnings">> => MergedWarnings,
+                <<"radar_status">> => RadarStatus
+            }
+    end.
 
 -spec extract_impact_paths(map(), map()) -> [binary()].
 extract_impact_paths(Data, Args) ->
@@ -3869,8 +4642,8 @@ resolve_change_affected_paths(CallerCtx, Repo, RevId)
             undefined;
         _Port ->
             case call_engine_api(CallerCtx, <<"show">>, #{<<"repo">> => Repo, <<"rev">> => RevId}, <<>>) of
-                {ok, #{<<"changed">> := Changed}} when is_list(Changed) ->
-                    [maps:get(<<"path">>, E, <<>>) || E <- Changed, is_map(E), maps:is_key(<<"path">>, E)];
+                {ok, ShowData} when is_map(ShowData) ->
+                    extract_show_paths(ShowData);
                 _ ->
                     undefined
             end
@@ -3884,8 +4657,17 @@ resolve_change_id_affected_paths(CallerCtx, Repo, ChangeId) ->
             undefined;
         _Port ->
             case call_engine_api(CallerCtx, <<"status">>, #{<<"repo">> => Repo, <<"change_id">> => ChangeId}, <<>>) of
-                {ok, #{<<"rev_id">> := RevId}} ->
-                    resolve_change_affected_paths(CallerCtx, Repo, RevId);
+                {ok, StatusMap} when is_map(StatusMap) ->
+                    case first_nonempty_bin([
+                        maps:get(<<"rev_id">>, StatusMap, undefined),
+                        maps:get(<<"head_rev">>, StatusMap, undefined),
+                        maps:get(<<"tip_rev">>, StatusMap, undefined)
+                    ]) of
+                        RevId when is_binary(RevId) ->
+                            resolve_change_affected_paths(CallerCtx, Repo, RevId);
+                        _ ->
+                            undefined
+                    end;
                 _ ->
                     undefined
             end

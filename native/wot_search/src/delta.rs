@@ -308,36 +308,34 @@ fn diff_trees_inner(
     Ok(())
 }
 
-/// Build a `PersistedTrigramDelta` comparing `prev_main_tree_id` (if `main_seq > 1`) with `new_tree_id`.
-pub fn build_landing_delta(
+/// Build a `PersistedTrigramDelta` from a precomputed structural `(path -> Option<blob_id>)` diff.
+pub fn build_landing_delta_from_diff(
     store: &dyn StoreBackend,
     main_seq: u64,
     rev_id: ObjectId,
-    prev_main_tree_id: Option<&ObjectId>,
-    new_tree_id: &ObjectId,
+    changes: &BTreeMap<String, Option<ObjectId>>,
 ) -> Result<PersistedTrigramDelta, SearchError> {
-    let changes = diff_trees_for_search(store, prev_main_tree_id, new_tree_id)?;
     let mut upserts = Vec::new();
     let mut removals = Vec::new();
 
     for (path, target) in changes {
         match target {
-            Some(blob_id) => match load_searchable_blob(store, &blob_id)? {
+            Some(blob_id) => match load_searchable_blob(store, blob_id)? {
                 Some(text) => {
                     let tris = extract_trigrams(text.as_bytes());
                     upserts.push(DeltaUpsert {
-                        path,
-                        blob_id,
+                        path: path.clone(),
+                        blob_id: *blob_id,
                         packed_trigrams: pack_trigrams(&tris),
                     });
                 }
                 None => {
                     // Non-UTF-8, > 1 MiB, or contains NUL: shadow any earlier indexed copy!
-                    removals.push(path);
+                    removals.push(path.clone());
                 }
             },
             None => {
-                removals.push(path);
+                removals.push(path.clone());
             }
         }
     }
@@ -348,6 +346,74 @@ pub fn build_landing_delta(
         upserts,
         removals,
     })
+}
+
+/// Build a `PersistedTrigramDelta` comparing `prev_main_tree_id` (if `main_seq > 1`) with `new_tree_id`.
+pub fn build_landing_delta(
+    store: &dyn StoreBackend,
+    main_seq: u64,
+    rev_id: ObjectId,
+    prev_main_tree_id: Option<&ObjectId>,
+    new_tree_id: &ObjectId,
+) -> Result<PersistedTrigramDelta, SearchError> {
+    let changes = diff_trees_for_search(store, prev_main_tree_id, new_tree_id)?;
+    build_landing_delta_from_diff(store, main_seq, rev_id, &changes)
+}
+
+/// Stage a landing's trigram update into `batch` from a precomputed structural `diff`:
+/// - Writes a full checkpoint at `main@C` whenever `main_seq % checkpoint_interval == 0`
+///   (`checkpoint_interval = 100` by default, retaining up to `MAX_RETAINED_CHECKPOINTS = 4`);
+/// - Otherwise writes an incremental delta `0x03 | main_seq_u64` into `KvPartition::Derived`.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_landing_trigram_with_diff(
+    store: &dyn StoreBackend,
+    batch: &mut WriteBatch,
+    repo: &str,
+    main_seq: u64,
+    rev_id: ObjectId,
+    new_tree_id: &ObjectId,
+    diff: &BTreeMap<String, Option<ObjectId>>,
+    checkpoint_interval: u64,
+) -> Result<(), SearchError> {
+    let interval = if checkpoint_interval == 0 {
+        CHECKPOINT_INTERVAL
+    } else {
+        checkpoint_interval
+    };
+    if main_seq > 0 && main_seq.is_multiple_of(interval) {
+        stage_checkpoint(store, batch, repo, main_seq, rev_id, new_tree_id)?;
+    } else {
+        let delta = build_landing_delta_from_diff(store, main_seq, rev_id, diff)?;
+        batch.put(
+            KvPartition::Derived,
+            delta_key(repo, main_seq),
+            delta.to_cbor_bytes()?,
+        );
+    }
+    Ok(())
+}
+
+/// Canonical `main@main_seq` trigram indexer entry point shared by `wot_derived::derive_step`
+/// and standalone search indexers (`CHECKPOINT_INTERVAL = 100`, `MAX_RETAINED_CHECKPOINTS = 4`).
+pub fn index_main_seq(
+    store: &dyn StoreBackend,
+    batch: &mut WriteBatch,
+    repo: &str,
+    main_seq: u64,
+    rev_id: ObjectId,
+    new_tree_id: &ObjectId,
+    diff: &BTreeMap<String, Option<ObjectId>>,
+) -> Result<(), SearchError> {
+    stage_landing_trigram_with_diff(
+        store,
+        batch,
+        repo,
+        main_seq,
+        rev_id,
+        new_tree_id,
+        diff,
+        CHECKPOINT_INTERVAL,
+    )
 }
 
 /// Stage a landing's trigram update into `batch`:

@@ -8,7 +8,7 @@ This walkthrough takes you from zero to a working stacked workflow using **stand
 
 ## Step 0: Install the `wot` Client
 
-All you need is the self-contained `wot` client binary:
+Install the self-contained `wot` client binary (for offline archives, custom prefixes, Cargo, or source builds, see [Complete User Reference — Installation](user-guide.md#1-installation-client-only)):
 
 ```bash
 # Linux or macOS
@@ -18,11 +18,6 @@ curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
 ```powershell
 # Windows (PowerShell)
 irm https://raw.githubusercontent.com/p-j-r/wot/main/install.ps1 | iex
-```
-
-```bash
-# Or install with Cargo (Rust toolchain)
-cargo install --git https://github.com/p-j-r/wot wot_cli
 ```
 
 Verify the install:
@@ -35,14 +30,12 @@ wot --version
 
 ## Three Ideas That Make Wot Click
 
-Before running commands, internalize these three mental shifts:
-
 1. **Your working directory *is* `@`.**
-   Wot calls the change you are currently editing **`@`** (think "at here"). There is no staging index (`add`) and no separate `commit` step just to save your work: whenever you run a `wot` command, Wot snapshots your workspace files into `@` automatically (skipping files matched by `.gitignore`, `.wotignore`, and common build folders like `target/` and `node_modules/`).
+   Wot calls the change you are currently editing **`@`** ("at here"). There is no staging index (`add`) and no separate `commit` step just to save your work: whenever you run a `wot` command, Wot snapshots your workspace files into `@` automatically (skipping files matched by `.gitignore`, `.wotignore`, and scratch directories like `target/` and `node_modules/`).
 2. **You stack changes instead of naming branches.**
-   Each change gets a short, stable ID from the letters `k..z` (for example `kmqw`). Need to build tests or a second feature on top of your current work? Run `wot start` to stack a fresh `@` right above the previous one. When your work lands, the brain assigns permanent sequential revisions like `main@1`, `main@2`, …
+   Each change gets a short, stable ID from the letters `k..z` (for example `kmqw`; your terminal will generate its own random 4-letter prefix). Need tests or a follow-up feature on top of your current work? Run `wot start` to stack a fresh `@` right above the previous one. Immutable landed revisions on `main` are numbered sequentially (`main@1`, `main@2`, …).
 3. **Every step is undoable.**
-   Forgot what you changed? Edited the wrong change? Run `wot undo --dry-run` to preview, then `wot undo` to roll cleanly back — and `wot redo` to roll forward again.
+   Edited the wrong change or dropped something by mistake? Run `wot undo --dry-run` to preview, `wot undo` to roll back, and `wot redo` to roll forward again.
 
 ---
 
@@ -55,23 +48,32 @@ wot open --plain hello-wot
 cd hello-wot
 ```
 
-Notice there is **no `.git` folder** here — only `.wot-ws/`, which tracks this workspace and its local store.
+Notice there is **no `.git` folder** here — only `.wot-ws/`, which tracks this workspace and its local content-addressed store (seeded with an initial empty `main@1` `genesis` revision and your first open change `@`).
 
-Run bare `wot` (or `wot st`) to see where you are:
+Run bare `wot` to view the full workspace overview (`status` + `stack graph` + `checks` + `radar`):
 
 ```bash
 wot
 ```
 
 ```text
-Workspace: hello-wot (mode: plain)
-@  kmqw  (no description set)
-No changed files in @.
+@ kmqw  (no description)  [repo: hello-wot, main@1, offline/local]
+  unsynced local change(s): 1
+
+Touched files: (clean)
+
+Stack & main@N:
+  @ kmqw ↑ [Wot User] (no description)
+  │
+  ◆ main@1 [Wot User] genesis
+
+Checks: checks: offline (run 'wot check' when connected)
+Radar: no nearby conflicting edits detected
 ```
 
 ### 2. Edit a file and describe `@`
 
-Create a small source file and check status:
+Create a small source file and run `wot st`:
 
 ```bash
 mkdir -p src
@@ -80,12 +82,12 @@ wot st
 ```
 
 ```text
-@  kmqw  (no description set)
-Changed paths in @:
-  A  src/lib.rs
+@ kmqw  (no description)  (repo: hello-wot, main@1, ws: ws-..., offline/local)
+Unsynced local changes: 1 (run 'wot sync' when online)
+       add  src/lib.rs
 ```
 
-No staging step needed — `src/lib.rs` is already safely captured in `kmqw`. Give it a summary:
+No staging step needed — `src/lib.rs` is already captured in `@` (`kmqw`). Give it a clear summary:
 
 ```bash
 wot desc -m "feat: add greet helper"
@@ -93,14 +95,14 @@ wot desc -m "feat: add greet helper"
 
 ### 3. Stack a second change on top
 
-Instead of hunting for a branch name, start a new change right on top of `kmqw`:
+Start a new change right on top of `kmqw` and add a test file:
 
 ```bash
 wot start -m "test: cover greet helper"
 printf '#[test]\nfn greets_world() {\n    assert_eq!(hello_wot::greet("wot"), "hello, wot");\n}\n' > src/lib_test.rs
 ```
 
-Inspect what changed in `@` and view your stack with `wot graph` (alias: `wot log`):
+Inspect the diff summary for `@` and view your stack with `wot graph` (alias: `wot log`):
 
 ```bash
 wot diff --stat
@@ -108,19 +110,25 @@ wot graph
 ```
 
 ```text
-@  kprn  test: cover greet helper
+ src/lib_test.rs | 4 ++++
+ 1 file changed, 4 insertions(+), 0 deletions(-)
+```
+
+```text
+@ kprn ↑ [Wot User] test: cover greet helper
 │
-○  kmqw  feat: add greet helper
+○ kmqw ↑ [Wot User] feat: add greet helper
 │
-◆  main@0  root
+◆ main@1 [Wot User] genesis
 ```
 
 Read those symbols at a glance:
 - **`@`** — the change currently checked out in your working directory (`kprn`, whose parent `@-` is `kmqw`).
 - **`○`** — an open, mutable local change in your stack.
-- **`◆`** — immutable landed history (`main@N`).
+- **`◆`** — immutable landed history (`main@1` is the initial `genesis` root in a fresh `--plain` repository).
+- **`↑`** — local change not yet synced to a remote brain (`!` marks unresolved conflicts; `×` marks dropped changes).
 
-Want to go back and tweak `kmqw`? Just switch to it, edit the file, and switch back — no `stash` required:
+Need to tweak `kmqw`? Switch to it, edit the file, and switch back — no `stash` required, and `kprn` automatically rebases onto the updated `kmqw`:
 
 ```bash
 wot switch kmqw
@@ -128,60 +136,39 @@ wot switch kmqw
 wot switch kprn
 ```
 
-### 4. Undo and redo without fear
+### 4. Undo, redo, or revert a single file
 
-Let’s intentionally make an edit you decide you don’t want — say dropping `kprn` — and then reverse it:
-
-```bash
-wot drop kprn --dry-run   # Preview first (changes nothing)
-wot drop kprn             # Actually drop it
-wot graph                 # Gone! Back on kmqw
-```
-
-Changed your mind? Undo it:
+Drop `kprn` (previewing first with `--dry-run`) and then bring it right back with `wot undo`:
 
 ```bash
-wot undo --dry-run        # See what undo will restore
+wot drop kprn --dry-run   # Preview first (mutates nothing)
+wot drop kprn             # Drop kprn and return to kmqw
+wot undo --dry-run        # Preview what undo will restore
 wot undo                  # Restores kprn and src/lib_test.rs
-wot redo                  # Or re-apply the drop
-wot undo                  # Bring kprn right back again
+wot redo                  # Re-applies the drop
+wot undo                  # Brings kprn back again
 ```
 
-`wot history` lists every workspace operation so you can even jump back several steps with `wot history --restore <op_id>`.
+If you only want to discard edits to one file (or one diff hunk) inside `@` without undoing whole stack operations, use `wot revert src/lib_test.rs` (or `wot revert <path> --hunk 0`). And `wot history` lists every recorded workspace operation so you can jump back multiple steps with `wot history --restore <op_id>`.
 
 ### 5. Explore your codebase natively
 
-Wot includes built-in structural code navigation that respects your live `@` edits even before they are saved anywhere else:
+Wot's built-in code navigation automatically overlays unsaved edits in `@`:
 
 ```bash
-# High-level map of packages, directories, and key files
-wot inspect --map
-
-# Fast text search across tracked files + unsaved @ edits
-wot search "greet"
-
-# Find symbol definitions and references
-wot symbols "greet" --prefix
-
-# Check callers/callees and blast radius before changing `greet`
-wot inspect --impact -s greet -p src/lib.rs
-
-# Preview which packages/checks are affected offline
-wot check --affected --dry-run
+wot inspect map                             # Package, directory, and key-file overview
+wot search "greet"                          # Trigram text/regex search + live @ overlay
+wot symbols "greet" --prefix                # Structural symbol definitions and references
+wot blame src/lib.rs                        # Line-by-line revision and author attribution
+wot inspect impact -s greet -p src/lib.rs   # Callers/callees and blast radius
+wot check --affected --dry-run              # Preview affected packages/checks offline
 ```
-
----
-
-## Optional Polish (2 Minutes)
-
-- **See your active change in your shell prompt:** [Editor & Shell Integration — Shell Prompt](ide.md#shell-prompt-integration)
-- **Enable tab completions:** `wot completions zsh` (or `bash`, `fish`, `powershell`)
-- **Install IDE integration:** [VSCodium / VS Code](ide.md#vscodium--vs-code) or [Neovim](ide.md#neovim)
 
 ---
 
 ## Next Steps
 
-- **Already fluent in Git?** Jump to [Coming from Git (Rosetta Stone)](from-git.md) to map every Git habit and migrate an existing repo.
-- **Want practical recipes?** Browse [Everyday Workflows & Recipes](workflows.md) for splitting changes, folding fixes, resolving conflicts, and working with a team brain.
-- **Need a desk card?** Bookmark the [One-Page Cheat Sheet](cheatsheet.md).
+- **Set up your shell prompt, completions & editor:** [Editor & Shell Integration](ide.md#shell-prompt-integration) ([VSCodium / VS Code](ide.md#vscodium--vs-code) · [Neovim](ide.md#neovim))
+- **Coming from Git or migrating an existing repo?** [Coming from Git (Rosetta Stone)](from-git.md)
+- **Looking for task recipes?** [Everyday Workflows & Recipes](workflows.md)
+- **Want a 1-page desk reference?** [One-Page Cheat Sheet](cheatsheet.md)

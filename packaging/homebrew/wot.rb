@@ -35,6 +35,7 @@ class Wot < Formula
     bash_completion.install "completions/wot.bash" => "wot" if File.exist?("completions/wot.bash")
     zsh_completion.install "completions/_wot" if File.exist?("completions/_wot")
     fish_completion.install "completions/wot.fish" if File.exist?("completions/wot.fish")
+    (pkgshare/"completions").install "completions/wot.ps1" if File.exist?("completions/wot.ps1")
 
     man_files = Dir["man/man1/*.1"]
     man1.install man_files unless man_files.empty?

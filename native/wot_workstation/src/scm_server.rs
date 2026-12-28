@@ -3,8 +3,9 @@
 //! `scm_revert_hunk`, `scm_blame`, and `wot_radar` collision warnings in `<= 25 ms`
 //! (§5.2, §8.2, §21.2, §24.2).
 
+use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,10 @@ pub struct RadarWarning {
     pub owner: String,
     pub by: String,
     pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
 }
 
 /// Reply payload for `scm_status` (`§21.2`).
@@ -45,6 +50,8 @@ pub struct ScmStatusReport {
     pub description: String,
     pub changed: Vec<ScmChangedFile>,
     pub conflicts: Vec<String>,
+    #[serde(default)]
+    pub untracked: Vec<String>,
     pub symlink_fallbacks: Vec<String>,
     #[serde(default)]
     pub main_seq: u64,
@@ -57,6 +64,8 @@ pub struct ScmChangedFile {
     pub path: String,
     pub op: String,
     pub is_conflict: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
 }
 
 /// One diff hunk in [`HunkDiffReport`].
@@ -94,6 +103,15 @@ pub struct RevertHunkReport {
     pub remaining_hunks: usize,
 }
 
+/// Reply payload for `scm_revert_file` / `wot revert --all`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevertFileReport {
+    pub ok: bool,
+    pub path: String,
+    pub action: String,
+    pub remaining_hunks: usize,
+}
+
 /// One blame line in `scm_blame` (`§21.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlameLineInfo {
@@ -101,6 +119,16 @@ pub struct BlameLineInfo {
     pub main_seq: Option<u64>,
     pub rev: ObjectId,
     pub by: String,
+    #[serde(default)]
+    pub change_prefix: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub desc: String,
+    #[serde(default)]
+    pub ts: i64,
+    #[serde(default)]
+    pub text: String,
 }
 
 /// Local `scm-server` serving editor queries over `scm.sock` / Windows named pipe.
@@ -174,6 +202,13 @@ pub async fn handle_scm_op(
             let lines = scm_blame(daemon, caller, Path::new(&ws_root), &path)?;
             Ok(serde_json::json!({ "lines": lines }))
         }
+        WireOp::ApiCall { method, args, .. } if method == "scm_describe" => {
+            scm_describe(daemon, caller, brain, &args).await
+        }
+        WireOp::WsCmd {
+            action: wot_proto::WsCmdAction::Desc,
+            args,
+        } => scm_describe(daemon, caller, brain, &args).await,
         other => Err(WorkstationError::domain(
             WireErrorCode::PathInvalid,
             format!("unsupported operation on scm.sock: {other:?}"),
@@ -214,14 +249,20 @@ pub async fn scm_status(
     for ch in &tip_rev.changed {
         let path = String::from_utf8_lossy(&ch.path).into_owned();
         let is_conflict = ch.new_kind == Some(EntryKind::Conflict);
-        if is_conflict {
-            conflicts.push(path.clone());
-        }
         touched_paths.push(path.clone());
+        if is_conflict {
+            conflicts.push(path);
+            continue;
+        }
+        let old_path = ch
+            .old_path
+            .as_ref()
+            .map(|b| String::from_utf8_lossy(b).into_owned());
         changed.push(ScmChangedFile {
             path,
             op: wot_vcs::changed_op_str(ch.op).to_owned(),
-            is_conflict,
+            is_conflict: false,
+            old_path,
         });
     }
 
@@ -237,6 +278,14 @@ pub async fn scm_status(
                             owner: v.get("owner")?.as_str()?.to_owned(),
                             by: v.get("by")?.as_str()?.to_owned(),
                             paths: serde_json::from_value(v.get("paths")?.clone()).ok()?,
+                            start_line: v
+                                .get("start_line")
+                                .and_then(|x| x.as_u64())
+                                .and_then(|n| u32::try_from(n).ok()),
+                            end_line: v
+                                .get("end_line")
+                                .and_then(|x| x.as_u64())
+                                .and_then(|n| u32::try_from(n).ok()),
                         })
                     })
                     .collect(),
@@ -259,6 +308,7 @@ pub async fn scm_status(
         description: meta.description,
         changed,
         conflicts,
+        untracked: Vec::new(),
         symlink_fallbacks: info.symlink_fallbacks,
         main_seq: info.main_seq,
         radar_warnings,
@@ -394,8 +444,10 @@ fn load_parent_and_disk_text(
     Ok((old_text, new_text))
 }
 
-fn compute_hunks(old_text: &str, new_text: &str) -> Vec<DiffHunk> {
-    let diff = TextDiff::from_lines(old_text, new_text);
+fn compute_hunks(old_text: &str, new_text: &str, algo: similar::Algorithm) -> Vec<DiffHunk> {
+    let diff = TextDiff::configure()
+        .algorithm(algo)
+        .diff_lines(old_text, new_text);
     let mut hunks = Vec::new();
     for (idx, group) in diff.grouped_ops(3).into_iter().enumerate() {
         let (Some(first), Some(last)) = (group.first(), group.last()) else {
@@ -449,7 +501,12 @@ pub fn scm_hunk_diff(
     let norm = wot_model::validate_repo_path(path)?.join("/");
     let (old_text, new_text) =
         load_parent_and_disk_text(daemon, &ws_id, &info.repo_id, ws_root, &norm)?;
-    let hunks = compute_hunks(&old_text, &new_text);
+    let algo = daemon
+        .config()
+        .ui
+        .similar_algorithm()
+        .unwrap_or(similar::Algorithm::Patience);
+    let hunks = compute_hunks(&old_text, &new_text, algo);
     Ok(HunkDiffReport { path: norm, hunks })
 }
 
@@ -470,6 +527,11 @@ pub fn scm_revert_hunk(
     let _ = daemon.snapshot_working_copy_locked(&ws_id, caller)?;
     let info = daemon.workspace_info(&ws_id)?;
     let norm = wot_model::validate_repo_path(path)?.join("/");
+    if caller.principal_kind != wot_model::PrincipalKind::User {
+        let protected =
+            crate::daemon::protected_matcher_for_repo(daemon.local_store().as_ref(), &info.repo_id);
+        crate::daemon::check_agent_write_path(caller, &info.repo_id, &norm, &protected)?;
+    }
     if file_has_open_conflict(daemon, &ws_id, &info.repo_id, ws_root, &norm)? {
         return Err(WorkstationError::domain(
             WireErrorCode::CasMismatch,
@@ -481,7 +543,14 @@ pub fn scm_revert_hunk(
     let (old_text, new_text) =
         load_parent_and_disk_text(daemon, &ws_id, &info.repo_id, ws_root, &norm)?;
 
-    let diff = TextDiff::from_lines(&old_text, &new_text);
+    let algo = daemon
+        .config()
+        .ui
+        .similar_algorithm()
+        .unwrap_or(similar::Algorithm::Patience);
+    let diff = TextDiff::configure()
+        .algorithm(algo)
+        .diff_lines(&old_text, &new_text);
     let groups = diff.grouped_ops(3);
     if hunk_idx >= groups.len() {
         return Err(WorkstationError::domain(
@@ -571,13 +640,238 @@ pub fn scm_revert_hunk(
         now_ns(),
     )?;
 
-    let remaining = compute_hunks(&old_text, &rebuilt).len();
+    let remaining = compute_hunks(&old_text, &rebuilt, algo).len();
     Ok(RevertHunkReport {
         ok: true,
         path: norm,
         hunk_idx,
         remaining_hunks: remaining,
     })
+}
+
+/// Revert an entire file in `ws_root/path` back to `@`'s parent tree entry (`wot revert --all`).
+pub fn scm_revert_file(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_root: &Path,
+    path: &str,
+) -> Result<RevertFileReport> {
+    let ws_id = ws_id_for_root(daemon, ws_root)?;
+    let lock = daemon.locks().get(&ws_id);
+    let _guard = lock.lock();
+    let _ = daemon.snapshot_working_copy_locked(&ws_id, caller)?;
+    let info = daemon.workspace_info(&ws_id)?;
+    let norm = wot_model::validate_repo_path(path)?.join("/");
+    if caller.principal_kind != wot_model::PrincipalKind::User {
+        let protected =
+            crate::daemon::protected_matcher_for_repo(daemon.local_store().as_ref(), &info.repo_id);
+        crate::daemon::check_agent_write_path(caller, &info.repo_id, &norm, &protected)?;
+    }
+    if file_has_open_conflict(daemon, &ws_id, &info.repo_id, ws_root, &norm)? {
+        return Err(WorkstationError::domain(
+            WireErrorCode::CasMismatch,
+            format!("cannot revert conflicted file `{norm}`; resolve conflicts first"),
+        ));
+    }
+
+    let full = ws_root.join(&norm);
+    match fs::symlink_metadata(&full) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                format!("refusing symlink at `{norm}`"),
+            ));
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                format!("`{norm}` is a directory"),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    let prev = capture_simple_snapshot(daemon, &ws_id, &info.repo_id)?;
+    let (cid_opt, _) =
+        crate::daemon::read_ws_change_and_base(daemon.local_store().as_ref(), &ws_id)?;
+    let cid = cid_opt.ok_or_else(|| {
+        WorkstationError::domain(WireErrorCode::NotFound, "no active @ change in workspace")
+    })?;
+    let (_, tip) = read_change_tip(daemon.local_store().as_ref(), &info.repo_id, &cid)?;
+    let tip_rev = load_revision(daemon.local_store().as_ref(), &tip)?;
+    let comps = wot_model::validate_repo_path(&norm)?;
+    let parent_entry = match tip_rev.parents.first() {
+        Some(par_id) => {
+            let par_rev = load_revision(daemon.local_store().as_ref(), par_id)?;
+            wot_vcs::lookup_entry(daemon.local_store().as_ref(), &par_rev.tree, &comps)?
+        }
+        None => None,
+    };
+
+    let action = match parent_entry {
+        Some(e) if matches!(e.kind, EntryKind::File | EntryKind::Exec) => {
+            let bytes = match e.id {
+                wot_model::EntryId::Wot(bid) => {
+                    read_blob_bytes(daemon.local_store().as_ref(), &bid)?
+                }
+                wot_model::EntryId::GitOid(_) | wot_model::EntryId::GitSha256(_) => Vec::new(),
+            };
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let tmp = full.with_extension("wot-revert.tmp");
+            fs::write(&tmp, &bytes)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = if e.kind == EntryKind::Exec { 0o755 } else { 0o644 };
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+            }
+            fs::rename(&tmp, &full)?;
+            "restored"
+        }
+        None => {
+            if fs::symlink_metadata(&full).is_err() {
+                return Err(WorkstationError::domain(
+                    WireErrorCode::NotFound,
+                    format!("`{norm}` does not exist in `@` or its parent"),
+                ));
+            }
+            fs::remove_file(&full)?;
+            "deleted_added"
+        }
+        Some(other) => {
+            return Err(WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                format!("unsupported entry kind {:?} for revert at `{norm}`", other.kind),
+            ));
+        }
+    };
+
+    let _ = daemon.snapshot_working_copy_locked(&ws_id, caller)?;
+    let _ = daemon.refresh_prompt(&ws_id, false);
+    let next = capture_simple_snapshot(daemon, &ws_id, &info.repo_id)?;
+    record_op(
+        daemon.local_store().as_ref(),
+        &ws_id,
+        &format!("revert {norm}"),
+        &prev,
+        &next,
+        now_ns(),
+    )?;
+
+    Ok(RevertFileReport {
+        ok: true,
+        path: norm,
+        action: action.to_owned(),
+        remaining_hunks: 0,
+    })
+}
+
+/// `scm_describe { ws_root | ws_id, message | description }` -> `{ ok, ws_id, change_id, change_prefix, description }`.
+pub async fn scm_describe(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    brain: Option<&dyn RemoteBrain>,
+    args: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let ws_id = if let Some(id) = args.get("ws_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+    {
+        id.to_owned()
+    } else if let Some(root) = args
+        .get("ws_root")
+        .or_else(|| args.get("workspace"))
+        .or_else(|| args.get("dir"))
+        .or_else(|| args.get("cwd"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        ws_id_for_root(daemon, Path::new(root))?
+    } else {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            "scm_describe requires `ws_root` or `ws_id`",
+        ));
+    };
+    let message = args
+        .get("message")
+        .or_else(|| args.get("description"))
+        .or_else(|| args.get("desc"))
+        .or_else(|| args.get("text"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            WorkstationError::domain(
+                WireErrorCode::PathInvalid,
+                "scm_describe requires `message` or `description`",
+            )
+        })?;
+    let val = crate::ws_sync::handle_ws_cmd(
+        daemon,
+        caller,
+        brain,
+        wot_proto::WsCmdAction::Desc,
+        serde_json::json!({
+            "ws_id": ws_id,
+            "text": message,
+            "message": message,
+        }),
+    )
+    .await?;
+    let info = daemon.workspace_info(&ws_id)?;
+    let cid_str = val
+        .get("change_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let change_prefix = cid_str
+        .parse::<wot_model::ChangeId>()
+        .ok()
+        .map(|cid| {
+            short_k_to_z_prefix(
+                daemon.local_store().as_ref(),
+                &info.repo_id,
+                cid,
+                daemon.config().ui.short_change_prefix_min,
+            )
+        })
+        .unwrap_or_default();
+    Ok(serde_json::json!({
+        "ok": true,
+        "ws_id": ws_id,
+        "change_id": cid_str,
+        "change_prefix": change_prefix,
+        "description": message,
+        "message": message,
+    }))
+}
+
+fn load_rev_blame_meta(
+    daemon: &WorkstationDaemon,
+    repo: &str,
+    rev_id: ObjectId,
+    cache: &mut HashMap<ObjectId, (String, String, String, i64)>,
+) -> (String, String, String, i64) {
+    if let Some(hit) = cache.get(&rev_id) {
+        return hit.clone();
+    }
+    let entry = match load_revision(daemon.local_store().as_ref(), &rev_id) {
+        Ok(r) => {
+            let prefix = short_k_to_z_prefix(
+                daemon.local_store().as_ref(),
+                repo,
+                r.change_id,
+                daemon.config().ui.short_change_prefix_min,
+            );
+            let desc = r.description;
+            let summary = desc.lines().next().unwrap_or("").trim().to_owned();
+            (prefix, summary, desc, r.timestamps.commit_ns)
+        }
+        Err(_) => (String::new(), String::new(), String::new(), 0),
+    };
+    cache.insert(rev_id, entry.clone());
+    entry
 }
 
 /// `scm_blame { ws_root, path }` -> `{ lines[] }` (§21.2).
@@ -587,38 +881,112 @@ pub fn scm_blame(
     ws_root: &Path,
     path: &str,
 ) -> Result<Vec<BlameLineInfo>> {
+    scm_blame_at(daemon, caller, ws_root, path, None, None, None)
+}
+
+/// Line blame for `ws_root/path` at optional `rev_spec` and 1-based `[start_line..=end_line]`.
+pub fn scm_blame_at(
+    daemon: &WorkstationDaemon,
+    caller: &SessionContext,
+    ws_root: &Path,
+    path: &str,
+    rev_spec: Option<&str>,
+    start_line: Option<u32>,
+    end_line: Option<u32>,
+) -> Result<Vec<BlameLineInfo>> {
+    if start_line == Some(0) || end_line == Some(0) {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            "blame line bounds must be >= 1",
+        ));
+    }
+    if let (Some(s), Some(e)) = (start_line, end_line)
+        && e < s
+    {
+        return Err(WorkstationError::domain(
+            WireErrorCode::PathInvalid,
+            format!("blame end_line ({e}) must be >= start_line ({s})"),
+        ));
+    }
     let ws_id = ws_id_for_root(daemon, ws_root)?;
+    let is_working_copy = matches!(rev_spec, None | Some("@"));
     let snap = daemon.snapshot_working_copy(&ws_id, caller)?;
     let info = daemon.workspace_info(&ws_id)?;
     let norm = wot_model::validate_repo_path(path)?.join("/");
     let eng = WotVcsEngine::new(daemon.local_store().as_ref(), VcsConfig::default());
 
-    if let Ok(lines) = eng.blame(&info.repo_id, &norm, &At::Rev(snap.rev_id), caller)
-        && !lines.is_empty()
-    {
-        return Ok(lines
-            .into_iter()
-            .map(|l| BlameLineInfo {
-                line_no: l.line_no,
-                main_seq: (l.main_seq > 0).then_some(l.main_seq),
-                rev: l.rev_id,
-                by: l.by_chain.to_principal_string(),
-            })
-            .collect());
+    let target_rev_id = match rev_spec {
+        None | Some("@") => snap.rev_id,
+        Some(spec) => {
+            crate::ws_sync::resolve_local_revision(daemon, caller, &info.repo_id, &ws_id, spec)?
+        }
+    };
+    let mut meta_cache = HashMap::new();
+
+    match eng.blame_range(
+        &info.repo_id,
+        &norm,
+        &At::Rev(target_rev_id),
+        start_line,
+        end_line,
+        caller,
+    ) {
+        Ok(lines) if !lines.is_empty() || !is_working_copy => {
+            return Ok(lines
+                .into_iter()
+                .map(|l| {
+                    let (change_prefix, summary, desc, ts) =
+                        load_rev_blame_meta(daemon, &info.repo_id, l.rev_id, &mut meta_cache);
+                    BlameLineInfo {
+                        line_no: l.line_no,
+                        main_seq: (l.main_seq > 0).then_some(l.main_seq),
+                        rev: l.rev_id,
+                        by: l.by_chain.to_principal_string(),
+                        change_prefix,
+                        summary,
+                        desc,
+                        ts,
+                        text: l.text,
+                    }
+                })
+                .collect());
+        }
+        Ok(_) => {}
+        Err(e) if !is_working_copy => return Err(e.into()),
+        Err(_) => {}
     }
 
     // Fallback for newly created local file in `@`: attribute lines to `@`.
     let content = read_text_nofollow(&ws_root.join(&norm), &norm, true)?;
     let rev = load_revision(daemon.local_store().as_ref(), &snap.rev_id)?;
     let by = rev.by.to_principal_string();
-    Ok(content
+    let (change_prefix, summary, desc, ts) =
+        load_rev_blame_meta(daemon, &info.repo_id, snap.rev_id, &mut meta_cache);
+    let raw_lines: Vec<wot_derived::BlameLine> = content
         .lines()
         .enumerate()
-        .map(|(idx, _)| BlameLineInfo {
+        .map(|(idx, line)| wot_derived::BlameLine {
             line_no: (idx + 1) as u32,
+            main_seq: 0,
+            rev_id: snap.rev_id,
+            by_chain: rev.by.clone(),
+            text: line.to_owned(),
+        })
+        .collect();
+    let sliced = wot_derived::slice_blame_lines(raw_lines, start_line, end_line)
+        .map_err(wot_vcs::VcsError::from)?;
+    Ok(sliced
+        .into_iter()
+        .map(|l| BlameLineInfo {
+            line_no: l.line_no,
             main_seq: None,
             rev: snap.rev_id,
             by: by.clone(),
+            change_prefix: change_prefix.clone(),
+            summary: summary.clone(),
+            desc: desc.clone(),
+            ts,
+            text: l.text,
         })
         .collect())
 }
@@ -663,10 +1031,6 @@ fn capture_simple_snapshot(
         ws_state,
     })
 }
-
-/// Silence unused `PathBuf` import if unused.
-#[allow(dead_code)]
-fn _unused(_: PathBuf) {}
 
 #[cfg(test)]
 mod tests {

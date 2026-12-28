@@ -1,5 +1,6 @@
 .vscode/**
 src/**
+test/**
 tsconfig.json
 out/**/*.map
 node_modules/**

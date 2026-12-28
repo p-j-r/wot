@@ -63,6 +63,7 @@ struct MockAttachment {
     byte_len: u64,
     filename: String,
     content_type: String,
+    purged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -95,6 +96,7 @@ struct MockUpstream {
     purged: AtomicBool,
     acl_epoch: AtomicU64,
     purge_epoch: AtomicU64,
+    acl_domain_hash: Mutex<String>,
     blob_data: Mutex<Vec<u8>>,
     blob_filename: Mutex<String>,
     stream_chunk_calls: AtomicUsize,
@@ -103,6 +105,7 @@ struct MockUpstream {
     fail_with: Mutex<Option<ApiHttpError>>,
     last_channel: Mutex<Option<AuthChannel>>,
     webauthn_creds: Mutex<HashMap<String, Value>>,
+    webauthn_revoke_audits: Mutex<Vec<Value>>,
     last_stepup_digest: Mutex<Option<String>>,
     last_stepup_hw_flags: AtomicU64,
     next_seq: AtomicU64,
@@ -111,6 +114,7 @@ struct MockUpstream {
     stages: Mutex<HashMap<String, MockStage>>,
     s3_attachments: Mutex<HashMap<String, MockS3Attachment>>,
     s3_outbox: Mutex<HashMap<String, (String, String)>>,
+    purge_rpc_calls: Mutex<Vec<(String, Value)>>,
 }
 
 impl MockUpstream {
@@ -121,6 +125,10 @@ impl MockUpstream {
             purged: AtomicBool::new(false),
             acl_epoch: AtomicU64::new(1),
             purge_epoch: AtomicU64::new(1),
+            acl_domain_hash: Mutex::new(
+                "blake3:1111111111111111111111111111111111111111111111111111111111111111"
+                    .to_owned(),
+            ),
             blob_data: Mutex::new(blob_bytes),
             blob_filename: Mutex::new(filename.to_owned()),
             stream_chunk_calls: AtomicUsize::new(0),
@@ -129,6 +137,7 @@ impl MockUpstream {
             fail_with: Mutex::new(None),
             last_channel: Mutex::new(None),
             webauthn_creds: Mutex::new(HashMap::new()),
+            webauthn_revoke_audits: Mutex::new(Vec::new()),
             last_stepup_digest: Mutex::new(None),
             last_stepup_hw_flags: AtomicU64::new(0),
             next_seq: AtomicU64::new(1),
@@ -137,6 +146,7 @@ impl MockUpstream {
             stages: Mutex::new(HashMap::new()),
             s3_attachments: Mutex::new(HashMap::new()),
             s3_outbox: Mutex::new(HashMap::new()),
+            purge_rpc_calls: Mutex::new(Vec::new()),
         }
     }
 
@@ -151,6 +161,7 @@ impl MockUpstream {
                 byte_len: len,
                 filename: filename.to_owned(),
                 content_type: content_type.to_owned(),
+                purged: false,
             },
         );
         id
@@ -173,25 +184,29 @@ impl UpstreamGateway for MockUpstream {
             match op {
                 "web_login_redeem" => {
                     let code = args.get("code").and_then(|v| v.as_str()).unwrap_or("");
-                    if code != "wcode_valid_1" {
+                    if !code.starts_with("wcode_valid_") {
                         return Err(ApiHttpError::from_wire(
                             WireErrorCode::Unauthenticated,
                             "invalid web code",
                         ));
                     }
-                    let tok = "wot_web_session_test_token";
+                    let tok = if code == "wcode_valid_1" {
+                        "wot_web_session_test_token".to_owned()
+                    } else {
+                        format!("wot_web_session_{code}")
+                    };
+                    let csrf = compute_csrf_token(&tok);
                     Ok(json!({
                         "session_token": tok,
                         "expires_ns": 9_999_999_999i64,
-                        "csrf_token": compute_csrf_token(tok),
+                        "csrf_token": csrf,
                         "hw_flags": 3,
                         "user": { "user_id": "alice", "display_name": "Alice" }
                     }))
                 }
                 "auth_me" => {
-                    if !self.session_active.load(Ordering::SeqCst)
-                        || token != Some("wot_web_session_test_token")
-                    {
+                    let valid_tok = token.is_some_and(|t| t.starts_with("wot_web_session_"));
+                    if !self.session_active.load(Ordering::SeqCst) || !valid_tok {
                         return Err(ApiHttpError::from_wire(
                             WireErrorCode::Unauthenticated,
                             "revoked or invalid session",
@@ -281,6 +296,19 @@ impl UpstreamGateway for MockUpstream {
                     rec["backup_state"] = json!(bs);
                     Ok(json!({ "ok": true, "sign_count": new_cnt }))
                 }
+                "webauthn_cred_revoke" => {
+                    let sha = args["cred_id_sha256"].as_str().unwrap_or("").to_owned();
+                    let mut map = self.webauthn_creds.lock().unwrap();
+                    let Some(rec) = map.get_mut(&sha) else {
+                        return Err(ApiHttpError::from_wire(
+                            WireErrorCode::NotFound,
+                            "credential not found",
+                        ));
+                    };
+                    rec["revoked"] = json!(true);
+                    self.webauthn_revoke_audits.lock().unwrap().push(args.clone());
+                    Ok(json!({ "revoked": true, "cred_id_sha256": sha }))
+                }
                 "webauthn_session_mint" => {
                     let hw = args.get("hw_flags").and_then(Value::as_u64).unwrap_or(0);
                     let tok = "wot_web_session_test_token";
@@ -340,6 +368,7 @@ impl UpstreamGateway for MockUpstream {
                             byte_len,
                             filename: st.filename.clone(),
                             content_type: st.content_type.clone(),
+                            purged: false,
                         },
                     );
                     Ok(json!({
@@ -441,7 +470,36 @@ impl UpstreamGateway for MockUpstream {
                         "s3_enc_meta_b64": rec.s3_enc_meta_b64,
                     }))
                 }
+                "purge" | "purge_blob" => {
+                    self.purge_rpc_calls
+                        .lock()
+                        .unwrap()
+                        .push((op.to_owned(), args.clone()));
+                    let repo = args["repo"].as_str().unwrap_or("app").to_owned();
+                    let blob_str = args["blob_id"].as_str().unwrap_or("").to_owned();
+                    let blob_id: ObjectId = blob_str.parse().map_err(|_| {
+                        ApiHttpError::from_wire(WireErrorCode::PathInvalid, "invalid blob_id")
+                    })?;
+                    self.uploaded_blobs.lock().unwrap().remove(&blob_id);
+                    for att in self.attachments.lock().unwrap().values_mut() {
+                        if att.blob_id == blob_id {
+                            att.purged = true;
+                        }
+                    }
+                    let new_ep = self.purge_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                    Ok(json!({
+                        "repo": repo,
+                        "blob_id": blob_str,
+                        "purged": true,
+                        "epoch": new_ep,
+                        "scrubbed_chunks": [blob_str],
+                    }))
+                }
                 "attachment_s3_purge" => {
+                    self.purge_rpc_calls
+                        .lock()
+                        .unwrap()
+                        .push((op.to_owned(), args.clone()));
                     let repo = args["repo"].as_str().unwrap_or("app").to_owned();
                     let att_id = args["attachment_id"].as_str().unwrap_or("").to_owned();
                     let mut map = self.s3_attachments.lock().unwrap();
@@ -452,12 +510,13 @@ impl UpstreamGateway for MockUpstream {
                     rec.s3_enc_meta_b64 = None;
                     let key = rec.s3_key.clone();
                     self.s3_outbox.lock().unwrap().insert(att_id.clone(), (repo.clone(), key.clone()));
+                    let new_ep = self.purge_epoch.fetch_add(1, Ordering::SeqCst) + 1;
                     Ok(json!({
                         "repo": repo,
                         "attachment_id": att_id,
                         "s3_key": key,
                         "purged": true,
-                        "epoch": self.purge_epoch.fetch_add(1, Ordering::SeqCst),
+                        "epoch": new_ep,
                     }))
                 }
                 "attachment_s3_purge_outbox_list" => {
@@ -510,29 +569,70 @@ impl UpstreamGateway for MockUpstream {
                     if self.purged.load(Ordering::SeqCst) {
                         return Ok(json!({ "purged": true, "attachment_id": att_id }));
                     }
-                    if let Some(att) = self.attachments.lock().unwrap().get(att_id) {
-                        return Ok(json!({
-                            "purged": false,
-                            "attachment_id": att_id,
-                            "storage_kind": "cas",
-                            "blob_id": att.blob_id.to_string(),
-                            "byte_len": att.byte_len,
-                            "filename": att.filename,
-                            "content_type": att.content_type,
-                        }));
-                    }
-                    if let Some(s3_att) = self.s3_attachments.lock().unwrap().get(att_id) {
-                        return Ok(json!({
-                            "purged": s3_att.purged,
-                            "attachment_id": att_id,
-                            "storage_kind": "s3",
-                            "s3_key": s3_att.s3_key,
-                            "byte_len": s3_att.byte_len,
-                            "filename": s3_att.filename,
-                            "content_type": s3_att.content_type,
-                        }));
+                    let cas_opt = self
+                        .attachments
+                        .lock()
+                        .unwrap()
+                        .get(att_id)
+                        .map(|a| (a.blob_id, a.byte_len, a.filename.clone(), a.content_type.clone(), a.purged));
+                    let s3_opt = self.s3_attachments.lock().unwrap().get(att_id).cloned();
+                    match (cas_opt, s3_opt) {
+                        (Some((blob_id, byte_len, filename, content_type, cas_purged)), Some(s3_att)) => {
+                            return Ok(json!({
+                                "purged": cas_purged || s3_att.purged,
+                                "attachment_id": att_id,
+                                "storage_kind": "s3",
+                                "blob_id": blob_id.to_string(),
+                                "s3_key": s3_att.s3_key,
+                                "byte_len": byte_len,
+                                "filename": filename,
+                                "content_type": content_type,
+                            }));
+                        }
+                        (Some((blob_id, byte_len, filename, content_type, cas_purged)), None) => {
+                            return Ok(json!({
+                                "purged": cas_purged,
+                                "attachment_id": att_id,
+                                "storage_kind": "cas",
+                                "blob_id": blob_id.to_string(),
+                                "byte_len": byte_len,
+                                "filename": filename,
+                                "content_type": content_type,
+                            }));
+                        }
+                        (None, Some(s3_att)) => {
+                            return Ok(json!({
+                                "purged": s3_att.purged,
+                                "attachment_id": att_id,
+                                "storage_kind": "s3",
+                                "s3_key": s3_att.s3_key,
+                                "byte_len": s3_att.byte_len,
+                                "filename": s3_att.filename,
+                                "content_type": s3_att.content_type,
+                            }));
+                        }
+                        (None, None) => {}
                     }
                     Err(ApiHttpError::from_wire(WireErrorCode::NotFound, "attachment not found"))
+                }
+                "stat" => {
+                    if !self.acl_allowed.load(Ordering::SeqCst) {
+                        return Err(ApiHttpError::from_wire(WireErrorCode::AclDenied, "acl denied"));
+                    }
+                    let path = args.get("path").and_then(Value::as_str).unwrap_or("file.txt");
+                    let bytes = self.blob_data.lock().unwrap().clone();
+                    let id = ObjectId::hash_bytes(&bytes);
+                    Ok(json!({
+                        "path": path,
+                        "kind": "file",
+                        "size": bytes.len() as u64,
+                        "id": id.to_string(),
+                        "executable": false,
+                        "purged": self.purged.load(Ordering::SeqCst),
+                        "acl_epoch": self.acl_epoch.load(Ordering::SeqCst),
+                        "purge_epoch": self.purge_epoch.load(Ordering::SeqCst),
+                        "acl_domain_hash": self.acl_domain_hash.lock().unwrap().clone(),
+                    }))
                 }
                 _ => Ok(json!({ "op": op, "args": args })),
             }
@@ -580,6 +680,7 @@ impl UpstreamGateway for MockUpstream {
                             byte_len,
                             filename: filename.clone(),
                             content_type: content_type.clone(),
+                            purged: false,
                         },
                     );
                     Ok(json!({
@@ -624,10 +725,24 @@ impl UpstreamGateway for MockUpstream {
             let results: Vec<Value> = items
                 .into_iter()
                 .map(|item| {
+                    let path = item
+                        .args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("x.txt");
                     json!({
                         "id": item.id,
                         "ok": true,
-                        "data": { "method": item.method, "size": 42 }
+                        "data": {
+                            "method": item.method,
+                            "path": path,
+                            "dir": item.args.get("dir").and_then(Value::as_str).unwrap_or(""),
+                            "entries": [],
+                            "size": 42,
+                            "acl_epoch": self.acl_epoch.load(Ordering::SeqCst),
+                            "purge_epoch": self.purge_epoch.load(Ordering::SeqCst),
+                            "acl_domain_hash": self.acl_domain_hash.lock().unwrap().clone(),
+                        }
                     })
                 })
                 .collect();
@@ -654,6 +769,7 @@ impl UpstreamGateway for MockUpstream {
                 acl_epoch: self.acl_epoch.load(Ordering::SeqCst),
                 purged: self.purged.load(Ordering::SeqCst),
                 purge_epoch: self.purge_epoch.load(Ordering::SeqCst),
+                acl_domain_hash: self.acl_domain_hash.lock().unwrap().clone(),
                 filename: self.blob_filename.lock().unwrap().clone(),
             })
         })
@@ -1351,6 +1467,7 @@ async fn static_manifest_verifies_ed25519_blake3_and_blocks_tampering() {
     assert_eq!(body.as_ref(), index_html);
     let csp = hdrs.get(CONTENT_SECURITY_POLICY).unwrap().to_str().unwrap();
     assert!(csp.contains("require-trusted-types-for 'script'"));
+    assert!(csp.contains("trusted-types wot-ui"));
     assert!(csp.contains("frame-ancestors 'none'"));
 
     // Tamper `app.js` on disk after startup -> fails closed 500 immediately!
@@ -3210,4 +3327,824 @@ fn config_wot_web_toml_example_parses_and_enforces_disabled_by_default() {
     parsed.web.tls_key_path = "/etc/wotd/web.key".to_owned();
     let validated = parsed.web.validate().expect("validated wot-web.toml with TLS + origin");
     assert!(validated.cookie_secure);
+    assert_eq!(
+        validated.raw.upstream.engine_read_sock.as_deref(),
+        Some("/var/lib/wotd/wot-engine-read.sock")
+    );
+}
+
+#[test]
+fn fail_closed_config_rejects_acme_oidc_unpaired_tls_upstream_and_bad_session_or_sandbox_settings() {
+    // 1. tls_mode = "acme" rejected explicitly at config validation.
+    let acme_cfg = WebConfig {
+        enabled: true,
+        tls_mode: TlsMode::Acme,
+        public_origin: "https://wot.example.com".to_owned(),
+        ..WebConfig::default()
+    };
+    let acme_err = acme_cfg.validate().unwrap_err().to_string();
+    assert!(acme_err.contains("acme"), "unexpected error: {acme_err}");
+
+    // 2. auth.oidc.enabled = true rejected explicitly instead of silently ignored.
+    let mut oidc_cfg = cfg_allow_synced();
+    oidc_cfg.auth.oidc.enabled = true;
+    oidc_cfg.auth.oidc.issuer = "https://idp.example.com".to_owned();
+    let oidc_err = oidc_cfg.validate().unwrap_err().to_string();
+    assert!(oidc_err.contains("oidc"), "unexpected error: {oidc_err}");
+
+    // 3. wotd_tls_addr requires brain_ed25519_pubkey AND paired mtls_client_cert_path + mtls_client_key_path.
+    let pk_hex = hex::encode(SigningKey::from_bytes(&[0x55u8; 32]).verifying_key().to_bytes());
+    let mut tls_up_no_mtls = cfg_allow_synced();
+    tls_up_no_mtls.upstream = WebUpstreamConfig {
+        wotd_unix_socket: None,
+        wotd_tls_addr: Some("127.0.0.1:9443".to_owned()),
+        brain_ed25519_pubkey: pk_hex.clone(),
+        engine_read_sock: None,
+        mtls_client_cert_path: None,
+        mtls_client_key_path: None,
+    };
+    let mtls_err = tls_up_no_mtls.validate().unwrap_err().to_string();
+    assert!(mtls_err.contains("mtls_client_cert_path"), "unexpected error: {mtls_err}");
+    assert!(LiveUpstreamClient::from_config(&tls_up_no_mtls.upstream).is_err());
+
+    // Half-configured mTLS (cert without key) also fails closed.
+    let mut tls_half_mtls = tls_up_no_mtls.clone();
+    tls_half_mtls.upstream.mtls_client_cert_path = Some("/etc/wotd/web.crt".to_owned());
+    assert!(tls_half_mtls.validate().is_err());
+
+    // Simultaneous wotd_unix_socket + wotd_tls_addr fails closed.
+    let mut dual_up = tls_up_no_mtls;
+    dual_up.upstream.wotd_unix_socket = Some("/var/run/wotd/api.sock".to_owned());
+    dual_up.upstream.mtls_client_cert_path = Some("/etc/wotd/web.crt".to_owned());
+    dual_up.upstream.mtls_client_key_path = Some("/etc/wotd/web.key".to_owned());
+    assert!(dual_up.validate().is_err());
+
+    // Complete wotd_tls_addr + pubkey + cert + key passes config validation.
+    let mut valid_tls_up = cfg_allow_synced();
+    valid_tls_up.upstream = WebUpstreamConfig {
+        wotd_unix_socket: None,
+        wotd_tls_addr: Some("127.0.0.1:9443".to_owned()),
+        brain_ed25519_pubkey: pk_hex,
+        engine_read_sock: Some("/var/lib/wotd/wot-engine-read.sock".to_owned()),
+        mtls_client_cert_path: Some("/etc/wotd/web-machine.crt".to_owned()),
+        mtls_client_key_path: Some("/etc/wotd/web-machine.key".to_owned()),
+    };
+    assert!(valid_tls_up.validate().is_ok());
+
+    // 4. blob_sandbox_origin must be isolated (cannot equal public_origin).
+    let mut same_sandbox = cfg_allow_synced();
+    same_sandbox.blob_sandbox_origin = "https://wot.example.com/".to_owned();
+    assert!(same_sandbox.validate().is_err());
+
+    let mut valid_sandbox = cfg_allow_synced();
+    valid_sandbox.blob_sandbox_origin = "https://sandbox.wot.example.com/".to_owned();
+    let v_sb = valid_sandbox.validate().unwrap();
+    assert_eq!(
+        v_sb.blob_sandbox_origin.as_deref(),
+        Some("https://sandbox.wot.example.com")
+    );
+
+    // 5. Session TTL / idle / max_sessions_per_user bounds.
+    let mut bad_idle = cfg_allow_synced();
+    bad_idle.auth.session_ttl_secs = 300;
+    bad_idle.auth.session_idle_secs = 600;
+    assert!(bad_idle.validate().is_err());
+
+    let mut zero_sessions = cfg_allow_synced();
+    zero_sessions.auth.max_sessions_per_user = 0;
+    assert!(zero_sessions.validate().is_err());
+}
+
+#[test]
+fn hmac_sha256_matches_rfc4231_vectors_and_sse_events_match_proto_schema() {
+    // RFC 4231 Test Case 2 ("what do ya want for nothing?" with key "Jefe"):
+    let mac = wot_web::hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+    assert_eq!(
+        hex::encode(mac),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    );
+
+    // RFC 4231 Test Case 6 (131-byte key > 64-byte block size):
+    let long_key = [0xaau8; 131];
+    let mac6 = wot_web::hmac_sha256(
+        &long_key,
+        b"Test Using Larger Than Block-Size Key - Hash Key First",
+    );
+    assert_eq!(
+        hex::encode(mac6),
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+    );
+
+    // Canonical SSE event list matches `wot_proto::schema` 1:1 with zero stale names.
+    let ir = wot_proto::schema::build_api_schema_ir();
+    let proto_events: Vec<&str> = ir.sse_events.iter().map(|e| e.event.as_str()).collect();
+    assert_eq!(wot_web::sse::CANONICAL_SSE_EVENTS, proto_events.as_slice());
+}
+
+#[tokio::test]
+async fn attachment_purge_routes_cas_hybrid_and_s3_correctly_advancing_purge_epoch() {
+    use wot_model::kek::SealedKekFile;
+    use wot_web::config::{WebMediaConfig, WebS3Config};
+    use wot_web::{S3Credentials, S3MediaService};
+
+    let tok = "wot_web_session_test_token";
+    let cookie = format!("__Host-wot_session={tok}");
+    let csrf = compute_csrf_token(tok);
+
+    // 1. CAS backend calls `purge` (wot_gc), advances purge_epoch, and forces 410 Gone + Clear-Site-Data.
+    let cas_upstream = Arc::new(MockUpstream::new(vec![], "x"));
+    let cas_blob_id = cas_upstream.insert_attachment(
+        "att_cas_1",
+        b"\x89PNG\r\n\x1a\ncas-secret".to_vec(),
+        "secret.png",
+        "image/png",
+    );
+    let cas_state = Arc::new(WebGatewayState::new(
+        test_config(vec![]),
+        cas_upstream.clone(),
+        None,
+    ));
+    let (st, _, purge_body) = send_via_local_server(
+        Arc::clone(&cas_state),
+        Method::POST,
+        "/api/v1/attachments/demo/att_cas_1/purge",
+        vec![
+            ("cookie", &cookie),
+            ("x-wot-csrf", &csrf),
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pv: Value = serde_json::from_slice(&purge_body).unwrap();
+    assert_eq!(pv["purged"], true);
+    assert_eq!(pv["blob_id"], cas_blob_id.to_string());
+    assert!(pv["epoch"].as_u64().unwrap() >= 2);
+    {
+        let calls = cas_upstream.purge_rpc_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "purge");
+        assert_eq!(calls[0].1["blob_id"], cas_blob_id.to_string());
+    }
+    let (st_gone, gone_hdrs, _) = send_via_local_server(
+        Arc::clone(&cas_state),
+        Method::GET,
+        "/api/v1/attachments/demo/att_cas_1",
+        vec![("cookie", &cookie)],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_gone, StatusCode::GONE);
+    assert_eq!(gone_hdrs.get("clear-site-data").unwrap(), "\"cache\"");
+
+    // 2. Hybrid backend purges BOTH CAS GC (`purge`) and S3 (`attachment_s3_purge` + outbox drain).
+    let (s3_addr, mock_s3, _s3_srv) = spawn_mock_s3_server().await;
+    let dir = tempdir().unwrap();
+    let kek_path = dir.path().join("hybrid.kek");
+    let kek = SealedKekFile::init_new(&kek_path, false).unwrap();
+    let s3_cfg = WebS3Config {
+        enabled: true,
+        endpoint: format!("http://{s3_addr}"),
+        region: "us-east-1".to_owned(),
+        bucket: "wot-hybrid".to_owned(),
+        prefix: "pfx/".to_owned(),
+        force_path_style: true,
+        kek_path: kek_path.display().to_string(),
+        delivery_mode: "proxy".to_owned(),
+        presign_ttl_secs: 60,
+        allow_insecure_http: true,
+        allow_private_endpoints: true,
+        ..WebS3Config::default()
+    };
+    let s3_svc = Arc::new(
+        S3MediaService::new(
+            s3_cfg.clone(),
+            kek,
+            S3Credentials {
+                access_key_id: "ak".to_owned(),
+                secret_access_key: "sk".to_owned(),
+            },
+        )
+        .unwrap(),
+    );
+    let hyb_upstream = Arc::new(MockUpstream::new(vec![], "x"));
+    let hyb_att_id = "0193a8b2-1111-7222-8333-000000000099";
+    let hyb_blob_id = hyb_upstream.insert_attachment(
+        hyb_att_id,
+        b"hybrid-dual-bytes".to_vec(),
+        "dual.txt",
+        "text/plain",
+    );
+    let hyb_s3_key = format!("pfx/enc/{hyb_att_id}");
+    mock_s3
+        .objects
+        .lock()
+        .unwrap()
+        .insert(format!("/wot-hybrid/{hyb_s3_key}"), vec![1, 2, 3, 4]);
+    hyb_upstream.s3_attachments.lock().unwrap().insert(
+        hyb_att_id.to_owned(),
+        MockS3Attachment {
+            repo: "demo".to_owned(),
+            s3_key: hyb_s3_key.clone(),
+            filename: "dual.txt".to_owned(),
+            content_type: "text/plain".to_owned(),
+            byte_len: 17,
+            sha256: format!("sha256:{}", "11".repeat(32)),
+            s3_enc_meta_b64: Some("AAAA".to_owned()),
+            purged: false,
+            pending: false,
+            stale: false,
+        },
+    );
+
+    let mut hyb_cfg = cfg_allow_synced();
+    hyb_cfg.media = WebMediaConfig {
+        backend: "hybrid".to_owned(),
+        max_attachment_bytes: 10 * 1024 * 1024,
+        s3_threshold_bytes: 1024 * 1024,
+        s3: s3_cfg,
+        ..WebMediaConfig::default()
+    };
+    let hyb_state = Arc::new(
+        WebGatewayState::new(hyb_cfg.validate().unwrap(), hyb_upstream.clone(), None)
+            .with_s3_media(s3_svc),
+    );
+    let (st_hyb, _, hyb_body) = send_via_local_server(
+        Arc::clone(&hyb_state),
+        Method::POST,
+        &format!("/api/v1/attachments/demo/{hyb_att_id}/purge"),
+        vec![
+            ("cookie", &cookie),
+            ("x-wot-csrf", &csrf),
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    assert_eq!(st_hyb, StatusCode::OK);
+    let hv: Value = serde_json::from_slice(&hyb_body).unwrap();
+    assert_eq!(hv["cas_purged"], true);
+    assert_eq!(hv["s3_purged"], true);
+    assert_eq!(hv["blob_id"], hyb_blob_id.to_string());
+    {
+        let calls = hyb_upstream.purge_rpc_calls.lock().unwrap();
+        let ops: Vec<&str> = calls.iter().map(|(o, _)| o.as_str()).collect();
+        assert_eq!(ops, vec!["purge", "attachment_s3_purge"]);
+    }
+    assert!(!mock_s3.objects.lock().unwrap().contains_key(&format!("/wot-hybrid/{hyb_s3_key}")));
+}
+
+#[tokio::test]
+async fn composite_etag_binds_stat_epochs_and_acl_domain_hash_and_rpc_projects_fields() {
+    let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-etag".to_vec();
+    let mut raw_cfg = cfg_allow_synced();
+    raw_cfg.blob_sandbox_origin = "https://sandbox.wot.example.com".to_owned();
+    let upstream = Arc::new(MockUpstream::new(png_bytes.clone(), "diagram.png"));
+    upstream.acl_epoch.store(7, Ordering::SeqCst);
+    upstream.purge_epoch.store(3, Ordering::SeqCst);
+    *upstream.acl_domain_hash.lock().unwrap() = "blake3:aaaa00001111".to_owned();
+    let state = Arc::new(WebGatewayState::new(
+        raw_cfg.validate().unwrap(),
+        upstream.clone(),
+        None,
+    ));
+
+    // 1. ETag incorporates real acl_epoch (7), purge_epoch (3), and acl_domain_hash (never :a0:p0),
+    //    and sandbox headers reflect blob_sandbox_origin.
+    let (st, hdrs, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::GET,
+        "/api/v1/blobs/repo1?at=main@tip&path=docs/diagram.png",
+        vec![("authorization", "Bearer wot_web_session_test_token")],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let etag1 = hdrs.get(ETAG).unwrap().to_str().unwrap().to_owned();
+    assert!(
+        etag1.ends_with(":7:3:blake3:aaaa00001111\""),
+        "unexpected composite ETag: {etag1}"
+    );
+    assert_eq!(
+        hdrs.get("x-wot-blob-sandbox-origin").unwrap(),
+        "https://sandbox.wot.example.com"
+    );
+    assert!(
+        hdrs.get(CONTENT_SECURITY_POLICY)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("frame-ancestors https://sandbox.wot.example.com")
+    );
+
+    // Changing acl_domain_hash alone invalidates If-None-Match (returns 200 with updated ETag, not stale 304).
+    *upstream.acl_domain_hash.lock().unwrap() = "blake3:bbbb22223333".to_owned();
+    let (st2, hdrs2, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::GET,
+        "/api/v1/blobs/repo1?at=main@tip&path=docs/diagram.png",
+        vec![
+            ("authorization", "Bearer wot_web_session_test_token"),
+            ("if-none-match", &etag1),
+        ],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let etag2 = hdrs2.get(ETAG).unwrap().to_str().unwrap();
+    assert_ne!(etag1, etag2);
+    assert!(etag2.ends_with(":7:3:blake3:bbbb22223333\""));
+
+    // 2. /api/v1/rpc projects `fields` strictly and rejects disallowed or empty field masks.
+    let (st_proj, _, proj_body) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/rpc",
+        vec![
+            ("authorization", "Bearer wot_web_session_test_token"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(
+            br#"{"v":1,"req_id":"p1","op":"stat","args":{"repo":"repo1","path":"docs/diagram.png","at":"main@tip"},"fields":["path","size","acl_domain_hash"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st_proj, StatusCode::OK);
+    let proj_json: Value = serde_json::from_slice(&proj_body).unwrap();
+    let data_obj = proj_json["data"].as_object().unwrap();
+    assert_eq!(data_obj.len(), 3);
+    assert_eq!(data_obj["path"], "docs/diagram.png");
+    assert_eq!(data_obj["size"], png_bytes.len() as u64);
+    assert_eq!(data_obj["acl_domain_hash"], "blake3:bbbb22223333");
+    assert!(data_obj.get("id").is_none());
+
+    // Disallowed field on /api/v1/rpc -> 400 path_invalid.
+    let (st_bad_field, _, bad_body) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/rpc",
+        vec![
+            ("authorization", "Bearer wot_web_session_test_token"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(
+            br#"{"v":1,"op":"stat","args":{"repo":"repo1","path":"a","at":"main@tip"},"fields":["path","not_in_schema"]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st_bad_field, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&bad_body).contains("disallowed projection field"));
+
+    // 3. /api/v1/batch projects per-item `fields` cleanly.
+    let (st_bproj, _, bproj_body) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/batch",
+        vec![
+            ("authorization", "Bearer wot_web_session_test_token"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(
+            br#"{"v":1,"ops":[{"id":"s1","method":"stat","args":{"repo":"repo1","path":"a.txt","at":"main@tip"},"fields":["path","acl_epoch"]},{"id":"l1","method":"list","args":{"repo":"repo1","dir":"src","at":"main@tip"},"fields":["dir"]}]}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st_bproj, StatusCode::OK);
+    let bproj_json: Value = serde_json::from_slice(&bproj_body).unwrap();
+    let r0 = bproj_json["results"][0]["data"].as_object().unwrap();
+    assert_eq!(r0.len(), 2);
+    assert_eq!(r0["path"], "a.txt");
+    assert_eq!(r0["acl_epoch"], 7);
+    let r1 = bproj_json["results"][1]["data"].as_object().unwrap();
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r1["dir"], "src");
+}
+
+#[tokio::test]
+async fn webauthn_binds_brain_spki_and_action_digest_and_revokes_and_audits_on_sign_count_rollback() {
+    let rng = SystemRandom::new();
+    let mut cfg1 = cfg_allow_synced();
+    cfg1.upstream.brain_ed25519_pubkey =
+        hex::encode(SigningKey::from_bytes(&[0x11u8; 32]).verifying_key().to_bytes());
+    let mut cfg2 = cfg_allow_synced();
+    cfg2.upstream.brain_ed25519_pubkey =
+        hex::encode(SigningKey::from_bytes(&[0x22u8; 32]).verifying_key().to_bytes());
+    let v1 = cfg1.validate().unwrap();
+    let v2 = cfg2.validate().unwrap();
+
+    // 1. Challenge derivation binds both `brain_spki_sha256` and `action_digest`.
+    let spki1 = wot_web::webauthn::derive_brain_spki_sha256(&v1);
+    let spki2 = wot_web::webauthn::derive_brain_spki_sha256(&v2);
+    assert_ne!(spki1, spki2);
+    let nonce = [0x77u8; 32];
+    let c_a = wot_web::webauthn::compute_bound_challenge_bytes(
+        &spki1,
+        "wot.example.com",
+        "https://wot.example.com",
+        wot_web::webauthn::ChallengeKind::StepUp,
+        Some("alice"),
+        Some("sha256:aaaa"),
+        &nonce,
+        9_999_999_999,
+    );
+    let c_diff_brain = wot_web::webauthn::compute_bound_challenge_bytes(
+        &spki2,
+        "wot.example.com",
+        "https://wot.example.com",
+        wot_web::webauthn::ChallengeKind::StepUp,
+        Some("alice"),
+        Some("sha256:aaaa"),
+        &nonce,
+        9_999_999_999,
+    );
+    let c_diff_action = wot_web::webauthn::compute_bound_challenge_bytes(
+        &spki1,
+        "wot.example.com",
+        "https://wot.example.com",
+        wot_web::webauthn::ChallengeKind::StepUp,
+        Some("alice"),
+        Some("sha256:bbbb"),
+        &nonce,
+        9_999_999_999,
+    );
+    assert_ne!(c_a, c_diff_brain);
+    assert_ne!(c_a, c_diff_action);
+
+    // StepUp without action_digest fails closed.
+    let mgr = wot_web::WebAuthnManager::new();
+    assert!(
+        mgr.issue_challenge(
+            &v1,
+            wot_web::webauthn::ChallengeKind::StepUp,
+            Some("alice".to_owned()),
+            None,
+        )
+        .is_err()
+    );
+
+    // 2. signCount rollback during stepup revokes the credential in upstream, records audit event,
+    //    and blocks future assertions even with higher signCount.
+    let upstream = Arc::new(MockUpstream::new(vec![], "x"));
+    let state = Arc::new(WebGatewayState::new(v1, upstream.clone(), None));
+    let tok = "wot_web_session_test_token";
+    let cookie = format!("__Host-wot_session={tok}");
+    let csrf = compute_csrf_token(tok);
+
+    let es_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let es_pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, es_pkcs8.as_ref(), &rng).unwrap();
+    let es_pub = es_pair.public_key().as_ref();
+    let es_cose = cbor_encode(&TestCbor::Map(vec![
+        (TestCbor::Int(1), TestCbor::Int(2)),
+        (TestCbor::Int(3), TestCbor::Int(-7)),
+        (TestCbor::Int(-1), TestCbor::Int(1)),
+        (TestCbor::Int(-2), TestCbor::Bytes(es_pub[1..33].to_vec())),
+        (TestCbor::Int(-3), TestCbor::Bytes(es_pub[33..65].to_vec())),
+    ]));
+
+    let (_, _, rb_body) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/auth/webauthn/register/begin",
+        vec![
+            ("cookie", &cookie),
+            ("x-wot-csrf", &csrf),
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    let rb: Value = serde_json::from_slice(&rb_body).unwrap();
+    let cred_id = b"clone-target-key";
+    let cred_sha = hex::encode(Sha256::digest(cred_id));
+    let reg_auth = build_reg_auth_data("wot.example.com", 0x05, 5, cred_id, &es_cose);
+    let reg_cd = serde_json::to_vec(&json!({
+        "type": "webauthn.create",
+        "challenge": rb["challenge"],
+        "origin": "https://wot.example.com",
+    }))
+    .unwrap();
+    let att_obj = cbor_encode(&TestCbor::Map(vec![
+        (TestCbor::Text("fmt"), TestCbor::Text("none")),
+        (TestCbor::Text("attStmt"), TestCbor::Map(vec![])),
+        (TestCbor::Text("authData"), TestCbor::Bytes(reg_auth)),
+    ]));
+    let (st_reg, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/auth/webauthn/register/finish",
+        vec![
+            ("cookie", &cookie),
+            ("x-wot-csrf", &csrf),
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "challenge_id": rb["challenge_id"],
+                "client_data_json": B64U.encode(&reg_cd),
+                "attestation_object": B64U.encode(&att_obj),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st_reg, StatusCode::OK);
+
+    // Present rolled-back signCount = 4 (<= stored 5) during step-up -> 401 + credential revoked + audit!
+    let action = json!({ "op": "purge", "repo": "demo", "blob_id": "blake3:1234" });
+    let (_, _, sb_body) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/auth/webauthn/stepup/begin",
+        vec![
+            ("cookie", &cookie),
+            ("x-wot-csrf", &csrf),
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(serde_json::to_vec(&json!({ "action": action })).unwrap()),
+    )
+    .await;
+    let sb: Value = serde_json::from_slice(&sb_body).unwrap();
+    let rb_auth = build_assert_auth_data("wot.example.com", 0x05, 4);
+    let rb_cd = serde_json::to_vec(&json!({
+        "type": "webauthn.get",
+        "challenge": sb["challenge"],
+        "origin": "https://wot.example.com",
+    }))
+    .unwrap();
+    let mut rb_msg = rb_auth.clone();
+    rb_msg.extend_from_slice(&Sha256::digest(&rb_cd));
+    let rb_sig = es_pair.sign(&rng, &rb_msg).unwrap();
+    let (st_rb, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/auth/webauthn/stepup/finish",
+        vec![
+            ("cookie", &cookie),
+            ("x-wot-csrf", &csrf),
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "challenge_id": sb["challenge_id"],
+                "raw_id": B64U.encode(cred_id),
+                "client_data_json": B64U.encode(&rb_cd),
+                "authenticator_data": B64U.encode(&rb_auth),
+                "signature": B64U.encode(rb_sig.as_ref()),
+                "action": action,
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st_rb, StatusCode::UNAUTHORIZED);
+    assert!(state.webauthn.is_cred_revoked_locally(&cred_sha));
+    assert_eq!(
+        upstream.webauthn_creds.lock().unwrap()[&cred_sha]["revoked"],
+        json!(true)
+    );
+    assert_eq!(upstream.webauthn_revoke_audits.lock().unwrap().len(), 1);
+    let audits = state.webauthn.audit_events();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].cred_id_sha256, cred_sha);
+    assert_eq!(audits[0].stored_sign_count, 5);
+    assert_eq!(audits[0].presented_sign_count, 4);
+    assert!(audits[0].upstream_revoked);
+
+    // Subsequent login with signCount = 99 MUST STILL fail 401 because credential was revoked!
+    let (_, _, lb_body) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/auth/webauthn/login/begin",
+        vec![
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from_static(b"{}"),
+    )
+    .await;
+    let lb: Value = serde_json::from_slice(&lb_body).unwrap();
+    let hi_auth = build_assert_auth_data("wot.example.com", 0x05, 99);
+    let hi_cd = serde_json::to_vec(&json!({
+        "type": "webauthn.get",
+        "challenge": lb["challenge"],
+        "origin": "https://wot.example.com",
+    }))
+    .unwrap();
+    let mut hi_msg = hi_auth.clone();
+    hi_msg.extend_from_slice(&Sha256::digest(&hi_cd));
+    let hi_sig = es_pair.sign(&rng, &hi_msg).unwrap();
+    let (st_hi, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/auth/webauthn/login/finish",
+        vec![
+            ("origin", "https://wot.example.com"),
+            ("content-type", "application/json"),
+        ],
+        Bytes::from(
+            serde_json::to_vec(&json!({
+                "challenge_id": lb["challenge_id"],
+                "raw_id": B64U.encode(cred_id),
+                "client_data_json": B64U.encode(&hi_cd),
+                "authenticator_data": B64U.encode(&hi_auth),
+                "signature": B64U.encode(hi_sig.as_ref()),
+            }))
+            .unwrap(),
+        ),
+    )
+    .await;
+    assert_eq!(st_hi, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn session_lru_cap_idle_timeout_and_allow_anonymous_read_enforced() {
+    let mut raw_cfg = cfg_allow_synced();
+    raw_cfg.auth.max_sessions_per_user = 2;
+    raw_cfg.auth.session_ttl_secs = 10;
+    raw_cfg.auth.session_idle_secs = 1;
+    raw_cfg.auth.allow_anonymous_read = true;
+    raw_cfg.rate_limit.auth_rpm_per_ip = 100;
+    let upstream = Arc::new(MockUpstream::new(b"public-readme".to_vec(), "README.md"));
+    let state = Arc::new(WebGatewayState::new(
+        raw_cfg.validate().unwrap(),
+        upstream.clone(),
+        None,
+    ));
+
+    // 1. Anonymous read succeeds on read-only /api/v1/rpc, /api/v1/batch, and /api/v1/blobs,
+    //    while anonymous mutating /api/v1/rpc is strictly rejected with 401!
+    let (st_anon_read, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/rpc",
+        vec![("content-type", "application/json")],
+        Bytes::from_static(
+            br#"{"v":1,"op":"stat","args":{"repo":"demo","path":"README.md","at":"main@tip"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st_anon_read, StatusCode::OK);
+
+    let (st_anon_mut, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::POST,
+        "/api/v1/rpc",
+        vec![("content-type", "application/json")],
+        Bytes::from_static(
+            br#"{"v":1,"op":"thread_create","args":{"repo":"demo","title":"hack"}}"#,
+        ),
+    )
+    .await;
+    assert_eq!(st_anon_mut, StatusCode::UNAUTHORIZED);
+
+    // 2. Mint 3 sessions for `alice` when `max_sessions_per_user = 2`: oldest session 1 is evicted!
+    let mut minted_cookies = Vec::new();
+    for idx in 1..=3 {
+        let (st, hdrs, _) = send_via_local_server(
+            Arc::clone(&state),
+            Method::POST,
+            "/api/v1/auth/cli/redeem",
+            vec![
+                ("origin", "https://wot.example.com"),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(format!(r#"{{"code":"wcode_valid_{idx}"}}"#)),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let raw_ck = hdrs.get(SET_COOKIE).unwrap().to_str().unwrap();
+        let pair = raw_ck.split(';').next().unwrap().to_owned();
+        minted_cookies.push(pair);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Session 1 was LRU-evicted -> 401; Session 3 is active -> 200!
+    let (st_s1, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::GET,
+        "/api/v1/auth/me",
+        vec![("cookie", &minted_cookies[0])],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_s1, StatusCode::UNAUTHORIZED);
+
+    let (st_s3, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::GET,
+        "/api/v1/auth/me",
+        vec![("cookie", &minted_cookies[2])],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_s3, StatusCode::OK);
+
+    // 3. Idle timeout (`session_idle_secs = 1`) expires inactive Session 3!
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (st_idle, _, _) = send_via_local_server(
+        Arc::clone(&state),
+        Method::GET,
+        "/api/v1/auth/me",
+        vec![("cookie", &minted_cookies[2])],
+        Bytes::new(),
+    )
+    .await;
+    assert_eq!(st_idle, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn streaming_chunked_upload_spools_multi_mib_without_ram_buffering_and_aborts_oversize_early() {
+    use http_body_util::StreamBody;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let mut raw_cfg = cfg_allow_synced();
+    raw_cfg.media.max_attachment_bytes = 3 * 1024 * 1024;
+    let upstream = Arc::new(MockUpstream::new(vec![], "x"));
+    let state = Arc::new(WebGatewayState::new(
+        raw_cfg.validate().unwrap(),
+        upstream.clone(),
+        None,
+    ));
+    let tok = "wot_web_session_test_token";
+    let cookie = format!("__Host-wot_session={tok}");
+    let csrf = compute_csrf_token(tok);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st_srv = Arc::clone(&state);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                break;
+            };
+            let st_conn = Arc::clone(&st_srv);
+            tokio::spawn(async move {
+                let io = hyper_util::rt::TokioIo::new(stream);
+                let svc = hyper::service::service_fn(move |req| {
+                    dispatch_http_request(req, peer, Arc::clone(&st_conn))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    // 1. Stream 2.4 MiB PNG across 24 x 100 KiB chunked HTTP frames sequentially (no Content-Length header).
+    let total_chunks = 24usize;
+    let chunk_len = 100 * 1024usize;
+    let mut expected_hasher = blake3::Hasher::new();
+    let mut frames_to_send = Vec::with_capacity(total_chunks);
+    for i in 0..total_chunks {
+        let mut buf = vec![(i as u8).wrapping_add(0x30); chunk_len];
+        if i == 0 {
+            buf[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        }
+        expected_hasher.update(&buf);
+        frames_to_send.push(Bytes::from(buf));
+    }
+    let expected_oid = format!("blake3:{}", expected_hasher.finalize().to_hex());
+
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<http_body::Frame<Bytes>, std::convert::Infallible>>(2);
+    tokio::spawn(async move {
+        for chunk in frames_to_send {
+            if tx.send(Ok(http_body::Frame::data(chunk))).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/uploads?repo=demo&filename=streamed.png")
+        .header(HOST, "wot.example.com")
+        .header(ORIGIN, "https://wot.example.com")
+        .header(COOKIE, &cookie)
+        .header("x-wot-csrf", &csrf)
+        .header(CONTENT_TYPE, "application/octet-stream")
+        .body(StreamBody::new(ReceiverStream::new(rx)))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let up_json: Value = serde_json::from_slice(&resp_bytes).unwrap();
+    assert_eq!(up_json["byte_len"], (total_chunks * chunk_len) as u64);
+    assert_eq!(up_json["blob_id"], expected_oid);
 }

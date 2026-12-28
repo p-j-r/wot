@@ -150,6 +150,7 @@ declare module "vscode" {
     readonly isDirty: boolean;
     getText(range?: Range): string;
     lineAt(line: number): { readonly text: string; readonly range: Range };
+    save?(): Thenable<boolean>;
   }
 
   export interface TextEditorDecorationType extends Disposable {
@@ -283,6 +284,11 @@ declare module "vscode" {
       message: string,
       ...items: string[]
     ): Thenable<string | undefined>;
+    export function showInputBox(options?: {
+      prompt?: string;
+      placeHolder?: string;
+      value?: string;
+    }): Thenable<string | undefined>;
     export function showTextDocument(
       docOrUri: TextDocument | Uri
     ): Thenable<TextEditor>;
@@ -342,6 +348,7 @@ declare var process: {
   readonly platform: string;
   readonly env: Record<string, string | undefined>;
   cwd(): string;
+  getuid?(): number;
 };
 
 declare function require(id: string): unknown;
@@ -372,11 +379,20 @@ declare module "node:net" {
 }
 
 declare module "node:fs" {
+  export interface StatsLike {
+    isSymbolicLink(): boolean;
+    isDirectory(): boolean;
+    isFile(): boolean;
+  }
   export function existsSync(path: string): boolean;
   export function readFileSync(path: string, encoding: "utf8"): string;
+  export function lstatSync(path: string): StatsLike;
+  export function realpathSync(path: string): string;
   const fsDefault: {
     existsSync: typeof existsSync;
     readFileSync: typeof readFileSync;
+    lstatSync: typeof lstatSync;
+    realpathSync: typeof realpathSync;
   };
   export default fsDefault;
 }
@@ -423,9 +439,11 @@ declare module "node:path" {
 
 declare module "node:os" {
   export function homedir(): string;
-  export function userInfo(): { username: string };
+  export function tmpdir(): string;
+  export function userInfo(): { username: string; uid?: number };
   const osDefault: {
     homedir: typeof homedir;
+    tmpdir: typeof tmpdir;
     userInfo: typeof userInfo;
   };
   export default osDefault;

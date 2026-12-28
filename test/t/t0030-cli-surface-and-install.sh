@@ -34,7 +34,8 @@ test_expect_success PYTHON3 'wot schema works outside any workspace and filters 
       and data[\"hci_invariants\"][\"colocated_git_dir\"] is False
       and any(c[\"name\"] == \"st\" and c[\"safe_for_agents\"] is True for c in data[\"commands\"])
       and any(c[\"name\"] == \"admin\" and c[\"safe_for_agents\"] is False for c in data[\"commands\"])
-      and any(c[\"name\"] == \"purge\" and c[\"requires_owner_session\"] is True and c[\"canonical\"] == \"wot admin purge\" for c in data[\"commands\"])
+      and any(c[\"name\"] == \"admin\" and c[\"requires_owner_session\"] is True and c[\"canonical\"] == \"wot admin\" for c in data[\"commands\"])
+      and any(c[\"name\"] == \"purge\" and c[\"requires_owner_session\"] is True and c[\"canonical\"] == \"wot admin purge\" for c in data[\"legacy_admin_aliases\"])
       and any(c[\"name\"] == \"schema\" for c in data[\"commands\"])
       and any(c[\"name\"] == \"guide\" for c in data[\"commands\"])
     " &&
@@ -42,7 +43,8 @@ test_expect_success PYTHON3 'wot schema works outside any workspace and filters 
 
     wot schema --category admin-owner >"$TRASH_DIRECTORY/schema_admin.json" &&
     test_json_check "$TRASH_DIRECTORY/schema_admin.json" "
-      len(data[\"commands\"]) >= 7
+      len(data[\"commands\"]) >= 1
+      and len(data[\"legacy_admin_aliases\"]) == 7
       and all(c[\"category\"] == \"admin-owner\" for c in data[\"commands\"])
     " &&
 
@@ -75,7 +77,7 @@ test_expect_success PYTHON3 'wot schema and wot guide inside a --plain workspace
       and data[\"workspace\"][\"mode\"] == \"plain\"
       and isinstance(data[\"safe_commands\"], list)
       and isinstance(data[\"restricted_commands\"], list)
-      and \"purge\" in data[\"restricted_commands\"]
+      and \"admin\" in data[\"restricted_commands\"]
     " &&
     test_assert_clean_wot_language "$TRASH_DIRECTORY/guide_agent.json" &&
     wot guide --topic from-git --json >"$TRASH_DIRECTORY/guide_from_git.json" &&

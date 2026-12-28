@@ -82,7 +82,14 @@ allow_insecure_http = false
 allow_private_endpoints = false
 
 [web.upstream]
+# Local Unix socket (or Windows Named Pipe, e.g. `\\.\pipe\wotd-api`) to `wotd`.
+# Mutually exclusive with `wotd_tls_addr` below.
 wotd_unix_socket = "/var/run/wotd/api.sock"
+# Remote TLS 1.3 upstream to `wotd` requires `brain_ed25519_pubkey` AND a paired
+# mTLS machine client certificate + private key (`mtls_client_cert_path` / `mtls_client_key_path`).
 # wotd_tls_addr = "127.0.0.1:9443"
 brain_ed25519_pubkey = ""
-# engine_read_sock = "/var/run/wotd/engine-read.sock"
+# mtls_client_cert_path = "/etc/wotd/web-machine.crt"
+# mtls_client_key_path = "/etc/wotd/web-machine.key"
+# Local `wot-engine --read-sock` endpoint matching `wot_port:default_read_sock_path/1` (`<data_dir>/wot-engine-read.sock`).
+engine_read_sock = "/var/lib/wotd/wot-engine-read.sock"

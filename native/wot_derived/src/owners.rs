@@ -132,6 +132,171 @@ pub fn parse_owners_toml(toml_str: &str) -> Result<OwnersRule, DerivedError> {
 
 // ── `.wot/config.toml` Configuration Parsing ──────────────────────────────────
 
+/// Canonical built-in default scratch directories ignored unless listed in `keep_ignored`.
+pub const DEFAULT_SCRATCH_PATHS: &[&str] = &["target/", "node_modules/", ".venv/", "dist/"];
+
+/// Return [`DEFAULT_SCRATCH_PATHS`] as an owned `Vec<String>`.
+#[must_use]
+pub fn default_scratch_paths() -> Vec<String> {
+    DEFAULT_SCRATCH_PATHS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+/// Merge built-in [`DEFAULT_SCRATCH_PATHS`] with extra repository/workstation scratch patterns,
+/// preserving order and deduplicating entries.
+#[must_use]
+pub fn effective_scratch_paths<'a>(extra: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut out = default_scratch_paths();
+    for pat in extra {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+/// Validated `[checks].landing_mode` execution policy (§10, §22.1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LandingMode {
+    /// Speculative parallel merge-train batching (default).
+    #[default]
+    Train,
+    /// Land on approval and run checks post-submit on `main`.
+    PostSubmit,
+    /// Serial single-change pre-submit gating without speculative batching.
+    Direct,
+    /// Alias for serial single-change pre-submit gating.
+    Serial,
+}
+
+impl LandingMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Train => "train",
+            Self::PostSubmit => "post_submit",
+            Self::Direct => "direct",
+            Self::Serial => "serial",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> Result<Self, DerivedError> {
+        match raw.trim() {
+            "train" => Ok(Self::Train),
+            "post_submit" => Ok(Self::PostSubmit),
+            "direct" => Ok(Self::Direct),
+            "serial" => Ok(Self::Serial),
+            other => Err(DerivedError::ConfigParse(format!(
+                "invalid `checks.landing_mode` value `{other}`, expected `train`, `post_submit`, `direct`, or `serial`"
+            ))),
+        }
+    }
+}
+
+/// Parse a human-readable or integer byte budget (`"16GiB"`, `"50GB"`, `"512MiB"`, `"1048576"`)
+/// from `[workspace].disk_budget` into exact bytes.
+pub fn parse_disk_budget_bytes(raw: &str) -> Result<u64, DerivedError> {
+    let cleaned = raw.trim().replace('_', "");
+    if cleaned.is_empty() {
+        return Err(DerivedError::ConfigParse(
+            "`workspace.disk_budget` must not be empty".to_owned(),
+        ));
+    }
+    let split_idx = cleaned
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(cleaned.len());
+    if split_idx == 0 {
+        return Err(DerivedError::ConfigParse(format!(
+            "invalid `workspace.disk_budget` `{raw}`: expected positive integer with optional unit (B, KiB/KB, MiB/MB, GiB/GB, TiB/TB)"
+        )));
+    }
+    let num: u64 = cleaned[..split_idx].parse().map_err(|e| {
+        DerivedError::ConfigParse(format!("invalid `workspace.disk_budget` `{raw}`: {e}"))
+    })?;
+    if num == 0 {
+        return Err(DerivedError::ConfigParse(
+            "`workspace.disk_budget` must be greater than zero".to_owned(),
+        ));
+    }
+    let unit = cleaned[split_idx..].trim().to_ascii_lowercase();
+    let mult: u64 = match unit.as_str() {
+        "" | "b" => 1,
+        "k" | "kb" => 1_000,
+        "kib" => 1_024,
+        "m" | "mb" => 1_000_000,
+        "mib" => 1_024 * 1_024,
+        "g" | "gb" => 1_000_000_000,
+        "gib" => 1_024 * 1_024 * 1_024,
+        "t" | "tb" => 1_000_000_000_000,
+        "tib" => 1_024_u64.pow(4),
+        _ => {
+            return Err(DerivedError::ConfigParse(format!(
+                "invalid `workspace.disk_budget` unit `{}` in `{raw}`",
+                cleaned[split_idx..].trim()
+            )));
+        }
+    };
+    num.checked_mul(mult).ok_or_else(|| {
+        DerivedError::ConfigParse(format!("`workspace.disk_budget` `{raw}` overflows u64"))
+    })
+}
+
+/// Validate a `[workspace].warm_seed` command/target hint string.
+pub fn validate_warm_seed(raw: &str) -> Result<String, DerivedError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DerivedError::ConfigParse(
+            "`workspace.warm_seed` must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(DerivedError::ConfigParse(
+            "`workspace.warm_seed` must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate a `[checks].registry_allowlist` host or `http(s)://` origin entry.
+pub fn validate_registry_allowlist_entry(raw: &str) -> Result<String, DerivedError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DerivedError::ConfigParse(
+            "`checks.registry_allowlist` entries must not be empty".to_owned(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(DerivedError::ConfigParse(format!(
+            "invalid `checks.registry_allowlist` entry `{raw}`: must not contain whitespace or control characters"
+        )));
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if trimmed.contains("://") {
+        return Err(DerivedError::ConfigParse(format!(
+            "invalid `checks.registry_allowlist` scheme in `{raw}`: expected hostname or http(s):// URL"
+        )));
+    } else {
+        trimmed
+    };
+    let authority = host_part.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err(DerivedError::ConfigParse(format!(
+            "invalid `checks.registry_allowlist` entry `{raw}`: missing registry host"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// `[workspace]` settings from `.wot/config.toml` (§22.1).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceSection {
@@ -142,6 +307,22 @@ pub struct WorkspaceSection {
     pub warm_seed: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_budget: Option<String>,
+}
+
+impl WorkspaceSection {
+    /// Parse `self.disk_budget` (if configured) into bytes.
+    pub fn disk_budget_bytes(&self) -> Result<Option<u64>, DerivedError> {
+        self.disk_budget
+            .as_deref()
+            .map(parse_disk_budget_bytes)
+            .transpose()
+    }
+
+    /// Return built-in [`DEFAULT_SCRATCH_PATHS`] merged with `self.scratch_paths`.
+    #[must_use]
+    pub fn effective_scratch_paths(&self) -> Vec<String> {
+        effective_scratch_paths(self.scratch_paths.iter().map(String::as_str))
+    }
 }
 
 /// `[access]` settings from `.wot/config.toml` (§9.1, §22.1).
@@ -167,6 +348,13 @@ impl Default for AccessSection {
 pub struct ChecksSection {
     pub landing_mode: String,
     pub registry_allowlist: Vec<String>,
+}
+
+impl ChecksSection {
+    /// Return the validated [`LandingMode`] for `self.landing_mode`.
+    pub fn parsed_landing_mode(&self) -> Result<LandingMode, DerivedError> {
+        LandingMode::parse_str(&self.landing_mode)
+    }
 }
 
 impl Default for ChecksSection {
@@ -237,18 +425,20 @@ impl RepoConfig {
                 let s = v.as_str().ok_or_else(|| {
                     DerivedError::ConfigParse("`workspace.warm_seed` must be a string".to_owned())
                 })?;
-                cfg.workspace.warm_seed = Some(s.to_owned());
+                cfg.workspace.warm_seed = Some(validate_warm_seed(s)?);
             }
             if let Some(v) = ws_tbl.get("disk_budget") {
-                cfg.workspace.disk_budget = Some(match v {
-                    toml::Value::String(s) => s.clone(),
+                let raw_budget = match v {
+                    toml::Value::String(s) => s.trim().to_owned(),
                     toml::Value::Integer(n) => n.to_string(),
                     other => {
                         return Err(DerivedError::ConfigParse(format!(
                             "`workspace.disk_budget` must be string or integer, got {other}"
                         )));
                     }
-                });
+                };
+                let _ = parse_disk_budget_bytes(&raw_budget)?;
+                cfg.workspace.disk_budget = Some(raw_budget);
             }
         }
 
@@ -284,11 +474,16 @@ impl RepoConfig {
                 let s = v.as_str().ok_or_else(|| {
                     DerivedError::ConfigParse("`checks.landing_mode` must be a string".to_owned())
                 })?;
-                cfg.checks.landing_mode = s.to_owned();
+                let mode = LandingMode::parse_str(s)?;
+                cfg.checks.landing_mode = mode.as_str().to_owned();
             }
             if let Some(v) = chk_tbl.get("registry_allowlist") {
-                cfg.checks.registry_allowlist =
-                    extract_string_array(v, "checks.registry_allowlist")?;
+                let raw_entries = extract_string_array(v, "checks.registry_allowlist")?;
+                let mut validated = Vec::with_capacity(raw_entries.len());
+                for entry in &raw_entries {
+                    validated.push(validate_registry_allowlist_entry(entry)?);
+                }
+                cfg.checks.registry_allowlist = validated;
             }
         }
 
@@ -693,37 +888,39 @@ impl OwnersMap {
     }
 }
 
-/// Build the §20.1 `kind = 5, subkey = "o"` key for `OwnersMap`.
+/// Build the legacy §20.1 `kind = 5, subkey = "o"` key for `OwnersMap` (retained for legacy
+/// on-disk read fallback and purge scrubbing; new snapshots unify onto `kind = 8 / 0x05`).
 #[must_use]
 pub fn owners_map_key(repo: &str) -> Vec<u8> {
     derived_key(repo, DERIVED_KIND_OWNERS, b"o")
 }
 
-/// Load persisted `OwnersMap` for `repo` from `KvPartition::Derived` (`kind = 5, subkey = "o"`).
+/// Load persisted `OwnersMap` for `repo` from unified `kind = 8` (`PkgOwnersSnapshot`), falling
+/// back to legacy `kind = 5, subkey = "o"` rows if present on disk.
 pub fn read_owners_map(
     store: &dyn StoreBackend,
     repo: &str,
 ) -> Result<Option<OwnersMap>, DerivedError> {
+    if let Some(snap) = crate::code_graph::read_latest_pkg_owners_snapshot(store, repo)? {
+        return Ok(Some(snap.owners_map));
+    }
     match store.kv_get(KvPartition::Derived, &owners_map_key(repo))? {
         Some(bytes) => Ok(Some(OwnersMap::from_cbor_bytes(&bytes)?)),
         None => Ok(None),
     }
 }
 
-/// Recompute and stage `OwnersMap` for `(repo, root_tree_id)` into `batch`.
+/// Recompute and stage `OwnersMap` for `(repo, root_tree_id)` into `batch` via unified
+/// `kind = 8` (`PkgOwnersSnapshot`, `0x05` + `0x08`) without writing legacy `kind = 5` rows.
 pub fn stage_owners_map(
     store: &dyn StoreBackend,
     batch: &mut WriteBatch,
     repo: &str,
     root_tree_id: &ObjectId,
 ) -> Result<OwnersMap, DerivedError> {
-    let map = OwnersMap::build_from_tree(store, root_tree_id)?;
-    batch.put(
-        KvPartition::Derived,
-        owners_map_key(repo),
-        map.to_cbor_bytes()?,
-    );
-    Ok(map)
+    let snap =
+        crate::code_graph::stage_pkg_owners_snapshot_strict(store, batch, repo, root_tree_id)?;
+    Ok(snap.owners_map)
 }
 
 /// True if `path` is an `OWNERS` or `.wot/config.toml` file whose change

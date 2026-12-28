@@ -65,12 +65,12 @@ test_expect_success PYTHON3 'Bug 1, Bug 2, Features 1/2/4/5/6/7: start->edit->st
     test_grep "b.txt" "$LOG_DIR/st2.out" &&
     wot undo --dry-run >"$LOG_DIR/undo_dry.out" &&
     test_grep "dry-run" "$LOG_DIR/undo_dry.out" &&
-    test_grep "would_mutate: false" "$LOG_DIR/undo_dry.out" &&
+    test_grep "would_mutate: true" "$LOG_DIR/undo_dry.out" &&
     test_path_is_file "b.txt" &&
     wot undo >"$LOG_DIR/undo1.out" &&
     test_path_is_missing "b.txt" &&
     wot redo --dry-run >"$LOG_DIR/redo_dry.out" &&
-    test_grep "would_mutate: false" "$LOG_DIR/redo_dry.out" &&
+    test_grep "would_mutate: true" "$LOG_DIR/redo_dry.out" &&
     wot redo >"$LOG_DIR/redo1.out" &&
     test_path_is_file "b.txt" &&
     wot history >"$LOG_DIR/hist.out" &&
@@ -86,7 +86,7 @@ test_expect_success PYTHON3 'Bug 1, Bug 2, Features 1/2/4/5/6/7: start->edit->st
     test_grep "Run: wot recover " "$LOG_DIR/rec_list.out" &&
     REC_REV=$(python3 -c "import sys; print(next(l.split()[0] for l in open(sys.argv[1]) if l.startswith(\"  \")))" "$LOG_DIR/rec_list.out") &&
     wot recover "$REC_REV" --dry-run >"$LOG_DIR/rec_dry.out" &&
-    test_grep "would_mutate: false" "$LOG_DIR/rec_dry.out" &&
+    test_grep "would_mutate: true" "$LOG_DIR/rec_dry.out" &&
     wot recover "$REC_REV" >"$LOG_DIR/rec_apply.out" &&
     # Overview & graph DAG + consistent -r/--rev flags
     wot >"$LOG_DIR/overview.out" &&

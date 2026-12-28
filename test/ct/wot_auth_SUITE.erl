@@ -34,7 +34,8 @@
     t_day1_web_auth_and_events_bridge/1,
     t_forge_agent_grants_and_escalation_guards/1,
     t_webauthn_gateway_passkey_stepup_and_revocation/1,
-    t_git_mirror_roots_allowlist_and_live_export/1
+    t_git_mirror_roots_allowlist_and_live_export/1,
+    t_sshsig_sha512_multi_dir_approve_and_mtls_web_gateway/1
 ]).
 
 suite() ->
@@ -57,7 +58,8 @@ all() ->
         t_day1_web_auth_and_events_bridge,
         t_forge_agent_grants_and_escalation_guards,
         t_webauthn_gateway_passkey_stepup_and_revocation,
-        t_git_mirror_roots_allowlist_and_live_export
+        t_git_mirror_roots_allowlist_and_live_export,
+        t_sshsig_sha512_multi_dir_approve_and_mtls_web_gateway
     ].
 
 init_per_suite(Config) ->
@@ -1133,31 +1135,67 @@ t_webauthn_gateway_passkey_stepup_and_revocation(Config) ->
                 {ok, _} = wot_api_srv:dispatch(GatewayCtx, <<"webauthn_cred_update_sign_count">>, #{
                     <<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false
                 }, <<>>),
-                %% Monotonic rollback fails.
-                ?assertEqual(
-                    {error, unauthenticated},
-                    wot_api_srv:dispatch(GatewayCtx, <<"webauthn_cred_update_sign_count">>, #{
-                        <<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false
-                    }, <<>>)
-                ),
 
                 {ok, MintData} = wot_api_srv:dispatch(GatewayCtx, <<"webauthn_session_mint">>, #{
                     <<"cred_id_sha256">> => CredShaHex, <<"hw_flags">> => 5, <<"action_note">> => <<"passkey">>
                 }, <<>>),
                 WaTok = maps:get(<<"session_token">>, MintData),
                 ?assertMatch(<<"wot_web_", _/binary>>, WaTok),
+                %% `verify_live_ctx/1` accepts WebAuthn sessions whose `login_key_fp` is in `webauthn_creds`!
+                {ok, WaCtx} = wot_auth:authenticate_token(WaTok, web),
+                {ok, #{<<"user">> := #{<<"user_id">> := <<"alice">>}}} =
+                    wot_api_srv:dispatch(WaCtx, <<"auth_me">>, #{}, <<>>),
 
-                %% JIT step-up upgrades `CliWebTok` so `check_owner_action` now passes!
+                %% Step-up rejects missing UV (`hw_flags = 1`) or synced passkey (`BE = 1`, `hw_flags = 13`)
+                ?assertEqual(
+                    {error, hardware_key_required},
+                    wot_api_srv:dispatch(WebCtxPut, <<"webauthn_stepup_record">>, #{
+                        <<"hw_flags">> => 1, <<"action_digest">> => <<"sha256:test">>
+                    }, <<>>)
+                ),
+                ?assertEqual(
+                    {error, hardware_key_required},
+                    wot_api_srv:dispatch(WebCtxPut, <<"webauthn_stepup_record">>, #{
+                        <<"hw_flags">> => 13, <<"action_digest">> => <<"sha256:test">>
+                    }, <<>>)
+                ),
+
+                %% Single-use `action_digest`-bound JIT step-up
                 {ok, _} = wot_api_srv:dispatch(WebCtxPut, <<"webauthn_stepup_record">>, #{
                     <<"hw_flags">> => 5, <<"action_digest">> => <<"sha256:test">>
                 }, <<>>),
                 {ok, WebCtx2} = wot_auth:authenticate_token(CliWebTok, web),
-                ?assertEqual(ok, wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)),
+                %% Mismatched action_digest is refused without burning the recorded step-up
+                ?assertEqual(
+                    {error, hardware_key_required},
+                    wot_auth:check_owner_action(WebCtx2#{action_digest => <<"sha256:wrong">>}, <<"hw_repo">>, root, purge)
+                ),
+                %% Matching action_digest succeeds ONCE, then replay is refused!
+                ?assertEqual(
+                    ok,
+                    wot_auth:check_owner_action(WebCtx2#{action_digest => <<"sha256:test">>}, <<"hw_repo">>, root, purge)
+                ),
+                ?assertEqual(
+                    {error, hardware_key_required},
+                    wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)
+                ),
 
-                %% Revoking the passkey immediately invalidates `WaTok` via `webauthn_cred_active`!
-                {ok, #{<<"revoked">> := true}} = wot_api_srv:dispatch(WebCtx2, <<"webauthn_cred_revoke">>, #{
-                    <<"cred_id_sha256">> => CredShaHex
-                }, <<>>),
+                %% Monotonic signCount rollback fails, locks/revokes the credential, logs audit, and invalidates `WaTok`!
+                ?assertEqual(
+                    {error, unauthenticated},
+                    wot_api_srv:dispatch(GatewayCtx, <<"webauthn_cred_update_sign_count">>, #{
+                        <<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false
+                    }, <<>>)
+                ),
+                {ok, #{<<"revoked">> := true}} =
+                    wot_api_srv:dispatch(GatewayCtx, <<"webauthn_cred_get">>, #{
+                        <<"cred_id_sha256">> => CredShaHex
+                    }, <<>>),
+                {ok, AuditEvents} = wot_audit:read_events(),
+                ?assert(lists:any(
+                    fun(E) -> maps:get(<<"kind">>, E, <<>>) =:= <<"webauthn_sign_count_rollback">> end,
+                    AuditEvents
+                )),
                 ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WaTok, web));
             _ ->
                 {ok, UnixSock} = wot_ct_helpers:unix_connect(UnixPath),
@@ -1184,13 +1222,6 @@ t_webauthn_gateway_passkey_stepup_and_revocation(Config) ->
                         <<"op">> => <<"webauthn_cred_update_sign_count">>,
                         <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
                     }, <<>>),
-                    %% Monotonic rollback fails.
-                    [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
-                        wot_ct_helpers:wire_call(UnixSock, #{
-                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-rb">>,
-                            <<"op">> => <<"webauthn_cred_update_sign_count">>,
-                            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
-                        }, <<>>),
 
                     [{#{<<"ok">> := true, <<"data">> := MintData}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
                         <<"v">> => 1, <<"req_id">> => <<"ux-wa-mint">>,
@@ -1199,23 +1230,69 @@ t_webauthn_gateway_passkey_stepup_and_revocation(Config) ->
                     }, <<>>),
                     WaTok = maps:get(<<"session_token">>, MintData),
                     ?assertMatch(<<"wot_web_", _/binary>>, WaTok),
+                    %% WebAuthn session works over wire (`verify_live_ctx/1` checks `webauthn_creds`, not `user.login_key_fps`)!
+                    [{#{<<"ok">> := true, <<"data">> := #{<<"user">> := #{<<"user_id">> := <<"alice">>}}}, <<>>}] =
+                        wot_ct_helpers:wire_call(UnixSock, #{
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-me">>,
+                            <<"op">> => <<"auth_me">>, <<"token">> => WaTok, <<"channel">> => <<"web">>
+                        }, <<>>),
+                    {ok, WaCtx} = wot_auth:authenticate_token(WaTok, web),
+                    {ok, #{<<"user">> := #{<<"user_id">> := <<"alice">>}}} =
+                        wot_api_srv:dispatch(WaCtx, <<"auth_me">>, #{}, <<>>),
 
-                    %% JIT step-up upgrades `CliWebTok` so `check_owner_action` now passes!
+                    %% Step-up rejects UV=0 (`hw_flags = 1`) and BE=1 (`hw_flags = 13`)
+                    [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"hardware_key_required">>}}, <<>>}] =
+                        wot_ct_helpers:wire_call(UnixSock, #{
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-step-nouv">>,
+                            <<"op">> => <<"webauthn_stepup_record">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+                            <<"args">> => #{<<"hw_flags">> => 1, <<"action_digest">> => <<"sha256:test">>}
+                        }, <<>>),
+                    [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"hardware_key_required">>}}, <<>>}] =
+                        wot_ct_helpers:wire_call(UnixSock, #{
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-step-be1">>,
+                            <<"op">> => <<"webauthn_stepup_record">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+                            <<"args">> => #{<<"hw_flags">> => 13, <<"action_digest">> => <<"sha256:test">>}
+                        }, <<>>),
+
+                    %% Single-use `action_digest`-bound JIT step-up!
                     [{#{<<"ok">> := true}, <<>>}] = wot_ct_helpers:wire_call(UnixSock, #{
                         <<"v">> => 1, <<"req_id">> => <<"ux-wa-step">>,
                         <<"op">> => <<"webauthn_stepup_record">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
                         <<"args">> => #{<<"hw_flags">> => 5, <<"action_digest">> => <<"sha256:test">>}
                     }, <<>>),
                     {ok, WebCtx2} = wot_auth:authenticate_token(CliWebTok, web),
-                    ?assertEqual(ok, wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)),
+                    ?assertEqual(
+                        {error, hardware_key_required},
+                        wot_auth:check_owner_action(WebCtx2#{action_digest => <<"sha256:other">>}, <<"hw_repo">>, root, purge)
+                    ),
+                    ?assertEqual(
+                        ok,
+                        wot_auth:check_owner_action(WebCtx2#{action_digest => <<"sha256:test">>}, <<"hw_repo">>, root, purge)
+                    ),
+                    %% Replay immediately fails (`hardware_key_required`)
+                    ?assertEqual(
+                        {error, hardware_key_required},
+                        wot_auth:check_owner_action(WebCtx2, <<"hw_repo">>, root, purge)
+                    ),
 
-                    %% Revoking the passkey immediately invalidates `WaTok` via `webauthn_cred_active`!
+                    %% Monotonic signCount rollback fails, revokes credential, writes audit record, and invalidates `WaTok`!
+                    [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+                        wot_ct_helpers:wire_call(UnixSock, #{
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-rb">>,
+                            <<"op">> => <<"webauthn_cred_update_sign_count">>,
+                            <<"args">> => #{<<"cred_id_sha256">> => CredShaHex, <<"sign_count">> => 2, <<"backup_state">> => false}
+                        }, <<>>),
                     [{#{<<"ok">> := true, <<"data">> := #{<<"revoked">> := true}}, <<>>}] =
                         wot_ct_helpers:wire_call(UnixSock, #{
-                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-rev">>,
-                            <<"op">> => <<"webauthn_cred_revoke">>, <<"token">> => CliWebTok, <<"channel">> => <<"web">>,
+                            <<"v">> => 1, <<"req_id">> => <<"ux-wa-get-rev">>,
+                            <<"op">> => <<"webauthn_cred_get">>,
                             <<"args">> => #{<<"cred_id_sha256">> => CredShaHex}
                         }, <<>>),
+                    {ok, AuditEvents} = wot_audit:read_events(),
+                    ?assert(lists:any(
+                        fun(E) -> maps:get(<<"kind">>, E, <<>>) =:= <<"webauthn_sign_count_rollback">> end,
+                        AuditEvents
+                    )),
                     ?assertEqual({error, unauthenticated}, wot_auth:authenticate_token(WaTok, web))
                 after
                     wot_ct_helpers:transport_close(UnixSock)
@@ -1373,7 +1450,7 @@ run_wot_git_export_dry_run(LooseStoreDir, Repo, GitTargetDir, RevId) ->
         Path -> Path
     end,
     _ = run_exec_stdout(GitExe, ["init", "--bare", to_list(GitTargetDir)]),
-    WotGitExe = filename:absname(to_list(wot_port:git_bin())),
+    WotGitExe = wot_git_test_bin(),
     Out = run_exec_stdout(WotGitExe, [
         "export",
         "--store", to_list(LooseStoreDir),
@@ -1384,6 +1461,22 @@ run_wot_git_export_dry_run(LooseStoreDir, Repo, GitTargetDir, RevId) ->
     ]),
     Decoded = json:decode(string:trim(Out)),
     maps:get(<<"tip_git_oid">>, Decoded).
+
+wot_git_test_bin() ->
+    Exe = case os:type() of
+        {win32, nt} -> "wot-git.exe";
+        _ -> "wot-git"
+    end,
+    case code:priv_dir(wot_core) of
+        PrivDir when is_list(PrivDir) ->
+            Candidate = filename:join([PrivDir, "bin", Exe]),
+            case filelib:is_file(Candidate) of
+                true -> filename:absname(Candidate);
+                false -> filename:absname(filename:join(["apps", "wot_core", "priv", "bin", Exe]))
+            end;
+        _ ->
+            filename:absname(filename:join(["apps", "wot_core", "priv", "bin", Exe]))
+    end.
 
 run_exec_stdout(ExecPath, Args) ->
     Port = open_port(
@@ -1409,3 +1502,191 @@ to_list(V) when is_list(V) ->
     V;
 to_list(V) when is_binary(V) ->
     unicode:characters_to_list(V).
+
+t_sshsig_sha512_multi_dir_approve_and_mtls_web_gateway(Config) ->
+    Env = proplists:get_value(env, Config),
+    TlsPort = maps:get(tls_port, Env),
+
+    %% 1. OpenSSH default `sha512` SSHSIG login verification (`ssh-ed25519` & `sk-ssh-ed25519@openssh.com`)
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    AliceOpenSsh = wot_ct_helpers:openssh_ed25519_pubkey(AlicePub),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, AliceOpenSsh),
+
+    {ok, #{<<"challenge_id">> := ChalId1}} = wot_auth:auth_challenge(<<"alice">>, AliceOpenSsh),
+    {ok, Msg1} = wot_auth:challenge_signing_bytes(ChalId1),
+    Sha512Sig1 = sign_ed25519_sshsig_sha512(<<"wot-login-v1">>, Msg1, AlicePub, AlicePriv),
+    {ok, #{<<"session_token">> := AliceTok}} = wot_auth:auth_verify(ChalId1, AliceOpenSsh, Sha512Sig1),
+    {ok, AliceCtx} = wot_auth:authenticate_token(AliceTok),
+
+    {SkPub, SkPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    SkApp = <<"ssh:wot">>,
+    SkOpenSsh = local_openssh_sk_ed25519_pubkey(SkPub, SkApp),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"sk_sha512_user">>, <<"SK">>, <<"sk@wot.local">>, SkOpenSsh),
+    {ok, #{<<"challenge_id">> := ChalId2}} = wot_auth:auth_challenge(<<"sk_sha512_user">>, SkOpenSsh),
+    {ok, Msg2} = wot_auth:challenge_signing_bytes(ChalId2),
+    Sha512SkSig = sign_sk_sshsig_sha512(<<"wot-login-v1">>, Msg2, SkPub, SkPriv, SkApp, 5, 1),
+    {ok, #{<<"session_token">> := SkTok}} = wot_auth:auth_verify(ChalId2, SkOpenSsh, Sha512SkSig),
+    {ok, #{hw_flags := 5}} = wot_auth:authenticate_token(SkTok),
+
+    %% 2. Multi-directory `approve` requires ownership of ALL touched directories (`lists:all`)
+    {BobPub, BobPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"bob">>, <<"Bob">>, <<"bob@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(BobPub)),
+    {ok, _, _, BobCtx} = wot_ct_helpers:login_user_ed25519(<<"bob">>, BobPub, BobPriv),
+
+    {CarolPub, CarolPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:user_add(AliceCtx, <<"carol">>, <<"Carol">>, <<"carol@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(CarolPub)),
+    {ok, _, _, CarolCtx} = wot_ct_helpers:login_user_ed25519(<<"carol">>, CarolPub, CarolPriv),
+
+    Repo = <<"multi_dir_approve_repo">>,
+    RootOwners = <<"owners = [\"alice\"]\n">>,
+    DirAOwners = <<"inherit = false\nowners = [\"bob\"]\n">>,
+    DirBOwners1 = <<"inherit = false\nowners = [\"carol\"]\n">>,
+    {ok, #{<<"change_id">> := SeedCid1, <<"rev_id">> := SeedRev1}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"OWNERS">>, RootOwners, <<"root owners">>),
+    {ok, #{<<"rev_id">> := SeedRev2}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, SeedCid1, undefined, <<"dir_a/OWNERS">>, DirAOwners, <<"dir_a owners">>),
+    {ok, #{<<"rev_id">> := SeedRev3}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, SeedCid1, undefined, <<"dir_b/OWNERS">>, DirBOwners1, <<"dir_b owners">>),
+    _ = SeedRev1,
+    _ = SeedRev2,
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => SeedCid1, <<"expected_change_rev">> => SeedRev3
+    }, <<>>),
+
+    %% Change authored by Carol touching BOTH `dir_a/x.txt` (owned by Bob) and `dir_b/y.txt` (owned by Carol)
+    {ok, #{<<"change_id">> := MultiCid, <<"rev_id">> := MultiRev1}} =
+        wot_ct_helpers:commit_file(CarolCtx, Repo, undefined, undefined, <<"dir_a/x.txt">>, <<"a\n">>, <<"multi-dir">>),
+    {ok, #{<<"rev_id">> := MultiRev2}} =
+        wot_ct_helpers:commit_file(CarolCtx, Repo, MultiCid, undefined, <<"dir_b/y.txt">>, <<"b\n">>, <<"multi-dir 2">>),
+    _ = MultiRev1,
+
+    %% Bob owns `dir_a` ONLY (not `dir_b`) -> `approve` MUST be refused with `acl_denied`!
+    ?assertEqual(
+        {error, acl_denied},
+        wot_api_srv:dispatch(BobCtx, <<"approve">>, #{
+            <<"repo">> => Repo,
+            <<"change_id">> => MultiCid,
+            <<"revision_id">> => MultiRev2,
+            <<"verdict">> => <<"approve">>
+        }, <<>>)
+    ),
+
+    %% Once Bob owns BOTH `dir_a` and `dir_b`, Bob's `approve` succeeds!
+    DirBOwnersBoth = <<"inherit = false\nowners = [\"bob\", \"carol\"]\n">>,
+    {ok, #{<<"change_id">> := UpdOwnersCid, <<"rev_id">> := UpdOwnersRev}} =
+        wot_ct_helpers:commit_file(CarolCtx, Repo, undefined, undefined, <<"dir_b/OWNERS">>, DirBOwnersBoth, <<"grant bob dir_b">>),
+    {ok, _} = wot_api_srv:dispatch(CarolCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => UpdOwnersCid, <<"expected_change_rev">> => UpdOwnersRev
+    }, <<>>),
+    {ok, #{<<"change_id">> := MultiCid} = ApproveRes} =
+        wot_api_srv:dispatch(BobCtx, <<"approve">>, #{
+            <<"repo">> => Repo,
+            <<"change_id">> => MultiCid,
+            <<"revision_id">> => MultiRev2,
+            <<"verdict">> => <<"approve">>
+        }, <<>>),
+    ApprovalSub = maps:get(<<"approval">>, ApproveRes, ApproveRes),
+    ?assertEqual([<<"dir_a">>, <<"dir_b">>], lists:sort(maps:get(<<"approved_dirs">>, ApprovalSub, []))),
+
+    %% 3. Remote TLS `:9443` paired `wot-web` mTLS machine client certificate gateway + revocation check
+    {WebMacPub, WebMacPriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:machine_pair(AliceCtx, <<"wot-web-edge-1">>, WebMacPub, [<<"host">>]),
+    WebClientCert = wot_ct_helpers:make_self_signed_cert(WebMacPub, WebMacPriv),
+    {ok, MtlsWebSock} = wot_ct_helpers:tls_connect(TlsPort, #{client_cert => WebClientCert}),
+    try
+        {ok, #{<<"code">> := WebLoginCode}} = wot_auth:mint_web_login_code(AliceCtx),
+        [{#{<<"ok">> := true, <<"data">> := #{<<"session_token">> := WebTok}}, <<>>}] =
+            wot_ct_helpers:wire_call(MtlsWebSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"mtls-redeem">>,
+                <<"op">> => <<"web_login_redeem">>,
+                <<"args">> => #{<<"code">> => WebLoginCode}
+            }, <<>>),
+        [{#{<<"ok">> := true, <<"data">> := #{<<"results">> := [#{<<"id">> := <<"b1">>, <<"ok">> := true}]}}, <<>>}] =
+            wot_ct_helpers:wire_call(MtlsWebSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"mtls-batch">>,
+                <<"op">> => <<"batch_read">>,
+                <<"token">> => WebTok,
+                <<"channel">> => <<"web">>,
+                <<"args">> => #{
+                    <<"ops">> => [
+                        #{<<"id">> => <<"b1">>, <<"method">> => <<"stat">>, <<"args">> => #{<<"repo">> => Repo, <<"path">> => <<"OWNERS">>, <<"at">> => <<"main@tip">>}}
+                    ]
+                }
+            }, <<>>),
+
+        %% Revoking the paired `wot-web` machine immediately blocks `channel => <<"web">>` on the existing TLS socket!
+        {ok, _} = wot_auth:machine_revoke(AliceCtx, <<"wot-web-edge-1">>),
+        [{#{<<"ok">> := false, <<"err">> := #{<<"code">> := <<"unauthenticated">>}}, <<>>}] =
+            wot_ct_helpers:wire_call(MtlsWebSock, #{
+                <<"v">> => 1, <<"req_id">> => <<"mtls-revoked">>,
+                <<"op">> => <<"auth_me">>,
+                <<"token">> => WebTok,
+                <<"channel">> => <<"web">>
+            }, <<>>)
+    after
+        wot_ct_helpers:transport_close(MtlsWebSock)
+    end,
+    ok.
+
+ssh_str(B) ->
+    <<(byte_size(B)):32/big, B/binary>>.
+
+local_openssh_sk_ed25519_pubkey(Pub32, App) ->
+    Alg = <<"sk-ssh-ed25519@openssh.com">>,
+    Blob = <<(ssh_str(Alg))/binary, (ssh_str(Pub32))/binary, (ssh_str(App))/binary>>,
+    <<"sk-ssh-ed25519@openssh.com ", (base64:encode(Blob))/binary, " sk@wot.local">>.
+
+wot_auth_armor_sshsig(Raw) ->
+    B64 = base64:encode(Raw),
+    <<"-----BEGIN SSH SIGNATURE-----\n", B64/binary, "\n-----END SSH SIGNATURE-----\n">>.
+
+sign_ed25519_sshsig_sha512(Ns, Msg, Pub32, Priv32) ->
+    Alg = <<"ssh-ed25519">>,
+    PubBlob = <<(ssh_str(Alg))/binary, (ssh_str(Pub32))/binary>>,
+    MsgHash = crypto:hash(sha512, Msg),
+    ToSign = <<
+        "SSHSIG",
+        (ssh_str(Ns))/binary,
+        (ssh_str(<<>>))/binary,
+        (ssh_str(<<"sha512">>))/binary,
+        (ssh_str(MsgHash))/binary
+    >>,
+    RawSig = crypto:sign(eddsa, none, ToSign, [Priv32, ed25519]),
+    SigBlob = <<(ssh_str(Alg))/binary, (ssh_str(RawSig))/binary>>,
+    Wire = <<
+        "SSHSIG",
+        1:32/big,
+        (ssh_str(PubBlob))/binary,
+        (ssh_str(Ns))/binary,
+        (ssh_str(<<>>))/binary,
+        (ssh_str(<<"sha512">>))/binary,
+        (ssh_str(SigBlob))/binary
+    >>,
+    wot_auth_armor_sshsig(Wire).
+
+sign_sk_sshsig_sha512(Ns, Msg, Pub32, Priv32, App, Flags, Counter) ->
+    Alg = <<"sk-ssh-ed25519@openssh.com">>,
+    PubBlob = <<(ssh_str(Alg))/binary, (ssh_str(Pub32))/binary, (ssh_str(App))/binary>>,
+    MsgHash = crypto:hash(sha512, Msg),
+    InnerSigned = <<
+        "SSHSIG",
+        (ssh_str(Ns))/binary,
+        (ssh_str(<<>>))/binary,
+        (ssh_str(<<"sha512">>))/binary,
+        (ssh_str(MsgHash))/binary
+    >>,
+    AppHash = crypto:hash(sha256, App),
+    ChallengeHash = crypto:hash(sha256, InnerSigned),
+    SkSigned = <<AppHash:32/binary, Flags:8, Counter:32/big, ChallengeHash:32/binary>>,
+    RawSig = crypto:sign(eddsa, none, SkSigned, [Priv32, ed25519]),
+    SigBlob = <<(ssh_str(Alg))/binary, (ssh_str(RawSig))/binary, Flags:8, Counter:32/big>>,
+    Wire = <<
+        "SSHSIG",
+        1:32/big,
+        (ssh_str(PubBlob))/binary,
+        (ssh_str(Ns))/binary,
+        (ssh_str(<<>>))/binary,
+        (ssh_str(<<"sha512">>))/binary,
+        (ssh_str(SigBlob))/binary
+    >>,
+    wot_auth_armor_sshsig(Wire).

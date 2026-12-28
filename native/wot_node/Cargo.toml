@@ -14,8 +14,10 @@ name = "wot-sandbox-exec"
 path = "src/bin/wot_sandbox_exec.rs"
 
 [dependencies]
+wot_derived.workspace = true
 wot_proto.workspace = true
 wot_model.workspace = true
+wot_merge.workspace = true
 wot_store.workspace = true
 wot_cache_mount.workspace = true
 bao-tree.workspace = true

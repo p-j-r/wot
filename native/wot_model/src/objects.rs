@@ -23,14 +23,14 @@ macro_rules! impl_u8_enum {
     (
         $(#[$meta:meta])*
         pub enum $name:ident {
-            $($variant:ident = $val:expr),+ $(,)?
+            $($(#[$vmeta:meta])* $variant:ident = $val:expr),+ $(,)?
         }
     ) => {
-        $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        $(#[$meta])*
         #[repr(u8)]
         pub enum $name {
-            $($variant = $val),+
+            $($(#[$vmeta])* $variant = $val),+
         }
 
         impl $name {
@@ -109,9 +109,16 @@ impl_u8_enum! {
 
 impl_u8_enum! {
     /// Review verdict (`0..=2`, §19.1).
+    ///
+    /// Serializes canonically as `snake_case` matching `wot_proto::WireVerdict`, while accepting
+    /// legacy `PascalCase` and `"request-changes"` aliases on deserialization.
+    #[serde(rename_all = "snake_case")]
     pub enum Verdict {
+        #[serde(alias = "Approve")]
         Approve = 0,
+        #[serde(alias = "Reject")]
         Reject = 1,
+        #[serde(alias = "RequestChanges", alias = "request-changes")]
         RequestChanges = 2,
     }
 }
@@ -2609,5 +2616,28 @@ mod tests {
 
         base.declared_outputs = vec![".WOT-WS/evil".to_owned()];
         assert!(base.validate().is_err());
+    }
+
+    #[test]
+    fn verdict_serde_matches_wire_verdict_snake_case_and_accepts_pascal_aliases() {
+        assert_eq!(serde_json::to_string(&Verdict::Approve).unwrap(), "\"approve\"");
+        assert_eq!(serde_json::to_string(&Verdict::Reject).unwrap(), "\"reject\"");
+        assert_eq!(
+            serde_json::to_string(&Verdict::RequestChanges).unwrap(),
+            "\"request_changes\""
+        );
+
+        for (raw, expected) in [
+            ("\"approve\"", Verdict::Approve),
+            ("\"Approve\"", Verdict::Approve),
+            ("\"reject\"", Verdict::Reject),
+            ("\"Reject\"", Verdict::Reject),
+            ("\"request_changes\"", Verdict::RequestChanges),
+            ("\"RequestChanges\"", Verdict::RequestChanges),
+            ("\"request-changes\"", Verdict::RequestChanges),
+        ] {
+            let parsed: Verdict = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, expected);
+        }
     }
 }

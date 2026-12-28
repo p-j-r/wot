@@ -946,6 +946,16 @@ fn verify_purge_epochs(
                 }
             }
         }
+        let _ = r.take_opt(2);
+        if let Err(e) = r.finish() {
+            report.emit(
+                opts,
+                VerifyCheckId::PurgeTombstoneMismatch,
+                None,
+                Some("purge_epochs".into()),
+                format!("epoch_tomb has unexpected trailing CBOR keys: {e}"),
+            );
+        }
     }
     report.purged_tombstones = tomb_count.max(purged_ids.len());
     Ok(())
@@ -1460,6 +1470,7 @@ fn decode_ref_head(val: &[u8]) -> Result<ParsedRefHead, StoreError> {
         }
         _ => return Err(schema_err("ref_head.log_tip not bytes")),
     };
+    r.finish().map_err(schema_err)?;
     Ok(ParsedRefHead { head, seq, log_tip })
 }
 
@@ -1489,7 +1500,7 @@ fn decode_ref_log_row(seq: u64, val: &[u8]) -> Result<ParsedRefLog, StoreError> 
             _ => Err(schema_err("expected tstr")),
         }
     };
-    Ok(ParsedRefLog {
+    let parsed = ParsedRefLog {
         seq,
         prev_sha256: Sha256Id::from_bytes(arr32(take_req(&mut r, 0)?)?),
         who: text(take_req(&mut r, 1)?)?,
@@ -1498,7 +1509,9 @@ fn decode_ref_log_row(seq: u64, val: &[u8]) -> Result<ParsedRefLog, StoreError> 
         old_rev: ObjectId(arr32(take_req(&mut r, 4)?)?),
         new_rev: ObjectId(arr32(take_req(&mut r, 5)?)?),
         entry_sha256: Sha256Id::from_bytes(arr32(take_req(&mut r, 6)?)?),
-    })
+    };
+    r.finish().map_err(schema_err)?;
+    Ok(parsed)
 }
 
 fn verify_refs_and_collect_roots(

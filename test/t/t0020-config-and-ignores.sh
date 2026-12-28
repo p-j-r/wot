@@ -129,80 +129,8 @@ EOF
     test_json_check "$TRASH_DIRECTORY/owners_st.json" "any(e[\"path\"] == \"OWNERS\" for e in data[\"files\"])" &&
     test_json_check "$TRASH_DIRECTORY/owners_st.json" "any(e[\"path\"] == \"sub/OWNERS\" for e in data[\"files\"])" &&
 
-    python3 - .wot-ws/local_store "$TRASH_DIRECTORY/owners_st.json" <<\PYEOF &&
-import json, struct, subprocess, sys
-
-store_dir, st_path = sys.argv[1], sys.argv[2]
-st = json.load(open(st_path, "r", encoding="utf-8"))
-cid = st["current_change_id"]
-
-def encode_frame(obj):
-    jb = json.dumps(obj).encode("utf-8")
-    return struct.pack(">II", 4 + len(jb), len(jb)) + jb
-
-def read_all_replies(buf):
-    out = []
-    pos = 0
-    while pos + 8 <= len(buf):
-        flen, jlen = struct.unpack(">II", buf[pos:pos + 8])
-        pos += 8
-        out.append(json.loads(buf[pos:pos + jlen].decode("utf-8")))
-        pos += flen - 4
-    return out
-
-session_ctx = json.dumps({
-    "principal_kind": "User",
-    "user_id": "alice",
-    "user_name": "Alice Author",
-    "user_email": "alice@example.com",
-    "via": [],
-    "grant": {
-        "repos": "All",
-        "ro_prefixes": [""],
-        "rw_prefixes": [""],
-        "deny_prefixes": [],
-        "cli_allow": None,
-        "allow_owners_approval": True,
-    },
-    "expires_ns": 4000000000000000000,
-    "revoked": False,
-    "login_key_fp": [0] * 32,
-    "login_ns": 1,
-    "hw_flags": 0,
-})
-
-frames = b"".join([
-    encode_frame({
-        "v": 1,
-        "req_id": "land-1",
-        "op": "api_call",
-        "method": "land",
-        "caller_principal": session_ctx,
-        "args": {"repo": "ownersrepo", "change_id": cid},
-    }),
-    encode_frame({
-        "v": 1,
-        "req_id": "derive-1",
-        "op": "derive_step",
-        "repo": "ownersrepo",
-        "main_seq": 2,
-    }),
-])
-
-proc = subprocess.Popen(
-    ["wot-engine", "--store", store_dir],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-)
-stdout, stderr = proc.communicate(frames, timeout=15)
-assert proc.returncode == 0, f"wot-engine failed ({proc.returncode}): {stderr.decode()}"
-replies = read_all_replies(stdout)
-assert len(replies) == 2, f"expected 2 replies, got {replies}"
-assert replies[0]["ok"] is True, f"land failed: {replies[0]}"
-assert replies[1]["ok"] is True, f"derive_step failed: {replies[1]}"
-assert replies[1]["data"]["derived_seq"] == 2
-PYEOF
+    owners_cid="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"current_change_id\"])" "$TRASH_DIRECTORY/owners_st.json")" &&
+    test_engine_land_and_derive .wot-ws/local_store ownersrepo "$owners_cid" 2 &&
 
     wot verify --strict --full --json >"$TRASH_DIRECTORY/ov.json" &&
     test_json_check "$TRASH_DIRECTORY/ov.json" "data[\"ok\"] is True and data[\"error_count\"] == 0"

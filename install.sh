@@ -212,6 +212,14 @@ install_from_root() {
         install_atomic "$root_dir/completions/wot.fish" "$dest" 0644
       fi
     fi
+    if [ -f "$root_dir/completions/wot.ps1" ]; then
+      dest="$prefix/share/wot/completions/wot.ps1"
+      if [ "$dry_run" = "1" ]; then
+        log "[dry-run] Would install powershell completion -> $dest"
+      else
+        install_atomic "$root_dir/completions/wot.ps1" "$dest" 0644
+      fi
+    fi
   fi
 
   if [ "$install_manpages" = "1" ] && [ -d "$root_dir/man/man1" ]; then
@@ -230,6 +238,55 @@ install_from_root() {
         log "Installed $man_count manpage(s) to $prefix/share/man/man1"
       fi
     fi
+  fi
+
+  if [ -f "$root_dir/config/workstation.toml.example" ]; then
+    dest="$prefix/share/wot/workstation.toml.example"
+    if [ "$dry_run" = "1" ]; then
+      log "[dry-run] Would install config template -> $dest"
+    else
+      install_atomic "$root_dir/config/workstation.toml.example" "$dest" 0644
+    fi
+  fi
+}
+
+dry_run_from_archive() {
+  archive_path="$1"
+  prefix="$2"
+  install_completions="$3"
+  install_manpages="$4"
+
+  listing=$(tar -tzf "$archive_path") || die "Failed to inspect archive: $archive_path"
+  printf '%s\n' "$listing" | grep -Eq '(^|/)bin/wot$' || die "Could not find bin/wot inside $archive_path"
+  printf '%s\n' "$listing" | grep -Eq '(^|/)bin/wot-git-shim$' || die "Archive is missing bin/wot-git-shim"
+
+  log "[dry-run] Would install bin/wot -> $prefix/bin/wot"
+  log "[dry-run] Would install bin/wot-git-shim -> $prefix/bin/wot-git-shim"
+
+  if [ "$install_completions" = "1" ]; then
+    if printf '%s\n' "$listing" | grep -Eq '(^|/)completions/wot\.bash$'; then
+      log "[dry-run] Would install bash completion -> $prefix/share/bash-completion/completions/wot"
+    fi
+    if printf '%s\n' "$listing" | grep -Eq '(^|/)completions/_wot$'; then
+      log "[dry-run] Would install zsh completion -> $prefix/share/zsh/site-functions/_wot"
+    fi
+    if printf '%s\n' "$listing" | grep -Eq '(^|/)completions/wot\.fish$'; then
+      log "[dry-run] Would install fish completion -> $prefix/share/fish/vendor_completions.d/wot.fish"
+    fi
+    if printf '%s\n' "$listing" | grep -Eq '(^|/)completions/wot\.ps1$'; then
+      log "[dry-run] Would install powershell completion -> $prefix/share/wot/completions/wot.ps1"
+    fi
+  fi
+
+  if [ "$install_manpages" = "1" ]; then
+    man_count=$(printf '%s\n' "$listing" | grep -Ec '(^|/)man/man1/[^/]+\.1$' || true)
+    if [ "$man_count" -gt 0 ]; then
+      log "[dry-run] Would install $man_count manpage(s) -> $prefix/share/man/man1"
+    fi
+  fi
+
+  if printf '%s\n' "$listing" | grep -Eq '(^|/)config/workstation\.toml\.example$'; then
+    log "[dry-run] Would install config template -> $prefix/share/wot/workstation.toml.example"
   fi
 }
 
@@ -310,8 +367,6 @@ main() {
     fi
   fi
 
-  WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/wot-install.XXXXXX")
-
   if [ -n "$from_archive" ]; then
     [ -f "$from_archive" ] || die "Archive not found: $from_archive"
     if [ -f "${from_archive}.sha256" ]; then
@@ -319,11 +374,16 @@ main() {
     else
       warn "No ${from_archive}.sha256 found alongside local archive; skipping checksum verification."
     fi
+    if [ "$dry_run" = "1" ]; then
+      dry_run_from_archive "$from_archive" "$prefix" "$install_completions" "$install_manpages"
+      exit 0
+    fi
+    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/wot-install.XXXXXX")
     extract_dir="$WORK_DIR/extract"
     mkdir -p "$extract_dir"
     tar -xzf "$from_archive" -C "$extract_dir"
     root_dir=$(find_archive_root "$extract_dir") || die "Could not find bin/wot inside $from_archive"
-    install_from_root "$root_dir" "$prefix" "$install_completions" "$install_manpages" "$dry_run"
+    install_from_root "$root_dir" "$prefix" "$install_completions" "$install_manpages" 0
   else
     target=$(detect_target)
     if [ -z "$version" ]; then
@@ -362,9 +422,11 @@ main() {
       else
         log "[dry-run] Manpages:    skipped (--no-manpages)"
       fi
+      log "[dry-run] Config:      $prefix/share/wot/workstation.toml.example"
       exit 0
     fi
 
+    WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/wot-install.XXXXXX")
     archive_file="$WORK_DIR/$archive_name"
     sha_file="$WORK_DIR/${archive_name}.sha256"
     log "Downloading $archive_url"

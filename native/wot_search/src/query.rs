@@ -317,13 +317,9 @@ fn caller_can_read<A: AclEvaluator + ?Sized, P: SearchPrincipal + ?Sized>(
 // ── Path Filter (`paths?`) ──────────────────────────────────────────────────
 
 struct CompiledPathFilter {
-    matchers: Vec<PathMatcher>,
-}
-
-enum PathMatcher {
-    All,
-    Prefix(String),
-    Glob(Regex),
+    match_all: bool,
+    prefixes: Vec<String>,
+    globset: Option<globset::GlobSet>,
 }
 
 impl CompiledPathFilter {
@@ -331,69 +327,62 @@ impl CompiledPathFilter {
         let Some(pats) = patterns else {
             return Ok(None);
         };
-        let mut matchers = Vec::with_capacity(pats.len());
+        let mut match_all = false;
+        let mut prefixes = Vec::new();
+        let mut glob_builder = globset::GlobSetBuilder::new();
+        let mut has_globs = false;
         for pat in pats {
             let trimmed = pat.trim_matches('/');
             if trimmed.is_empty() {
-                matchers.push(PathMatcher::All);
+                match_all = true;
             } else if trimmed.contains(['*', '?', '[', '{']) {
-                let re_str = glob_to_regex(trimmed);
-                let re = Regex::new(&re_str).map_err(|e| SearchError::InvalidRegex {
-                    pattern: pat.clone(),
-                    err: e.to_string(),
-                })?;
-                matchers.push(PathMatcher::Glob(re));
+                let g = globset::GlobBuilder::new(trimmed)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|e| SearchError::InvalidRegex {
+                        pattern: pat.clone(),
+                        err: e.to_string(),
+                    })?;
+                glob_builder.add(g);
+                has_globs = true;
             } else {
-                matchers.push(PathMatcher::Prefix(trimmed.to_owned()));
+                prefixes.push(trimmed.to_owned());
             }
         }
-        Ok(Some(Self { matchers }))
+        let globset = if has_globs {
+            Some(
+                glob_builder
+                    .build()
+                    .map_err(|e| SearchError::InvalidRegex {
+                        pattern: pats.join(","),
+                        err: e.to_string(),
+                    })?,
+            )
+        } else {
+            None
+        };
+        Ok(Some(Self {
+            match_all,
+            prefixes,
+            globset,
+        }))
     }
 
     fn matches(&self, path: &str) -> bool {
-        let norm = path.trim_matches('/');
-        self.matchers.iter().any(|m| match m {
-            PathMatcher::All => true,
-            PathMatcher::Prefix(p) => acl_prefix_matches(p, norm),
-            PathMatcher::Glob(re) => re.is_match(norm),
-        })
-    }
-}
-
-fn glob_to_regex(glob: &str) -> String {
-    let mut out = String::from("^");
-    let chars: Vec<char> = glob.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '*' if i + 1 < chars.len() && chars[i + 1] == '*' => {
-                i += 2;
-                if i < chars.len() && chars[i] == '/' {
-                    i += 1;
-                    out.push_str("(?:.*/)?");
-                } else {
-                    out.push_str(".*");
-                }
-            }
-            '*' => {
-                i += 1;
-                out.push_str("[^/]*");
-            }
-            '?' => {
-                i += 1;
-                out.push_str("[^/]");
-            }
-            c => {
-                i += 1;
-                if ".+()|[]{}^$\\".contains(c) {
-                    out.push('\\');
-                }
-                out.push(c);
-            }
+        if self.match_all {
+            return true;
         }
+        let norm = path.trim_matches('/');
+        if self.prefixes.iter().any(|p| acl_prefix_matches(p, norm)) {
+            return true;
+        }
+        if let Some(ref gs) = self.globset
+            && gs.is_match(norm)
+        {
+            return true;
+        }
+        false
     }
-    out.push('$');
-    out
 }
 
 // ── `MainSeq` & `AtSelector` Store Resolution ───────────────────────────────
@@ -416,24 +405,18 @@ pub fn default_ref_shard(repo: &str, ref_name: &str) -> u8 {
 /// Build a §20.1 `main_seq` key (`shard_u8 | repo_len_u16_be | repo | main_seq_u64_be`).
 #[must_use]
 pub fn encode_main_seq_key(shard: u8, repo: &str, main_seq: u64) -> Vec<u8> {
-    let rb = repo.as_bytes();
-    let rlen = u16::try_from(rb.len()).expect("repo len fits in u16");
-    let mut key = Vec::with_capacity(1 + 2 + rb.len() + 8);
-    key.push(shard & 63);
-    key.extend_from_slice(&rlen.to_be_bytes());
-    key.extend_from_slice(rb);
-    key.extend_from_slice(&main_seq.to_be_bytes());
-    key
+    wot_store::main_seq_key(shard & 63, repo, main_seq)
 }
 
 /// Encode a §20.1 72-byte `main_seq` value (`revision_bstr(32) | tree_bstr(32) | landed_ns_i64_be`).
 #[must_use]
 pub fn encode_main_seq_value(revision_id: &ObjectId, tree_id: &ObjectId, landed_ns: i64) -> [u8; 72] {
-    let mut val = [0u8; 72];
-    val[0..32].copy_from_slice(revision_id.as_bytes());
-    val[32..64].copy_from_slice(tree_id.as_bytes());
-    val[64..72].copy_from_slice(&landed_ns.to_be_bytes());
-    val
+    wot_store::MainSeqEntry {
+        revision: *revision_id,
+        tree: *tree_id,
+        landed_ns,
+    }
+    .encode()
 }
 
 /// Write a `main_seq` row into `KvPartition::MainSeq` (convenience helper for tests and callers).
@@ -445,29 +428,17 @@ pub fn put_main_seq_entry(
     tree_id: &ObjectId,
     landed_ns: i64,
 ) -> Result<(), SearchError> {
-    let shard = default_ref_shard(repo, "main");
-    let key = encode_main_seq_key(shard, repo, main_seq);
-    let val = encode_main_seq_value(revision_id, tree_id, landed_ns);
-    store.kv_put(KvPartition::MainSeq, &key, &val)?;
-    Ok(())
-}
-
-fn decode_main_seq_value(main_seq: u64, bytes: &[u8]) -> Result<MainSeqEntry, SearchError> {
-    if bytes.len() != 72 {
-        return Err(SearchError::CorruptIndex(format!(
-            "expected 72-byte main_seq value, got {}",
-            bytes.len()
-        )));
-    }
-    let revision_id = ObjectId::from_slice(&bytes[0..32]).expect("32 bytes");
-    let tree_id = ObjectId::from_slice(&bytes[32..64]).expect("32 bytes");
-    let landed_ns = i64::from_be_bytes(bytes[64..72].try_into().expect("8 bytes"));
-    Ok(MainSeqEntry {
+    wot_store::put_main_seq(
+        store,
+        repo,
         main_seq,
-        revision_id,
-        tree_id,
-        landed_ns,
-    })
+        &wot_store::MainSeqEntry {
+            revision: *revision_id,
+            tree: *tree_id,
+            landed_ns,
+        },
+    )?;
+    Ok(())
 }
 
 /// Look up `(repo, main_seq)` across any shard (`0..64`) in `KvPartition::MainSeq`.
@@ -476,35 +447,13 @@ pub fn lookup_main_seq(
     repo: &str,
     main_seq: u64,
 ) -> Result<Option<MainSeqEntry>, SearchError> {
-    let preferred = default_ref_shard(repo, "main");
-    if let Some(val) = store.kv_get(
-        KvPartition::MainSeq,
-        &encode_main_seq_key(preferred, repo, main_seq),
-    )? {
-        return Ok(Some(decode_main_seq_value(main_seq, &val)?));
-    }
-    for shard in 0..64u8 {
-        if shard == preferred {
-            continue;
-        }
-        if let Some(val) = store.kv_get(
-            KvPartition::MainSeq,
-            &encode_main_seq_key(shard, repo, main_seq),
-        )? {
-            return Ok(Some(decode_main_seq_value(main_seq, &val)?));
-        }
-    }
-    // Unsharded fallback (`repo_len_u16 | repo | main_seq_u64`)
-    let rb = repo.as_bytes();
-    let rlen = u16::try_from(rb.len()).expect("repo len fits in u16");
-    let mut unsharded = Vec::with_capacity(2 + rb.len() + 8);
-    unsharded.extend_from_slice(&rlen.to_be_bytes());
-    unsharded.extend_from_slice(rb);
-    unsharded.extend_from_slice(&main_seq.to_be_bytes());
-    if let Some(val) = store.kv_get(KvPartition::MainSeq, &unsharded)? {
-        return Ok(Some(decode_main_seq_value(main_seq, &val)?));
-    }
-    Ok(None)
+    let entry = wot_store::lookup_main_seq_entry(store, repo, main_seq)?;
+    Ok(entry.map(|e| MainSeqEntry {
+        main_seq,
+        revision_id: e.revision,
+        tree_id: e.tree,
+        landed_ns: e.landed_ns,
+    }))
 }
 
 /// List all landed `MainSeqEntry` items for `repo` across shards, ordered by `main_seq`.
@@ -512,22 +461,21 @@ fn scan_all_main_seqs(
     store: &dyn StoreBackend,
     repo: &str,
 ) -> Result<BTreeMap<u64, MainSeqEntry>, SearchError> {
-    let rb = repo.as_bytes();
-    let rlen = u16::try_from(rb.len()).expect("repo len fits in u16");
-    let mut out = BTreeMap::new();
-    for shard in 0..64u8 {
-        let mut prefix = Vec::with_capacity(1 + 2 + rb.len());
-        prefix.push(shard);
-        prefix.extend_from_slice(&rlen.to_be_bytes());
-        prefix.extend_from_slice(rb);
-        for (k, v) in store.kv_prefix_scan(KvPartition::MainSeq, &prefix)? {
-            if k.len() == prefix.len() + 8 && v.len() == 72 {
-                let seq = u64::from_be_bytes(k[prefix.len()..].try_into().expect("8 bytes"));
-                out.insert(seq, decode_main_seq_value(seq, &v)?);
-            }
-        }
-    }
-    Ok(out)
+    let rows = wot_store::scan_repo_main_seq_entries(store, repo)?;
+    Ok(rows
+        .into_iter()
+        .map(|(seq, e)| {
+            (
+                seq,
+                MainSeqEntry {
+                    main_seq: seq,
+                    revision_id: e.revision,
+                    tree_id: e.tree,
+                    landed_ns: e.landed_ns,
+                },
+            )
+        })
+        .collect())
 }
 
 fn load_revision_tree(

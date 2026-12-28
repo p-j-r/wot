@@ -548,7 +548,7 @@ async fn dry_run_makes_zero_mutations_across_move_fold_drop_and_sync() {
         true,
     )
     .unwrap();
-    assert!(!mv_rep.would_mutate);
+    assert!(mv_rep.would_mutate);
 
     let (_, fold_rep) = fold_change(
         &daemon,
@@ -559,16 +559,17 @@ async fn dry_run_makes_zero_mutations_across_move_fold_drop_and_sync() {
         true,
     )
     .unwrap();
-    assert!(!fold_rep.would_mutate);
+    assert!(fold_rep.would_mutate);
 
     let (_, drop_rep) = drop_change(&daemon, &alice, "ws-dry", &c2.to_k_to_z(), true).unwrap();
+    assert!(drop_rep.would_mutate);
     assert!(drop_rep.refs_to_update.len() == 1);
 
     let sync_preview = sync_workspace(&daemon, &alice, Some(brain.as_ref()), "tok", "ws-dry", true)
         .await
         .unwrap()
         .unwrap_err();
-    assert!(!sync_preview.would_mutate);
+    assert!(sync_preview.dry_run && sync_preview.would_mutate);
     assert!(sync_preview.refs_to_update.iter().any(|r| r.contains("main@1..main@2")));
 
     // Verify 0 mutations on both workstation local_store and brain store!
@@ -1037,7 +1038,7 @@ async fn bug1_and_features_1_2_undo_snapshot_dry_run_and_recover() {
     daemon.snapshot_working_copy("plain-ws", &alice).unwrap();
 
     let dry_u = preview_undo_workspace(&daemon, &alice, "plain-ws").unwrap();
-    assert!(!dry_u.would_mutate);
+    assert!(dry_u.dry_run && dry_u.would_mutate);
     assert!(dry_u.snapshot_op_required);
     assert!(ws_dir.join("b.txt").exists());
     assert_eq!(
@@ -1062,7 +1063,7 @@ async fn bug1_and_features_1_2_undo_snapshot_dry_run_and_recover() {
     fs::remove_file(ws_dir.join("conflict_edit.txt")).unwrap();
 
     let dry_r = preview_redo_workspace(&daemon, &alice, "plain-ws").unwrap();
-    assert!(!dry_r.would_mutate);
+    assert!(dry_r.dry_run && dry_r.would_mutate);
     let r1 = redo_workspace(&daemon, &alice, "plain-ws").unwrap();
     assert_eq!(r1.restored_change_id, Some(c2));
     let r2 = redo_workspace(&daemon, &alice, "plain-ws").unwrap();
@@ -1085,7 +1086,7 @@ async fn bug1_and_features_1_2_undo_snapshot_dry_run_and_recover() {
 
     let short_rev = snap_lost.rev_id.to_string()[..15].to_owned();
     let rec_dry = recover_revision(&daemon, &alice, "plain-ws", &short_rev, true).unwrap();
-    assert!(rec_dry.dry_run && !rec_dry.would_mutate);
+    assert!(rec_dry.dry_run && rec_dry.would_mutate && rec_dry.action == "recover");
     assert_eq!(fs::read(ws_dir.join("lost.txt")).unwrap(), b"overwritten v2\n");
 
     let rec_apply = recover_revision(&daemon, &alice, "plain-ws", &short_rev, false).unwrap();
@@ -1171,11 +1172,13 @@ fn root_diff_change_recover_dirty_dry_run_k_to_z_and_io_wire_codes() {
     let diff = diff_change(&daemon, &alice, "plain-root", None, None).unwrap();
     assert_eq!(diff.len(), 2, "parentless root change must show added entries");
 
-    // Parentless split --dry-run makes zero mutations in local_store.
+    // Parentless split --dry-run makes zero mutations in local_store and returns distinct IDs.
     let ids_before: BTreeSet<_> = daemon.local_store().list_ids().unwrap().into_iter().collect();
-    let (_, _, split_dry) =
+    let (split_first, split_rest, split_dry) =
         split_change(&daemon, &alice, "plain-root", None, &["alpha.txt".into()], true).unwrap();
-    assert!(!split_dry.would_mutate);
+    assert!(split_dry.would_mutate);
+    assert_ne!(split_first, split_rest, "split --dry-run must simulate distinct first/rest IDs");
+    assert_ne!(split_first.to_k_to_z(), split_rest.to_k_to_z());
     let ids_after: BTreeSet<_> = daemon.local_store().list_ids().unwrap().into_iter().collect();
     assert_eq!(ids_before, ids_after);
 
@@ -1186,13 +1189,19 @@ fn root_diff_change_recover_dirty_dry_run_k_to_z_and_io_wire_codes() {
     daemon.snapshot_working_copy("plain-root", &alice).unwrap();
     // Make `lost_cid` superseded by dropping it, then switch back to root_cid.
     drop_change(&daemon, &alice, "plain-root", &lost_cid.to_k_to_z(), false).unwrap();
+    // Dropped revision must appear in `recover_list` immediately after `drop_change`!
+    let cands_after_drop = recover_list(&daemon, &alice, "plain-root").unwrap();
+    assert!(
+        cands_after_drop.iter().any(|c| c.change_id == lost_cid),
+        "dropped change must appear in recover_list right after drop: {cands_after_drop:?}"
+    );
     switch_change(&daemon, &alice, "plain-root", &root_cid.to_k_to_z()).unwrap();
 
     // Write unsnapshotted dirty edit on disk right before `recover --dry-run`!
     fs::write(ws_dir.join("alpha.txt"), b"dirty uncommitted edit\n").unwrap();
     let rec_dry =
         recover_revision(&daemon, &alice, "plain-root", &lost_cid.to_k_to_z()[..8], true).unwrap();
-    assert!(rec_dry.dry_run && !rec_dry.would_mutate);
+    assert!(rec_dry.dry_run && rec_dry.would_mutate);
     assert!(
         rec_dry
             .applied_files
@@ -2102,6 +2111,26 @@ async fn daemon_ipc_api_call_binary_streaming_and_agent_grant_isolation() {
     assert!(!st_denied.reply.ok);
     assert_eq!(st_denied.reply.err.unwrap().code, WireErrorCode::GrantDenied);
 
+    let verify_ok = client
+        .call_with_payload(
+            WireOp::StoreVerify {
+                strict: false,
+                unreachable: false,
+                full: false,
+                roots: Vec::new(),
+                overrides: std::collections::BTreeMap::new(),
+            },
+            Vec::new(),
+            Some(agent_tok.to_owned()),
+        )
+        .await
+        .unwrap();
+    assert!(
+        verify_ok.reply.ok,
+        "read-only WireOp::StoreVerify must succeed for agent sessions: {:?}",
+        verify_ok.reply.err
+    );
+
     let _ = ChangeStatus::Open;
     srv.shutdown().await;
 }
@@ -2195,7 +2224,7 @@ async fn checkpoints_multi_session_non_destructive_gc_safe_and_purge_fail_closed
 
     // Dry-run restore does not alter disk.
     let dry = checkpoint_restore(&daemon, &alice, "ws-cp", "sess-a/turn-1", true).unwrap();
-    assert!(dry.dry_run);
+    assert!(dry.dry_run && dry.would_mutate && dry.action == "checkpoint_restore");
     assert!(dry.written.contains(&"src/a.txt".to_owned()));
     assert!(dry.deleted.contains(&"src/after.txt".to_owned()));
     assert_eq!(fs::read(ws_dir.join("src/a.txt")).unwrap(), b"turn2_b\n");
@@ -3864,4 +3893,249 @@ async fn bug2_sync_push_prunes_unchanged_tree_and_streams_large_file_over_tls() 
         .unwrap();
 
     tls_srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave2a_dry_run_envelopes_parent_child_fold_history_preview_and_scm_server() {
+    use wot_workstation::{
+        open_workspace_plain, preview_restore_workspace_history, scm_blame_at, scm_describe,
+        scm_revert_file,
+    };
+
+    let td = tempfile::tempdir().unwrap();
+    let cfg = test_ws_config(td.path());
+    let daemon = Arc::new(WorkstationDaemon::open(cfg.clone()).unwrap());
+    let alice = user_session("alice", "Alice");
+
+    let ws_dir = td.path().join("ws_w2a");
+    fs::create_dir_all(&ws_dir).unwrap();
+    let open_rep = open_workspace_plain(
+        &daemon,
+        &alice,
+        OpenWorkspaceRequest {
+            ws_id: "ws-w2a".into(),
+            repo: "repo-w2a".into(),
+            dir: ws_dir.clone(),
+            mode: OpenWorkspaceMode::LocalFull,
+            acl_deny_prefixes: Vec::new(),
+            scratch_paths: Vec::new(),
+            clone_policy: ClonePolicy::Auto,
+            symlink_mode: SymlinkMode::Native,
+        },
+    )
+    .await
+    .unwrap();
+    let base_cid = open_rep.current_change_id;
+    fs::write(ws_dir.join("base.txt"), b"line1\nline2\nline3\n").unwrap();
+    daemon.snapshot_working_copy("ws-w2a", &alice).unwrap();
+
+    // 1. Parent -> child fold preserves parent's `src_only.txt` without any local workaround!
+    let parent_cid = start_change(&daemon, &alice, "ws-w2a", None, "parent change").unwrap();
+    fs::write(ws_dir.join("src_only.txt"), b"preserved from parent\n").unwrap();
+    fs::write(ws_dir.join("two_a.txt"), b"a\n").unwrap();
+    fs::write(ws_dir.join("two_b.txt"), b"b\n").unwrap();
+    daemon.snapshot_working_copy("ws-w2a", &alice).unwrap();
+
+    // Flat JSON envelope on `split --dry-run` with distinct `first` and `rest` IDs.
+    let split_json = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::Split,
+        serde_json::json!({
+            "ws_id": "ws-w2a",
+            "paths": ["two_a.txt"],
+            "dry_run": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(split_json["dry_run"], serde_json::json!(true));
+    assert_eq!(split_json["action"], "split");
+    assert_eq!(split_json["would_mutate"], true);
+    assert!(split_json["summary"].is_string());
+    assert_ne!(split_json["first"], split_json["rest"]);
+    assert_ne!(split_json["first_prefix"], split_json["rest_prefix"]);
+
+    let child_cid = start_change(&daemon, &alice, "ws-w2a", None, "child change").unwrap();
+    fs::write(ws_dir.join("child_only.txt"), b"from child\n").unwrap();
+    daemon.snapshot_working_copy("ws-w2a", &alice).unwrap();
+
+    // Flat JSON envelopes on `fold --dry-run`, `move --dry-run`, `drop --dry-run`.
+    for (act, payload, expected_action) in [
+        (
+            WsCmdAction::Fold,
+            serde_json::json!({
+                "ws_id": "ws-w2a",
+                "from": parent_cid.to_k_to_z(),
+                "into": child_cid.to_k_to_z(),
+                "dry_run": true,
+            }),
+            "fold",
+        ),
+        (
+            WsCmdAction::Move,
+            serde_json::json!({
+                "ws_id": "ws-w2a",
+                "revset": child_cid.to_k_to_z(),
+                "onto": base_cid.to_k_to_z(),
+                "dry_run": true,
+            }),
+            "move",
+        ),
+        (
+            WsCmdAction::Drop,
+            serde_json::json!({
+                "ws_id": "ws-w2a",
+                "revset": child_cid.to_k_to_z(),
+                "dry_run": true,
+            }),
+            "drop",
+        ),
+    ] {
+        let val = handle_ws_cmd(&daemon, &alice, None, act, payload)
+            .await
+            .unwrap();
+        assert_eq!(val["dry_run"], serde_json::json!(true), "{expected_action}: {val}");
+        assert_eq!(val["action"], expected_action);
+        assert_eq!(val["would_mutate"], true);
+    }
+
+    // Live parent -> child fold preserves `src_only.txt` and `child_only.txt`!
+    fold_change(
+        &daemon,
+        &alice,
+        "ws-w2a",
+        &parent_cid.to_k_to_z(),
+        &child_cid.to_k_to_z(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("src_only.txt")).unwrap(),
+        "preserved from parent\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("child_only.txt")).unwrap(),
+        "from child\n"
+    );
+
+    // 2. `history --restore --dry-run` makes zero mutations and reports `would_mutate: true`.
+    let hist = list_history(daemon.local_store().as_ref(), "ws-w2a").unwrap();
+    assert!(hist.len() >= 2);
+    let target_op_id = hist[0].op_id.clone();
+    let preview_hist =
+        preview_restore_workspace_history(&daemon, &alice, "ws-w2a", &target_op_id).unwrap();
+    assert!(preview_hist.dry_run && preview_hist.would_mutate);
+    let hist_json = handle_ws_cmd(
+        &daemon,
+        &alice,
+        None,
+        WsCmdAction::History,
+        serde_json::json!({
+            "ws_id": "ws-w2a",
+            "restore": target_op_id,
+            "dry_run": true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(hist_json["dry_run"], serde_json::json!(true));
+    assert_eq!(hist_json["action"], "history_restore");
+    assert_eq!(hist_json["would_mutate"], true);
+    assert!(ws_dir.join("child_only.txt").exists());
+
+    // 3. ScmServer: `scm_describe`, `scm_blame_at` (prefix/summary/desc/ts/text + line range),
+    //    `scm_status` (`untracked` + `changed` excluding conflicts), `scm_revert_file`,
+    //    and raw `"op": "scm_describe"` frame over Unix IPC!
+    let desc_val = scm_describe(
+        daemon.as_ref(),
+        &alice,
+        None,
+        &serde_json::json!({
+            "workspace": ws_dir.to_string_lossy(),
+            "message": "IDE described change",
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(desc_val["description"], "IDE described change");
+
+    let blame_lines =
+        scm_blame_at(daemon.as_ref(), &alice, &ws_dir, "base.txt", None, Some(2), Some(3)).unwrap();
+    assert_eq!(blame_lines.len(), 2);
+    assert_eq!(blame_lines[0].line_no, 2);
+    assert_eq!(blame_lines[0].text, "line2");
+    assert!(!blame_lines[0].change_prefix.is_empty());
+    assert!(blame_lines[0].ts > 0);
+
+    let st_rep = scm_status(daemon.as_ref(), &alice, None, None, &ws_dir)
+        .await
+        .unwrap();
+    assert!(st_rep.untracked.is_empty());
+    for cf in &st_rep.changed {
+        assert!(
+            !st_rep.conflicts.contains(&cf.path),
+            "ScmStatusReport.changed must exclude conflicted paths"
+        );
+    }
+
+    // Modify `base.txt` on disk and revert whole file via `scm_revert_file`.
+    fs::write(ws_dir.join("base.txt"), b"MODIFIED\n").unwrap();
+    let rev_rep = scm_revert_file(daemon.as_ref(), &alice, &ws_dir, "base.txt").unwrap();
+    assert_eq!(rev_rep.action, "restored");
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("base.txt")).unwrap(),
+        "line1\nline2\nline3\n"
+    );
+
+    // Raw `"op": "scm_describe"` JSON frame over IPC Unix socket.
+    #[cfg(unix)]
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let ipc_srv = daemon.start_daemon_ipc(alice.clone(), None).await.unwrap();
+        let cookie_hex = fs::read_to_string(cfg.cookie_path()).unwrap().trim().to_owned();
+        let wot_workstation::ipc::IpcEndpoint::UnixSocket(sock_path) = cfg.daemon_endpoint() else {
+            panic!("expected UnixSocket endpoint on unix target");
+        };
+        let mut sock = tokio::net::UnixStream::connect(sock_path)
+            .await
+            .unwrap();
+        let limits = wot_proto::FrameLimits::default();
+        let raw_hdr = serde_json::json!({
+            "v": 1,
+            "req_id": "req-99",
+            "token": cookie_hex,
+            "op": "scm_describe",
+            "args": {
+                "workspace": ws_dir.to_string_lossy(),
+                "message": "described via raw scm.sock frame",
+            }
+        });
+        let encoded_frame = wot_proto::Frame::from_header(&raw_hdr, Vec::new(), limits)
+            .unwrap()
+            .encode(limits)
+            .unwrap();
+        sock.write_all(&encoded_frame).await.unwrap();
+        sock.flush().await.unwrap();
+
+        let mut buf = vec![0u8; 16 * 1024];
+        let mut filled = 0usize;
+        let reply_frame = loop {
+            let n = sock.read(&mut buf[filled..]).await.unwrap();
+            assert!(n > 0, "unexpected EOF waiting for scm_describe reply");
+            filled += n;
+            if let Some((f, _)) = wot_proto::try_decode_frame(&buf[..filled], limits).unwrap() {
+                break f;
+            }
+        };
+        let reply: serde_json::Value = reply_frame.header_as().unwrap();
+        assert_eq!(reply["ok"], true, "raw scm_describe reply: {reply}");
+        assert_eq!(
+            reply["data"]["description"],
+            "described via raw scm.sock frame"
+        );
+        drop(sock);
+        ipc_srv.shutdown().await;
+    }
 }

@@ -140,10 +140,10 @@ fn obj_idx_bao_idx_and_pack_formats_are_exact() {
             assert_eq!(&pf[o + 45..end], bytes.as_slice());
         }
 
-        // bao_idx only when raw_len >= 64 KiB
+        // bao_idx only when raw_len > 64 KiB (`wot_proto::needs_bao_outboard`)
         let bv = store.kv_get(KvPartition::BaoIdx, &bao_idx_key(id)).unwrap();
-        if bytes.len() >= 65_536 {
-            let bv = bv.expect("bao_idx row for >= 64 KiB");
+        if wot_proto::needs_bao_outboard(bytes.len() as u64) {
+            let bv = bv.expect("bao_idx row for > 64 KiB");
             assert_eq!(bv.len(), 20, "bao_idx value must be 20 B");
             let b = BaoIdxEntry::decode(&bv).unwrap();
             assert_eq!(b.seg_id, e.seg_id);
@@ -159,13 +159,9 @@ fn obj_idx_bao_idx_and_pack_formats_are_exact() {
                 &bf[bend..bend + 4],
                 &crc32c::crc32c(&bf[bo..bend]).to_be_bytes()
             );
-            if bytes.len() == 65_536 {
-                assert_eq!(ob_len, 0, "raw_len == 64 KiB has an empty outboard");
-            } else {
-                assert!(ob_len > 0);
-            }
+            assert!(ob_len > 0, "GBAO sidecar must never be an empty 0-tree");
         } else {
-            assert!(bv.is_none(), "no bao_idx row below 64 KiB");
+            assert!(bv.is_none(), "no bao_idx row at or below 64 KiB");
         }
         assert_eq!(&store.get_obj(id).unwrap(), *bytes);
     }
@@ -400,21 +396,22 @@ fn roundtrip_dedupe_and_bao_streaming() {
         Err(StoreError::HashMismatch { .. })
     ));
 
-    // get_obj_with_bao: outboard present iff raw_len >= 64 KiB; packets verify end to end
+    // get_obj_with_bao: outboard present iff raw_len > 64 KiB; packets verify end to end for all sizes
     for (id, data) in &ids {
         let o = store.get_obj_with_bao(id).unwrap();
         assert_eq!(&o.data, data);
-        assert_eq!(o.outboard.is_some(), data.len() >= 65_536);
-        if data.len() >= 65_536 {
-            let mut v = BaoStreamVerifier::new(*id, data.len() as u64);
-            let mut sink = Vec::new();
-            for g in 0..o.chunk_groups() {
-                let pkt = o.chunk_packet(g).unwrap();
-                v.push_chunk(&pkt, &mut sink).unwrap();
-            }
-            v.finish().unwrap();
-            assert_eq!(&sink, data);
+        assert_eq!(
+            o.outboard.is_some(),
+            wot_proto::needs_bao_outboard(data.len() as u64)
+        );
+        let mut v = BaoStreamVerifier::new(*id, data.len() as u64);
+        let mut sink = Vec::new();
+        for g in 0..o.chunk_groups() {
+            let pkt = o.chunk_packet(g).unwrap();
+            v.push_chunk(&pkt, &mut sink).unwrap();
         }
+        v.finish().unwrap();
+        assert_eq!(&sink, data);
     }
 
     // reopen (clean shutdown seals) and re-read
@@ -651,7 +648,7 @@ fn crash_with_lost_kv_rebuilds_obj_idx_and_bao_idx_from_packs() {
     let store = FjallPackStore::open_with(dir.path(), cfg).unwrap();
     for (id, d) in &all {
         assert_eq!(&store.get_obj(id).unwrap(), d);
-        if d.len() >= 65_536 {
+        if wot_proto::needs_bao_outboard(d.len() as u64) {
             let o = store.get_obj_with_bao(id).unwrap();
             assert!(o.outboard.is_some());
             let e = store.obj_meta(id).unwrap().unwrap();
@@ -663,6 +660,13 @@ fn crash_with_lost_kv_rebuilds_obj_idx_and_bao_idx_from_packs() {
                     .unwrap()
                     .len()
                     == 20
+            );
+        } else {
+            assert!(
+                store
+                    .kv_get(KvPartition::BaoIdx, &bao_idx_key(id))
+                    .unwrap()
+                    .is_none()
             );
         }
     }
@@ -879,7 +883,7 @@ fn compaction_enforces_output_equals_input_minus_swept_minus_purged() {
     for (id, d) in &objs {
         if expect_out.contains(id) {
             assert_eq!(&store.get_obj(id).unwrap(), d);
-            if d.len() >= 65_536 {
+            if wot_proto::needs_bao_outboard(d.len() as u64) {
                 let o = store.get_obj_with_bao(id).unwrap();
                 assert_eq!(&o.data, d);
             }
@@ -1136,4 +1140,124 @@ fn v030_store_upgrades_with_forge_and_media_protects_cas_attachments_from_gc_and
     )
     .unwrap();
     assert_eq!(ver.error_count, 0, "verify findings: {:?}", ver.findings);
+}
+
+#[test]
+fn bao_exact_65536_omits_gbao_sidecar_and_65537_emits_verified_sidecar() {
+    use wot_store::{VerifyOptions, verify_pack_store};
+    let dir = tempdir().unwrap();
+    let store = FjallPackStore::open(dir.path()).unwrap();
+
+    let base_overhead = wot_model::WotObject::Blob(wot_model::BlobObject::Inline(vec![0u8; 65_500]))
+        .to_cbor_bytes()
+        .unwrap()
+        .len()
+        - 65_500;
+    let exact_64k = wot_model::WotObject::Blob(wot_model::BlobObject::Inline(rand_bytes(
+        9101,
+        65_536 - base_overhead,
+    )))
+    .to_cbor_bytes()
+    .unwrap();
+    let over_64k = wot_model::WotObject::Blob(wot_model::BlobObject::Inline(rand_bytes(
+        9102,
+        65_537 - base_overhead,
+    )))
+    .to_cbor_bytes()
+    .unwrap();
+    assert_eq!(exact_64k.len(), 65_536);
+    assert_eq!(over_64k.len(), 65_537);
+
+    let id_64k = store.put_obj(&exact_64k).unwrap();
+    let id_over = store.put_obj(&over_64k).unwrap();
+
+    let meta_64k = store.obj_meta(&id_64k).unwrap().unwrap();
+    assert!(!meta_64k.has_bao(), "exact 65_536-byte object must NOT have GBAO sidecar");
+    assert!(
+        store
+            .kv_get(KvPartition::BaoIdx, &bao_idx_key(&id_64k))
+            .unwrap()
+            .is_none(),
+        "exact 65_536-byte object must NOT emit bao_idx entry"
+    );
+    let bao_64k = store.get_obj_with_bao(&id_64k).unwrap();
+    assert!(bao_64k.outboard.is_none());
+    assert_eq!(bao_64k.chunk_groups(), 1);
+    let pkt0 = bao_64k.chunk_packet(0).unwrap();
+    let mut verifier_64k = BaoStreamVerifier::new(id_64k, 65_536);
+    let mut out_64k = Vec::new();
+    verifier_64k.push_chunk(&pkt0, &mut out_64k).unwrap();
+    verifier_64k.finish().unwrap();
+    assert_eq!(out_64k, exact_64k);
+    assert!(matches!(
+        bao_64k.chunk_packet(1),
+        Err(wot_proto::bao::BaoError::ChunkOutOfRange {
+            chunk_idx: 1,
+            total_chunks: 1
+        })
+    ));
+
+    let meta_over = store.obj_meta(&id_over).unwrap().unwrap();
+    assert!(meta_over.has_bao(), "65_537-byte object MUST have GBAO sidecar");
+    assert!(
+        store
+            .kv_get(KvPartition::BaoIdx, &bao_idx_key(&id_over))
+            .unwrap()
+            .is_some(),
+        "65_537-byte object MUST emit bao_idx entry"
+    );
+    let bao_over = store.get_obj_with_bao(&id_over).unwrap();
+    assert!(bao_over.outboard.is_some());
+    assert_eq!(bao_over.chunk_groups(), 2);
+    let mut verifier_over = BaoStreamVerifier::new(id_over, 65_537);
+    let mut out_over = Vec::new();
+    for idx in 0..2 {
+        let pkt = bao_over.chunk_packet(idx).unwrap();
+        verifier_over.push_chunk(&pkt, &mut out_over).unwrap();
+    }
+    verifier_over.finish().unwrap();
+    assert_eq!(out_over, over_64k);
+
+    let rep = verify_pack_store(
+        &store,
+        &VerifyOptions {
+            strict: true,
+            full: true,
+            unreachable: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.error_count, 0, "verify findings: {:?}", rep.findings);
+
+    // Trailing unknown CBOR keys in RefHeads must be flagged by verify_pack_store (`IntMapReader::finish`).
+    let mut bad_head = wot_model::IntKeyMap::new();
+    bad_head.insert(0, wot_model::CborValue::bytes(id_64k.as_bytes().to_vec()));
+    bad_head.insert(1, wot_model::CborValue::uint(0));
+    bad_head.insert(2, wot_model::CborValue::bytes(vec![0u8; 32]));
+    bad_head.insert(99, wot_model::CborValue::uint(1));
+    store
+        .kv_put(
+            KvPartition::RefHeads,
+            &wot_store::fjall_kv::ref_heads_key(
+                wot_store::shard_for_ref("r", "main"),
+                "r",
+                "main",
+            ),
+            &bad_head.encode().unwrap(),
+        )
+        .unwrap();
+    let rep_bad = verify_pack_store(
+        &store,
+        &VerifyOptions {
+            strict: true,
+            unreachable: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        rep_bad.error_count > 0,
+        "RefHeads with trailing unknown CBOR keys must fail strict verification"
+    );
 }

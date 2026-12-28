@@ -30,8 +30,8 @@ use crate::backend::{BatchOp, KvEntry, KvPartition, StoreError, WriteBatch};
 /// Number of storage shards (`S = 64`, §5.2).
 pub const SHARD_COUNT: usize = 64;
 
-/// Raw object size at which a companion `.bao` record exists (`64 KiB`).
-pub const BAO_MIN_RAW_LEN: u32 = 64 * 1024;
+/// Minimum raw object size at which a companion `.bao` record exists (`65_537` bytes, `> 64 KiB`).
+pub const BAO_MIN_RAW_LEN: u32 = (wot_proto::BAO_STREAM_THRESHOLD_BYTES as u32) + 1;
 
 /// `obj_idx` value length.
 pub const OBJ_IDX_VALUE_LEN: usize = 34;
@@ -125,10 +125,10 @@ impl ObjIdxEntry {
         })
     }
 
-    /// Whether this object also owns a `.bao` record (`raw_len >= 64 KiB`).
+    /// Whether this object also owns a `.bao` record (`raw_len > 64 KiB`).
     #[must_use]
     pub fn has_bao(&self) -> bool {
-        self.raw_len >= BAO_MIN_RAW_LEN
+        wot_proto::needs_bao_outboard(u64::from(self.raw_len))
     }
 }
 
@@ -325,6 +325,137 @@ pub fn main_seq_key(shard: u8, repo: &str, main_seq: u64) -> Vec<u8> {
     push_str16(&mut k, repo);
     k.extend_from_slice(&main_seq.to_be_bytes());
     k
+}
+
+/// `main_seq` prefix for `(shard, repo)`: `shard_u8 | repo_len_u16 | repo`.
+#[must_use]
+pub fn main_seq_prefix(shard: u8, repo: &str) -> Vec<u8> {
+    let mut k = vec![shard];
+    push_str16(&mut k, repo);
+    k
+}
+
+/// Canonical shard `[0, SHARD_COUNT)` used for a repository's `main` ref (`shard_for_ref(repo, "main")`).
+#[must_use]
+pub fn repo_main_seq_shard(repo: &str) -> u8 {
+    shard_for_ref(repo, "main") & ((SHARD_COUNT - 1) as u8)
+}
+
+/// Canonical `main_seq` key for `(repo, main_seq)` using [`repo_main_seq_shard`].
+#[must_use]
+pub fn repo_main_seq_key(repo: &str, main_seq: u64) -> Vec<u8> {
+    main_seq_key(repo_main_seq_shard(repo), repo, main_seq)
+}
+
+/// Write a 72-byte [`MainSeqEntry`] into `KvPartition::MainSeq` under [`repo_main_seq_key`].
+pub fn put_main_seq<S: crate::backend::StoreBackend + ?Sized>(
+    store: &S,
+    repo: &str,
+    main_seq: u64,
+    entry: &MainSeqEntry,
+) -> Result<(), StoreError> {
+    store.kv_put(
+        crate::backend::KvPartition::MainSeq,
+        &repo_main_seq_key(repo, main_seq),
+        &entry.encode(),
+    )
+}
+
+/// Stage a 72-byte [`MainSeqEntry`] put into `batch` under [`repo_main_seq_key`].
+pub fn stage_main_seq(
+    batch: &mut crate::backend::WriteBatch,
+    repo: &str,
+    main_seq: u64,
+    entry: &MainSeqEntry,
+) {
+    batch.put(
+        crate::backend::KvPartition::MainSeq,
+        repo_main_seq_key(repo, main_seq),
+        entry.encode().to_vec(),
+    );
+}
+
+/// Look up `(repo, main_seq)` in `KvPartition::MainSeq`, checking the canonical shard first,
+/// followed by all remaining `[0, 64)` shards and any unsharded legacy test rows.
+pub fn lookup_main_seq_entry<S: crate::backend::StoreBackend + ?Sized>(
+    store: &S,
+    repo: &str,
+    main_seq: u64,
+) -> Result<Option<MainSeqEntry>, StoreError> {
+    let preferred = repo_main_seq_shard(repo);
+    if let Some(raw) = store.kv_get(
+        crate::backend::KvPartition::MainSeq,
+        &main_seq_key(preferred, repo, main_seq),
+    )? {
+        return MainSeqEntry::decode(&raw).map(Some);
+    }
+    for shard in 0..(SHARD_COUNT as u8) {
+        if shard == preferred {
+            continue;
+        }
+        if let Some(raw) = store.kv_get(
+            crate::backend::KvPartition::MainSeq,
+            &main_seq_key(shard, repo, main_seq),
+        )? {
+            return MainSeqEntry::decode(&raw).map(Some);
+        }
+    }
+    let mut unsharded = Vec::with_capacity(2 + repo.len() + 8);
+    push_str16(&mut unsharded, repo);
+    unsharded.extend_from_slice(&main_seq.to_be_bytes());
+    if let Some(raw) = store.kv_get(crate::backend::KvPartition::MainSeq, &unsharded)? {
+        return MainSeqEntry::decode(&raw).map(Some);
+    }
+    Ok(None)
+}
+
+/// Scan all `KvPartition::MainSeq` rows belonging to `repo`, ordered by ascending `main_seq`.
+pub fn scan_repo_main_seq_entries<S: crate::backend::StoreBackend + ?Sized>(
+    store: &S,
+    repo: &str,
+) -> Result<std::collections::BTreeMap<u64, MainSeqEntry>, StoreError> {
+    let preferred = repo_main_seq_shard(repo);
+    let rows = store.kv_prefix_scan(crate::backend::KvPartition::MainSeq, &[])?;
+    let repo_bytes = repo.as_bytes();
+    let rlen = repo_bytes.len();
+    let sharded_len = 1 + 2 + rlen + 8;
+    let unsharded_len = 2 + rlen + 8;
+
+    let mut out = std::collections::BTreeMap::new();
+    for (key, val) in &rows {
+        if key.len() == sharded_len
+            && (key[0] as usize) < SHARD_COUNT
+            && u16::from_be_bytes([key[1], key[2]]) as usize == rlen
+            && &key[3..3 + rlen] == repo_bytes
+        {
+            let seq = u64::from_be_bytes(key[3 + rlen..].try_into().expect("8"));
+            if !out.contains_key(&seq) || key[0] == preferred {
+                out.insert(seq, MainSeqEntry::decode(val)?);
+            }
+        }
+    }
+    for (key, val) in &rows {
+        if key.len() == unsharded_len
+            && u16::from_be_bytes([key[0], key[1]]) as usize == rlen
+            && &key[2..2 + rlen] == repo_bytes
+        {
+            let seq = u64::from_be_bytes(key[2 + rlen..].try_into().expect("8"));
+            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(seq) {
+                slot.insert(MainSeqEntry::decode(val)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Return the highest `(main_seq, MainSeqEntry)` recorded for `repo`, if any.
+pub fn latest_main_seq_entry<S: crate::backend::StoreBackend + ?Sized>(
+    store: &S,
+    repo: &str,
+) -> Result<Option<(u64, MainSeqEntry)>, StoreError> {
+    Ok(scan_repo_main_seq_entries(store, repo)?
+        .into_iter()
+        .next_back())
 }
 
 /// `change_meta`: `shard_u8 | repo_len_u16 | repo | change_id(16)`.
@@ -844,5 +975,41 @@ mod tests {
         assert_eq!(c.encode().len(), 48);
         assert_eq!(CacheEntry::decode(&c.encode()).unwrap(), c);
         assert!(ObjIdxEntry::decode(&[0; 33]).is_err());
+    }
+
+    #[test]
+    fn main_seq_helpers_round_trip_and_scan_in_order() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = crate::loose::LooseStore::open(tmp.path()).expect("open loose");
+        let e1 = MainSeqEntry {
+            revision: ObjectId([1; 32]),
+            tree: ObjectId([11; 32]),
+            landed_ns: 100,
+        };
+        let e2 = MainSeqEntry {
+            revision: ObjectId([2; 32]),
+            tree: ObjectId([22; 32]),
+            landed_ns: 200,
+        };
+        put_main_seq(&store, "acme/core", 1, &e1).expect("put 1");
+        put_main_seq(&store, "acme/core", 2, &e2).expect("put 2");
+        put_main_seq(&store, "other/repo", 1, &e2).expect("put other");
+
+        assert_eq!(
+            lookup_main_seq_entry(&store, "acme/core", 1).expect("lookup 1"),
+            Some(e1)
+        );
+        assert_eq!(
+            lookup_main_seq_entry(&store, "acme/core", 3).expect("lookup 3"),
+            None
+        );
+        let scanned = scan_repo_main_seq_entries(&store, "acme/core").expect("scan");
+        assert_eq!(scanned.len(), 2);
+        assert_eq!(scanned.get(&1), Some(&e1));
+        assert_eq!(scanned.get(&2), Some(&e2));
+        assert_eq!(
+            latest_main_seq_entry(&store, "acme/core").expect("latest"),
+            Some((2, e2))
+        );
     }
 }

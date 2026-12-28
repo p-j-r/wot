@@ -225,23 +225,10 @@ test_expect_success PYTHON3 'FjallPackStore broken ref_logs chain and purge_blob
 
     # First copy store to corrupt ref_logs via wot-engine kv_put
     python3 - .wot-ws/local_store "$TRASH_DIRECTORY/pack_reflog" "$cid" <<\PYEOF &&
-import base64, hashlib, json, shutil, struct, subprocess, sys
+import base64, hashlib, shutil, struct, sys
+from wot_engine_helper import DEFAULT_SESSION_CTX, engine_call
 
 src, bad_rl_dir, cid = sys.argv[1:4]
-
-def encode_frame(obj):
-    jb = json.dumps(obj).encode("utf-8")
-    return struct.pack(">II", 4 + len(jb), len(jb)) + jb
-
-def decode_replies(buf):
-    out = []
-    pos = 0
-    while pos + 8 <= len(buf):
-        flen, jlen = struct.unpack(">II", buf[pos:pos + 8])
-        pos += 8
-        out.append(json.loads(buf[pos:pos + jlen].decode("utf-8")))
-        pos += flen - 4
-    return out
 
 # Compute shard_for_ref("purgerepo", "main") & ref_logs_key(..., seq=1)
 repo = "purgerepo"
@@ -251,8 +238,7 @@ shard = h[0] & 63
 key1 = bytes([shard]) + struct.pack(">H", len(repo.encode())) + repo.encode() + struct.pack(">H", len(ref_name.encode())) + ref_name.encode() + struct.pack(">Q", 1)
 
 shutil.copytree(src, bad_rl_dir)
-p_rl = subprocess.Popen(["wot-engine", "--store", bad_rl_dir], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-bad_frame = encode_frame({
+engine_call(bad_rl_dir, {
     "v": 1,
     "req_id": "rl-bad",
     "op": "kv_put",
@@ -260,40 +246,20 @@ bad_frame = encode_frame({
     "key_b64": base64.b64encode(key1).decode("ascii"),
     "val_b64": base64.b64encode(b"\xa1\x00\x01").decode("ascii"),
 })
-out1, err1 = p_rl.communicate(bad_frame, timeout=15)
-assert p_rl.returncode == 0, err1.decode()
-assert decode_replies(out1)[0]["ok"] is True
 
 # Now list tree entries of change:<cid> to locate secret.txt blob_id and purge_blob on src
-session_ctx = json.dumps({
-    "principal_kind": "User",
-    "user_id": "alice",
-    "user_name": "Alice Author",
-    "user_email": "alice@example.com",
-    "via": [],
-    "grant": {"repos": "All", "ro_prefixes": [""], "rw_prefixes": [""], "deny_prefixes": [], "cli_allow": None, "allow_owners_approval": True},
-    "expires_ns": 4000000000000000000,
-    "revoked": False,
-    "login_key_fp": [0] * 32,
-    "login_ns": 1,
-    "hw_flags": 0,
-})
-p_list = subprocess.Popen(["wot-engine", "--store", src], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-f_list = encode_frame({
+list_rep = engine_call(src, {
     "v": 1,
     "req_id": "list-1",
     "op": "api_call",
     "method": "list",
-    "caller_principal": session_ctx,
+    "caller_principal": DEFAULT_SESSION_CTX,
     "args": {"repo": "purgerepo", "dir": "", "at": f"k_to_z:{cid}"},
 })
-out2, err2 = p_list.communicate(f_list, timeout=15)
-assert p_list.returncode == 0, err2.decode()
-entries = decode_replies(out2)[0]["data"]["entries"]
+entries = list_rep["data"]["entries"]
 blob_id = next(e["id"] for e in entries if e["name"] == "secret.txt")
 
-p_purge = subprocess.Popen(["wot-engine", "--store", src], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-f_purge = encode_frame({
+engine_call(src, {
     "v": 1,
     "req_id": "purge-1",
     "op": "purge_blob",
@@ -302,9 +268,6 @@ f_purge = encode_frame({
     "epoch": 1,
     "purged_ns": 1700000000000000000,
 })
-out3, err3 = p_purge.communicate(f_purge, timeout=15)
-assert p_purge.returncode == 0, err3.decode()
-assert decode_replies(out3)[0]["ok"] is True
 PYEOF
 
     must_fail_nonzero wot verify --store "$TRASH_DIRECTORY/pack_reflog" --json >"$TRASH_DIRECTORY/prl.json" &&

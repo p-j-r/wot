@@ -73,52 +73,44 @@ pub fn git_map_reverse_prefix(repo: &str, wot_id: &ObjectId) -> Result<Vec<u8>> 
 /// Reverse value: a `1B` presence tag.
 pub const GIT_MAP_REVERSE_PRESENCE: [u8; 1] = [1];
 
-/// §20.1 shard of the repository `main` ref: `wot_store::shard_for_ref(repo, "main")`.
+/// §20.1 shard of the repository `main` ref: `wot_store::repo_main_seq_shard(repo)`.
 #[must_use]
 pub fn shard_for_repo(repo: &str) -> u8 {
-    wot_store::shard_for_ref(repo, "main")
+    wot_store::repo_main_seq_shard(repo)
 }
 
 /// `main_seq` key: `shard_u8 | repo_len_u16 | repo | main_seq_u64` (big-endian).
 pub fn main_seq_key(repo: &str, seq: u64) -> Result<Vec<u8>> {
-    let mut k = main_seq_prefix(repo)?;
-    k.extend_from_slice(&seq.to_be_bytes());
-    Ok(k)
+    let _ = u16::try_from(repo.len())
+        .map_err(|_| GitError::Invalid("repo id longer than 65535 bytes".into()))?;
+    Ok(wot_store::repo_main_seq_key(repo, seq))
 }
 
 /// Prefix of every `main_seq` key of `repo`.
 pub fn main_seq_prefix(repo: &str) -> Result<Vec<u8>> {
-    let mut k = vec![shard_for_repo(repo)];
-    let len = u16::try_from(repo.len())
+    let _ = u16::try_from(repo.len())
         .map_err(|_| GitError::Invalid("repo id longer than 65535 bytes".into()))?;
-    k.extend_from_slice(&len.to_be_bytes());
-    k.extend_from_slice(repo.as_bytes());
-    Ok(k)
+    Ok(wot_store::main_seq_prefix(shard_for_repo(repo), repo))
 }
 
 /// `main_seq` value (72 B): `revision(32) | tree(32) | landed_ns_i64`.
 #[must_use]
 pub fn main_seq_value(rev: &ObjectId, tree: &ObjectId, landed_ns: i64) -> Vec<u8> {
-    let mut v = Vec::with_capacity(72);
-    v.extend_from_slice(rev.as_bytes());
-    v.extend_from_slice(tree.as_bytes());
-    v.extend_from_slice(&landed_ns.to_be_bytes());
-    v
+    wot_store::MainSeqEntry {
+        revision: *rev,
+        tree: *tree,
+        landed_ns,
+    }
+    .encode()
+    .to_vec()
 }
 
 /// Decode a `main_seq` value into `(revision, tree, landed_ns)`.
 pub fn parse_main_seq_value(v: &[u8]) -> Result<(ObjectId, ObjectId, i64)> {
-    if v.len() != 72 {
-        return Err(GitError::Invalid(format!(
-            "main_seq value is {} bytes, expected 72",
-            v.len()
-        )));
-    }
-    let rev = ObjectId::from_slice(&v[..32]).map_err(|e| GitError::Invalid(e.to_string()))?;
-    let tree = ObjectId::from_slice(&v[32..64]).map_err(|e| GitError::Invalid(e.to_string()))?;
-    let mut ns = [0u8; 8];
-    ns.copy_from_slice(&v[64..]);
-    Ok((rev, tree, i64::from_be_bytes(ns)))
+    let entry = wot_store::MainSeqEntry::decode(v).map_err(|_| {
+        GitError::Invalid(format!("main_seq value is {} bytes, expected 72", v.len()))
+    })?;
+    Ok((entry.revision, entry.tree, entry.landed_ns))
 }
 
 /// Forward `git_map` value:

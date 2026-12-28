@@ -1131,11 +1131,47 @@ async fn handle_connection<S: AsyncRead + AsyncWrite + Unpin>(
         let req: WireRequest = match frame.header_as() {
             Ok(r) => r,
             Err(e) => {
-                let reply: WireReply<serde_json::Value> =
-                    WireReply::err_code("unknown", WireErrorCode::PathInvalid, e.to_string());
-                let _ = write_reply(&mut stream, &reply, &[], limits).await;
-                drain_before_close(&mut stream).await;
-                break;
+                if let Ok(raw) = frame.header_as::<serde_json::Value>()
+                    && raw.get("v").and_then(|v| v.as_u64()) == Some(u64::from(wot_proto::WIRE_PROTOCOL_VERSION))
+                    && raw.get("op").and_then(|v| v.as_str()) == Some("scm_describe")
+                    && let Some(req_id) = raw
+                        .get("req_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            raw.get("id").and_then(|v| {
+                                v.as_str()
+                                    .map(str::to_owned)
+                                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+                            })
+                        })
+                        .filter(|s| !s.is_empty())
+                {
+                    let token = raw
+                        .get("token")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned);
+                    let describe_args = raw
+                        .get("args")
+                        .filter(|v| v.is_object())
+                        .cloned()
+                        .unwrap_or(raw);
+                    WireRequest::new(
+                        req_id,
+                        token,
+                        wot_proto::WireOp::ApiCall {
+                            method: "scm_describe".to_owned(),
+                            caller_principal: String::new(),
+                            args: describe_args,
+                        },
+                    )
+                } else {
+                    let reply: WireReply<serde_json::Value> =
+                        WireReply::err_code("unknown", WireErrorCode::PathInvalid, e.to_string());
+                    let _ = write_reply(&mut stream, &reply, &[], limits).await;
+                    drain_before_close(&mut stream).await;
+                    break;
+                }
             }
         };
         if let Err(e) = req.validate() {

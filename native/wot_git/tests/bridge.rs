@@ -1304,8 +1304,8 @@ fn import_rejects_unexpected_rewind_and_divergence_on_known_main_tip() {
 
 #[test]
 fn fjall_pack_store_cli_import_map_export_and_serve() {
-    use std::io::{Cursor, Write};
-    use std::process::{Command, Stdio};
+    use std::io::Cursor;
+    use std::process::Command;
 
     let tmp = tempfile::tempdir().unwrap();
     let store_dir = tmp.path().join("pack_store");
@@ -1369,7 +1369,17 @@ fn fjall_pack_store_cli_import_map_export_and_serve() {
         assert_reachable(&exported, &tip_oid)
     );
 
-    // 4. `wot-git serve` auto-detects FjallPackStore over framed stdin/stdout.
+    // 4. Standalone `wot-git serve` CLI subcommand is retired (only `wot-engine` runs the framed worker),
+    //    while `wot_git::worker::serve` library frame loop works directly over `FjallPackStore`.
+    let retired_serve = Command::new(bin)
+        .args(["serve", "--store", store_str])
+        .output()
+        .unwrap();
+    assert!(
+        !retired_serve.status.success(),
+        "retired standalone `wot-git serve` CLI subcommand must be rejected"
+    );
+
     let limits = wot_proto::FrameLimits::default();
     let frame_bytes = wot_proto::Frame::from_header(
         &serde_json::json!({
@@ -1385,22 +1395,13 @@ fn fjall_pack_store_cli_import_map_export_and_serve() {
     .unwrap()
     .encode(limits)
     .unwrap();
-    let mut child = Command::new(bin)
-        .args(["serve", "--store", store_str])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.as_mut().unwrap().write_all(&frame_bytes).unwrap();
-    drop(child.stdin.take());
-    let serve_out = child.wait_with_output().unwrap();
-    assert!(
-        serve_out.status.success(),
-        "wot-git serve failed: {}",
-        String::from_utf8_lossy(&serve_out.stderr)
-    );
-    let mut cur = Cursor::new(&serve_out.stdout);
+    let mut out_bytes = Vec::new();
+    {
+        let pack_store = wot_store::FjallPackStore::open(&store_dir).unwrap();
+        let mut in_cur = Cursor::new(&frame_bytes);
+        wot_git::worker::serve(&pack_store, &mut in_cur, &mut out_bytes).unwrap();
+    }
+    let mut cur = Cursor::new(&out_bytes);
     let reply = wot_proto::read_frame(&mut cur, limits).unwrap().unwrap();
     let hdr = reply.header_value().unwrap();
     assert_eq!(hdr["ok"], true);

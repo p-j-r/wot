@@ -388,9 +388,15 @@ pub struct LocalRestoreOutcome {
     pub files_removed: Vec<String>,
 }
 
-/// Zero-mutation preview returned by `wot undo --dry-run` / `wot redo --dry-run`.
+fn default_dry_run_true() -> bool {
+    true
+}
+
+/// Zero-mutation preview returned by `wot undo --dry-run` / `wot redo --dry-run` / `wot history --restore --dry-run`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UndoRedoDryRunReport {
+    #[serde(default = "default_dry_run_true")]
+    pub dry_run: bool,
     pub action: String,
     pub would_mutate: bool,
     pub summary: String,

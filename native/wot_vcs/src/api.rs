@@ -14,12 +14,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::io;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
-use globset::{Glob, GlobBuilder, GlobSetBuilder};
+use globset::{Glob, GlobBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -515,7 +514,7 @@ pub fn principal_of(c: &SessionContext) -> String {
     c.to_by_chain().to_principal_string()
 }
 
-fn entry_oid(e: &TreeEntry) -> Option<ObjectId> {
+pub(crate) fn entry_oid(e: &TreeEntry) -> Option<ObjectId> {
     match e.id {
         EntryId::Wot(id) => Some(id),
         EntryId::GitOid(_) | EntryId::GitSha256(_) => None,
@@ -857,23 +856,78 @@ impl<'a> TreeEditor<'a> {
 
 // ─────────────────────────────── engine ───────────────────────────────
 
+macro_rules! impl_overlay_store_backend {
+    ($ty:ident) => {
+        impl StoreBackend for $ty<'_> {
+            fn put_obj(&self, bytes: &[u8]) -> Result<ObjectId, StoreError> {
+                self.overlay.put_obj(bytes)
+            }
+            fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
+                self.overlay.get_obj(id)
+            }
+            fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
+                self.overlay.has_obj(id)
+            }
+            fn delete_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
+                self.overlay.delete_obj(id)
+            }
+            fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
+                self.overlay.list_ids()
+            }
+            fn kv_get(
+                &self,
+                partition: KvPartition,
+                key: &[u8],
+            ) -> Result<Option<Vec<u8>>, StoreError> {
+                self.overlay.kv_get(partition, key)
+            }
+            fn kv_put(
+                &self,
+                partition: KvPartition,
+                key: &[u8],
+                value: &[u8],
+            ) -> Result<(), StoreError> {
+                self.overlay.kv_put(partition, key, value)
+            }
+            fn kv_delete(&self, partition: KvPartition, key: &[u8]) -> Result<bool, StoreError> {
+                self.overlay.kv_delete(partition, key)
+            }
+            fn kv_cas(
+                &self,
+                partition: KvPartition,
+                key: &[u8],
+                expected: Option<&[u8]>,
+                new_value: Option<&[u8]>,
+            ) -> Result<(), StoreError> {
+                self.overlay.kv_cas(partition, key, expected, new_value)
+            }
+            fn kv_prefix_scan(
+                &self,
+                partition: KvPartition,
+                prefix: &[u8],
+            ) -> Result<Vec<KvEntry>, StoreError> {
+                self.overlay.kv_prefix_scan(partition, prefix)
+            }
+            fn kv_write_batch(&self, batch: WriteBatch) -> Result<(), StoreError> {
+                self.overlay.kv_write_batch(batch)
+            }
+        }
+    };
+}
+
 struct EphemeralOverlayBuilder<'a> {
-    inner: &'a dyn StoreBackend,
-    ephemeral: Mutex<BTreeMap<ObjectId, Vec<u8>>>,
+    overlay: wot_store::MemoryOverlayStore<'a>,
 }
 
 impl<'a> EphemeralOverlayBuilder<'a> {
     fn new(inner: &'a dyn StoreBackend) -> Self {
         Self {
-            inner,
-            ephemeral: Mutex::new(BTreeMap::new()),
+            overlay: wot_store::MemoryOverlayStore::stage_objects_only(inner),
         }
     }
 
     fn into_ephemeral_map(self) -> BTreeMap<ObjectId, Vec<u8>> {
-        self.ephemeral
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.overlay.into_staged_objects()
     }
 
     fn stage_inline_blob(&self, data: &[u8]) -> VcsResult<(ObjectId, u64)> {
@@ -886,214 +940,33 @@ impl<'a> EphemeralOverlayBuilder<'a> {
     }
 }
 
-impl StoreBackend for EphemeralOverlayBuilder<'_> {
-    fn put_obj(&self, bytes: &[u8]) -> Result<ObjectId, StoreError> {
-        let id = ObjectId::hash_bytes(bytes);
-        if self.inner.is_purged(&id)? {
-            return Err(StoreError::Purged(id));
-        }
-        self.ephemeral
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id, bytes.to_vec());
-        Ok(id)
-    }
-
-    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
-        if self.inner.is_purged(id)? {
-            return Err(StoreError::Purged(*id));
-        }
-        if let Some(b) = self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-        {
-            return Ok(b.clone());
-        }
-        self.inner.get_obj(id)
-    }
-
-    fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        if self.inner.is_purged(id)? {
-            return Ok(false);
-        }
-        if self
-            .ephemeral
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(id)
-        {
-            return Ok(true);
-        }
-        self.inner.has_obj(id)
-    }
-
-    fn delete_obj(&self, _id: &ObjectId) -> Result<bool, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "ephemeral read-only overlay forbids delete_obj",
-        )))
-    }
-
-    fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
-        self.inner.list_ids()
-    }
-
-    fn kv_get(&self, partition: KvPartition, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        self.inner.kv_get(partition, key)
-    }
-
-    fn kv_put(&self, _partition: KvPartition, _key: &[u8], _value: &[u8]) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "ephemeral read-only overlay forbids kv_put",
-        )))
-    }
-
-    fn kv_delete(&self, _partition: KvPartition, _key: &[u8]) -> Result<bool, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "ephemeral read-only overlay forbids kv_delete",
-        )))
-    }
-
-    fn kv_cas(
-        &self,
-        _partition: KvPartition,
-        _key: &[u8],
-        _expected: Option<&[u8]>,
-        _new_value: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "ephemeral read-only overlay forbids kv_cas",
-        )))
-    }
-
-    fn kv_prefix_scan(
-        &self,
-        partition: KvPartition,
-        prefix: &[u8],
-    ) -> Result<Vec<KvEntry>, StoreError> {
-        self.inner.kv_prefix_scan(partition, prefix)
-    }
-
-    fn kv_write_batch(&self, _batch: WriteBatch) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "ephemeral read-only overlay forbids kv_write_batch",
-        )))
-    }
-}
+impl_overlay_store_backend!(EphemeralOverlayBuilder);
 
 struct OverlayReadStore<'a> {
-    inner: &'a dyn StoreBackend,
-    overlays: &'a [&'a ReadOnlyOverlay],
+    overlay: wot_store::MemoryOverlayStore<'a>,
 }
 
 impl<'a> OverlayReadStore<'a> {
     fn new(inner: &'a dyn StoreBackend, overlays: &'a [&'a ReadOnlyOverlay]) -> Self {
-        Self { inner, overlays }
+        let overlay =
+            wot_store::MemoryOverlayStore::new(inner, wot_store::OverlayWritePolicy::ReadOnly);
+        for ov in overlays.iter().rev() {
+            overlay.extend_staged_objects(
+                ov.ephemeral_objs
+                    .iter()
+                    .map(|(id, bytes)| (*id, bytes.clone())),
+            );
+        }
+        Self { overlay }
     }
 }
 
-impl StoreBackend for OverlayReadStore<'_> {
-    fn put_obj(&self, _bytes: &[u8]) -> Result<ObjectId, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "read-only overlay view forbids put_obj",
-        )))
-    }
-
-    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
-        if self.inner.is_purged(id)? {
-            return Err(StoreError::Purged(*id));
-        }
-        for ov in self.overlays {
-            if let Some(bytes) = ov.ephemeral_objs.get(id) {
-                return Ok(bytes.clone());
-            }
-        }
-        self.inner.get_obj(id)
-    }
-
-    fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        if self.inner.is_purged(id)? {
-            return Ok(false);
-        }
-        for ov in self.overlays {
-            if ov.ephemeral_objs.contains_key(id) {
-                return Ok(true);
-            }
-        }
-        self.inner.has_obj(id)
-    }
-
-    fn delete_obj(&self, _id: &ObjectId) -> Result<bool, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "read-only overlay view forbids delete_obj",
-        )))
-    }
-
-    fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
-        self.inner.list_ids()
-    }
-
-    fn kv_get(&self, partition: KvPartition, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        self.inner.kv_get(partition, key)
-    }
-
-    fn kv_put(&self, _partition: KvPartition, _key: &[u8], _value: &[u8]) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "read-only overlay view forbids kv_put",
-        )))
-    }
-
-    fn kv_delete(&self, _partition: KvPartition, _key: &[u8]) -> Result<bool, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "read-only overlay view forbids kv_delete",
-        )))
-    }
-
-    fn kv_cas(
-        &self,
-        _partition: KvPartition,
-        _key: &[u8],
-        _expected: Option<&[u8]>,
-        _new_value: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "read-only overlay view forbids kv_cas",
-        )))
-    }
-
-    fn kv_prefix_scan(
-        &self,
-        partition: KvPartition,
-        prefix: &[u8],
-    ) -> Result<Vec<KvEntry>, StoreError> {
-        self.inner.kv_prefix_scan(partition, prefix)
-    }
-
-    fn kv_write_batch(&self, _batch: WriteBatch) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "read-only overlay view forbids kv_write_batch",
-        )))
-    }
-}
+impl_overlay_store_backend!(OverlayReadStore);
 
 /// Read-only `StoreBackend` wrapper injecting one synthetic `WsRec` entry in memory
-/// (used when sparse callers forward inline `@` overlays to `query_symbols_extended`).
+/// via [`wot_store::MemoryOverlayStore`] (used when sparse callers forward inline `@` overlays).
 struct SyntheticWsOverlayStore<'a> {
-    inner: &'a dyn StoreBackend,
-    ws_key: Vec<u8>,
-    ws_val: Vec<u8>,
+    overlay: wot_store::MemoryOverlayStore<'a>,
 }
 
 impl<'a> SyntheticWsOverlayStore<'a> {
@@ -1102,10 +975,10 @@ impl<'a> SyntheticWsOverlayStore<'a> {
         ws_id: &str,
         repo: &str,
         base_rev: Option<ObjectId>,
-        overlay: &BTreeMap<String, Option<wot_derived::WsOverlayFile>>,
+        ws_overlay: &BTreeMap<String, Option<wot_derived::WsOverlayFile>>,
     ) -> VcsResult<Self> {
-        let mut entries = Vec::with_capacity(overlay.len());
-        for (path, ov) in overlay {
+        let mut entries = Vec::with_capacity(ws_overlay.len());
+        for (path, ov) in ws_overlay {
             let mut em = wot_model::IntKeyMap::new();
             match ov {
                 None => {
@@ -1132,90 +1005,14 @@ impl<'a> SyntheticWsOverlayStore<'a> {
             wot_model::CborValue::bytes(base_rev.unwrap_or(ObjectId::ZERO).as_bytes().to_vec()),
         );
         ws.insert(5, wot_model::CborValue::Map(entries));
-        Ok(Self {
-            inner,
-            ws_key: ws_id.as_bytes().to_vec(),
-            ws_val: ws.encode()?,
-        })
+        let overlay =
+            wot_store::MemoryOverlayStore::new(inner, wot_store::OverlayWritePolicy::ReadOnly);
+        overlay.insert_staged_kv(KvPartition::WsRec, ws_id.as_bytes().to_vec(), ws.encode()?);
+        Ok(Self { overlay })
     }
 }
 
-impl StoreBackend for SyntheticWsOverlayStore<'_> {
-    fn put_obj(&self, _bytes: &[u8]) -> Result<ObjectId, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "synthetic ws overlay forbids put_obj",
-        )))
-    }
-
-    fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
-        self.inner.get_obj(id)
-    }
-
-    fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        self.inner.has_obj(id)
-    }
-
-    fn delete_obj(&self, _id: &ObjectId) -> Result<bool, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "synthetic ws overlay forbids delete_obj",
-        )))
-    }
-
-    fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
-        self.inner.list_ids()
-    }
-
-    fn kv_get(&self, partition: KvPartition, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        if partition == KvPartition::WsRec && key == self.ws_key.as_slice() {
-            return Ok(Some(self.ws_val.clone()));
-        }
-        self.inner.kv_get(partition, key)
-    }
-
-    fn kv_put(&self, _partition: KvPartition, _key: &[u8], _value: &[u8]) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "synthetic ws overlay forbids kv_put",
-        )))
-    }
-
-    fn kv_delete(&self, _partition: KvPartition, _key: &[u8]) -> Result<bool, StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "synthetic ws overlay forbids kv_delete",
-        )))
-    }
-
-    fn kv_cas(
-        &self,
-        _partition: KvPartition,
-        _key: &[u8],
-        _expected: Option<&[u8]>,
-        _new_value: Option<&[u8]>,
-    ) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "synthetic ws overlay forbids kv_cas",
-        )))
-    }
-
-    fn kv_prefix_scan(
-        &self,
-        partition: KvPartition,
-        prefix: &[u8],
-    ) -> Result<Vec<KvEntry>, StoreError> {
-        self.inner.kv_prefix_scan(partition, prefix)
-    }
-
-    fn kv_write_batch(&self, _batch: WriteBatch) -> Result<(), StoreError> {
-        Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "synthetic ws overlay forbids kv_write_batch",
-        )))
-    }
-}
+impl_overlay_store_backend!(SyntheticWsOverlayStore);
 
 /// The shared VCS engine over any `StoreBackend` (brain `wot-engine` and offline workstation).
 pub struct WotVcsEngine<'s> {
@@ -1453,7 +1250,16 @@ impl<'s> WotVcsEngine<'s> {
     pub(crate) fn tip_config(&self, repo: &str) -> VcsResult<TipConfig> {
         let tip = main_tip(self.store, repo)?;
         let owners = match &tip {
-            Some((_, e)) => OwnersMap::build_from_tree(self.store, &e.tree)?,
+            Some((seq, e)) => {
+                if wot_derived::get_derived_seq(self.store, repo).ok() == Some(*seq)
+                    && let Ok(Some(snap)) =
+                        wot_derived::read_latest_pkg_owners_snapshot(self.store, repo)
+                {
+                    snap.owners_map
+                } else {
+                    OwnersMap::build_from_tree(self.store, &e.tree)?
+                }
+            }
             None => OwnersMap::default(),
         };
         let protected = owners.config.protected_matcher()?;
@@ -2363,13 +2169,7 @@ impl WotVcsEngine<'_> {
             }
         }
         if let Some(range) = range {
-            if let Some((lo, hi)) = range.split_once("..") {
-                let lo: u64 = lo.parse().unwrap_or(0);
-                let hi: u64 = hi.parse().unwrap_or(u64::MAX);
-                out.retain(|e| e.seq.is_some_and(|s| s >= lo && s <= hi));
-            } else if let Ok(limit) = range.trim_start_matches("limit:").parse::<usize>() {
-                out.truncate(limit);
-            }
+            apply_log_range_filter(&mut out, range);
         }
         Ok(out)
     }
@@ -2419,17 +2219,14 @@ impl WotVcsEngine<'_> {
         Ok(wot_derived::slice_blame_lines(lines, start_line, end_line)?)
     }
 
-    /// `merge_base(repo, a, b)`.
+    /// `merge_base(repo, a, b)`: unified `parents ∪ predecessors` LCA (§4.2, §22.2 item 1).
     pub fn merge_base(&self, repo: &str, a: &At, b: &At, c: &SessionContext) -> VcsResult<Option<ObjectId>> {
         let ra = self.resolve_at(repo, a, c)?.rev;
         let rb = self.resolve_at(repo, b, c)?.rev;
         let (Some(ra), Some(rb)) = (ra, rb) else {
             return Ok(None);
         };
-        match wot_derived::merge_base(self.store, repo, &ra, &rb) {
-            Ok(Some(m)) => Ok(Some(m)),
-            _ => Ok(wot_merge::find_common_base(self.store, ra, rb)?),
-        }
+        Ok(wot_merge::find_common_base(self.store, ra, rb)?)
     }
 
     /// `resolve_prefix(repo, k_to_z_prefix)` → candidate change IDs (open changes first).
@@ -2500,41 +2297,6 @@ impl WotVcsEngine<'_> {
             self.fence(repo, n)?;
         }
         let sel = self.at_selector(repo, at, &r);
-        let needs_globset_post = norm_paths
-            .as_ref()
-            .is_some_and(|ps| ps.iter().any(|p| p.contains(['[', '{'])));
-        if needs_globset_post && let Some(ref pats) = norm_paths {
-            let matcher = FilterGlobMatcher::compile(pats)?;
-            let raw = wot_search::search_with_options(
-                self.store,
-                &AclAdapter(&self.cfg.acls),
-                c,
-                repo,
-                regex,
-                &sel,
-                None,
-                None,
-                None,
-            )?;
-            let filtered: Vec<wot_search::SearchHit> = raw
-                .hits
-                .into_iter()
-                .filter(|hit| matcher.matches(&hit.path))
-                .collect();
-            let total_hits = filtered.len();
-            let cap = limit
-                .unwrap_or(wot_search::MAX_SEARCH_LIMIT)
-                .min(wot_search::MAX_SEARCH_LIMIT);
-            let truncated = total_hits > cap;
-            let mut hits = filtered;
-            hits.truncate(cap);
-            return Ok(wot_search::SearchOutput {
-                hits,
-                total_hits,
-                truncated,
-                used_trigram_index: raw.used_trigram_index,
-            });
-        }
         Ok(wot_search::search_bounded(
             self.store,
             &AclAdapter(&self.cfg.acls),
@@ -2649,58 +2411,26 @@ impl WotVcsEngine<'_> {
             _ => self.at_selector(repo, at, &r),
         };
 
-        let needs_globset_post = norm_paths
-            .as_ref()
-            .is_some_and(|ps| ps.iter().any(|p| p.contains(['[', '{'])));
-
-        let (mut page_hits, total_hits, indexed) = if needs_globset_post
-            && let Some(ref pats) = norm_paths
-        {
-            let matcher = FilterGlobMatcher::compile(pats)?;
-            let raw = wot_search::search_with_options(
-                self.store,
-                &AclAdapter(&self.cfg.acls),
-                c,
-                repo,
-                &effective_regex,
-                &base_sel,
-                None,
-                None,
-                search_overlay.as_ref(),
-            )?;
-            let filtered: Vec<wot_search::SearchHit> = raw
-                .hits
-                .into_iter()
-                .filter(|hit| matcher.matches(&hit.path))
-                .collect();
-            let total = filtered.len();
-            let page: Vec<wot_search::SearchHit> = filtered
-                .into_iter()
-                .skip(offset)
-                .take(eff_limit)
-                .collect();
-            (page, total, raw.used_trigram_index)
-        } else {
-            let fetch_cap = offset.saturating_add(eff_limit);
-            let raw = wot_search::search_with_options(
-                self.store,
-                &AclAdapter(&self.cfg.acls),
-                c,
-                repo,
-                &effective_regex,
-                &base_sel,
-                norm_paths.as_deref(),
-                Some(fetch_cap),
-                search_overlay.as_ref(),
-            )?;
-            let page: Vec<wot_search::SearchHit> = raw
-                .hits
-                .into_iter()
-                .skip(offset)
-                .take(eff_limit)
-                .collect();
-            (page, raw.total_hits, raw.used_trigram_index)
-        };
+        let fetch_cap = offset.saturating_add(eff_limit);
+        let raw = wot_search::search_with_options(
+            self.store,
+            &AclAdapter(&self.cfg.acls),
+            c,
+            repo,
+            &effective_regex,
+            &base_sel,
+            norm_paths.as_deref(),
+            Some(fetch_cap),
+            search_overlay.as_ref(),
+        )?;
+        let mut page_hits: Vec<wot_search::SearchHit> = raw
+            .hits
+            .into_iter()
+            .skip(offset)
+            .take(eff_limit)
+            .collect();
+        let total_hits = raw.total_hits;
+        let indexed = raw.used_trigram_index;
 
         let mut truncated = offset.saturating_add(page_hits.len()) < total_hits;
         let mut truncation_reason: Option<String> = truncated.then(|| "limit".to_owned());
@@ -3624,64 +3354,6 @@ pub fn norm_filter_glob(pattern: &str) -> VcsResult<String> {
     Ok(trimmed.to_owned())
 }
 
-struct FilterGlobMatcher {
-    match_all: bool,
-    prefixes: Vec<String>,
-    globset: Option<globset::GlobSet>,
-}
-
-impl FilterGlobMatcher {
-    fn compile(patterns: &[String]) -> VcsResult<Self> {
-        let mut match_all = false;
-        let mut prefixes = Vec::new();
-        let mut glob_builder = GlobSetBuilder::new();
-        let mut has_globs = false;
-        for pat in patterns {
-            if pat.is_empty() {
-                match_all = true;
-            } else if pat.contains(['*', '?', '[', '{']) {
-                let g = GlobBuilder::new(pat)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(|e| {
-                        VcsError::invalid(format!("invalid path filter glob `{pat}`: {e}"))
-                    })?;
-                glob_builder.add(g);
-                has_globs = true;
-            } else {
-                prefixes.push(pat.clone());
-            }
-        }
-        let globset = if has_globs {
-            Some(
-                glob_builder
-                    .build()
-                    .map_err(|e| VcsError::invalid(format!("globset build failed: {e}")))?,
-            )
-        } else {
-            None
-        };
-        Ok(Self {
-            match_all,
-            prefixes,
-            globset,
-        })
-    }
-
-    fn matches(&self, path: &str) -> bool {
-        if self.match_all {
-            return true;
-        }
-        let norm = path.trim_matches('/');
-        self.prefixes.iter().any(|pfx| {
-            norm == pfx
-                || (norm.len() > pfx.len()
-                    && norm.starts_with(pfx.as_str())
-                    && norm.as_bytes()[pfx.len()] == b'/')
-        }) || self.globset.as_ref().is_some_and(|gs| gs.is_match(norm))
-    }
-}
-
 fn count_overlapping(hay: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() || needle.len() > hay.len() {
         return 0;
@@ -4443,6 +4115,22 @@ impl WotVcsEngine<'_> {
         first_desc: Option<&str>,
         second_desc: Option<&str>,
     ) -> VcsResult<Value> {
+        let items: Vec<SplitItemSelector> = selectors
+            .iter()
+            .map(|s| SplitItemSelector::Path(s.clone()))
+            .collect();
+        self.split_change_with_selectors(c, repo, cid, &items, first_desc, second_desc)
+    }
+
+    fn split_change_with_selectors(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        cid: &ChangeId,
+        selectors: &[SplitItemSelector],
+        first_desc: Option<&str>,
+        second_desc: Option<&str>,
+    ) -> VcsResult<Value> {
         self.check_repo(c, repo)?;
         let _g = self.lock();
         let tc = self.tip_config(repo)?;
@@ -4453,25 +4141,116 @@ impl WotVcsEngine<'_> {
         let parent_tree = self.parent_tree(&tip_rev)?;
         let changed = compute_changed_entries(self.store, parent_tree, tip_rev.tree)?;
         self.check_changed_writable(c, repo, &changed, &tc.protected)?;
-        let norm_selectors: Vec<String> = selectors
-            .iter()
-            .map(|s| norm_filter_path(s))
-            .collect::<VcsResult<Vec<_>>>()?;
-        let matches = |p: &[u8]| {
+
+        let mut path_selectors = Vec::new();
+        let mut hunk_selectors: BTreeMap<String, Vec<SplitHunkRange>> = BTreeMap::new();
+        for sel in selectors {
+            match sel {
+                SplitItemSelector::Path(s) => {
+                    path_selectors.push(norm_filter_path(s)?);
+                }
+                SplitItemSelector::Hunks { path, hunks } => {
+                    let norm = norm_path(path)?;
+                    hunk_selectors.entry(norm).or_default().extend(hunks.iter().cloned());
+                }
+            }
+        }
+
+        let matches_path = |p: &[u8]| {
             let p = utf8(p);
-            norm_selectors.iter().any(|s| {
+            path_selectors.iter().any(|s| {
                 !s.is_empty() && (p == *s || p.starts_with(&format!("{s}/")))
             })
         };
-        let selected: Vec<ChangedEntry> = changed
+        let selected_whole: Vec<ChangedEntry> = changed
             .iter()
-            .filter(|e| matches(&e.path) || e.old_path.as_deref().is_some_and(matches))
+            .filter(|e| {
+                let p = utf8(&e.path);
+                !hunk_selectors.contains_key(&p)
+                    && (matches_path(&e.path) || e.old_path.as_deref().is_some_and(matches_path))
+            })
             .cloned()
             .collect();
-        if selected.is_empty() || selected.len() == changed.len() {
-            return Err(VcsError::invalid("choose some, but not all, of the change's paths to split out"));
+
+        let mut first_tree = if selected_whole.is_empty() {
+            parent_tree
+        } else {
+            self.apply_changes(&parent_tree, &selected_whole, &tip_rev.tree)?
+        };
+
+        if !hunk_selectors.is_empty() {
+            let mut ed = TreeEditor::new(self.store, &first_tree)?;
+            for (norm, ranges) in &hunk_selectors {
+                if ranges.is_empty() {
+                    continue;
+                }
+                let Some(ch) = changed.iter().find(|e| utf8(&e.path) == *norm) else {
+                    return Err(VcsError::not_found(format!(
+                        "`{norm}` is not modified in change {}",
+                        cid.to_k_to_z()
+                    )));
+                };
+                let old_path = ch.old_path.as_deref().map_or_else(|| norm.clone(), utf8);
+                let old_bytes = Self::blob_at_in(self.store, &parent_tree, &old_path)?.unwrap_or_default();
+                let new_bytes = if ch.op == ChangedOp::Del {
+                    Vec::new()
+                } else {
+                    Self::blob_at_in(self.store, &tip_rev.tree, norm)?.unwrap_or_default()
+                };
+                if old_bytes.contains(&0) || new_bytes.contains(&0) {
+                    return Err(VcsError::invalid(format!(
+                        "cannot split binary file `{norm}` by hunks"
+                    )));
+                }
+                let old_str = std::str::from_utf8(&old_bytes)
+                    .map_err(|_| VcsError::invalid(format!("cannot split non-UTF-8 file `{norm}` by hunks")))?;
+                let new_str = std::str::from_utf8(&new_bytes)
+                    .map_err(|_| VcsError::invalid(format!("cannot split non-UTF-8 file `{norm}` by hunks")))?;
+
+                let partial = apply_selected_hunk_ranges(norm, old_str, new_str, ranges)?;
+                if partial.as_bytes() == old_bytes.as_slice() {
+                    continue;
+                }
+                let comps = split_path(norm)?;
+                let tip_entry = lookup_entry(self.store, &tip_rev.tree, &comps)?;
+                let par_entry = lookup_entry(self.store, &parent_tree, &comps)?;
+                if ch.op == ChangedOp::Del && partial.is_empty() {
+                    ed.remove(norm)?;
+                } else {
+                    if let Some(op) = &ch.old_path
+                        && utf8(op) != *norm
+                        && selected_whole.iter().all(|w| w.path != *op)
+                    {
+                        // Rename + partial hunk split: keep original old_path only if remaining change removes it,
+                        // or move it in the first half so the second half cleanly finishes the remaining hunks.
+                        ed.remove(&utf8(op))?;
+                    }
+                    let ek = tip_entry
+                        .or(par_entry)
+                        .map(|e| e.kind)
+                        .filter(|k| matches!(k, EntryKind::File | EntryKind::Exec))
+                        .unwrap_or(EntryKind::File);
+                    let (blob_id, size) = write_blob_bytes(self.store, partial.as_bytes())?;
+                    ed.set(
+                        norm,
+                        TreeEntry {
+                            name: Vec::new(),
+                            kind: ek,
+                            id: EntryId::Wot(blob_id),
+                            size,
+                        },
+                    )?;
+                }
+            }
+            first_tree = ed.write()?;
         }
-        let first_tree = self.apply_changes(&parent_tree, &selected, &tip_rev.tree)?;
+
+        if first_tree == parent_tree || first_tree == tip_rev.tree {
+            return Err(VcsError::invalid(
+                "choose some, but not all, of the change's paths/hunks to split out",
+            ));
+        }
+
         let new_cid = ChangeId::new_v7();
         let first_desc_str = first_desc.unwrap_or("").to_owned();
         let second_desc_str = second_desc
@@ -4509,6 +4288,8 @@ impl WotVcsEngine<'_> {
         Ok(json!({
             "first": self.change_write(c, repo, &new_cid, rev1_id, &rev1, false),
             "rest": self.change_write(c, repo, cid, rev2_id, &rev2, false),
+            "split_change_id": cid_str(&new_cid),
+            "primary_change_id": cid_str(cid),
         }))
     }
 
@@ -4587,6 +4368,10 @@ impl WotVcsEngine<'_> {
     }
 
     /// `fold_change(repo, dst, src)`: squash `src`'s diff into `dst`; `src` is dropped.
+    ///
+    /// When `src` is a direct parent of `dst`, `dst` is reparented onto `src`'s parents so `dst`
+    /// never remains stacked on a `Dropped` change and `rev.changed` preserves every file modified
+    /// in either `src` or `dst`.
     pub fn fold_change(&self, c: &SessionContext, repo: &str, dst: &ChangeId, src: &ChangeId) -> VcsResult<ChangeWrite> {
         self.check_repo(c, repo)?;
         if dst == src {
@@ -4602,28 +4387,103 @@ impl WotVcsEngine<'_> {
         let srev = self.rev(&stip)?;
         self.ensure_change_writer(c, &dmeta, &drev, dst)?;
         self.ensure_change_writer(c, &smeta, &srev, src)?;
-        let base_spec = match srev.parents.first() {
-            Some(b) => MergeBaseSpec::Revision(*b),
-            None => MergeBaseSpec::Tree(self.empty_tree()?),
+
+        let belongs_to_src = |p: &ObjectId| -> bool {
+            *p == stip
+                || smeta.revisions.contains(p)
+                || self.rev(p).ok().is_some_and(|r| r.change_id == *src)
         };
+        let belongs_to_dst = |p: &ObjectId| -> bool {
+            *p == dtip
+                || dmeta.revisions.contains(p)
+                || self.rev(p).ok().is_some_and(|r| r.change_id == *dst)
+        };
+
         let ctx = MergeContext {
             base: SideOrigin::default(),
             rebased: SideOrigin { change_id: Some(*src), main_seq: None },
             onto: SideOrigin { change_id: Some(*dst), main_seq: None },
         };
-        let merged = three_way_merge_trees(self.store, base_spec, RevisionOrTree::Revision(stip), RevisionOrTree::Revision(dtip), ctx)?;
+
+        let (merged_tree_id, new_parents) = if let Some(&src_parent_in_dst) =
+            drev.parents.iter().find(|p| belongs_to_src(p))
+        {
+            let mut reparented = Vec::new();
+            for p in &drev.parents {
+                if belongs_to_src(p) {
+                    for sp in &srev.parents {
+                        if !belongs_to_dst(sp) && !reparented.contains(sp) {
+                            reparented.push(*sp);
+                        }
+                    }
+                } else if !reparented.contains(p) {
+                    reparented.push(*p);
+                }
+            }
+            let tree_id = if src_parent_in_dst == stip {
+                drev.tree
+            } else {
+                three_way_merge_trees(
+                    self.store,
+                    MergeBaseSpec::Revision(src_parent_in_dst),
+                    RevisionOrTree::Revision(stip),
+                    RevisionOrTree::Revision(dtip),
+                    ctx,
+                )?
+                .root_tree_id
+            };
+            (tree_id, reparented)
+        } else if let Some(&dst_parent_in_src) =
+            srev.parents.iter().find(|p| belongs_to_dst(p))
+        {
+            let tree_id = if dst_parent_in_src == dtip {
+                srev.tree
+            } else {
+                three_way_merge_trees(
+                    self.store,
+                    MergeBaseSpec::Revision(dst_parent_in_src),
+                    RevisionOrTree::Revision(stip),
+                    RevisionOrTree::Revision(dtip),
+                    ctx,
+                )?
+                .root_tree_id
+            };
+            let kept_parents: Vec<ObjectId> = drev
+                .parents
+                .iter()
+                .copied()
+                .filter(|p| !belongs_to_src(p))
+                .collect();
+            (tree_id, kept_parents)
+        } else {
+            let base_spec = match srev.parents.first() {
+                Some(b) => MergeBaseSpec::Revision(*b),
+                None => MergeBaseSpec::Tree(self.empty_tree()?),
+            };
+            let merged = three_way_merge_trees(
+                self.store,
+                base_spec,
+                RevisionOrTree::Revision(stip),
+                RevisionOrTree::Revision(dtip),
+                ctx,
+            )?;
+            (merged.root_tree_id, drev.parents.clone())
+        };
+
         let mut co = drev.co_authors.clone();
         if srev.by != drev.by {
             push_co_author(&mut co, CoAuthor { kind: PrincipalKind::User, id: srev.by.user_id.clone(), role: Some("folded".to_owned()) });
         }
         let desc = if srev.description.is_empty() || srev.description == drev.description {
             drev.description.clone()
+        } else if drev.description.is_empty() {
+            srev.description.clone()
         } else {
             format!("{}\n\n{}", drev.description, srev.description)
         };
         let rev = self.build_rev(
-            merged.root_tree_id,
-            drev.parents.clone(),
+            merged_tree_id,
+            new_parents,
             *dst,
             desc.clone(),
             drev.by.clone(),
@@ -4825,8 +4685,8 @@ impl WotVcsEngine<'_> {
     }
 
     /// `export_name_list(repo)`.
-    pub fn export_name_list(&self, c: &SessionContext, repo: &str) -> VcsResult<Vec<Value>> {
-        use crate::traits::{bytes, oid, reader, req, text};
+    pub fn export_name_list(&self, c: &SessionContext, repo: &str, ) -> VcsResult<Vec<Value>> {
+        use crate::traits::{bytes, finish, oid, reader, req, text};
         self.check_repo(c, repo)?;
         let prefix = export_names_key(repo, "");
         let mut out = Vec::new();
@@ -4835,13 +4695,17 @@ impl WotVcsEngine<'_> {
             let val = wot_model::CborValue::decode(&v)?;
             let mut r = reader(&val)?;
             let cid = ChangeId::from_slice(&bytes(req(&mut r, 0)?)?).map_err(|e| VcsError::invalid(e.to_string()))?;
+            let rev = oid(req(&mut r, 1)?)?;
+            let updated_by = text(req(&mut r, 2)?)?;
+            let updated_ns = req(&mut r, 3)?.as_i64()?;
+            finish(r)?;
             if c.user_id != RESERVED_BRAIN_USER_ID
                 && let Ok(Some(meta)) = read_change_meta(self.store, repo, &cid)
                 && meta.owner_user_id != c.user_id
                 && let Some(tip) = meta.tip()
-                && let Ok(rev) = self.rev(&tip)
+                && let Ok(rev_obj) = self.rev(&tip)
             {
-                let ps = changed_paths(&rev.changed);
+                let ps = changed_paths(&rev_obj.changed);
                 if !ps.is_empty() && !ps.iter().any(|p| self.can_read(c, repo, p)) {
                     continue;
                 }
@@ -4849,9 +4713,9 @@ impl WotVcsEngine<'_> {
             out.push(json!({
                 "name": name,
                 "change_id": cid_str(&cid),
-                "rev": oid(req(&mut r, 1)?)?,
-                "updated_by": text(req(&mut r, 2)?)?,
-                "updated_ns": req(&mut r, 3)?.as_i64()?,
+                "rev": rev,
+                "updated_by": updated_by,
+                "updated_ns": updated_ns,
             }));
         }
         Ok(out)
@@ -5065,6 +4929,8 @@ impl WotVcsEngine<'_> {
         let prefix = &base[..base.len() - 4];
         let existing_entries = self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)?;
         let existing = existing_entries.len();
+        let mut inherited_root_path: Option<String> = None;
+        let mut thread_status_u8: u8 = 0;
         if thread.is_some() {
             if existing == 0 {
                 return Err(VcsError::not_found("review thread not found"));
@@ -5076,25 +4942,34 @@ impl WotVcsEngine<'_> {
                     let val = wot_model::CborValue::decode(v)?;
                     let mut r = reader(&val)?;
                     let p = r.take_opt(1).map(bytes).transpose()?.map(|b| utf8(&b));
-                    decoded.push((seq_num, p));
+                    let st = r
+                        .take_opt(5)
+                        .and_then(|sv| sv.as_u8().ok())
+                        .unwrap_or(0);
+                    decoded.push((seq_num, p, st));
                 }
             }
-            decoded.sort_by_key(|(s, _)| *s);
-            if let Some((_, Some(root_p))) = decoded.first() {
-                self.check_read(c, repo, root_p)?;
+            decoded.sort_by_key(|(s, _, _)| *s);
+            if let Some((_, root_p, st)) = decoded.first() {
+                thread_status_u8 = *st;
+                if let Some(rp) = root_p {
+                    self.check_read(c, repo, rp)?;
+                    inherited_root_path = Some(rp.clone());
+                }
             }
         }
         let seq = u32::try_from(existing).unwrap_or(u32::MAX);
         let now_ns = self.now();
         let comment_key = review_comments_key(repo, cid.as_bytes(), &thread_bytes, seq);
         let mut batch = WriteBatch::new();
+        let effective_acl_path = norm.as_deref().or(inherited_root_path.as_deref());
         let attachments = consume_attachment_leases(
             self.store,
             repo,
             &principal_of(c),
             MediaOwnerKind::ReviewComment,
             comment_key.clone(),
-            norm.as_deref(),
+            effective_acl_path,
             upload_ids,
             now_ns,
             &mut batch,
@@ -5109,7 +4984,7 @@ impl WotVcsEngine<'_> {
         }
         m.insert(3, wot_model::CborValue::text(principal_of(c)));
         m.insert(4, wot_model::CborValue::text(body));
-        m.insert(5, wot_model::CborValue::uint(0));
+        m.insert(5, wot_model::CborValue::uint(u64::from(thread_status_u8)));
         m.insert(6, wot_model::CborValue::sint(now_ns));
         if !attachments.is_empty() {
             m.insert(7, encode_attachment_refs_array(&attachments));
@@ -5118,17 +4993,102 @@ impl WotVcsEngine<'_> {
         self.store.kv_write_batch(batch)?;
         let thread_id = Uuid::from_bytes(thread_bytes);
         self.audit("review_commented", Some(repo), c, json!({"change_id": cid_str(cid), "thread_id": thread_id.to_string()}))?;
-        Ok(json!({"thread_id": thread_id.to_string(), "comment_seq": seq}))
+        Ok(json!({
+            "thread_id": thread_id.to_string(),
+            "comment_seq": seq,
+            "comment_id": format!("{}:{seq}", thread_id),
+            "created_ns": now_ns,
+        }))
+    }
+
+    /// `comment_resolve(repo, change_id, thread_id, resolved)`: persist resolved status (`0` = open,
+    /// `1` = resolved) on CBOR key `5` across the review comment thread.
+    pub fn comment_resolve(
+        &self,
+        c: &SessionContext,
+        repo: &str,
+        cid: &ChangeId,
+        thread_id: &Uuid,
+        resolved: bool,
+    ) -> VcsResult<Value> {
+        use crate::traits::{bytes, reader};
+        self.check_repo(c, repo)?;
+        let _ = self.change_tip(repo, cid)?;
+        let _g = self.lock();
+        let thread_bytes = *thread_id.as_bytes();
+        let base = review_comments_key(repo, cid.as_bytes(), &thread_bytes, 0);
+        let prefix = &base[..base.len() - 4];
+        let existing_entries = self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)?;
+        type RawCommentMapRow = (u32, Vec<u8>, Vec<(wot_model::CborValue, wot_model::CborValue)>);
+        let mut rows: Vec<RawCommentMapRow> = Vec::new();
+        for (k, v) in existing_entries {
+            if k.len() != prefix.len() + 4 {
+                continue;
+            }
+            let seq_num = u32::from_be_bytes(k[prefix.len()..].try_into().expect("4"));
+            let val = wot_model::CborValue::decode(&v)?;
+            let wot_model::CborValue::Map(entries) = val else {
+                return Err(crate::traits::corrupt("review comment must be CBOR map"));
+            };
+            rows.push((seq_num, k, entries));
+        }
+        if rows.is_empty() {
+            return Err(VcsError::not_found("review thread not found"));
+        }
+        rows.sort_by_key(|(s, _, _)| *s);
+        {
+            let first_val = wot_model::CborValue::Map(rows[0].2.clone());
+            let mut r = reader(&first_val)?;
+            if let Some(root_p) = r.take_opt(1).map(bytes).transpose()?.map(|b| utf8(&b)) {
+                self.check_read(c, repo, &root_p)?;
+            }
+        }
+        let status_u8: u64 = u64::from(u8::from(resolved));
+        let status_label = if resolved { "resolved" } else { "open" };
+        let mut batch = WriteBatch::new();
+        for (_, key, entries) in rows {
+            let mut updated = wot_model::IntKeyMap::new();
+            for (k_val, v_val) in entries {
+                let k_int = k_val
+                    .as_u64()
+                    .map_err(|e| crate::traits::corrupt(e.to_string()))?;
+                if k_int != 5 {
+                    updated.insert(k_int, v_val);
+                }
+            }
+            updated.insert(5, wot_model::CborValue::uint(status_u8));
+            batch.put(KvPartition::ReviewComments, key, updated.encode()?);
+        }
+        self.store.kv_write_batch(batch)?;
+        let now_ns = self.now();
+        self.audit(
+            "review_comment_resolved",
+            Some(repo),
+            c,
+            json!({
+                "change_id": cid_str(cid),
+                "thread_id": thread_id.to_string(),
+                "resolved": resolved,
+            }),
+        )?;
+        Ok(json!({
+            "repo": repo,
+            "change_id": cid_str(cid),
+            "thread_id": thread_id.to_string(),
+            "resolved": resolved,
+            "status": status_label,
+            "updated_ns": now_ns,
+        }))
     }
 
     /// `comments(repo, change_id)`: threads, with comments on unreadable paths (and replies on
     /// threads whose root path is unreadable) filtered out.
     pub fn comments(&self, c: &SessionContext, repo: &str, cid: &ChangeId) -> VcsResult<Vec<Value>> {
-        use crate::traits::{bytes, oid, reader, req, text};
+        use crate::traits::{bytes, finish, oid, reader, req, text};
         self.check_repo(c, repo)?;
         let base = review_comments_key(repo, cid.as_bytes(), &[0u8; 16], 0);
         let prefix = &base[..base.len() - 20];
-        type ThreadCommentRow = (u32, Option<String>, Value);
+        type ThreadCommentRow = (u32, Option<String>, bool, Value);
         let mut raw_threads: BTreeMap<[u8; 16], Vec<ThreadCommentRow>> = BTreeMap::new();
         for (k, v) in self.store.kv_prefix_scan(KvPartition::ReviewComments, prefix)? {
             if k.len() != prefix.len() + 20 {
@@ -5141,6 +5101,10 @@ impl WotVcsEngine<'_> {
             let rev = oid(req(&mut r, 0)?)?;
             let path = r.take_opt(1).map(bytes).transpose()?.map(|b| utf8(&b));
             let line = r.take_opt(2).map(wot_model::CborValue::as_u32).transpose()?;
+            let by = text(req(&mut r, 3)?)?;
+            let body = text(req(&mut r, 4)?)?;
+            let is_resolved = req(&mut r, 5)?.as_u8()? != 0;
+            let ts_ns = req(&mut r, 6)?.as_i64()?;
             let attachments = match r.take_opt(7) {
                 Some(v) => {
                     let refs = crate::forge::decode_attachment_refs_array(v)?;
@@ -5150,36 +5114,44 @@ impl WotVcsEngine<'_> {
                 }
                 None => Vec::new(),
             };
+            finish(r)?;
             let entry = json!({
                 "seq": seq,
                 "rev": rev,
                 "path": path,
                 "line": line,
-                "by": text(req(&mut r, 3)?)?,
-                "body": text(req(&mut r, 4)?)?,
-                "status": if req(&mut r, 5)?.as_u8()? == 0 { "open" } else { "resolved" },
-                "ts_ns": req(&mut r, 6)?.as_i64()?,
+                "by": by,
+                "body": body,
+                "status": if is_resolved { "resolved" } else { "open" },
+                "resolved": is_resolved,
+                "ts_ns": ts_ns,
                 "attachments": attachments,
             });
-            raw_threads.entry(thread).or_default().push((seq, path, entry));
+            raw_threads.entry(thread).or_default().push((seq, path, is_resolved, entry));
         }
         let mut out = Vec::new();
         for (t, mut entries) in raw_threads {
-            entries.sort_by_key(|(seq, _, _)| *seq);
-            if let Some((_, Some(root_p), _)) = entries.first()
+            entries.sort_by_key(|(seq, _, _, _)| *seq);
+            if let Some((_, Some(root_p), _, _)) = entries.first()
                 && !self.can_read(c, repo, root_p)
             {
                 continue;
             }
+            let thread_resolved = entries.first().is_some_and(|(_, _, res, _)| *res);
             let cs: Vec<Value> = entries
                 .into_iter()
-                .filter(|(_, path_opt, _)| {
+                .filter(|(_, path_opt, _, _)| {
                     path_opt.as_ref().is_none_or(|p| self.can_read(c, repo, p))
                 })
-                .map(|(_, _, val)| val)
+                .map(|(_, _, _, val)| val)
                 .collect();
             if !cs.is_empty() {
-                out.push(json!({"thread_id": Uuid::from_bytes(t).to_string(), "comments": cs}));
+                out.push(json!({
+                    "thread_id": Uuid::from_bytes(t).to_string(),
+                    "resolved": thread_resolved,
+                    "status": if thread_resolved { "resolved" } else { "open" },
+                    "comments": cs,
+                }));
             }
         }
         Ok(out)
@@ -5322,13 +5294,29 @@ impl WotVcsEngine<'_> {
             }
         };
 
-        let target_graph = PackageGraph::build_from_tree(self.store, &tip_rev.tree).ok();
+        let target_graph = wot_derived::load_or_build_pkg_owners_snapshot(
+            self.store,
+            repo,
+            Some(&tip_rev.tree),
+            &BTreeMap::new(),
+            self.read_only,
+        )
+        .ok()
+        .map(|s| s.pkg_graph);
         let (selected, raw_affected_packages): (Vec<CheckSpec>, Vec<String>) =
             match (&target_graph, affected) {
                 (Some(tg), true) => {
-                    let base_graph = main_tree
-                        .as_ref()
-                        .and_then(|mt| PackageGraph::build_from_tree(self.store, mt).ok());
+                    let base_graph = main_tree.as_ref().and_then(|mt| {
+                        wot_derived::load_or_build_pkg_owners_snapshot(
+                            self.store,
+                            repo,
+                            Some(mt),
+                            &BTreeMap::new(),
+                            self.read_only,
+                        )
+                        .ok()
+                        .map(|s| s.pkg_graph)
+                    });
                     match compute_affected_checks(base_graph.as_ref(), tg, &checks, &changed) {
                         Ok(plan) => (
                             plan.affected_checks,
@@ -5913,11 +5901,320 @@ fn opt_from<T: serde::de::DeserializeOwned>(args: &Value, key: &str) -> VcsResul
 
 fn parse_verdict(s: &str) -> VcsResult<Verdict> {
     match s {
-        "approve" => Ok(Verdict::Approve),
-        "reject" => Ok(Verdict::Reject),
-        "request_changes" => Ok(Verdict::RequestChanges),
+        "approve" | "Approve" => Ok(Verdict::Approve),
+        "reject" | "Reject" => Ok(Verdict::Reject),
+        "request_changes" | "RequestChanges" | "request-changes" => Ok(Verdict::RequestChanges),
         other => Err(VcsError::invalid(format!("invalid verdict `{other}`"))),
     }
+}
+
+#[derive(Debug, Clone)]
+enum SplitItemSelector {
+    Path(String),
+    Hunks {
+        path: String,
+        hunks: Vec<SplitHunkRange>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum SplitHunkRange {
+    GroupIndex(usize),
+    LineSpan {
+        start_line: usize,
+        end_line: usize,
+    },
+    UnifiedCoords {
+        old_start: Option<usize>,
+        old_count: Option<usize>,
+        new_start: Option<usize>,
+        new_count: Option<usize>,
+    },
+}
+
+fn parse_split_item_selectors(raw: &[Value]) -> VcsResult<Vec<SplitItemSelector>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        if let Some(s) = item.as_str() {
+            out.push(SplitItemSelector::Path(s.to_owned()));
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            return Err(VcsError::invalid(
+                "split selector must be a path string or `{path, hunks?}` object",
+            ));
+        };
+        let path = obj
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| VcsError::invalid("split selector object missing string `path`"))?
+            .to_owned();
+        match obj.get("hunks") {
+            None | Some(Value::Null) => {
+                out.push(SplitItemSelector::Path(path));
+            }
+            Some(Value::Array(arr)) => {
+                let mut hunks = Vec::with_capacity(arr.len());
+                for h in arr {
+                    if let Some(idx) = h.as_u64() {
+                        let idx_usize = usize::try_from(idx)
+                            .map_err(|_| VcsError::invalid("hunk index overflow"))?;
+                        hunks.push(SplitHunkRange::GroupIndex(idx_usize));
+                    } else if let Some(pair) = h.as_array() {
+                        if pair.len() != 2 {
+                            return Err(VcsError::invalid(
+                                "array hunk selector must be `[start_line, end_line]`",
+                            ));
+                        }
+                        let s = pair[0]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|&n| n >= 1)
+                            .ok_or_else(|| VcsError::invalid("hunk `start_line` must be >= 1"))?;
+                        let e = pair[1]
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|&n| n >= s)
+                            .ok_or_else(|| {
+                                VcsError::invalid("hunk `end_line` must be >= `start_line`")
+                            })?;
+                        hunks.push(SplitHunkRange::LineSpan {
+                            start_line: s,
+                            end_line: e,
+                        });
+                    } else if let Some(hobj) = h.as_object() {
+                        if hobj.get("selected").and_then(Value::as_bool) == Some(false) {
+                            continue;
+                        }
+                        if let Some(idx) = hobj
+                            .get("index")
+                            .or_else(|| hobj.get("hunk"))
+                            .or_else(|| hobj.get("hunk_idx"))
+                            .and_then(Value::as_u64)
+                        {
+                            let idx_usize = usize::try_from(idx)
+                                .map_err(|_| VcsError::invalid("hunk index overflow"))?;
+                            hunks.push(SplitHunkRange::GroupIndex(idx_usize));
+                        } else if hobj.contains_key("start_line")
+                            || hobj.contains_key("end_line")
+                            || hobj.contains_key("start")
+                            || hobj.contains_key("end")
+                        {
+                            let s = hobj
+                                .get("start_line")
+                                .or_else(|| hobj.get("start"))
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .filter(|&n| n >= 1)
+                                .ok_or_else(|| {
+                                    VcsError::invalid("hunk `start_line` must be >= 1")
+                                })?;
+                            let e = hobj
+                                .get("end_line")
+                                .or_else(|| hobj.get("end"))
+                                .and_then(Value::as_u64)
+                                .and_then(|n| usize::try_from(n).ok())
+                                .filter(|&n| n >= s)
+                                .ok_or_else(|| {
+                                    VcsError::invalid("hunk `end_line` must be >= `start_line`")
+                                })?;
+                            hunks.push(SplitHunkRange::LineSpan {
+                                start_line: s,
+                                end_line: e,
+                            });
+                        } else if hobj.contains_key("old_start") || hobj.contains_key("new_start") {
+                            let parse_opt = |k: &str| {
+                                hobj.get(k)
+                                    .and_then(Value::as_u64)
+                                    .and_then(|n| usize::try_from(n).ok())
+                            };
+                            hunks.push(SplitHunkRange::UnifiedCoords {
+                                old_start: parse_opt("old_start"),
+                                old_count: parse_opt("old_count"),
+                                new_start: parse_opt("new_start"),
+                                new_count: parse_opt("new_count"),
+                            });
+                        } else {
+                            return Err(VcsError::invalid(
+                                "hunk selector object must specify `index`, `start_line`/`end_line`, or `old_start`/`new_start`",
+                            ));
+                        }
+                    } else {
+                        return Err(VcsError::invalid(
+                            "hunk selector must be an index integer, `[start, end]` pair, or range object",
+                        ));
+                    }
+                }
+                out.push(SplitItemSelector::Hunks { path, hunks });
+            }
+            Some(_) => {
+                return Err(VcsError::invalid("`hunks` must be an array"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn apply_selected_hunk_ranges(
+    path: &str,
+    old_str: &str,
+    new_str: &str,
+    ranges: &[SplitHunkRange],
+) -> VcsResult<String> {
+    let diff = similar::TextDiff::from_lines(old_str, new_str);
+    let groups = diff.grouped_ops(3);
+    if groups.is_empty() {
+        return Ok(old_str.to_owned());
+    }
+    for r in ranges {
+        if let SplitHunkRange::GroupIndex(idx) = r
+            && *idx >= groups.len()
+        {
+            return Err(VcsError::invalid(format!(
+                "hunk index {idx} out of range for `{path}` ({} hunks)",
+                groups.len()
+            )));
+        }
+    }
+
+    let mut selected_group_indices = BTreeSet::new();
+    let mut line_spans = Vec::new();
+    for r in ranges {
+        match r {
+            SplitHunkRange::GroupIndex(idx) => {
+                selected_group_indices.insert(*idx);
+            }
+            SplitHunkRange::LineSpan {
+                start_line,
+                end_line,
+            } => {
+                line_spans.push((*start_line, *end_line));
+            }
+            SplitHunkRange::UnifiedCoords {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+            } => {
+                let mut matched_group = false;
+                for (gi, group) in groups.iter().enumerate() {
+                    let (Some(first), Some(last)) = (group.first(), group.last()) else {
+                        continue;
+                    };
+                    let g_old_start = first.old_range().start + 1;
+                    let g_old_count = last.old_range().end.saturating_sub(first.old_range().start);
+                    let g_new_start = first.new_range().start + 1;
+                    let g_new_count = last.new_range().end.saturating_sub(first.new_range().start);
+                    let old_ok = old_start.is_none_or(|s| s == g_old_start)
+                        && old_count.is_none_or(|c| c == g_old_count);
+                    let new_ok = new_start.is_none_or(|s| s == g_new_start)
+                        && new_count.is_none_or(|c| c == g_new_count);
+                    if old_ok && new_ok {
+                        selected_group_indices.insert(gi);
+                        matched_group = true;
+                    }
+                }
+                if !matched_group {
+                    if let Some(ns) = new_start {
+                        let nc = new_count.unwrap_or(1).max(1);
+                        line_spans.push((*ns, ns + nc - 1));
+                    } else if let Some(os) = old_start {
+                        let oc = old_count.unwrap_or(1).max(1);
+                        line_spans.push((*os, os + oc - 1));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut selected_op_ranges: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)> = Vec::new();
+    for &gi in &selected_group_indices {
+        for op in &groups[gi] {
+            if !matches!(op, similar::DiffOp::Equal { .. }) {
+                selected_op_ranges.push((op.old_range(), op.new_range()));
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(new_str.len());
+    for op in diff.ops() {
+        let op_in_selected_group = !matches!(op, similar::DiffOp::Equal { .. })
+            && selected_op_ranges
+                .iter()
+                .any(|(or, nr)| *or == op.old_range() && *nr == op.new_range());
+        let anchor_new_line = op.new_range().start + 1;
+        for ch in diff.iter_changes(op) {
+            match ch.tag() {
+                similar::ChangeTag::Equal => {
+                    out.push_str(ch.value());
+                }
+                similar::ChangeTag::Insert => {
+                    let new_ln = ch.new_index().map_or(anchor_new_line, |i| i + 1);
+                    let take = op_in_selected_group
+                        || line_spans.iter().any(|&(s, e)| new_ln >= s && new_ln <= e);
+                    if take {
+                        out.push_str(ch.value());
+                    }
+                }
+                similar::ChangeTag::Delete => {
+                    let old_ln = ch.old_index().map_or(1, |i| i + 1);
+                    let drop_line = op_in_selected_group
+                        || line_spans.iter().any(|&(s, e)| {
+                            (old_ln >= s && old_ln <= e)
+                                || (anchor_new_line >= s && anchor_new_line <= e)
+                        });
+                    if !drop_line {
+                        out.push_str(ch.value());
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_log_range_seq_bound(raw: &str, empty_default: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(empty_default);
+    }
+    if matches!(trimmed, "main@tip" | "main" | "tip") {
+        return Some(u64::MAX);
+    }
+    trimmed
+        .strip_prefix("main@")
+        .unwrap_or(trimmed)
+        .parse::<u64>()
+        .ok()
+}
+
+fn apply_log_range_filter(out: &mut Vec<LogEntry>, range: &str) -> bool {
+    if let Some((lo_raw, hi_raw)) = range.split_once("..") {
+        if let (Some(lo), Some(hi)) = (
+            parse_log_range_seq_bound(lo_raw, 0),
+            parse_log_range_seq_bound(hi_raw, u64::MAX),
+        ) {
+            out.retain(|e| e.seq.is_some_and(|s| s >= lo && s <= hi));
+            return true;
+        }
+        return false;
+    }
+    if let Ok(lim) = range.trim().trim_start_matches("limit:").parse::<usize>() {
+        out.truncate(lim);
+        return true;
+    }
+    false
+}
+
+fn parse_page_offset_cursor(cursor: Option<&str>, total: usize) -> VcsResult<usize> {
+    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    let num_str = raw.strip_prefix("offset:").unwrap_or(raw);
+    let idx: usize = num_str
+        .parse()
+        .map_err(|_| VcsError::invalid(format!("invalid pagination cursor `{raw}`")))?;
+    Ok(idx.min(total))
 }
 
 fn parse_commit_edits(raw: &Value, payload: &[u8]) -> VcsResult<Vec<Edit>> {
@@ -6020,15 +6317,17 @@ impl WotVcsEngine<'_> {
         payload: &[u8],
     ) -> VcsResult<ApiReply> {
         self.ensure_active(c)?;
+        let canonical = canonicalize_api_method(method);
         if let Some(allow) = &c.grant.cli_allow
             && !api_method_allowed(allow, method)
+            && !api_method_allowed(allow, canonical)
         {
             return Err(VcsError::new(
                 WireErrorCode::GrantDenied,
                 format!("method `{method}` is not in this session's cli_allow grant"),
             ));
         }
-        match method {
+        match canonical {
             "read" => {
                 let repo = req_str(&args, "repo")?;
                 let path = req_str(&args, "path")?;
@@ -6037,9 +6336,59 @@ impl WotVcsEngine<'_> {
             }
             "list" => {
                 let repo = req_str(&args, "repo")?;
-                let dir = opt_str(&args, "dir").unwrap_or("");
-                let at: At = req_from(&args, "at")?;
-                Ok(ApiReply::json(json!({"entries": self.list(repo, dir, &at, c)?})))
+                let dir = opt_str(&args, "dir")
+                    .or_else(|| opt_str(&args, "path"))
+                    .unwrap_or("");
+                let at: At = opt_from(&args, "at")?.unwrap_or(At::MainTip);
+                let cursor = opt_str(&args, "cursor");
+                let limit: Option<usize> = opt_from(&args, "limit")?;
+                let all_entries = self.list(repo, dir, &at, c)?;
+                let start = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+                    None => 0,
+                    Some(cur) => {
+                        if let Some(num) = cur.strip_prefix("offset:") {
+                            num.parse::<usize>()
+                                .map_err(|_| VcsError::invalid(format!("invalid cursor `{cur}`")))?
+                                .min(all_entries.len())
+                        } else if let Some(pos) = all_entries.iter().position(|e| e.name.as_str() > cur) {
+                            pos
+                        } else if let Ok(idx) = cur.parse::<usize>() {
+                            idx.min(all_entries.len())
+                        } else {
+                            all_entries.len()
+                        }
+                    }
+                };
+                let sliced = &all_entries[start..];
+                let (entries, next_cursor) = match limit {
+                    Some(lim) => {
+                        let cap = lim.clamp(1, 500);
+                        if sliced.len() > cap {
+                            let page = sliced[..cap].to_vec();
+                            let next = page.last().map(|e| e.name.clone());
+                            (page, next)
+                        } else {
+                            (sliced.to_vec(), None)
+                        }
+                    }
+                    None if cursor.is_some() => {
+                        let cap = 500usize;
+                        if sliced.len() > cap {
+                            let page = sliced[..cap].to_vec();
+                            let next = page.last().map(|e| e.name.clone());
+                            (page, next)
+                        } else {
+                            (sliced.to_vec(), None)
+                        }
+                    }
+                    None => (all_entries, None),
+                };
+                Ok(ApiReply::json(json!({
+                    "dir": norm_dir_path(dir)?,
+                    "at": at,
+                    "entries": entries,
+                    "next_cursor": next_cursor,
+                })))
             }
             "stat" => {
                 let repo = req_str(&args, "repo")?;
@@ -6049,10 +6398,76 @@ impl WotVcsEngine<'_> {
             }
             "diff" => {
                 let repo = req_str(&args, "repo")?;
-                let a: At = req_from(&args, "a")?;
-                let b: At = req_from(&args, "b")?;
+                let a: At = opt_from(&args, "a")?.unwrap_or(At::MainTip);
+                let b: At = opt_from(&args, "b")?.unwrap_or(At::MainTip);
                 let paths: Option<Vec<String>> = opt_from(&args, "paths")?;
-                Ok(ApiReply::json(json!({"changes": self.diff(repo, &a, &b, paths.as_deref(), c)?})))
+                let cursor = opt_str(&args, "cursor");
+                let max_bytes: Option<usize> = opt_from(&args, "max_bytes")?;
+                let all_changes = self.diff(repo, &a, &b, paths.as_deref(), c)?;
+                let start = match cursor.map(str::trim).filter(|s| !s.is_empty()) {
+                    None => 0,
+                    Some(cur) => {
+                        if let Some(num) = cur.strip_prefix("offset:") {
+                            num.parse::<usize>()
+                                .map_err(|_| VcsError::invalid(format!("invalid cursor `{cur}`")))?
+                                .min(all_changes.len())
+                        } else if let Some(pos) = all_changes.iter().position(|ch| ch.path.as_str() > cur) {
+                            pos
+                        } else if let Ok(idx) = cur.parse::<usize>() {
+                            idx.min(all_changes.len())
+                        } else {
+                            all_changes.len()
+                        }
+                    }
+                };
+                let mut page = Vec::new();
+                let mut truncated = false;
+                let mut next_cursor = None;
+                if let Some(budget) = max_bytes {
+                    let budget = budget.max(1);
+                    let mut used = 0usize;
+                    for (rel_idx, ch) in all_changes[start..].iter().enumerate() {
+                        let item_bytes = ch.path.len()
+                            + ch.op.len()
+                            + ch.unified.as_ref().map_or(0, String::len)
+                            + 32;
+                        if !page.is_empty() && used.saturating_add(item_bytes) > budget {
+                            truncated = true;
+                            next_cursor = Some(format!("offset:{}", start + rel_idx));
+                            break;
+                        }
+                        let mut item = ch.clone();
+                        if let Some(u) = &item.unified
+                            && used.saturating_add(item_bytes) > budget
+                        {
+                            let overhead = ch.path.len() + ch.op.len() + 32;
+                            let keep = budget.saturating_sub(used).saturating_sub(overhead);
+                            let mut boundary = keep.min(u.len());
+                            while boundary > 0 && !u.is_char_boundary(boundary) {
+                                boundary -= 1;
+                            }
+                            item.unified = Some(u[..boundary].to_owned());
+                            page.push(item);
+                            truncated = true;
+                            if start + rel_idx + 1 < all_changes.len() {
+                                next_cursor = Some(format!("offset:{}", start + rel_idx + 1));
+                            }
+                            break;
+                        }
+                        used = used.saturating_add(item_bytes);
+                        page.push(item);
+                    }
+                } else {
+                    page.extend_from_slice(&all_changes[start..]);
+                }
+                Ok(ApiReply::json(json!({
+                    "a": a,
+                    "b": b,
+                    "changes": page,
+                    "files": page,
+                    "truncated": truncated,
+                    "next_cursor": next_cursor,
+                })))
             }
             "show" => {
                 let repo = req_str(&args, "repo")?;
@@ -6064,14 +6479,82 @@ impl WotVcsEngine<'_> {
                 let target = opt_str(&args, "revset_or_path")
                     .or_else(|| opt_str(&args, "revset"))
                     .or_else(|| opt_str(&args, "path"))
-                    .ok_or_else(|| VcsError::invalid("missing `revset_or_path`"))?;
+                    .filter(|s| !s.trim().is_empty());
                 let range: Option<String> = opt_from(&args, "range")?;
-                Ok(ApiReply::json(json!({"entries": self.log(repo, target, range.as_deref(), c)?})))
+                let cursor = opt_str(&args, "cursor");
+                let limit: Option<usize> = opt_from(&args, "limit")?;
+                let all_entries = match target {
+                    Some(t) => self.log(repo, t, range.as_deref(), c)?,
+                    None => {
+                        self.check_repo(c, repo)?;
+                        let mut mains = crate::traits::main_entries_since(self.store, repo, 0)?;
+                        if mains.is_empty() {
+                            match range.as_deref() {
+                                Some(rng) => self.log(repo, rng, None, c).or_else(|_| {
+                                    self.log(repo, "all()", Some(rng), c)
+                                })?,
+                                None => self.log(repo, "all()", None, c)?,
+                            }
+                        } else {
+                            mains.reverse();
+                            let mut out = Vec::with_capacity(mains.len());
+                            for (seq, e) in mains {
+                                let (entry, rev) =
+                                    self.log_entry(repo, e.revision, Some(seq), None)?;
+                                let ps = changed_paths(&rev.changed);
+                                if !ps.is_empty() && !ps.iter().any(|p| self.can_read(c, repo, p)) {
+                                    continue;
+                                }
+                                out.push(entry);
+                            }
+                            if let Some(ref rng) = range
+                                && !apply_log_range_filter(&mut out, rng)
+                            {
+                                out = self.log(repo, rng, None, c)?;
+                            }
+                            out
+                        }
+                    }
+                };
+                let start = parse_page_offset_cursor(cursor, all_entries.len())?;
+                let sliced = &all_entries[start..];
+                let (entries, next_cursor) = match limit {
+                    Some(lim) => {
+                        let cap = lim.clamp(1, 200);
+                        if sliced.len() > cap {
+                            (
+                                sliced[..cap].to_vec(),
+                                Some(format!("offset:{}", start + cap)),
+                            )
+                        } else {
+                            (sliced.to_vec(), None)
+                        }
+                    }
+                    None if cursor.is_some() => {
+                        let cap = 50usize;
+                        if sliced.len() > cap {
+                            (
+                                sliced[..cap].to_vec(),
+                                Some(format!("offset:{}", start + cap)),
+                            )
+                        } else {
+                            (sliced.to_vec(), None)
+                        }
+                    }
+                    None => (all_entries, None),
+                };
+                let truncated = next_cursor.is_some();
+                Ok(ApiReply::json(json!({
+                    "entries": entries,
+                    "items": entries,
+                    "truncated": truncated,
+                    "next_cursor": next_cursor,
+                })))
             }
             "blame" => {
                 let repo = req_str(&args, "repo")?;
                 let path = req_str(&args, "path")?;
-                let at: At = req_from(&args, "at")?;
+                let at: At = opt_from(&args, "at")?.unwrap_or(At::MainTip);
                 let start_line: Option<u32> = opt_from(&args, "start_line")?;
                 let end_line: Option<u32> = opt_from(&args, "end_line")?;
                 let lines = self.blame_range(repo, path, &at, start_line, end_line, c)?;
@@ -6089,7 +6572,16 @@ impl WotVcsEngine<'_> {
                 let repo = req_str(&args, "repo")?;
                 let a: At = req_from(&args, "a")?;
                 let b: At = req_from(&args, "b")?;
-                Ok(ApiReply::json(json!({"merge_base": self.merge_base(repo, &a, &b, c)?})))
+                let mb = self.merge_base(repo, &a, &b, c)?;
+                let main_seq = match mb {
+                    Some(ref id) => self.seq_of(repo, id)?,
+                    None => None,
+                };
+                Ok(ApiReply::json(json!({
+                    "merge_base": mb,
+                    "rev": mb,
+                    "main_seq": main_seq,
+                })))
             }
             "resolve_prefix" => {
                 let repo = req_str(&args, "repo")?;
@@ -6266,23 +6758,14 @@ impl WotVcsEngine<'_> {
                     .or_else(|| args.get("paths"))
                     .and_then(Value::as_array)
                     .ok_or_else(|| VcsError::invalid("missing `paths_or_hunks` array"))?;
-                let mut paths = Vec::with_capacity(raw.len());
-                for item in raw {
-                    if let Some(s) = item.as_str() {
-                        paths.push(s.to_owned());
-                    } else if let Some(p) = item.get("path").and_then(Value::as_str) {
-                        paths.push(p.to_owned());
-                    } else {
-                        return Err(VcsError::invalid("split selector must be a path string"));
-                    }
-                }
+                let selectors = parse_split_item_selectors(raw)?;
                 let first_desc = args.get("first_description").and_then(Value::as_str);
                 let second_desc = args.get("second_description").and_then(Value::as_str);
-                Ok(ApiReply::json(self.split_change_with_messages(
+                Ok(ApiReply::json(self.split_change_with_selectors(
                     c,
                     repo,
                     &cid,
-                    &paths,
+                    &selectors,
                     first_desc,
                     second_desc,
                 )?))
@@ -6370,7 +6853,10 @@ impl WotVcsEngine<'_> {
             "comment" => {
                 let repo = req_str(&args, "repo")?;
                 let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
-                let rev: ObjectId = req_from(&args, "revision_id")?;
+                let rev: ObjectId = match opt_from(&args, "revision_id")? {
+                    Some(r) => r,
+                    None => self.change_tip(repo, &cid)?.1,
+                };
                 let path: Option<String> = opt_from(&args, "path")?;
                 let line: Option<u32> = opt_from(&args, "line")?;
                 let body: Option<String> = opt_from(&args, "body")?;
@@ -6391,7 +6877,39 @@ impl WotVcsEngine<'_> {
             "comments" => {
                 let repo = req_str(&args, "repo")?;
                 let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
-                Ok(ApiReply::json(json!({"threads": self.comments(c, repo, &cid)?})))
+                let cursor = opt_str(&args, "cursor");
+                let limit: Option<usize> = opt_from(&args, "limit")?;
+                let all_threads = self.comments(c, repo, &cid)?;
+                let start = parse_page_offset_cursor(cursor, all_threads.len())?;
+                let sliced = &all_threads[start..];
+                let (threads, next_cursor) = match limit {
+                    Some(lim) => {
+                        let cap = lim.clamp(1, 200);
+                        if sliced.len() > cap {
+                            (
+                                sliced[..cap].to_vec(),
+                                Some(format!("offset:{}", start + cap)),
+                            )
+                        } else {
+                            (sliced.to_vec(), None)
+                        }
+                    }
+                    None => (sliced.to_vec(), None),
+                };
+                Ok(ApiReply::json(json!({
+                    "change_id": cid_str(&cid),
+                    "threads": threads,
+                    "next_cursor": next_cursor,
+                })))
+            }
+            "comment_resolve" => {
+                let repo = req_str(&args, "repo")?;
+                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
+                let thread_id: Uuid = req_from(&args, "thread_id")?;
+                let resolved = opt_from(&args, "resolved")?.unwrap_or(true);
+                Ok(ApiReply::json(
+                    self.comment_resolve(c, repo, &cid, &thread_id, resolved)?,
+                ))
             }
             "check" => {
                 let repo = req_str(&args, "repo")?;
@@ -6425,8 +6943,85 @@ impl WotVcsEngine<'_> {
             }
             "status" => {
                 let repo = req_str(&args, "repo")?;
-                let cid = self.parse_change(repo, req_str(&args, "change_id")?)?;
-                Ok(ApiReply::json(serde_json::to_value(self.status(c, repo, &cid)?)?))
+                if let Some(cid_raw) = opt_str(&args, "change_id").filter(|s| !s.trim().is_empty()) {
+                    let cid = self.parse_change(repo, cid_raw)?;
+                    Ok(ApiReply::json(serde_json::to_value(self.status(c, repo, &cid)?)?))
+                } else {
+                    self.check_repo(c, repo)?;
+                    let main_seq = main_tip(self.store, repo)?.map_or(0, |(s, _)| s);
+                    let revset = opt_str(&args, "revset").filter(|s| !s.trim().is_empty());
+                    let cursor = opt_str(&args, "cursor");
+                    let limit: Option<usize> = opt_from(&args, "limit")?;
+                    let candidate_cids: Vec<ChangeId> = if let Some(expr) = revset {
+                        let can_read_fn = |p: &str| self.can_read(c, repo, p);
+                        let ctx = wot_revset::EvalContext::new(repo)
+                            .with_user(&c.user_id)
+                            .with_acl_filter(&can_read_fn);
+                        let revs = wot_revset::eval_revset(self.store, &ctx, expr)?;
+                        let mut seen = HashSet::new();
+                        let mut out = Vec::new();
+                        for rid in revs {
+                            if let Ok(r) = self.rev(&rid)
+                                && seen.insert(r.change_id)
+                            {
+                                out.push(r.change_id);
+                            }
+                        }
+                        out
+                    } else {
+                        let mut active: Vec<(i64, String, ChangeId)> = Vec::new();
+                        for (cid, meta) in scan_change_metas(self.store, repo)? {
+                            if !matches!(
+                                meta.status,
+                                ChangeStatus::Open
+                                    | ChangeStatus::Landing
+                                    | ChangeStatus::WaitingOnParent
+                            ) {
+                                continue;
+                            }
+                            let ts = meta
+                                .tip()
+                                .and_then(|t| self.rev(&t).ok())
+                                .map_or(0, |r| r.timestamps.commit_ns);
+                            active.push((ts, cid_str(&cid), cid));
+                        }
+                        active.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        active.into_iter().map(|(_, _, cid)| cid).collect()
+                    };
+
+                    let mut views = Vec::new();
+                    for cid in candidate_cids {
+                        match self.status(c, repo, &cid) {
+                            Ok(v) => views.push(v),
+                            Err(VcsError {
+                                code:
+                                    WireErrorCode::AclDenied
+                                    | WireErrorCode::GrantDenied
+                                    | WireErrorCode::NotFound,
+                                ..
+                            }) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    let start = parse_page_offset_cursor(cursor, views.len())?;
+                    let sliced = &views[start..];
+                    let cap = limit.unwrap_or(50).clamp(1, 200);
+                    let (page, next_cursor) = if sliced.len() > cap {
+                        (
+                            sliced[..cap].to_vec(),
+                            Some(format!("offset:{}", start + cap)),
+                        )
+                    } else {
+                        (sliced.to_vec(), None)
+                    };
+                    Ok(ApiReply::json(json!({
+                        "repo": repo,
+                        "main_seq": main_seq,
+                        "changes": page,
+                        "open_changes": page,
+                        "next_cursor": next_cursor,
+                    })))
+                }
             }
             "radar" => {
                 let repo = req_str(&args, "repo")?;
@@ -6820,11 +7415,30 @@ impl WotVcsEngine<'_> {
     }
 }
 
+fn canonicalize_api_method(method: &str) -> &str {
+    match method {
+        "change_describe" => "describe",
+        "change_move" => "move_change",
+        "change_split" => "split_change",
+        "change_split_by_owner" => "split_by_owner",
+        "change_fold" => "fold_change",
+        "change_undo" => "undo_change",
+        "change_resolve_conflict" => "resolve_conflict",
+        "change_drop" => "drop_change",
+        "thread_update" => "thread_edit",
+        "attachment_upload" => "attachment_stage",
+        "attachment_get" => "attachment_info",
+        "attachment_purge" => "attachment_s3_purge",
+        other => other,
+    }
+}
+
 fn api_method_allowed(allow: &BTreeSet<String>, method: &str) -> bool {
     if allow.contains(method) || allow.contains("*") {
         return true;
     }
-    match method {
+    match canonicalize_api_method(method) {
+        "comment_resolve" => allow.contains("comment") || allow.contains("comment_resolve"),
         "thread_list" | "thread_get" => allow.contains("issue:read") || allow.contains("discussion:read"),
         "attachment_info" | "attachment_s3_read_meta" => allow.contains("attachment:read"),
         "thread_create" => allow.contains("issue:create") || allow.contains("discussion:comment"),
@@ -6846,6 +7460,6 @@ fn api_method_allowed(allow: &BTreeSet<String>, method: &str) -> bool {
         | "attachment_upload_finish"
         | "attachment_s3_stage"
         | "attachment_s3_complete" => allow.contains("attachment:upload"),
-        _ => false,
+        canon => allow.contains(canon),
     }
 }

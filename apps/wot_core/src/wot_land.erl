@@ -23,6 +23,8 @@
     notify_direct_push/3,
     notify_direct_push/4,
     set_push_policy/3,
+    get_push_policy/1,
+    check_direct_land_policy/3,
     recover_intents/0,
     sync_wait/1
 ]).
@@ -143,11 +145,11 @@ get_mode(Repo) ->
         exit:_ -> train
     end.
 
--spec flaky_clear(binary() | string(), binary() | string()) -> ok | {error, term()}.
+-spec flaky_clear(binary() | string(), binary() | string()) -> {ok, map()} | {error, term()}.
 flaky_clear(Repo, CheckName) ->
     flaky_clear(Repo, CheckName, undefined).
 
--spec flaky_clear(binary() | string(), binary() | string(), term()) -> ok | {error, term()}.
+-spec flaky_clear(binary() | string(), binary() | string(), term()) -> {ok, map()} | {error, term()}.
 flaky_clear(Repo, CheckName, Caller) ->
     RepoBin = wot_ref:to_bin(Repo),
     CheckBin = wot_ref:to_bin(CheckName),
@@ -155,7 +157,7 @@ flaky_clear(Repo, CheckName, Caller) ->
         undefined ->
             do_flaky_clear(RepoBin, CheckBin);
         _ ->
-            case wot_change:is_user_own_session(Caller) of
+            case wot_auth:is_user_own_session(Caller) of
                 false -> {error, user_session_required};
                 true -> do_flaky_clear(RepoBin, CheckBin)
             end
@@ -178,34 +180,64 @@ is_flaky_quarantined(Repo, CheckName) ->
         exit:_ -> false
     end.
 
--spec set_push_policy(binary() | string(), protected_main | allow_direct_push | binary(), term()) ->
-    ok | {error, term()}.
+-spec set_push_policy(
+    binary() | string(),
+    protected_main | allow_direct_push | boolean() | binary(),
+    term()
+) -> {ok, map()} | {error, term()}.
 set_push_policy(Repo, Policy, Caller) ->
     RepoBin = wot_ref:to_bin(Repo),
-    case wot_change:is_user_own_session(Caller) of
+    case wot_auth:is_user_own_session(Caller) of
         false ->
             {error, user_session_required};
         true ->
-            case wot_change:is_root_owner(RepoBin, Caller) of
+            case wot_auth:is_root_owner(RepoBin, Caller) of
                 false ->
                     {error, acl_denied};
                 true ->
-                    Norm = case wot_ref:to_bin(Policy) of
-                        <<"allow_direct_push">> -> allow_direct_push;
-                        <<"protected_main">> -> protected_main;
-                        _ -> protected_main
+                    Norm = case Policy of
+                        true -> allow_direct_push;
+                        false -> protected_main;
+                        _ ->
+                            case wot_ref:to_bin(Policy) of
+                                <<"allow_direct_push">> -> allow_direct_push;
+                                <<"true">> -> allow_direct_push;
+                                <<"protected_main">> -> protected_main;
+                                _ -> protected_main
+                            end
                     end,
                     gen_server:call(?MODULE, {set_push_policy, RepoBin, Norm}, 5000)
             end
     end.
 
--spec release_cherry_pick(binary() | string(), binary() | string(), pos_integer(), term()) ->
+-spec get_push_policy(binary() | string()) -> protected_main | allow_direct_push.
+get_push_policy(Repo) ->
+    RepoBin = wot_ref:to_bin(Repo),
+    try
+        gen_server:call(?MODULE, {get_push_policy, RepoBin}, 5000)
+    catch
+        exit:_ -> protected_main
+    end.
+
+%% @doc Enforce `push_policy` (`protected_main` vs `allow_direct_push`), active
+%% train queue ordering, and ratified check gates when callers invoke direct `land`.
+-spec check_direct_land_policy(binary() | string(), [map()], term()) ->
+    ok | {error, term()}.
+check_direct_land_policy(Repo, ChecksOnRev, Caller) when is_list(ChecksOnRev) ->
+    RepoBin = wot_ref:to_bin(Repo),
+    try
+        gen_server:call(?MODULE, {check_direct_land_policy, RepoBin, ChecksOnRev, Caller}, 15000)
+    catch
+        exit:_ -> ok
+    end.
+
+-spec release_cherry_pick(binary() | string(), binary() | string(), integer(), term()) ->
     {ok, map()} | {error, term()}.
 release_cherry_pick(Repo, ReleaseName, MainSeq, Caller)
   when is_integer(MainSeq), MainSeq > 0 ->
     RepoBin = wot_ref:to_bin(Repo),
     RelBin = wot_ref:to_bin(ReleaseName),
-    case wot_change:is_user_own_session(Caller) of
+    case wot_auth:is_user_own_session(Caller) of
         false ->
             {error, user_session_required};
         true ->
@@ -213,7 +245,7 @@ release_cherry_pick(Repo, ReleaseName, MainSeq, Caller)
             Req = #{
                 <<"op">> => <<"api_call">>,
                 <<"method">> => <<"release_cherry_pick">>,
-                <<"caller_principal">> => wot_change:caller_to_principal(Caller),
+                <<"caller_principal">> => wot_auth:caller_to_principal(Caller),
                 <<"args">> => #{
                     <<"repo">> => RepoBin,
                     <<"release_name">> => RelBin,
@@ -229,7 +261,9 @@ release_cherry_pick(Repo, ReleaseName, MainSeq, Caller)
                 Err ->
                     Err
             end
-    end.
+    end;
+release_cherry_pick(_Repo, _ReleaseName, _MainSeq, _Caller) ->
+    {error, {path_invalid, <<"main_seq must be a positive integer">>}}.
 
 -spec notify_direct_push(binary() | string(), binary() | string() | map(), [binary() | string()]) ->
     {ok, map()} | {error, term()}.
@@ -299,14 +333,17 @@ handle_call({submit, RepoBin, CidBin, ExpRevStr, Stack, Caller}, _From, State) -
             RS1 = RS0#repo_state{queue = Queue1},
             State1 = put_repo_state(RepoBin, RS1, State#state{next_batch_id = NextId}),
             State2 = maybe_dispatch_repo(RepoBin, State1),
-            {reply, {ok, #{
-                <<"state">> => <<"landing">>,
-                <<"repo">> => RepoBin,
-                <<"change_id">> => CidBin,
-                <<"rev">> => ExpRevStr,
-                <<"mode">> => atom_to_binary(RS1#repo_state.mode, utf8),
-                <<"queued">> => length(ItemsToQueue)
-            }}, State2};
+            RS2 = get_repo_state(RepoBin, State2),
+            SubmitReply = build_submit_reply(
+                State2#state.engine_port,
+                RepoBin,
+                CidBin,
+                ExpRevStr,
+                RS1#repo_state.mode,
+                ItemsToQueue,
+                RS2#repo_state.recent_outcomes
+            ),
+            {reply, {ok, SubmitReply}, State2};
         {error, _} = Err ->
             {reply, Err, State}
     end;
@@ -345,7 +382,12 @@ handle_call({flaky_clear, RepoBin, CheckBin}, _From, State) ->
     Flaky1 = maps:remove(CheckBin, RS0#repo_state.flaky_checks),
     _ = clear_flaky_kv(State#state.engine_port, RepoBin, CheckBin),
     RS1 = RS0#repo_state{flaky_checks = Flaky1},
-    {reply, ok, put_repo_state(RepoBin, RS1, State)};
+    Reply = {ok, #{
+        <<"repo">> => RepoBin,
+        <<"check_name">> => CheckBin,
+        <<"cleared">> => true
+    }},
+    {reply, Reply, put_repo_state(RepoBin, RS1, State)};
 handle_call({is_flaky_quarantined, RepoBin, CheckBin}, _From, State) ->
     RS = get_repo_state(RepoBin, State),
     Quarantined = case maps:get(CheckBin, RS#repo_state.flaky_checks, undefined) of
@@ -356,7 +398,19 @@ handle_call({is_flaky_quarantined, RepoBin, CheckBin}, _From, State) ->
 handle_call({set_push_policy, RepoBin, Policy}, _From, State) ->
     RS0 = get_repo_state(RepoBin, State),
     RS1 = RS0#repo_state{push_policy = Policy},
-    {reply, ok, put_repo_state(RepoBin, RS1, State)};
+    Reply = {ok, #{
+        <<"repo">> => RepoBin,
+        <<"allow_direct_push">> => (Policy =:= allow_direct_push),
+        <<"push_policy">> => atom_to_binary(Policy, utf8)
+    }},
+    {reply, Reply, put_repo_state(RepoBin, RS1, State)};
+handle_call({get_push_policy, RepoBin}, _From, State) ->
+    RS = get_repo_state(RepoBin, State),
+    {reply, RS#repo_state.push_policy, State};
+handle_call({check_direct_land_policy, RepoBin, ChecksOnRev, Caller}, _From, State) ->
+    RS = get_repo_state(RepoBin, State),
+    Reply = evaluate_direct_land_policy(RepoBin, RS, ChecksOnRev, Caller, State),
+    {reply, Reply, State};
 handle_call({notify_direct_push, RepoBin, HostTip, OverTakenChanges, Opts}, _From, State) ->
     RS0 = get_repo_state(RepoBin, State),
     {Reply, RS1} = handle_direct_push(RepoBin, HostTip, OverTakenChanges, Opts, RS0, State),
@@ -441,7 +495,7 @@ lock_change_for_landing(EnginePort, RepoBin, CidBin, ExpRevStr, Stack, Caller, O
             Req = #{
                 <<"op">> => <<"api_call">>,
                 <<"method">> => <<"submit">>,
-                <<"caller_principal">> => wot_change:caller_to_principal(Caller),
+                <<"caller_principal">> => wot_auth:caller_to_principal(Caller),
                 <<"args">> => #{
                     <<"repo">> => RepoBin,
                     <<"change_id">> => CidBin,
@@ -726,8 +780,15 @@ commit_head_batch(RepoBin, #batch_job{batch_id = BatchId, source_batch_ids = Ext
                         fun({S, Seq}, Acc) ->
                             Cid = maps:get(change_id, S),
                             Rev = maps:get(rev_id, S),
+                            AffectedPaths = revision_affected_paths(
+                                State#state.engine_port, RepoBin, Rev, maps:get(caller, S, undefined)
+                            ),
                             emit_land_event(change_landed, #{
-                                repo => RepoBin, change_id => Cid, revision_id => Rev, main_seq => Seq
+                                repo => RepoBin,
+                                change_id => Cid,
+                                revision_id => Rev,
+                                main_seq => Seq,
+                                affected_paths => AffectedPaths
                             }),
                             auto_close_resolved_issues(State#state.engine_port, RepoBin, Cid, Seq),
                             Acc#{Cid => #{
@@ -982,7 +1043,7 @@ check_owners_with_submitter(EnginePort, RepoBin, RevStr, StatusMap, Missing, Cal
         <<"checks">> => Checks,
         <<"by">> => RevBy
     },
-    case wot_change:check_owners(RepoBin, Paths, DiffRev, Caller) of
+    case wot_auth:evaluate_change_owners(RepoBin, Paths, DiffRev, Caller) of
         {ok, #{<<"satisfied">> := true}} ->
             ok;
         {ok, #{<<"missing">> := Missing2}} when Missing2 =/= [] ->
@@ -1164,34 +1225,16 @@ principal_kind_name(1) -> <<"AgentSession">>;
 principal_kind_name(2) -> <<"Machine">>;
 principal_kind_name(_) -> <<"User">>.
 
+caller_who_str(undefined) ->
+    <<"@brain">>;
 caller_who_str(Caller) when is_map(Caller) ->
-    Uid = case wot_change:caller_user_id(Caller) of
+    case wot_auth:caller_user_id(Caller) of
         undefined -> <<"@brain">>;
-        U -> U
-    end,
-    Root = case Uid of
-        <<"@brain">> -> <<"@brain">>;
-        _ -> <<"user:", Uid/binary>>
-    end,
-    Via = maps:get(<<"via">>, Caller, maps:get(via, Caller, [])),
-    case Via of
-        [] -> Root;
-        _ ->
-            Hops = [
-                case H of
-                    {agent_session, Id} -> <<"session:", (wot_ref:to_bin(Id))/binary>>;
-                    {user, Id} -> <<"user:", (wot_ref:to_bin(Id))/binary>>;
-                    {machine, Id} -> <<"machine:", (wot_ref:to_bin(Id))/binary>>;
-                    #{<<"kind">> := <<"AgentSession">>, <<"id">> := Id} -> <<"session:", (wot_ref:to_bin(Id))/binary>>;
-                    #{<<"kind">> := <<"Machine">>, <<"id">> := Id} -> <<"machine:", (wot_ref:to_bin(Id))/binary>>;
-                    #{<<"id">> := Id} -> <<"user:", (wot_ref:to_bin(Id))/binary>>
-                end
-                || H <- lists:reverse(Via)
-            ],
-            iolist_to_binary(lists:join(<<"<">>, Hops ++ [Root]))
+        <<>> -> <<"@brain">>;
+        _ -> wot_auth:principal_string(Caller)
     end;
 caller_who_str(Caller) ->
-    wot_ref:to_bin(Caller).
+    wot_auth:principal_string(Caller).
 
 show_rev_tree(EnginePort, _RepoBin, RevStr, _Caller) ->
     case fetch_revision_object(EnginePort, RevStr) of
@@ -1231,7 +1274,7 @@ run_checks_on_items(EnginePort, RepoBin, ReadyPairs, Checks, Opts) ->
                     Req = #{
                         <<"op">> => <<"api_call">>,
                         <<"method">> => <<"check">>,
-                        <<"caller_principal">> => wot_change:caller_to_principal(Caller),
+                        <<"caller_principal">> => wot_auth:caller_to_principal(Caller),
                         <<"args">> => #{
                             <<"repo">> => RepoBin,
                             <<"change_id">> => Cid,
@@ -1305,8 +1348,23 @@ dispatch_mode_b_now(RepoBin, State) ->
                             Outcomes2 = lists:foldl(
                                 fun({{_, M}, Seq}, Acc) ->
                                     Cid = maps:get(change_id, M),
+                                    Rev = maps:get(rev_id, M),
+                                    AffectedPaths = revision_affected_paths(
+                                        State0#state.engine_port, RepoBin, Rev, maps:get(caller, M, undefined)
+                                    ),
+                                    emit_land_event(change_landed, #{
+                                        repo => RepoBin,
+                                        change_id => Cid,
+                                        revision_id => Rev,
+                                        main_seq => Seq,
+                                        affected_paths => AffectedPaths
+                                    }),
                                     auto_close_resolved_issues(State0#state.engine_port, RepoBin, Cid, Seq),
-                                    Acc#{Cid => #{<<"status">> => <<"landed">>, <<"main_seq">> => Seq}}
+                                    Acc#{Cid => #{
+                                        <<"status">> => <<"landed">>,
+                                        <<"main_seq">> => Seq,
+                                        <<"rev_id">> => Rev
+                                    }}
                                 end,
                                 Outcomes1,
                                 lists:zip(Ready, lists:seq(FromSeq, ToSeq))
@@ -1373,10 +1431,20 @@ on_mode_b_check_done(RepoBin, FromSeq, ToSeq, {fail, CheckName, CulpritHint}, St
             CulpritSeq = bisect_mode_b_range(
                 RS0#repo_state.last_green_main + 1, ToSeq, CulpritHint, RepoBin, CheckName, State#state.opts
             ),
-            _ = open_brain_revert_for_culprit(State#state.engine_port, RepoBin, CulpritSeq, State#state.opts),
-            emit_land_event(post_submit_culprit, #{
-                repo => RepoBin, culprit_seq => CulpritSeq, check_name => CheckName
-            }),
+            RevertRes = open_brain_revert_for_culprit(State#state.engine_port, RepoBin, CulpritSeq, State#state.opts),
+            CulpritPayload0 = #{
+                repo => RepoBin,
+                culprit_seq => CulpritSeq,
+                check_name => CheckName,
+                affected_paths => []
+            },
+            CulpritPayload = case RevertRes of
+                {ok, #{<<"change_id">> := RevertCid}} ->
+                    CulpritPayload0#{revert_change_id => RevertCid};
+                _ ->
+                    CulpritPayload0
+            end,
+            emit_land_event(post_submit_culprit, CulpritPayload),
             NewMode = case RedCount >= MaxRed of
                 true -> train;
                 false -> RS0#repo_state.mode
@@ -1406,27 +1474,254 @@ open_brain_revert_for_culprit(EnginePort, RepoBin, CulpritSeq, Opts) ->
         Fun when is_function(Fun, 2) ->
             Fun(RepoBin, CulpritSeq);
         undefined ->
-            %% Build a forward revert commit authored by reserved `@brain` user ID
             BrainCaller = #{
                 principal_kind => user,
                 user_id => <<"@brain">>,
                 user_name => <<"Wot Brain">>,
                 user_email => <<"brain@wot.local">>
             },
+            BrainPrincipal = wot_auth:caller_to_principal(BrainCaller),
             PrevSeq = max(0, CulpritSeq - 1),
-            Args = #{
-                <<"repo">> => RepoBin,
-                <<"a">> => iolist_to_binary(io_lib:format("main@~b", [CulpritSeq])),
-                <<"b">> => iolist_to_binary(io_lib:format("main@~b", [PrevSeq]))
-            },
-            _ = wot_port:call(EnginePort, #{
-                <<"op">> => <<"api_call">>,
-                <<"method">> => <<"diff">>,
-                <<"caller_principal">> => wot_change:caller_to_principal(BrainCaller),
-                <<"args">> => Args
-            }, <<>>, 10000),
-            ok
+            Desc = iolist_to_binary(
+                io_lib:format("Revert main@~b (auto-opened by @brain post-submit bisection)", [CulpritSeq])
+            ),
+            {Edits, PayloadBytes} = build_culprit_revert_edits(
+                EnginePort, RepoBin, CulpritSeq, PrevSeq, BrainPrincipal
+            ),
+            case Edits =/= [] andalso byte_size(PayloadBytes) =< 900000 of
+                true ->
+                    CommitReq = #{
+                        <<"op">> => <<"api_call">>,
+                        <<"method">> => <<"commit">>,
+                        <<"caller_principal">> => BrainPrincipal,
+                        <<"args">> => #{
+                            <<"repo">> => RepoBin,
+                            <<"edits">> => Edits,
+                            <<"description">> => Desc
+                        }
+                    },
+                    case wot_port:call(EnginePort, CommitReq, PayloadBytes, 15000) of
+                        {ok, #{<<"ok">> := true, <<"data">> := Data}, _, _} when is_map(Data) ->
+                            {ok, Data#{<<"culprit_seq">> => CulpritSeq}};
+                        _ ->
+                            create_empty_brain_revert_change(EnginePort, RepoBin, CulpritSeq, Desc, BrainPrincipal)
+                    end;
+                false ->
+                    create_empty_brain_revert_change(EnginePort, RepoBin, CulpritSeq, Desc, BrainPrincipal)
+            end
     end.
+
+create_empty_brain_revert_change(EnginePort, RepoBin, CulpritSeq, Desc, BrainPrincipal) ->
+    Req = #{
+        <<"op">> => <<"api_call">>,
+        <<"method">> => <<"change_create">>,
+        <<"caller_principal">> => BrainPrincipal,
+        <<"args">> => #{
+            <<"repo">> => RepoBin,
+            <<"description">> => Desc
+        }
+    },
+    case wot_port:call(EnginePort, Req, <<>>, 10000) of
+        {ok, #{<<"ok">> := true, <<"data">> := Data}, _, _} when is_map(Data) ->
+            {ok, Data#{<<"culprit_seq">> => CulpritSeq}};
+        {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->
+            {error, map_err(Err)};
+        {error, _} = Err ->
+            Err;
+        Other ->
+            {error, Other}
+    end.
+
+build_culprit_revert_edits(EnginePort, RepoBin, CulpritSeq, PrevSeq, BrainPrincipal) ->
+    Paths = culprit_touched_paths(EnginePort, RepoBin, CulpritSeq, PrevSeq, BrainPrincipal),
+    lists:foldl(
+        fun(Path, {EditsAcc, BytesAcc}) ->
+            case PrevSeq of
+                0 ->
+                    Edit = #{<<"kind">> => <<"delete">>, <<"path">> => Path},
+                    {EditsAcc ++ [Edit], BytesAcc};
+                _ ->
+                    ReadReq = #{
+                        <<"op">> => <<"api_call">>,
+                        <<"method">> => <<"read">>,
+                        <<"caller_principal">> => BrainPrincipal,
+                        <<"args">> => #{
+                            <<"repo">> => RepoBin,
+                            <<"path">> => Path,
+                            <<"at">> => iolist_to_binary(io_lib:format("main@~b", [PrevSeq]))
+                        }
+                    },
+                    case wot_port:call(EnginePort, ReadReq, <<>>, 10000) of
+                        {ok, #{<<"ok">> := true, <<"data">> := RData}, RawPayload, ExtraFrames} ->
+                            FileBytes = extract_engine_read_bytes(RData, RawPayload, ExtraFrames),
+                            Edit = #{
+                                <<"kind">> => <<"write_bytes">>,
+                                <<"path">> => Path,
+                                <<"total_bytes">> => byte_size(FileBytes)
+                            },
+                            {EditsAcc ++ [Edit], <<BytesAcc/binary, FileBytes/binary>>};
+                        _ ->
+                            Edit = #{<<"kind">> => <<"delete">>, <<"path">> => Path},
+                            {EditsAcc ++ [Edit], BytesAcc}
+                    end
+            end
+        end,
+        {[], <<>>},
+        Paths
+    ).
+
+extract_engine_read_bytes(RData, RawPayload, ExtraFrames) ->
+    ExtraBytes = iolist_to_binary([extract_bao_data(P) || {_H, P} <- ExtraFrames]),
+    Combined = <<(extract_bao_data(RawPayload))/binary, ExtraBytes/binary>>,
+    case Combined of
+        <<>> ->
+            case maps:get(<<"content_b64">>, RData, undefined) of
+                B64 when is_binary(B64), B64 =/= <<>> ->
+                    try base64:decode(B64)
+                    catch _:_ -> <<>>
+                    end;
+                _ ->
+                    <<>>
+            end;
+        _ ->
+            Combined
+    end.
+
+culprit_touched_paths(EnginePort, RepoBin, CulpritSeq, PrevSeq, BrainPrincipal) ->
+    DiffReq = #{
+        <<"op">> => <<"api_call">>,
+        <<"method">> => <<"diff">>,
+        <<"caller_principal">> => BrainPrincipal,
+        <<"args">> => #{
+            <<"repo">> => RepoBin,
+            <<"a">> => iolist_to_binary(io_lib:format("main@~b", [PrevSeq])),
+            <<"b">> => iolist_to_binary(io_lib:format("main@~b", [CulpritSeq]))
+        }
+    },
+    case wot_port:call(EnginePort, DiffReq, <<>>, 10000) of
+        {ok, #{<<"ok">> := true, <<"data">> := DiffData}, _, _} when is_map(DiffData) ->
+            Entries = maps:get(<<"files">>, DiffData, maps:get(<<"changes">>, DiffData, [])),
+            lists:usort([
+                wot_ref:to_bin(P)
+                || E <- Entries,
+                   is_map(E),
+                   P <- [maps:get(<<"path">>, E, maps:get(<<"new_path">>, E, undefined))],
+                   is_binary(P),
+                   P =/= <<>>
+            ]);
+        _ ->
+            []
+    end.
+
+build_submit_reply(EnginePort, RepoBin, CidBin, ExpRevStr, ModeAtom, ItemsToQueue, Outcomes) ->
+    ModeBin = atom_to_binary(ModeAtom, utf8),
+    Base = #{
+        <<"repo">> => RepoBin,
+        <<"change_id">> => CidBin,
+        <<"rev">> => ExpRevStr,
+        <<"mode">> => ModeBin,
+        <<"queued">> => length(ItemsToQueue)
+    },
+    case maps:get(CidBin, Outcomes, undefined) of
+        #{<<"status">> := <<"landed">>, <<"main_seq">> := LSeq} = OutMap ->
+            LandedRev = maps:get(<<"rev_id">>, OutMap, ExpRevStr),
+            StackList = [
+                begin
+                    ICid = I#sub_item.change_id,
+                    case maps:get(ICid, Outcomes, undefined) of
+                        #{<<"main_seq">> := ISeq} = IOut ->
+                            #{
+                                <<"change_id">> => ICid,
+                                <<"main_seq">> => ISeq,
+                                <<"rev">> => maps:get(<<"rev_id">>, IOut, I#sub_item.expected_rev)
+                            };
+                        _ ->
+                            #{
+                                <<"change_id">> => ICid,
+                                <<"main_seq">> => LSeq,
+                                <<"rev">> => I#sub_item.expected_rev
+                            }
+                    end
+                end
+                || I <- ItemsToQueue
+            ],
+            Base#{
+                <<"state">> => <<"landed">>,
+                <<"main_seq">> => LSeq,
+                <<"landed_rev">> => LandedRev,
+                <<"landed_stack">> => StackList
+            };
+        _ ->
+            CurSeq = current_main_seq_num(EnginePort, RepoBin),
+            Base#{
+                <<"state">> => <<"landing">>,
+                <<"main_seq">> => CurSeq,
+                <<"landed_rev">> => null,
+                <<"landed_stack">> => []
+            }
+    end.
+
+current_main_seq_num(EnginePort, RepoBin) ->
+    case wot_ref:engine_kv_get(EnginePort, <<"ref_heads">>, wot_ref:ref_heads_key(RepoBin, <<"main">>)) of
+        {ok, ValBin} when is_binary(ValBin) ->
+            try wot_ref:cbor_decode(ValBin) of
+                #{1 := Seq} when is_integer(Seq), Seq >= 0 -> Seq;
+                _ -> 0
+            catch
+                _:_ -> 0
+            end;
+        _ ->
+            0
+    end.
+
+revision_affected_paths(EnginePort, RepoBin, RevStr, CallerOpt) ->
+    CborPaths = case fetch_revision_object(EnginePort, RevStr) of
+        {ok, #{8 := ChangedCbor}} when is_list(ChangedCbor) ->
+            extract_cbor_changed_paths(ChangedCbor);
+        _ ->
+            []
+    end,
+    case CborPaths of
+        [_ | _] ->
+            CborPaths;
+        [] ->
+            EffCaller = case CallerOpt of
+                undefined -> #{principal_kind => user, user_id => <<"@brain">>};
+                C -> C
+            end,
+            case show_rev(EnginePort, RepoBin, RevStr, EffCaller) of
+                {ok, ShowMap} when is_map(ShowMap) ->
+                    case maps:get(<<"changed_paths">>, ShowMap, undefined) of
+                        Paths when is_list(Paths), Paths =/= [] ->
+                            lists:usort([wot_ref:to_bin(P) || P <- Paths, P =/= undefined, P =/= null]);
+                        _ ->
+                            Changed = maps:get(<<"changed">>, ShowMap, []),
+                            lists:usort([
+                                wot_ref:to_bin(maps:get(<<"path">>, C))
+                                || C <- Changed,
+                                   is_map(C),
+                                   is_map_key(<<"path">>, C)
+                            ])
+                    end;
+                _ ->
+                    []
+            end
+    end.
+
+extract_cbor_changed_paths(ChangedCbor) ->
+    lists:usort(lists:filtermap(
+        fun
+            (P) when is_binary(P), P =/= <<>> ->
+                {true, P};
+            ([P | _]) when is_binary(P), P =/= <<>> ->
+                {true, P};
+            (#{0 := P}) when is_binary(P), P =/= <<>> ->
+                {true, P};
+            (_) ->
+                false
+        end,
+        ChangedCbor
+    )).
 
 is_quarantined_in_map(CheckName, FlakyMap) ->
     case maps:get(wot_ref:to_bin(CheckName), FlakyMap, undefined) of
@@ -1823,7 +2118,7 @@ auto_close_resolved_issues(EnginePort, RepoBin, Cid, Seq) ->
     Req = #{
         <<"op">> => <<"api_call">>,
         <<"method">> => <<"forge_on_change_landed">>,
-        <<"caller_principal">> => wot_change:caller_to_principal(#{principal_kind => user, user_id => <<"@brain">>}),
+        <<"caller_principal">> => wot_auth:caller_to_principal(#{principal_kind => user, user_id => <<"@brain">>}),
         <<"args">> => #{
             <<"repo">> => RepoBin,
             <<"change_id">> => Cid,
@@ -1983,7 +2278,7 @@ fetch_engine_change_status(EnginePort, RepoBin, CidBin, Caller) ->
     Req = #{
         <<"op">> => <<"api_call">>,
         <<"method">> => <<"status">>,
-        <<"caller_principal">> => wot_change:caller_to_principal(EffectiveCaller),
+        <<"caller_principal">> => wot_auth:caller_to_principal(EffectiveCaller),
         <<"args">> => #{<<"repo">> => RepoBin, <<"change_id">> => CidBin}
     },
     case wot_port:call(EnginePort, Req, <<>>, 10000) of
@@ -2101,39 +2396,55 @@ cancel_timer_safe(Ref) -> _ = erlang:cancel_timer(Ref), ok.
 demonitor_safe(undefined) -> ok;
 demonitor_safe(Ref) -> _ = erlang:demonitor(Ref, [flush]), ok.
 
-map_err(#{<<"code">> := Code} = Err) ->
-    {safe_error_code(Code), Err};
-map_err(Other) ->
-    Other.
+evaluate_direct_land_policy(_RepoBin, #repo_state{push_policy = allow_direct_push}, _ChecksOnRev, _Caller, _State) ->
+    ok;
+evaluate_direct_land_policy(RepoBin, #repo_state{push_policy = protected_main} = RS, ChecksOnRev, Caller, State) ->
+    case wot_auth:is_user_own_session(Caller) of
+        false ->
+            {error, user_session_required};
+        true ->
+            case (RS#repo_state.queue =/= []) orelse (RS#repo_state.in_flight =/= []) of
+                true ->
+                    {error, {lease_rejected, <<"landing train is active on protected_main; use submit">>}};
+                false ->
+                    Ratified = case is_port_registered_alive(State#state.engine_port) of
+                        true -> fetch_ratified_checks(State#state.engine_port, RepoBin, State#state.opts);
+                        false -> []
+                    end,
+                    case ratified_checks_satisfied(Ratified, ChecksOnRev) of
+                        true ->
+                            ok;
+                        false ->
+                            {error, {check_failed, <<"protected_main requires ratified checks via submit">>}}
+                    end
+            end
+    end.
 
-safe_error_code(<<"not_found">>) -> not_found;
-safe_error_code(<<"cas_mismatch">>) -> cas_mismatch;
-safe_error_code(<<"missing_object">>) -> missing_object;
-safe_error_code(<<"grant_denied">>) -> grant_denied;
-safe_error_code(<<"acl_denied">>) -> acl_denied;
-safe_error_code(<<"unauthenticated">>) -> unauthenticated;
-safe_error_code(<<"purged">>) -> purged;
-safe_error_code(<<"lease_rejected">>) -> lease_rejected;
-safe_error_code(<<"purged_content_present">>) -> purged_content_present;
-safe_error_code(<<"path_invalid">>) -> path_invalid;
-safe_error_code(<<"case_collision">>) -> case_collision;
-safe_error_code(<<"size_limit_exceeded">>) -> size_limit_exceeded;
-safe_error_code(<<"exact_match_ambiguous">>) -> exact_match_ambiguous;
-safe_error_code(<<"exact_match_missing">>) -> exact_match_missing;
-safe_error_code(<<"ambiguous_prefix">>) -> ambiguous_prefix;
-safe_error_code(<<"waiting_on_parent">>) -> waiting_on_parent;
-safe_error_code(<<"check_failed">>) -> check_failed;
-safe_error_code(<<"owners_approval_missing">>) -> owners_approval_missing;
-safe_error_code(<<"enospc">>) -> enospc;
-safe_error_code(<<"frame_too_large">>) -> frame_too_large;
-safe_error_code(<<"brain_unreachable">>) -> brain_unreachable;
-safe_error_code(<<"windows_unsafe_path">>) -> windows_unsafe_path;
-safe_error_code(<<"user_session_required">>) -> user_session_required;
-safe_error_code(<<"hardware_key_required">>) -> hardware_key_required;
-safe_error_code(<<"capability_missing">>) -> capability_missing;
-safe_error_code(<<"attribution_mismatch">>) -> attribution_mismatch;
-safe_error_code(<<"not_implemented">>) -> not_implemented;
-safe_error_code(Other) when is_binary(Other) -> Other.
+ratified_checks_satisfied([], _ChecksOnRev) ->
+    true;
+ratified_checks_satisfied(Ratified, ChecksOnRev) when is_list(ChecksOnRev) ->
+    PassedNames = [
+        wot_ref:to_bin(maps:get(<<"name">>, R, maps:get(<<"check_name">>, R, <<>>)))
+        || R <- ChecksOnRev,
+           is_map(R),
+           maps:get(<<"passed">>, R, false) =:= true
+    ],
+    lists:all(
+        fun
+            (#{<<"name">> := N}) -> lists:member(wot_ref:to_bin(N), PassedNames);
+            (#{name := N}) -> lists:member(wot_ref:to_bin(N), PassedNames);
+            (N) when is_binary(N); is_list(N); is_atom(N) ->
+                lists:member(wot_ref:to_bin(N), PassedNames);
+            (_) ->
+                PassedNames =/= []
+        end,
+        Ratified
+    );
+ratified_checks_satisfied(_, _) ->
+    false.
+
+map_err(Err) ->
+    wot_frame:map_engine_error(Err).
 
 safe_derive_step(RepoBin, Seq) ->
     try

@@ -218,6 +218,19 @@ stop_lingering_apps() ->
     _ = call_stop(wot_api_srv),
     _ = call_stop(wot_auth),
     _ = call_stop(wot_audit),
+    lists:foreach(
+        fun(Name) ->
+            case whereis(Name) of
+                Pid when is_pid(Pid) ->
+                    try gen_server:stop(Pid, normal, 5000)
+                    catch _:_ -> ok
+                    end;
+                undefined ->
+                    ok
+            end
+        end,
+        [wot_place, wot_radar, wot_gc, wot_land, wot_derive, wot_engine_port]
+    ),
     ok.
 
 call_stop(Mod) ->

@@ -13,6 +13,7 @@
     select_machine/1,
     disk_stat/1,
     evict_cache/2,
+    exec_action/4,
     list_machines/0
 ]).
 
@@ -76,6 +77,21 @@ disk_stat(MachineId) ->
 evict_cache(MachineId, TargetBytes) when is_integer(TargetBytes), TargetBytes >= 0 ->
     try
         gen_server:call(?MODULE, {evict_cache, wot_ref:to_bin(MachineId), TargetBytes}, 5000)
+    catch
+        exit:Reason -> {error, Reason}
+    end.
+
+-spec exec_action(binary() | string(), binary(), binary() | string(), non_neg_integer()) ->
+    {ok, binary()} | {error, term()}.
+exec_action(MachineId, ActionCbor, InputRoot, TimeoutS)
+  when is_binary(ActionCbor), is_integer(TimeoutS), TimeoutS >= 0 ->
+    CallTimeout = max(5000, TimeoutS * 1000 + 5000),
+    try
+        gen_server:call(
+            ?MODULE,
+            {exec_action, wot_ref:to_bin(MachineId), ActionCbor, wot_ref:to_bin(InputRoot), TimeoutS},
+            CallTimeout
+        )
     catch
         exit:Reason -> {error, Reason}
     end.
@@ -147,6 +163,36 @@ handle_call({evict_cache, Id, TargetBytes}, _From, State) ->
         _ ->
             {reply, {error, not_implemented}, State}
     end;
+handle_call({exec_action, Id, ActionCbor, InputRoot, TimeoutS}, _From, State) ->
+    Reply = case maps:get(Id, State#state.machines, undefined) of
+        undefined ->
+            {error, not_found};
+        #{revoked := true} ->
+            {error, capability_missing};
+        #{online := false} ->
+            {error, brain_unreachable};
+        M ->
+            Caps = maps:get(capabilities, M, []),
+            case lists:member(<<"sign_results">>, Caps) of
+                false ->
+                    {error, capability_missing};
+                true ->
+                    case maps:get(exec_fun, M, undefined) of
+                        Fun3 when is_function(Fun3, 3) ->
+                            Fun3(ActionCbor, InputRoot, TimeoutS);
+                        Fun4 when is_function(Fun4, 4) ->
+                            Fun4(Id, ActionCbor, InputRoot, TimeoutS);
+                        _ ->
+                            case application:get_env(wot_core, exec_action_mock, undefined) of
+                                MockFun when is_function(MockFun, 4) ->
+                                    MockFun(Id, ActionCbor, InputRoot, TimeoutS);
+                                _ ->
+                                    {error, not_implemented}
+                            end
+                    end
+            end
+    end,
+    {reply, Reply, State};
 handle_call(list_machines, _From, State) ->
     {reply, {ok, maps:values(State#state.machines)}, State};
 handle_call(_Req, _From, State) ->
@@ -183,7 +229,8 @@ normalize_machine(Map) ->
         bytes_free => get_u(Map, <<"bytes_free">>, bytes_free,
             get_u(Map, <<"cache_free_bytes">>, cache_free_bytes, 10737418240)),
         cache_bytes => get_u(Map, <<"cache_bytes">>, cache_bytes, 0),
-        active_tasks => get_u(Map, <<"active_tasks">>, active_tasks, 0)
+        active_tasks => get_u(Map, <<"active_tasks">>, active_tasks, 0),
+        exec_fun => get_u(Map, <<"exec_fun">>, exec_fun, undefined)
     }.
 
 machine_matches(#{revoked := true}, _Meta) ->

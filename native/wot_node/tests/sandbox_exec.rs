@@ -260,6 +260,7 @@ async fn exec_run_signs_action_result_only_with_sign_results_and_enforced_sandbo
         quota_poll_ms: 1000,
         real_git_bin: PathBuf::from(if cfg!(windows) { "git.exe" } else { "/usr/bin/git" }),
         workspaces_dir: Some(td.path().join("workspaces")),
+        protected_paths: Vec::new(),
     };
 
     // Set WOT_SANDBOX_EXEC so WotNode finds the compiled binary.
@@ -448,6 +449,7 @@ async fn exec_run_builds_nested_output_trees_and_rejects_symlinks() {
         quota_poll_ms: 1000,
         real_git_bin: PathBuf::from("/usr/bin/git"),
         workspaces_dir: Some(td.path().join("workspaces")),
+        protected_paths: Vec::new(),
     };
     // SAFETY: test sets identical built helper binary path.
     unsafe {

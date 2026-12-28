@@ -1,37 +1,58 @@
 # Wot
 
-> Wot is a local-first, content-addressed version control system built for humans and AI agents. It eliminates `.git` directories, staging indexes, and Git's mutating CLI verbs in favor of auto-snapshotted working copies, stable `k..z` change IDs, reversible `undo`/`redo`, viewpoint-neutral conflict labels (`your change:` / `base:` / `incoming:`), standalone `--plain` repositories, and an optional central brain (`wotd`) with isolated remote build nodes (`wot-node`).
+> Wot is a local-first, content-addressed version control system built for humans and AI agents. It eliminates `.git` directories, staging indexes, and Git's mutating CLI verbs in favor of auto-snapshotted working copies, stable `k..z` change IDs, reversible `undo`/`redo`, viewpoint-neutral conflict labels (`your change:` / `base:` / `incoming:`), standalone `--plain` repositories, native structural code exploration, an optional central brain (`wotd` + dual-plane `wot-engine`), isolated remote build nodes (`wot-node`), and an optional hardened HTTP/2 + SSE Web Forge gateway (`wot-web` + `wot-web-ui`).
 
 ## Agent Entrypoints
 
-- [Agent Contract](AGENTS.md): Root AI agent rules for operating inside Wot repositories and contributing to the Wot codebase.
-- [Agent Skill](SKILL.md): Step-by-step `wot-vcs` workflow skill (`inspect --map`/`--impact`, `search`, `symbols`, `check --affected --dry-run`, stacked changes, and exit-code recovery).
-- [Agent Guide](docs/agent-guide.md): Full CLI/JSON contract, `wot schema` / `wot guide`, `--fields` / `--raw-fields`, exit codes `0..=5`, `wot-git-shim`, `WOT_AGENT_TOKEN` boundaries, and `apps/wot_cli_bridge` grant/event APIs.
+- [Agent Contract](AGENTS.md): Concise root AI agent rules for operating inside Wot repositories and contributing to the Wot monorepo.
+- [Agent Skill](SKILL.md): Actionable `wot-vcs` workflow skill covering `wot schema --json`, the canonical safe agent loop, `WOT_AGENT_TOKEN` boundaries, `wot-git-shim`, and exit codes `0..=5`.
+- [Agent Guide](docs/agent-guide.md): Canonical CLI/JSON reference (`wot schema [--api TOPIC]`, `wot guide`, `--fields`/`--raw-fields`, redacted `auth status`, flattened `--dry-run`, `review --json` threads, `wot-git-shim` + `[workspace].scratch_paths`, `WOT_AGENT_TOKEN` rules, and `apps/wot_cli_bridge`).
 
-## Documentation
+## Documentation (`mdBook` & Guides)
 
-- [Project Overview & Quickstart](README.md): User-first introduction, end-user installation (zero Erlang/OTP required), 60-second `--plain` quickstart, and audience navigation.
-- [User Guide](docs/user-guide.md): Complete human workflow guide covering installation, `workstation.toml` / `WOT_USER_*` identity, `.gitignore` + `.wotignore`, `--plain` vs. `--local-full`/`--sparse`, stacks (`-r`/`--rev`), conflict resolution, `undo`/`redo --dry-run`, `recover`, offline `GRVBNDL1` bundles, reviews, `wot-git-shim`, shell prompt, and `wot verify --local`.
-- [Operator Guide](docs/operator-guide.md): Deploying the Central Brain (`wot-server`: `wotd`, `wot-engine`, `wot-git`) and pairing Build Cluster runners (`wot-node`, `wot-sandbox-exec`), TLS/FIDO2 auth, ACLs, and `wot admin` operations.
-- [VSCodium Extension](ide/vscodium-wot/README.md): Native VSCodium SCM integration over `scm-server` (zero `.git` dependency).
-- [Neovim Plugin](ide/neovim-wot/README.md): Native Neovim gutter hunks, inline blame, and `wot_radar` notifications over `scm.sock`.
-- [Contributor Guide](CONTRIBUTING.md): Monorepo architecture (`apps/`, `native/`, `ide/`, `config/`, `test/`), toolchains, `Makefile` build/lint/test/perf targets, and invariants.
+- [Project Overview & Quickstart](README.md): End-user installation (zero Erlang/OTP or Node required), 60-second `--plain` quickstart, and audience navigation.
+- [Welcome — The Wot Book](docs/index.md): Searchable `mdBook` landing page and guide map ([`book.toml`](book.toml), [`docs/SUMMARY.md`](docs/SUMMARY.md)).
+- [Your First 10 Minutes with Wot](docs/getting-started.md): Hands-on walkthrough of `wot open --plain`, auto-snapshots, `desc`, `start`, `graph`, and `undo`.
+- [Coming from Git (Rosetta Stone)](docs/from-git.md): Mental-model mapping from Git to Wot, `wot-git import`/`export` ordering, and `wot-git-shim` compatibility.
+- [Everyday Workflows & Recipes](docs/workflows.md): Practical recipes for stacked changes, interactive/path `split`, conflict resolution, checkpoints, issues/discussions, and landing.
+- [One-Page Cheat Sheet](docs/cheatsheet.md): Quick reference for everyday verbs, revsets, conflict flags, `--dry-run`, TUI keys, and exit codes `0..=5`.
+- [Complete User Reference](docs/user-guide.md): Full CLI & workstation guide covering `workstation.toml` / `WOT_USER_*`, `.gitignore` + `.wotignore`, `--plain` vs `--local-full`/`--sparse`, `revert`/`blame`, `undo`/`redo`/`history`/`recover`, `GRVBNDL1` bundles, `wot auth web`, and `wot verify --local`.
+- [Editor & Shell Integration](docs/ide.md): Shell completions, `<= 5 ms` `wot prompt`, VSCodium extension, and Neovim plugin setup.
+- [Server & Operator Guide](docs/operator-guide.md): Deploying `wot-server` (`wotd` + `wot-engine --read-sock`), optional Web Forge (`wot-web` + `wot-web-ui`), and build nodes (`wot-node` + `wot-sandbox-exec`), mTLS/FIDO2 WebAuthn auth, ACLs, and `wot admin`.
+- [VSCodium Extension](ide/vscodium-wot/README.md): Native VSCodium/VS Code SCM extension over 8-byte framed `scm-server` (supports `--plain` and daemon workspaces).
+- [Neovim Plugin](ide/neovim-wot/README.md): Native Neovim gutter hunks, inline blame, `@` describe, dirty-buffer-safe hunk revert, and `wot_radar` warnings over `scm.sock`.
+- [Contributor Guide](CONTRIBUTING.md): Monorepo architecture (`apps/`, `native/`, `web/`, `ide/`, `docs/`, `config/`, `test/`), toolchains, `Makefile` targets, all 9 Erlang CT suites, CI workflows, and invariants.
 
-## Reference & Architecture
+## Code Exploration & Workspace Commands
 
-- [Separation & Exposure Plan](FEATURES.md): Audience runtime matrix and demarcation between end users, agents, operators, and contributors.
-- [Decisions & Measurements Log](DECISIONS.md): Dependency locks, wire constants, Q1–Q13 measurements, baselines, platform adaptations, and design deviations.
-- [Git Coverage Mapping](test/t/GIT_COVERAGE.md): Mapping of upstream Git `t0xxx`–`t9xxx` suites to Wot TAP tests, Rust crates, Erlang CT suites, and explicit N/A omissions.
-- [Git Interop Corpus](test/git-compat/README.md): Round-trip `wot-git` import/export, `wot verify`, and `wot-git-shim` verification harness.
-- [Performance Suite](test/perf/README.md): Scaled benchmark scripts (`p0001`–`p0006`) comparing Wot vs. Wot or Wot vs. Git.
-- [Installer Script (Linux/macOS)](install.sh): End-user `wot-client` installer for Linux and macOS.
-- [Installer Script (Windows)](install.ps1): End-user `wot-client` PowerShell installer for Windows (`x86_64-pc-windows-msvc`).
-- [Windows Smoke Test](test/windows/smoke.ps1): PowerShell end-to-end CLI, path normalization, `wot-git-shim.exe`, and `install.ps1` verification suite.
-- [Homebrew Formula](packaging/homebrew/wot.rb): Homebrew package formula for `wot` and `wot-git-shim`.
-- [Workstation Config Example](config/workstation.toml.example): Client configuration template (`~/.config/wot/workstation.toml`).
-- [Brain Server Config](config/wotd.toml): Central brain (`wotd`) server, store, ref shard, cache, disk watermark, landing train, and git bridge settings.
+- **Inspection & Blast Radius (`wot inspect`):** `wot inspect ws [ws_id]` (read-only local/remote workspace snapshot), `wot inspect map` / `--map` (packages, non-manifest directories, hubs, `OWNERS`, ratified checks), and `wot inspect impact` / `--impact` (risk-ordered `radar_warnings`, `owners`, `affected_checks`, `affected_packages`, `nodes`, `edges`, and `--from`/`--to` `paths_found`, depth `1..=6`).
+- **Search, Symbols, Blame & Revert:** `wot search <pattern>` (ACL-filtered trigram + dirty `@` overlay, exits `0` on `0` hits), `wot symbols [query]` / `wot symbols ingest <path.scip>` (7-language pure-Rust `LangSpec` structural scanner + `.scip` protobuf ingestion), `wot blame <path> [-r REV] [--start-line N --end-line M]`, and `wot revert <path> [--hunk IDX | --all]`.
+
+## Web Forge Gateway (`wot-web` + `wot-web-ui`) & Canonical SSE Events
+
+- [Web Forge & Hardened Gateway Specification](WOT_WEB_FORGE_SPEC.md): Architecture, security model, wire schema (`wot-api-0.5.0`), unified `ForgeItems`/`ForgePosts`, CAS + optional `AES-256-GCM` STREAM S3/R2 media, and WebAuthn step-up contract.
+- **HTTP/2 Endpoints (`native/wot_web/src/routes.rs`):**
+  - Schema & Static UI: `GET /api/v1/schema.json`, `GET /`, `GET /_static/*` (pinned via Ed25519 `static_manifest.json`).
+  - Typed RPC & Flat Read Batch: `POST /api/v1/rpc` (`{v: 1, req_id?, op, args?, fields?}`), `POST /api/v1/batch` (`{v: 1, ops: [{id, method, args?, fields?}]}` — max `16` read-only ops, weighted cost `<= 32`, `10s` deadline).
+  - Live Events & Blobs: `GET /api/v1/events` (resumable HTTP/2 SSE via `Last-Event-ID`), `GET /api/v1/blobs/:repo?at=&path=` (composite ETag `"<oid>:<acl_epoch>:<purge_epoch>:<acl_domain_hash>"`), `GET /api/v1/attachments/:repo/:id`, `POST /api/v1/attachments/:repo/:id/purge`.
+  - Uploads & S3 Media: `POST /api/v1/uploads`, `POST /api/v1/uploads/s3/init`, `POST /api/v1/uploads/s3/:id/complete`, `POST /api/v1/uploads/s3/reap`.
+  - Browser Auth & WebAuthn: `GET /api/v1/auth/me`, `POST /api/v1/auth/cli/redeem`, `POST /api/v1/auth/logout`, `POST /api/v1/auth/logout_all`, `POST /api/v1/auth/webauthn/{register,login,stepup}/{begin,finish}`.
+- **Canonical 20 SSE Events (`wot_proto::schema`):** `change_landed`, `change_failed_check`, `approval_requested`, `change_conflicted`, `review_commented`, `handoff_requested`, `post_submit_culprit`, `issue_created`, `issue_updated`, `issue_commented`, `discussion_created`, `discussion_updated`, `discussion_commented`, `attachment_purged`, `purge_epoch_advanced`, `radar_updated`, `landing_queue_updated`, `approval_recorded`, `check_completed`, `resync_required`.
+
+## Configuration, Reference & Test Harnesses
+
+- [Brain Server Config](config/wotd.toml): Real `wotd` sections and keys — `[server]` (`api_socket_path`, `read_sock_path`, `listen_tls_addr`, `brain_ed25519_key_path`, `data_dir`, `audit_dir`, `tokens_file`, `initial_brain_owners`, `trusted_bundle_brains`), `[login]` (`hardware_key_for_owner_actions`, `hardware_login_fresh_secs`), `[store]` (`max_blob_bytes`, `max_tree_entries`, `open_change_rev_cap`, `min_gc_age_secs`, `upload_lease_secs`), `[refs]` (`shard_count`, `ref_idle_ttl_ms`, `group_commit_window_ms`), `[cache]` (`action_cache_max_bytes`, `derive_fence_timeout_ms`), `[landing]` (`default_mode`, `train_collect_ms`, `max_batch_size`, `max_parallel_batches`, `full_every_landings`, `max_consecutive_red_batches`, `radar_window_secs`), and `[git_bridge]` (`default_push_policy`, `mirror_roots`).
+- [Web Forge Gateway Config](config/wot-web.toml): Real `wot-web` sections and keys — `[web]` (`enabled`, `listen_addr`, `tls_mode` = `"pem"` | `"plain_loopback_only"`, `tls_cert_path`, `tls_key_path`, `public_origin`, `blob_sandbox_origin`, `trusted_proxies`, `max_rpc_body_bytes`, `max_batch_ops`, `max_batch_cost`, `max_concurrent_streams_per_conn`, `http2_max_reset_streams_per_min`, `max_sse_per_user`, `static_dir`, `static_manifest_pubkey_hex`), `[web.auth]` (`cookie_name`, `session_ttl_secs`, `session_idle_secs`, `max_sessions_per_user`, `webauthn_rp_id`, `webauthn_rp_name`, `webauthn_allow_synced_passkeys_for_owner_actions`, `allow_bearer_header`, `allow_anonymous_read`, reserved `oidc.enabled = false`), `[web.rate_limit]`, `[web.media]` & `[web.media.s3]`, and `[web.upstream]` (`wotd_unix_socket` or `wotd_tls_addr` with required `brain_ed25519_pubkey` + paired `mtls_client_cert_path`/`mtls_client_key_path`, plus `engine_read_sock`).
 - [Repository ACL Config](config/acls.toml): Path-prefix read/write groups and repository rules.
 - [OTP System Config](config/sys.config): Erlang/OTP application environment configuration for `wot_core` and `wot_api`.
 - [Compute Node Config](config/node.toml): Build-cluster `wot-node` paths, resource limits, and brain TLS pinning settings.
-- [Agent Grant Enforcement](apps/wot_cli_bridge/src/wot_grant.erl): Erlang delegation grant parser, subset verifier, mandatory `fs.deny`, and protected-path enforcement.
-- [Event & Execution Bridge](apps/wot_cli_bridge/src/wot_events.erl): Event bus (`change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, `handoff_requested`) and `wot_exec_action` / `wot_place` adapters.
+- [Workstation Config Example](config/workstation.toml.example): Client configuration template (`~/.config/wot/workstation.toml`).
+- [Separation & Exposure Plan](FEATURES.md): Audience runtime matrix and demarcation across end users, AI agents, server/web/node operators, and contributors.
+- [Decisions & Measurements Log](DECISIONS.md): Dependency locks, wire constants, Q1–Q13 measurements, baselines, `wot-api-0.5.0` schema decisions, and platform adaptations.
+- [Git Coverage Mapping](test/t/GIT_COVERAGE.md): Mapping of upstream Git `t0xxx`–`t9xxx` suites to Wot TAP tests, Rust crates, and Erlang CT suites.
+- [Git Interop Corpus](test/git-compat/README.md): Round-trip `wot-git` import/export, `wot verify`, and live `.wot-ws/shim-state.json` `wot-git-shim` verification harness.
+- [Performance Suite](test/perf/README.md): Comparative and code-graph benchmark scripts (`p0001`–`p0007`).
+- [Installer Script (Linux/macOS)](install.sh) & [Installer Script (Windows)](install.ps1) & [Homebrew Formula](packaging/homebrew/wot.rb): End-user `wot-client` installers and formula.
+- [Windows Smoke Test](test/windows/smoke.ps1): PowerShell end-to-end CLI, path normalization, `wot-git-shim.exe`, and `install.ps1` verification suite.
+- [Agent Grant Enforcement](apps/wot_cli_bridge/src/wot_grant.erl): Erlang delegation grant parser, subset verifier, kind-separated `issue:*`/`discussion:*` forge scopes, mandatory local `fs.deny`, and protected-path enforcement.
+- [Event & Execution Bridge](apps/wot_cli_bridge/src/wot_events.erl): ACL-filtered resumable event bus (19 domain events + gateway `resync_required`) and `wot_exec_action` / `wot_place` adapters.

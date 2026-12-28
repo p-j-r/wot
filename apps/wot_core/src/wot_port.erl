@@ -29,7 +29,6 @@
     encode_frame/2,
     decode_frame_prefix/1,
     engine_bin/0,
-    git_bin/0,
     resolve_data_dir/0,
     resolve_config_path/0,
     resolve_acls_path/0,
@@ -46,11 +45,9 @@
     terminate/2
 ]).
 
--define(MAX_CONTROL, 4194304).       %% 4 MiB
 -define(MAX_STREAM_CHUNK, 1048576).  %% 1 MiB
 -define(MAX_STREAM_FOLLOWUP_CHUNKS, 256).
 -define(WIRE_VERSION, 1).
--define(ETF_VERSION, 131).
 -define(FAST_CRASH_WINDOW_MS, 200).
 -define(MAX_FAST_RESPAWNS, 2).
 
@@ -126,7 +123,7 @@ start_engine(Arg) when is_map(Arg) ->
                 true -> CliArgs1 ++ ["--acls", AclsPath];
                 false -> CliArgs1
             end,
-            ReadSockOpt = resolve_read_sock_opt(DataDir, Arg),
+            ReadSockOpt = resolve_read_sock_opt(DataDir, ConfigPath, Arg),
             CliArgs3 = case ReadSockOpt of
                 undefined -> CliArgs2;
                 RS -> CliArgs2 ++ ["--read-sock", RS]
@@ -238,84 +235,19 @@ split_payload_chunks(Bin, Max) ->
     [Chunk | split_payload_chunks(Rest, Max)].
 
 -spec encode_frame(map(), binary()) -> binary().
-encode_frame(JsonMap, RawPayload) when is_map(JsonMap), is_binary(RawPayload) ->
-    RawLen = byte_size(RawPayload),
-    if
-        RawLen > ?MAX_STREAM_CHUNK ->
-            erlang:error({frame_too_large, stream_chunk, RawLen});
-        true ->
-            JsonBin = iolist_to_binary(json:encode(JsonMap)),
-            JsonLen = byte_size(JsonBin),
-            FrameLen = 4 + JsonLen + RawLen,
-            if
-                JsonLen =:= 0 ->
-                    erlang:error({invalid_frame, empty_json});
-                FrameLen > ?MAX_CONTROL ->
-                    erlang:error({frame_too_large, control_frame, FrameLen});
-                true ->
-                    <<FrameLen:32/big, JsonLen:32/big, JsonBin/binary, RawPayload/binary>>
-            end
-    end.
+encode_frame(JsonMap, RawPayload) ->
+    wot_frame:encode(JsonMap, RawPayload).
 
 -spec decode_frame_prefix(binary()) ->
     {ok, {map(), binary()}, binary()} |
-    {more, non_neg_integer()} |
+    {more, pos_integer()} |
     {error, frame_too_large | erlang_etf | invalid_frame}.
-decode_frame_prefix(<<?ETF_VERSION, _/binary>>) ->
-    {error, erlang_etf};
-decode_frame_prefix(Bin) when byte_size(Bin) < 4 ->
-    {more, 4 - byte_size(Bin)};
-decode_frame_prefix(<<FrameLen:32/big, Rest4/binary>>) ->
-    if
-        FrameLen > ?MAX_CONTROL ->
-            {error, frame_too_large};
-        FrameLen < 4 ->
-            {error, invalid_frame};
-        true ->
-            decode_after_frame_len(FrameLen, Rest4)
-    end.
-
-decode_after_frame_len(_FrameLen, <<?ETF_VERSION, _/binary>>) ->
-    {error, erlang_etf};
-decode_after_frame_len(_FrameLen, Rest4) when byte_size(Rest4) < 4 ->
-    {more, 4 - byte_size(Rest4)};
-decode_after_frame_len(FrameLen, <<JsonLen:32/big, Rest8/binary>>) ->
-    if
-        JsonLen =:= 0 orelse (4 + JsonLen) > FrameLen ->
-            {error, invalid_frame};
-        true ->
-            RawLen = FrameLen - 4 - JsonLen,
-            if
-                RawLen > ?MAX_STREAM_CHUNK ->
-                    {error, frame_too_large};
-                true ->
-                    decode_payload_body(JsonLen, RawLen, FrameLen - 4, Rest8)
-            end
-    end.
-
-decode_payload_body(_JsonLen, _RawLen, _BodyNeed, <<?ETF_VERSION, _/binary>>) ->
-    {error, erlang_etf};
-decode_payload_body(_JsonLen, _RawLen, BodyNeed, Rest8) when byte_size(Rest8) < BodyNeed ->
-    {more, BodyNeed - byte_size(Rest8)};
-decode_payload_body(JsonLen, RawLen, _BodyNeed, Rest8) ->
-    <<JsonBin:JsonLen/binary, RawPayload:RawLen/binary, Tail/binary>> = Rest8,
-    try json:decode(JsonBin) of
-        JsonMap when is_map(JsonMap) ->
-            {ok, {JsonMap, RawPayload}, Tail};
-        _ ->
-            {error, invalid_frame}
-    catch
-        _:_ ->
-            {error, invalid_frame}
-    end.
+decode_frame_prefix(Bin) ->
+    wot_frame:decode_prefix(Bin).
 
 -spec engine_bin() -> string().
 engine_bin() ->
     find_priv_bin(engine_bin, "wot-engine").
-
--spec git_bin() -> string().
-git_bin() ->
-    find_priv_bin(git_bin, "wot-git").
 
 -spec resolve_data_dir() -> string().
 resolve_data_dir() ->
@@ -346,7 +278,11 @@ resolve_acls_path() ->
 
 -spec read_wotd_config() -> map().
 read_wotd_config() ->
-    Path = resolve_config_path(),
+    read_wotd_config_file(resolve_config_path()).
+
+read_wotd_config_file("") ->
+    #{};
+read_wotd_config_file(Path) ->
     case tomerl:read_file(Path) of
         {ok, Map} when is_map(Map) -> Map;
         _ -> #{}
@@ -360,9 +296,19 @@ read_sock_path() ->
 read_sock_path(Name) when is_atom(Name) ->
     persistent_term:get({wot_port, read_sock_path, Name}, undefined).
 
-resolve_read_sock_opt(DataDir, Opts) ->
-    case maps:get(read_sock_path, Opts, application:get_env(wot_core, read_sock_path, undefined)) of
+resolve_read_sock_opt(DataDir, ConfigPath, Opts) ->
+    Explicit = maps:get(read_sock_path, Opts, application:get_env(wot_core, read_sock_path, undefined)),
+    RawVal = case Explicit of
+        undefined ->
+            Cfg = read_wotd_config_file(ConfigPath),
+            Server = maps:get(<<"server">>, Cfg, #{}),
+            maps:get(<<"read_sock_path">>, Server, maps:get(<<"read_sock_path">>, Cfg, undefined));
+        Val ->
+            Val
+    end,
+    case RawVal of
         disabled -> undefined;
+        false -> undefined;
         <<"disabled">> -> undefined;
         "disabled" -> undefined;
         V when is_binary(V), V =/= <<>> -> to_string(V);

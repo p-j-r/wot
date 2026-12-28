@@ -29,8 +29,20 @@ pub const BAO_CHUNKS_PER_GROUP: u64 = 1 << BAO_CHUNK_LOG;
 /// Canonical Wot `bao-tree` block size (`64 KiB`, `chunk_log = 6`).
 pub const BAO_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(BAO_CHUNK_LOG);
 
-/// Minimum raw object size at which companion `.bao` files / chunked streaming apply (`64 KiB`).
+/// Inclusive upper bound (`65_536` bytes = `64 KiB`) for single-block `DataOnly` Bao objects.
+///
+/// Objects with `total_size <= BAO_STREAM_THRESHOLD_BYTES` occupy a single 64 KiB chunk group
+/// (`blocks == 1`, `0`-byte outboard, `Flag = DataOnly`). Companion `.bao` sidecars and
+/// multi-block `OutboardAndData` proofs apply strictly above this boundary
+/// (`total_size > BAO_STREAM_THRESHOLD_BYTES`, i.e. `>= 65_537` bytes).
 pub const BAO_STREAM_THRESHOLD_BYTES: usize = BAO_CHUNK_GROUP_BYTES;
+
+/// Return `true` iff an object of `total_size` bytes spans multiple 64 KiB chunk groups
+/// (`total_size > 65_536`) and therefore requires a non-empty Bao outboard tree.
+#[must_use]
+pub const fn needs_bao_outboard(total_size: u64) -> bool {
+    total_size > BAO_STREAM_THRESHOLD_BYTES as u64
+}
 
 /// `Flag` byte in a `bao_chunk` wire payload (§21.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -327,7 +339,8 @@ pub fn encode_chunk_packet<O: Outboard>(
     let offset = (chunk_idx as usize) * BAO_CHUNK_GROUP_BYTES;
     let chunk_slice = &data[offset..offset + expected_len];
 
-    if tree.blocks() == 1 {
+    debug_assert_eq!(needs_bao_outboard(tree.size()), tree.blocks() > 1);
+    if !needs_bao_outboard(tree.size()) {
         return Ok(BaoChunkPacket {
             flag: BaoChunkFlag::DataOnly,
             chunk_idx,
@@ -544,7 +557,8 @@ impl BaoStreamVerifier {
             });
         }
 
-        if self.total_chunks == 1 {
+        debug_assert_eq!(needs_bao_outboard(self.tree.size()), self.total_chunks > 1);
+        if !needs_bao_outboard(self.tree.size()) {
             if !packet.proof.is_empty() {
                 return Err(BaoError::CorruptProof { chunk_idx });
             }
@@ -656,6 +670,7 @@ mod tests {
     #[test]
     fn small_and_exact_64k_blobs_roundtrip() {
         for len in [0usize, 1, 1024, 65535, 65536] {
+            assert!(!needs_bao_outboard(len as u64));
             let data = patterned_bytes(len);
             let (id, packets) = encode_all_chunks(&data).unwrap();
             assert_eq!(packets.len(), 1);
@@ -673,6 +688,38 @@ mod tests {
             assert_eq!(out, data);
             assert_eq!(ob.data.len(), 0);
         }
+    }
+
+    #[test]
+    fn exact_64k_vs_64k_plus_one_boundary() {
+        assert_eq!(BAO_STREAM_THRESHOLD_BYTES, 65_536);
+        assert!(!needs_bao_outboard(65_536));
+        assert!(needs_bao_outboard(65_537));
+
+        let exact_64k = patterned_bytes(65_536);
+        let (_, ob_64k) = create_post_order_outboard(&exact_64k);
+        assert_eq!(ob_64k.tree().blocks(), 1);
+        assert!(ob_64k.data.is_empty());
+
+        let over_64k = patterned_bytes(65_537);
+        let (id_over, packets_over) = encode_all_chunks(&over_64k).unwrap();
+        let (_, ob_over) = create_post_order_outboard(&over_64k);
+        assert_eq!(ob_over.tree().blocks(), 2);
+        assert_eq!(ob_over.data.len(), 64);
+        assert_eq!(packets_over.len(), 2);
+        assert_eq!(packets_over[0].flag, BaoChunkFlag::OutboardAndData);
+        assert_eq!(packets_over[1].flag, BaoChunkFlag::OutboardAndData);
+        assert_eq!(packets_over[0].data.len(), 65_536);
+        assert_eq!(packets_over[1].data.len(), 1);
+
+        let mut verifier = BaoStreamVerifier::new(id_over, 65_537);
+        let mut out = Vec::new();
+        for pkt in &packets_over {
+            verifier.push_chunk(pkt, &mut out).unwrap();
+        }
+        let pre_ob = verifier.finish().unwrap();
+        assert_eq!(out, over_64k);
+        assert_eq!(pre_ob.data.len(), 64);
     }
 
     #[test]

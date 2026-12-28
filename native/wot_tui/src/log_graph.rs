@@ -23,6 +23,8 @@ pub struct GraphNode {
     pub main_seq: Option<u64>,
     pub depth: usize,
     pub has_conflict: bool,
+    #[serde(default)]
+    pub is_dropped: bool,
     pub unsynced: bool,
     pub radar_warnings: Vec<String>,
     pub changed_paths: Vec<String>,
@@ -192,8 +194,10 @@ impl LogGraphState {
                 let indent = "  ".repeat(n.depth.min(6));
                 let glyph = if n.is_working_copy {
                     "@"
-                } else if n.has_conflict {
+                } else if n.is_dropped {
                     "×"
+                } else if n.has_conflict {
+                    "!"
                 } else if n.main_seq.is_some() {
                     "◆"
                 } else {
@@ -334,6 +338,7 @@ mod tests {
                 main_seq: None,
                 depth: 1,
                 has_conflict: true,
+                is_dropped: false,
                 unsynced: true,
                 radar_warnings: vec!["agent s12: src/lib.rs".into()],
                 changed_paths: vec!["src/lib.rs".into()],
@@ -348,6 +353,7 @@ mod tests {
                 main_seq: Some(4812),
                 depth: 0,
                 has_conflict: false,
+                is_dropped: false,
                 unsynced: false,
                 radar_warnings: vec![],
                 changed_paths: vec!["README.md".into()],
@@ -376,5 +382,54 @@ mod tests {
         state.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
         let act = state.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(act, GraphAction::Switch(c1));
+    }
+
+    #[test]
+    fn log_graph_renders_bang_for_conflict_and_cross_for_dropped() {
+        let c_conf = ChangeId::new_v7();
+        let c_drop = ChangeId::new_v7();
+        let state = LogGraphState::new(
+            "wot",
+            vec![
+                GraphNode {
+                    rev_id: ObjectId::hash_bytes(b"rc"),
+                    change_id: c_conf,
+                    k_to_z_prefix: "kmcc".into(),
+                    description: "conflicted non-wc".into(),
+                    by: "user:alice".into(),
+                    is_working_copy: false,
+                    main_seq: None,
+                    depth: 0,
+                    has_conflict: true,
+                    is_dropped: false,
+                    unsynced: false,
+                    radar_warnings: vec![],
+                    changed_paths: vec![],
+                },
+                GraphNode {
+                    rev_id: ObjectId::hash_bytes(b"rd"),
+                    change_id: c_drop,
+                    k_to_z_prefix: "kmdd".into(),
+                    description: "dropped change".into(),
+                    by: "user:alice".into(),
+                    is_working_copy: false,
+                    main_seq: None,
+                    depth: 0,
+                    has_conflict: false,
+                    is_dropped: true,
+                    unsynced: false,
+                    radar_warnings: vec![],
+                    changed_paths: vec![],
+                },
+            ],
+        );
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| state.render(f, f.area())).unwrap();
+        let buf = terminal.backend().buffer();
+        let row0: String = (0..100).map(|x| buf[(x, 1)].symbol()).collect();
+        let row1: String = (0..100).map(|x| buf[(x, 2)].symbol()).collect();
+        assert!(row0.contains("! kmcc"), "expected '!' glyph on conflict row, got: {row0}");
+        assert!(row1.contains("× kmdd"), "expected '×' glyph on dropped row, got: {row1}");
     }
 }

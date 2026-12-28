@@ -2,7 +2,7 @@
 
 SHELL := /bin/sh
 
-PREFIX ?= $(HOME)/.local
+PREFIX ?= $(if $(WOT_PREFIX),$(WOT_PREFIX),$(HOME)/.local)
 DESTDIR ?=
 
 NATIVE_DIR := native
@@ -46,9 +46,14 @@ install-cli: build-cli
 		"$(DESTDIR)$(PREFIX)/share/bash-completion/completions" \
 		"$(DESTDIR)$(PREFIX)/share/zsh/site-functions" \
 		"$(DESTDIR)$(PREFIX)/share/fish/vendor_completions.d" \
+		"$(DESTDIR)$(PREFIX)/share/wot/completions" \
 		"$(DESTDIR)$(PREFIX)/share/man/man1"
 	$(call ATOMIC_COPY_BINS,$(CLI_BINS),$(DESTDIR)$(PREFIX)/bin)
-	for spec in "bash:share/bash-completion/completions/wot" "zsh:share/zsh/site-functions/_wot" "fish:share/fish/vendor_completions.d/wot.fish"; do \
+	for spec in \
+		"bash:share/bash-completion/completions/wot" \
+		"zsh:share/zsh/site-functions/_wot" \
+		"fish:share/fish/vendor_completions.d/wot.fish" \
+		"powershell:share/wot/completions/wot.ps1"; do \
 		shell=$${spec%%:*}; \
 		dest="$(DESTDIR)$(PREFIX)/$${spec#*:}"; \
 		tmp=$$(mktemp "$$dest.tmp.XXXXXX") || exit 1; \
@@ -60,10 +65,23 @@ install-cli: build-cli
 		fi; \
 	done
 	"$(TARGET_DIR)/release/wot" manpages --out "$(DESTDIR)$(PREFIX)/share/man/man1"
+	if [ -f config/workstation.toml.example ]; then \
+		dest="$(DESTDIR)$(PREFIX)/share/wot/workstation.toml.example"; \
+		tmp=$$(mktemp "$$dest.tmp.XXXXXX") || exit 1; \
+		if cp config/workstation.toml.example "$$tmp" && chmod 0644 "$$tmp" && mv -f "$$tmp" "$$dest"; then \
+			:; \
+		else \
+			rm -f "$$tmp"; \
+			exit 1; \
+		fi; \
+	fi
 
 release-server:
 	cd $(NATIVE_DIR) && cargo build --release -p wot_engine -p wot_git
 	mkdir -p $(PRIV_BIN_DIR)
+	for b in $(filter-out $(SERVER_BINS),$(NATIVE_BINS)) wot-web; do \
+		rm -f "$(PRIV_BIN_DIR)/$$b" "$(PRIV_BIN_DIR)/$$b.exe"; \
+	done
 	$(call ATOMIC_COPY_BINS,$(SERVER_BINS),$(PRIV_BIN_DIR))
 	rebar3 as prod release
 

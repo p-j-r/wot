@@ -1,8 +1,7 @@
 //! Brain/workstation sync (`sync_pull`, `sync_push`) and offline bundles (`GRVBNDL1`, §8.1, §9.1,
 //! §21.2, §22.2 item 3 & 5).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::RwLock;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use ed25519_dalek::{Signature as Ed25519Signature, Signer as _, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -157,18 +156,19 @@ pub struct ImportedChangeResult {
 
 // ─────────────────────────────── overlay store ───────────────────────────────
 
-/// Read-through, buffered `StoreBackend` so incoming objects and merge products are validated
-/// completely before any bytes enter the real store.
+/// Read-through, buffered `StoreBackend` delegating to [`wot_store::MemoryOverlayStore`] so
+/// incoming objects and merge products are validated completely before any bytes enter the real store.
 struct OverlayStore<'a> {
-    base: &'a dyn StoreBackend,
-    pending: RwLock<BTreeMap<ObjectId, Vec<u8>>>,
+    inner: wot_store::MemoryOverlayStore<'a>,
 }
 
 impl<'a> OverlayStore<'a> {
     fn new(base: &'a dyn StoreBackend) -> Self {
         Self {
-            base,
-            pending: RwLock::new(BTreeMap::new()),
+            inner: wot_store::MemoryOverlayStore::new(
+                base,
+                wot_store::OverlayWritePolicy::StageObjectsPassThroughKv,
+            ),
         }
     }
 
@@ -185,25 +185,21 @@ impl<'a> OverlayStore<'a> {
             _ => {}
         }
         let id = ObjectId::hash_bytes(&bytes);
-        if self.base.is_purged(&id)? {
+        if self.inner.base().is_purged(&id)? {
             return Err(VcsError::new(
                 WireErrorCode::Purged,
                 format!("object {id} has been purged and cannot be re-uploaded"),
             ));
         }
-        if !self.base.has_obj(&id)? {
-            self.pending
-                .write()
-                .expect("overlay lock")
-                .insert(id, bytes);
+        if !self.inner.base().has_obj(&id)? {
+            self.inner.insert_staged_object(id, bytes);
         }
         Ok(id)
     }
 
     fn flush_to_base(&self) -> VcsResult<()> {
-        let map = self.pending.read().expect("overlay lock");
-        for bytes in map.values() {
-            self.base.put_obj(bytes)?;
+        for bytes in self.inner.staged_objects().values() {
+            self.inner.base().put_obj(bytes)?;
         }
         Ok(())
     }
@@ -211,66 +207,47 @@ impl<'a> OverlayStore<'a> {
 
 impl StoreBackend for OverlayStore<'_> {
     fn put_obj(&self, bytes: &[u8]) -> Result<ObjectId, StoreError> {
-        let id = ObjectId::hash_bytes(bytes);
-        if self.base.is_purged(&id)? {
-            return Err(StoreError::Purged(id));
-        }
-        if !self.base.has_obj(&id)? {
-            self.pending
-                .write()
-                .expect("overlay lock")
-                .insert(id, bytes.to_vec());
-        }
-        Ok(id)
+        self.inner.put_obj(bytes)
     }
-
     fn get_obj(&self, id: &ObjectId) -> Result<Vec<u8>, StoreError> {
-        if self.base.is_purged(id)? {
-            return Err(StoreError::Purged(*id));
-        }
-        if let Some(b) = self.pending.read().expect("overlay lock").get(id) {
-            return Ok(b.clone());
-        }
-        self.base.get_obj(id)
+        self.inner.get_obj(id)
     }
-
     fn has_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        if self.base.is_purged(id)? {
-            return Ok(false);
-        }
-        if self.pending.read().expect("overlay lock").contains_key(id) {
-            return Ok(true);
-        }
-        self.base.has_obj(id)
+        self.inner.has_obj(id)
     }
-
     fn delete_obj(&self, id: &ObjectId) -> Result<bool, StoreError> {
-        Ok(self.pending.write().expect("overlay lock").remove(id).is_some())
+        self.inner.delete_obj(id)
     }
-
     fn list_ids(&self) -> Result<Vec<ObjectId>, StoreError> {
-        let mut ids: BTreeSet<ObjectId> = self.base.list_ids()?.into_iter().collect();
-        ids.extend(self.pending.read().expect("overlay lock").keys().copied());
-        Ok(ids.into_iter().collect())
+        self.inner.list_ids()
     }
-
     fn kv_get(&self, p: KvPartition, k: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
-        self.base.kv_get(p, k)
+        self.inner.kv_get(p, k)
     }
     fn kv_put(&self, p: KvPartition, k: &[u8], v: &[u8]) -> Result<(), StoreError> {
-        self.base.kv_put(p, k, v)
+        self.inner.kv_put(p, k, v)
     }
     fn kv_delete(&self, p: KvPartition, k: &[u8]) -> Result<bool, StoreError> {
-        self.base.kv_delete(p, k)
+        self.inner.kv_delete(p, k)
     }
-    fn kv_cas(&self, p: KvPartition, k: &[u8], e: Option<&[u8]>, n: Option<&[u8]>) -> Result<(), StoreError> {
-        self.base.kv_cas(p, k, e, n)
+    fn kv_cas(
+        &self,
+        p: KvPartition,
+        k: &[u8],
+        e: Option<&[u8]>,
+        n: Option<&[u8]>,
+    ) -> Result<(), StoreError> {
+        self.inner.kv_cas(p, k, e, n)
     }
-    fn kv_prefix_scan(&self, p: KvPartition, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
-        self.base.kv_prefix_scan(p, prefix)
+    fn kv_prefix_scan(
+        &self,
+        p: KvPartition,
+        prefix: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, StoreError> {
+        self.inner.kv_prefix_scan(p, prefix)
     }
     fn kv_write_batch(&self, batch: WriteBatch) -> Result<(), StoreError> {
-        self.base.kv_write_batch(batch)
+        self.inner.kv_write_batch(batch)
     }
 }
 
@@ -582,6 +559,8 @@ fn read_purge_tombs(store: &dyn StoreBackend) -> VcsResult<(u64, Vec<SyncTomb>)>
                 }
             }
         }
+        let _ = r.take_opt(2);
+        r.finish().map_err(VcsError::invalid)?;
         tombs.push(SyncTomb {
             epoch,
             blob_id,
@@ -1302,7 +1281,7 @@ impl BundleManifest {
     }
 
     fn decode(bytes: &[u8]) -> VcsResult<Self> {
-        use crate::traits::{bytes as c_bytes, oid as c_oid, reader, req, text};
+        use crate::traits::{bytes as c_bytes, finish, oid as c_oid, reader, req, text};
         let v = CborValue::decode(bytes)?;
         let mut r = reader(&v)?;
         let source_brain_id = text(req(&mut r, 0)?)?;
@@ -1332,6 +1311,7 @@ impl BundleManifest {
                             })
                         })
                         .transpose()?;
+                    finish(cr)?;
                     Ok(BundleChangeEntry {
                         change_id: cid,
                         revisions: revs,
@@ -1345,6 +1325,7 @@ impl BundleManifest {
         };
         let pack_blake3 = c_oid(req(&mut r, 4)?)?;
         let repo_id = r.take_opt(5).map(text).transpose()?;
+        finish(r)?;
         Ok(Self {
             source_brain_id,
             created_ns,

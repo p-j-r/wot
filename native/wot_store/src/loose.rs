@@ -1,4 +1,9 @@
-//! Thread-safe filesystem loose object store + persistent CBOR-backed KV partitions.
+//! Legacy G0 thread-safe filesystem loose object store + persistent CBOR-backed KV partitions.
+//!
+//! **Backend status**: `FjallPackStore` (`fjall/` + `packs/`) is the sole default production
+//! storage engine for all newly initialized Project Wot repositories and workstations.
+//! `LooseStore` is retained strictly for backwards-compatible read/verify inspection of legacy
+//! G0 stores (`objects/` + `kv/`) and lightweight unit/integration test fixtures.
 //!
 //! Layout under `root`:
 //! - `objects/<2hex>/<62hex>`: raw CBOR object bytes, written atomically via `tmp/` + `rename`
@@ -20,7 +25,9 @@ use crate::backend::{BatchOp, KvEntry, KvPartition, StoreBackend, StoreError, Wr
 type PartitionMap = BTreeMap<Vec<u8>, Vec<u8>>;
 type KvStateMap = BTreeMap<KvPartition, PartitionMap>;
 
-/// Thread-safe filesystem loose object store and persistent KV partitions for G0 and testing.
+/// Legacy G0 filesystem loose object store and CBOR KV backend, retained for legacy store
+/// read/verify compatibility and lightweight test fixtures (`FjallPackStore` is the sole
+/// default backend for new stores).
 pub struct LooseStore {
     root: PathBuf,
     objects_dir: PathBuf,

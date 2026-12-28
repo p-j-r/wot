@@ -47,17 +47,31 @@ perf_resolve_bin_dir() {
   case "$target" in /*) ;; *) target="$WOT_ROOT/native/$target" ;; esac
 
   local cand
-  for cand in \
-    "$WOT_ROOT/apps/wot_core/priv/bin" \
-    "$target/release" \
-    "$target/debug"
-  do
-    if [ -x "$cand/wot" ] && [ -x "$cand/wot-git" ]; then
-      WOT_BIN_DIR="$(cd "$cand" && pwd -P)"
-      export WOT_BIN_DIR
-      return 0
-    fi
-  done
+  if [ "${WOT_USE_PRIV_BIN:-0}" = "1" ]; then
+    for cand in \
+      "$WOT_ROOT/apps/wot_core/priv/bin" \
+      "$target/release" \
+      "$target/debug"
+    do
+      if [ -x "$cand/wot" ] && [ -x "$cand/wot-git" ]; then
+        WOT_BIN_DIR="$(cd "$cand" && pwd -P)"
+        export WOT_BIN_DIR
+        return 0
+      fi
+    done
+  else
+    for cand in \
+      "$target/release" \
+      "$WOT_ROOT/apps/wot_core/priv/bin" \
+      "$target/debug"
+    do
+      if [ -x "$cand/wot" ] && [ -x "$cand/wot-git" ]; then
+        WOT_BIN_DIR="$(cd "$cand" && pwd -P)"
+        export WOT_BIN_DIR
+        return 0
+      fi
+    done
+  fi
 
   echo "Error: cannot locate compiled wot binaries; run 'cargo build --release --bins' or pass --bin-dir." >&2
   return 1

@@ -11,6 +11,7 @@
     run_sweep/1,
     verify_store/1,
     purge/3,
+    advance_purge_epoch/2,
     purge_epoch/0,
     tombs_since/1
 ]).
@@ -81,6 +82,15 @@ purge_epoch() ->
         gen_server:call(?MODULE, purge_epoch, 5000)
     catch
         exit:_ -> 0
+    end.
+
+-spec advance_purge_epoch(binary() | string(), binary() | string()) ->
+    {ok, pos_integer()} | {error, term()}.
+advance_purge_epoch(Repo, TargetId) ->
+    try
+        gen_server:call(?MODULE, {advance_purge_epoch, wot_ref:to_bin(Repo), wot_ref:to_bin(TargetId)}, 15000)
+    catch
+        exit:Reason -> {error, Reason}
     end.
 
 -spec tombs_since(non_neg_integer()) -> [map()].
@@ -176,20 +186,45 @@ handle_call({purge, RepoBin, BlobStr}, _From, State) ->
         {ok, #{<<"ok">> := true, <<"data">> := Data}, _, _} ->
             ActualEpoch = max(NextEpoch, maps:get(<<"epoch">>, Data, NextEpoch)),
             maybe_replicate_purge_epoch(RepoBin, BlobStr, ActualEpoch, PurgedNs),
+            ActualBlobId = maps:get(<<"blob_id">>, Data, BlobStr),
             Tomb = #{
                 <<"epoch">> => ActualEpoch,
-                <<"blob_id">> => maps:get(<<"blob_id">>, Data, BlobStr),
+                <<"blob_id">> => ActualBlobId,
                 <<"scrubbed_chunks">> => maps:get(<<"scrubbed_chunks">>, Data, []),
                 <<"purged_ns">> => PurgedNs
             },
             Tombs1 = State#state.tombs ++ [Tomb],
             _ = persist_purge_state(State#state.engine_port, ActualEpoch, Tombs1),
-            {reply, {ok, Data}, State#state{purge_epoch = ActualEpoch, tombs = Tombs1}};
+            emit_gc_event(purge_epoch_advanced, #{
+                repo => RepoBin,
+                <<"repo">> => RepoBin,
+                blob_id => ActualBlobId,
+                <<"blob_id">> => ActualBlobId,
+                epoch => ActualEpoch,
+                <<"epoch">> => ActualEpoch,
+                affected_paths => []
+            }),
+            {reply, {ok, Data#{<<"epoch">> => ActualEpoch}}, State#state{purge_epoch = ActualEpoch, tombs = Tombs1}};
         {ok, #{<<"ok">> := false, <<"err">> := Err}, _, _} ->
             {reply, {error, map_err(Err)}, State};
         Err ->
             {reply, Err, State}
     end;
+handle_call({advance_purge_epoch, RepoBin, TargetId}, _From, State) ->
+    NextEpoch = State#state.purge_epoch + 1,
+    PurgedNs = erlang:system_time(nanosecond),
+    maybe_replicate_purge_epoch(RepoBin, TargetId, NextEpoch, PurgedNs),
+    _ = persist_purge_state(State#state.engine_port, NextEpoch, State#state.tombs),
+    emit_gc_event(purge_epoch_advanced, #{
+        repo => RepoBin,
+        <<"repo">> => RepoBin,
+        attachment_id => TargetId,
+        <<"attachment_id">> => TargetId,
+        epoch => NextEpoch,
+        <<"epoch">> => NextEpoch,
+        affected_paths => []
+    }),
+    {reply, {ok, NextEpoch}, State#state{purge_epoch = NextEpoch}};
 handle_call(purge_epoch, _From, State) ->
     {reply, State#state.purge_epoch, State};
 handle_call({tombs_since, SinceEpoch}, _From, State) ->
@@ -212,37 +247,39 @@ terminate(_Reason, _State) ->
 %%--------------------------------------------------------------------
 
 verify_purge_owner(RepoBin, Caller) ->
-    case wot_change:is_user_own_session(Caller) of
+    case wot_auth:is_user_own_session(Caller) of
         false ->
             {error, user_session_required};
         true ->
-            case wot_change:is_root_owner(RepoBin, Caller) of
+            case wot_auth:is_root_owner(RepoBin, Caller) of
                 false ->
                     {error, acl_denied};
                 true ->
-                    check_hw_freshness(Caller)
+                    check_hw_freshness(RepoBin, Caller)
             end
     end.
 
-check_hw_freshness(Caller) when is_map(Caller) ->
-    HwRequired = application:get_env(wot_core, hardware_key_for_owner_actions, false),
-    case HwRequired of
-        false ->
-            ok;
-        true ->
-            HwFlags = maps:get(<<"hw_flags">>, Caller, maps:get(hw_flags, Caller, 0)),
-            LoginNs = maps:get(<<"login_ns">>, Caller, maps:get(login_ns, Caller, 0)),
-            FreshSecs = application:get_env(wot_core, hardware_login_fresh_secs, 900),
-            NowNs = erlang:system_time(nanosecond),
-            UpOk = (HwFlags band 1) =/= 0,
-            FreshOk = (NowNs >= LoginNs) andalso ((NowNs - LoginNs) =< FreshSecs * 1000000000),
-            case UpOk andalso FreshOk of
-                true -> ok;
-                false -> {error, hardware_key_required}
-            end
+check_hw_freshness(RepoBin, Caller) when is_map(Caller) ->
+    case maps:get(hw_verified, Caller, maps:get(<<"hw_verified">>, Caller, false)) of
+        true -> ok;
+        _ -> wot_auth:check_hw_for_repo(Caller, RepoBin)
     end;
-check_hw_freshness(_) ->
+check_hw_freshness(_RepoBin, _) ->
     ok.
+
+emit_gc_event(EventName, Payload) ->
+    _ = code:ensure_loaded(wot_events),
+    case erlang:function_exported(wot_events, emit, 2) of
+        true ->
+            try
+                _ = wot_events:emit(EventName, Payload),
+                ok
+            catch
+                _:_ -> ok
+            end;
+        false ->
+            ok
+    end.
 
 collect_all_engine_roots(Port, ReposOpt) ->
     Req = #{<<"op">> => <<"collect_gc_roots">>},
@@ -390,36 +427,5 @@ maybe_replicate_purge_epoch(RepoBin, BlobStr, Epoch, PurgedNs) ->
             ok
     end.
 
-map_err(#{<<"code">> := Code} = Err) ->
-    {safe_error_code(Code), Err};
-map_err(Other) ->
-    Other.
-
-safe_error_code(<<"not_found">>) -> not_found;
-safe_error_code(<<"cas_mismatch">>) -> cas_mismatch;
-safe_error_code(<<"missing_object">>) -> missing_object;
-safe_error_code(<<"grant_denied">>) -> grant_denied;
-safe_error_code(<<"acl_denied">>) -> acl_denied;
-safe_error_code(<<"unauthenticated">>) -> unauthenticated;
-safe_error_code(<<"purged">>) -> purged;
-safe_error_code(<<"lease_rejected">>) -> lease_rejected;
-safe_error_code(<<"purged_content_present">>) -> purged_content_present;
-safe_error_code(<<"path_invalid">>) -> path_invalid;
-safe_error_code(<<"case_collision">>) -> case_collision;
-safe_error_code(<<"size_limit_exceeded">>) -> size_limit_exceeded;
-safe_error_code(<<"exact_match_ambiguous">>) -> exact_match_ambiguous;
-safe_error_code(<<"exact_match_missing">>) -> exact_match_missing;
-safe_error_code(<<"ambiguous_prefix">>) -> ambiguous_prefix;
-safe_error_code(<<"waiting_on_parent">>) -> waiting_on_parent;
-safe_error_code(<<"check_failed">>) -> check_failed;
-safe_error_code(<<"owners_approval_missing">>) -> owners_approval_missing;
-safe_error_code(<<"enospc">>) -> enospc;
-safe_error_code(<<"frame_too_large">>) -> frame_too_large;
-safe_error_code(<<"brain_unreachable">>) -> brain_unreachable;
-safe_error_code(<<"windows_unsafe_path">>) -> windows_unsafe_path;
-safe_error_code(<<"user_session_required">>) -> user_session_required;
-safe_error_code(<<"hardware_key_required">>) -> hardware_key_required;
-safe_error_code(<<"capability_missing">>) -> capability_missing;
-safe_error_code(<<"attribution_mismatch">>) -> attribution_mismatch;
-safe_error_code(<<"not_implemented">>) -> not_implemented;
-safe_error_code(Other) when is_binary(Other) -> Other.
+map_err(Err) ->
+    wot_frame:map_engine_error(Err).

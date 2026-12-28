@@ -28,7 +28,7 @@
 4. **Export (`wot-git export`)**: Reconstructs a bare Git repository on `refs/heads/main`.
 5. **Git Integrity (`git fsck --strict --full --no-dangling`)**: Verifies every exported Git object and connectivity check using upstream `git`.
 6. **Commit SHA-1 Identity**: Confirms `git rev-list --topo-order` matches byte-for-byte between the source history and exported history.
-7. **Read-Only Shim Compatibility (`wot-git-shim`)**: Materializes a `.wot-ws` workspace without `.git` and runs differential checks against real `git` for `rev-parse`, `status --porcelain`, `log`, `show`, `describe --always`, `ls-files`, `diff`, and mutating-verb refusal.
+7. **Read-Only Shim Compatibility (`wot-git-shim`)**: Runs both differential `WOT_REV` checks against real `git` and live `--plain` store checks (`wot open --plain` over the imported `FjallPackStore` without `WOT_REV`), verifying `.wot-ws/shim-state.json` auto-refresh (`load_or_refresh_shim_state`), `.wot-ws/base-rev` stability, `k..z` `describe --always`, Wot BLAKE3 `rev_id_40` / `short_rev`, `rev-parse`, `status --porcelain`, `ls-files`, `diff`, and mutating-verb refusal.
 
 ## Notes on Large Upstream Repositories & Shallow Clones
 

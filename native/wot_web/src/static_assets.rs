@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::security::{
-    HttpBoxBody, apply_common_security_headers, apply_ui_csp_headers, full_box_body,
+    HttpBoxBody, apply_common_security_headers, apply_ui_csp_headers_with_sandbox, full_box_body,
 };
 
 /// File name of the signed static asset manifest inside `static_dir`.
@@ -74,6 +74,7 @@ pub fn parse_verifying_key_hex(hex_str: &str) -> Result<VerifyingKey, StaticAsse
 pub struct StaticAssetStore {
     root: PathBuf,
     manifest: SignedAssetManifest,
+    blob_sandbox_origin: Option<String>,
 }
 
 impl StaticAssetStore {
@@ -100,12 +101,20 @@ impl StaticAssetStore {
         let store = Self {
             root: root.to_path_buf(),
             manifest,
+            blob_sandbox_origin: None,
         };
         // Eagerly verify every asset at load time too so tampering fails immediately at boot.
         for rel in store.manifest.assets.keys() {
             let _ = store.read_verified_asset(rel)?;
         }
         Ok(store)
+    }
+
+    /// Attach configured `blob_sandbox_origin` so served UI HTML includes it in CSP directives.
+    #[must_use]
+    pub fn with_blob_sandbox_origin(mut self, origin: Option<String>) -> Self {
+        self.blob_sandbox_origin = origin;
+        self
     }
 
     /// Normalize a request URL path to a safe manifest-relative key and verify BLAKE3 + size on read.
@@ -152,6 +161,16 @@ impl StaticAssetStore {
     /// Serve a static asset or clean SPA `index.html` fallback with strict CSP headers.
     #[must_use]
     pub fn serve_http_path(&self, req_path: &str) -> Response<HttpBoxBody> {
+        self.serve_http_path_with_sandbox(req_path, self.blob_sandbox_origin.as_deref())
+    }
+
+    /// Serve a static asset or clean SPA `index.html` fallback with explicit `blob_sandbox_origin`.
+    #[must_use]
+    pub fn serve_http_path_with_sandbox(
+        &self,
+        req_path: &str,
+        blob_sandbox_origin: Option<&str>,
+    ) -> Response<HttpBoxBody> {
         let cleaned = req_path.trim_start_matches('/');
         let lookup_key = if cleaned.is_empty() {
             "index.html".to_owned()
@@ -197,7 +216,10 @@ impl StaticAssetStore {
                 ),
             );
         } else if content_type.starts_with("text/html") {
-            apply_ui_csp_headers(h);
+            apply_ui_csp_headers_with_sandbox(
+                h,
+                blob_sandbox_origin.or(self.blob_sandbox_origin.as_deref()),
+            );
         } else {
             apply_common_security_headers(h);
         }

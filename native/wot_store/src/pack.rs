@@ -27,7 +27,7 @@ use wot_proto::bao::{BaoChunkPacket, BaoError, bao_tree, create_post_order_outbo
 
 use crate::backend::{KvEntry, KvPartition, StoreBackend, StoreError, WriteBatch};
 use crate::fjall_kv::{
-    BAO_MIN_RAW_LEN, BaoIdxEntry, FjallKvStore, ObjIdxEntry, PersistMode, SHARD_COUNT, bao_idx_key,
+    BaoIdxEntry, FjallKvStore, ObjIdxEntry, PersistMode, SHARD_COUNT, bao_idx_key,
     id_from_idx_key, obj_idx_key, shard_of,
 };
 
@@ -199,7 +199,7 @@ pub(crate) fn prepare_record(
     let crc = crc32c::crc32c(&grec);
     grec.extend_from_slice(&crc.to_be_bytes());
 
-    let gbao = if raw_len >= BAO_MIN_RAW_LEN {
+    let gbao = if wot_proto::needs_bao_outboard(u64::from(raw_len)) {
         let (root, ob) = create_post_order_outboard(raw);
         debug_assert_eq!(root, id);
         Some(encode_gbao(&id, &ob.data))
@@ -886,7 +886,7 @@ impl FjallPackStore {
         let mut missing: Vec<&ScanRec> = scan
             .recs
             .iter()
-            .filter(|r| r.raw_len >= BAO_MIN_RAW_LEN && !have.contains(&r.id))
+            .filter(|r| wot_proto::needs_bao_outboard(u64::from(r.raw_len)) && !have.contains(&r.id))
             .collect();
         missing.sort_by_key(|r| r.offset);
         if missing.is_empty() {
@@ -1403,7 +1403,7 @@ impl Drop for FjallPackStore {
 pub struct BaoObject {
     pub id: ObjectId,
     pub data: Vec<u8>,
-    /// `Some` iff `raw_len >= 64 KiB` (empty when `raw_len == 65536`).
+    /// `Some` iff `raw_len > 64 KiB` (`wot_proto::needs_bao_outboard`).
     pub outboard: Option<Vec<u8>>,
 }
 
@@ -1430,14 +1430,15 @@ impl BaoObject {
         match self.post_order_outboard() {
             Some(ob) => wot_proto::bao::encode_chunk_packet(&self.data, &ob, chunk_idx),
             None => {
-                let off = (chunk_idx as usize) * wot_proto::BAO_CHUNK_GROUP_BYTES;
-                let end = (off + wot_proto::BAO_CHUNK_GROUP_BYTES).min(self.data.len());
-                if off > end {
+                let total_chunks = self.chunk_groups();
+                if chunk_idx >= total_chunks {
                     return Err(BaoError::ChunkOutOfRange {
                         chunk_idx,
-                        total_chunks: 1,
+                        total_chunks,
                     });
                 }
+                let off = (chunk_idx as usize) * wot_proto::BAO_CHUNK_GROUP_BYTES;
+                let end = (off + wot_proto::BAO_CHUNK_GROUP_BYTES).min(self.data.len());
                 wot_proto::bao::encode_data_only_packet(chunk_idx, &self.data[off..end])
             }
         }

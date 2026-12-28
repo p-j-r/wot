@@ -253,66 +253,56 @@ fn malformed_frames_reset_the_worker_safely() {
 }
 
 #[test]
-fn serve_subcommand_speaks_frames_over_stdin_stdout() {
+fn worker_serve_speaks_frames_and_standalone_serve_cli_is_retired() {
     let dir = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wot-git"))
+    let store_path = dir.path().join("store");
+
+    // 1. Standalone `wot-git serve` CLI subcommand is retired in favor of `wot-engine` hosting `wot_git::worker::serve`.
+    let retired = Command::new(env!("CARGO_BIN_EXE_wot-git"))
         .args(["serve", "--store"])
-        .arg(dir.path().join("store"))
-        .env_clear()
-        .stdin(Stdio::piped())
+        .arg(&store_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    let url = fixture("case_collision.bundle").display().to_string();
-    {
-        let stdin = child.stdin.as_mut().unwrap();
-        stdin
-            .write_all(&req(
-                "a",
-                "git_import",
-                json!({"repo": "r", "url": url, "incremental": true}),
-            ))
-            .unwrap();
-        stdin
-            .write_all(&req(
-                "b",
-                "git_read_map",
-                json!({"repo": "r", "git_oid": "0000000000000000000000000000000000000001"}),
-            ))
-            .unwrap();
-    }
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        !retired.status.success(),
+        "retired standalone `wot-git serve` CLI subcommand must exit non-zero"
     );
-    let fr = replies(&out.stdout);
+
+    // 2. `wot_git::worker::serve` library frame loop speaks framed requests over reader/writer streams
+    //    backed by `FjallPackStore`, and surfaces protocol framing errors cleanly.
+    let store = wot_store::FjallPackStore::open(&store_path).unwrap();
+    let url = fixture("case_collision.bundle").display().to_string();
+    let mut in_stream: Vec<u8> = Vec::new();
+    in_stream
+        .write_all(&req(
+            "a",
+            "git_import",
+            json!({"repo": "r", "url": url, "incremental": true}),
+        ))
+        .unwrap();
+    in_stream
+        .write_all(&req(
+            "b",
+            "git_read_map",
+            json!({"repo": "r", "git_oid": "0000000000000000000000000000000000000001"}),
+        ))
+        .unwrap();
+    let mut in_cur = Cursor::new(in_stream);
+    let mut out_stream: Vec<u8> = Vec::new();
+    assert_eq!(serve(&store, &mut in_cur, &mut out_stream).unwrap(), ServeExit::Eof);
+
+    let fr = replies(&out_stream);
     assert_eq!(fr.len(), 2);
     let imp = data(&fr[0]);
     assert_eq!(imp["imported"], 1);
     assert!(imp["warnings"]["case_collisions"].as_array().unwrap().len() >= 2);
 
-    // And a protocol violation makes the process exit non-zero.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_wot-git"))
-        .args(["serve", "--store"])
-        .arg(dir.path().join("store"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(&[131, 1, 2, 3, 4, 5, 6, 7])
-        .unwrap();
-    drop(child.stdin.take());
-    let out = child.wait_with_output().unwrap();
-    assert!(!out.status.success());
+    // And a protocol violation returns `Err` from `wot_git::worker::serve`.
+    let mut bad_cur = Cursor::new(vec![131u8, 1, 2, 3, 4, 5, 6, 7]);
+    let mut bad_out: Vec<u8> = Vec::new();
+    assert!(serve(&store, &mut bad_cur, &mut bad_out).is_err());
 }
 
 #[test]
@@ -384,4 +374,212 @@ fn to_git_drains_remaining_chunks_on_midstream_error_and_enforces_chunk_limits()
     assert_eq!(out[2].header_value().unwrap()["req_id"], "bad-cnt");
     assert_eq!(data(&out[3])["found"], true);
     assert_eq!(out[3].header_value().unwrap()["req_id"], "next2");
+}
+
+#[test]
+fn import_populates_repos_change_ids_ref_heads_and_export_honors_main_tip_and_force_with_lease() {
+    use wot_git::export::ExportAt;
+    use wot_git::worker::parse_at;
+    use wot_store::{FjallPackStore, KvPartition, StoreBackend, VerifyOptions, verify_pack_store};
+
+    assert_eq!(parse_at("main@tip").unwrap(), ExportAt::Tip);
+    assert_eq!(parse_at("main@3").unwrap(), ExportAt::Seq(3));
+
+    let pack_dir = tempfile::tempdir().unwrap();
+    let store = FjallPackStore::open(pack_dir.path()).unwrap();
+    let url = fixture("basic_history.bundle").display().to_string();
+
+    let mut out_buf = Vec::new();
+    let input = req(
+        "imp-1",
+        "git_import",
+        json!({ "repo": "r", "url": url, "incremental": false }),
+    );
+    serve(&store, &mut Cursor::new(input), &mut out_buf).unwrap();
+    let frames = replies(&out_buf);
+    let imp_data = data(&frames[0]);
+    let last_seq = imp_data["main_seq_last"].as_u64().unwrap();
+    assert!(last_seq >= 2, "expected multiple commits in basic_history.bundle");
+
+    // 1. `Repos`, `ChangeIds`, `RefHeads("main")`, and `RefLogs("main")` are all populated and valid!
+    assert!(
+        store.kv_get(KvPartition::Repos, b"r").unwrap().is_some(),
+        "KvPartition::Repos must be populated on git_import"
+    );
+    let cid_entries = store.kv_prefix_scan(KvPartition::ChangeIds, &[]).unwrap();
+    assert!(
+        cid_entries.len() >= 4,
+        "KvPartition::ChangeIds must contain fwd+rev rows for imported commits"
+    );
+    let main_head_key =
+        wot_store::fjall_kv::ref_heads_key(wot_store::shard_for_ref("r", "main"), "r", "main");
+    assert!(
+        store
+            .kv_get(KvPartition::RefHeads, &main_head_key)
+            .unwrap()
+            .is_some(),
+        "KvPartition::RefHeads(main) must be populated on git_import"
+    );
+    let verify_rep = verify_pack_store(
+        &store,
+        &VerifyOptions {
+            strict: true,
+            unreachable: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        verify_rep.error_count, 0,
+        "verify_pack_store findings after git_import: {:?}",
+        verify_rep.findings
+    );
+
+    // 2. Export `at: "main@tip"` to a fresh bare git repo.
+    let target_dir = tempfile::tempdir().unwrap();
+    let init_status = Command::new("git")
+        .args(["init", "--bare"])
+        .arg(target_dir.path())
+        .status()
+        .unwrap();
+    assert!(init_status.success());
+
+    let mut exp_out = Vec::new();
+    serve(
+        &store,
+        &mut Cursor::new(req(
+            "exp-tip",
+            "git_export",
+            json!({
+                "repo": "r",
+                "target": target_dir.path().display().to_string(),
+                "at": "main@tip",
+                "force_with_lease": false
+            }),
+        )),
+        &mut exp_out,
+    )
+    .unwrap();
+    let exp_tip_data = data(&replies(&exp_out)[0]);
+    assert!(exp_tip_data["tip_git_oid"].as_str().is_some());
+
+    // 3. Rewinding to `main@1` WITHOUT `force_with_lease` fails (`FastForward` rejects non-FF),
+    //    whereas `force_with_lease: true` succeeds because the target ref's current OID is known to Wot!
+    let mut rew_ff_out = Vec::new();
+    serve(
+        &store,
+        &mut Cursor::new(req(
+            "exp-rew-ff",
+            "git_export",
+            json!({
+                "repo": "r",
+                "target": target_dir.path().display().to_string(),
+                "at": "main@1",
+                "force_with_lease": false
+            }),
+        )),
+        &mut rew_ff_out,
+    )
+    .unwrap();
+    let rew_ff_hdr = replies(&rew_ff_out)[0].header_value().unwrap();
+    assert_eq!(rew_ff_hdr["ok"], false);
+    assert_eq!(rew_ff_hdr["err"]["code"], "lease_rejected");
+
+    let mut rew_fwl_out = Vec::new();
+    serve(
+        &store,
+        &mut Cursor::new(req(
+            "exp-rew-fwl",
+            "git_export",
+            json!({
+                "repo": "r",
+                "target": target_dir.path().display().to_string(),
+                "at": "main@1",
+                "force_with_lease": true
+            }),
+        )),
+        &mut rew_fwl_out,
+    )
+    .unwrap();
+    let rew_fwl_data = data(&replies(&rew_fwl_out)[0]);
+    assert!(rew_fwl_data["tip_git_oid"].as_str().is_some());
+
+    // 4. Advance target `refs/heads/main` to an UNSEEN external git commit (not in Wot's GitMap or MainSeq)
+    //    -> `force_with_lease: true` MUST reject with `lease_rejected`!
+    let empty_tree_out = Command::new("git")
+        .arg("--git-dir")
+        .arg(target_dir.path())
+        .args(["hash-object", "-t", "tree", "/dev/null"])
+        .output()
+        .unwrap();
+    assert!(empty_tree_out.status.success());
+    let empty_tree_hex = String::from_utf8(empty_tree_out.stdout).unwrap().trim().to_owned();
+
+    let commit_tree = Command::new("git")
+        .arg("--git-dir")
+        .arg(target_dir.path())
+        .env("GIT_AUTHOR_NAME", "External")
+        .env("GIT_AUTHOR_EMAIL", "ext@example.com")
+        .env("GIT_COMMITTER_NAME", "External")
+        .env("GIT_COMMITTER_EMAIL", "ext@example.com")
+        .args(["commit-tree", &empty_tree_hex, "-m", "unseen external push"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let unseen_out = commit_tree.wait_with_output().unwrap();
+    assert!(unseen_out.status.success());
+    let unseen_oid = String::from_utf8(unseen_out.stdout).unwrap().trim().to_owned();
+
+    let upd = Command::new("git")
+        .arg("--git-dir")
+        .arg(target_dir.path())
+        .args(["update-ref", "refs/heads/main", &unseen_oid])
+        .status()
+        .unwrap();
+    assert!(upd.success());
+
+    let mut unseen_fwl_out = Vec::new();
+    serve(
+        &store,
+        &mut Cursor::new(req(
+            "exp-unseen-fwl",
+            "git_export",
+            json!({
+                "repo": "r",
+                "target": target_dir.path().display().to_string(),
+                "at": "main@tip",
+                "force_with_lease": true
+            }),
+        )),
+        &mut unseen_fwl_out,
+    )
+    .unwrap();
+    let unseen_hdr = replies(&unseen_fwl_out)[0].header_value().unwrap();
+    assert_eq!(unseen_hdr["ok"], false);
+    assert_eq!(unseen_hdr["err"]["code"], "lease_rejected");
+
+    // 5. `https://` rejection explains `[git_bridge].mirror_roots` and `git fetch`.
+    let mut https_out = Vec::new();
+    serve(
+        &store,
+        &mut Cursor::new(req(
+            "imp-https",
+            "git_import",
+            json!({
+                "repo": "r",
+                "url": "https://example.com/org/repo.git",
+                "incremental": true
+            }),
+        )),
+        &mut https_out,
+    )
+    .unwrap();
+    let https_hdr = replies(&https_out)[0].header_value().unwrap();
+    assert_eq!(https_hdr["ok"], false);
+    assert_eq!(https_hdr["err"]["code"], "path_invalid");
+    let msg = https_hdr["err"]["msg"].as_str().unwrap();
+    assert!(
+        msg.contains("mirror_roots") && msg.contains("git fetch"),
+        "expected remote rejection to explain mirror_roots and git fetch, got: {msg}"
+    );
 }

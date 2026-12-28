@@ -27,15 +27,21 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
-pub use config::{ConfigError, TlsMode, ValidatedWebConfig, WebConfig, WebFileConfig};
-pub use etag::{BlobAuthzState, EtagDecision, evaluate_conditional_blob, format_composite_etag};
+pub use config::{
+    ConfigError, TlsMode, ValidatedWebConfig, WebConfig, WebFileConfig, validate_upstream_settings,
+};
+pub use etag::{
+    BlobAuthzState, EpochTombWatchCache, EtagDecision, evaluate_conditional_blob,
+    format_composite_etag,
+};
 pub use rate_limit::{RateLimiter, SseLease};
 pub use routes::{WebGatewayState, dispatch_http_request};
 pub use s3_media::{S3Credentials, S3MediaService};
 pub use security::{
-    ApiHttpError, AuthChannel, ExtractedAuth, compute_csrf_token, extract_auth,
-    format_session_cookie, hmac_sha256, resolve_client_ip, sniff_mime_and_disposition,
-    verify_csrf_token,
+    ApiHttpError, AuthChannel, ExtractedAuth, SessionLifecycleTracker,
+    apply_sandbox_blob_headers_with_origin, apply_ui_csp_headers_with_sandbox, compute_csrf_token,
+    extract_auth, format_session_cookie, hmac_sha256, resolve_client_ip,
+    sniff_mime_and_disposition, verify_csrf_token,
 };
 pub use static_assets::{
     ManifestAssetEntry, STATIC_MANIFEST_FILE, SignedAssetManifest, StaticAssetError,
@@ -45,7 +51,7 @@ pub use upstream::{
     BlobStreamChunk, LiveUpstreamClient, StatBlobInfo, UpstreamEventsPage, UpstreamGateway,
     load_pem_certs, load_pem_key,
 };
-pub use webauthn::WebAuthnManager;
+pub use webauthn::{WebAuthnAuditEvent, WebAuthnManager};
 
 /// Sliding 60-second HTTP/2 RST_STREAM budget tracker mitigating Rapid-Reset attacks.
 #[derive(Debug, Clone)]
@@ -129,6 +135,20 @@ pub async fn serve_gateway(
     }
 }
 
+struct InFlightStreamResetGuard {
+    completed: bool,
+    tracker: ResetStreamTracker,
+    abort_conn: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InFlightStreamResetGuard {
+    fn drop(&mut self) {
+        if !self.completed && !self.tracker.record_reset() {
+            self.abort_conn.notify_one();
+        }
+    }
+}
+
 async fn serve_connection<S>(
     stream: S,
     peer_addr: SocketAddr,
@@ -145,8 +165,36 @@ async fn serve_connection<S>(
         .max_concurrent_streams(max_concurrent_streams)
         .max_pending_accept_reset_streams(Some(max_resets_per_min as usize));
 
-    let svc = service_fn(move |req| dispatch_http_request(req, peer_addr, Arc::clone(&state)));
-    if let Err(err) = builder.serve_connection(io, svc).await {
-        tracing::debug!("wot-web connection {peer_addr} ended: {err}");
+    let reset_tracker = ResetStreamTracker::new(max_resets_per_min);
+    let abort_conn = Arc::new(tokio::sync::Notify::new());
+    let abort_svc = Arc::clone(&abort_conn);
+
+    let svc = service_fn(move |req| {
+        let st = Arc::clone(&state);
+        let tracker = reset_tracker.clone();
+        let abort = Arc::clone(&abort_svc);
+        async move {
+            let mut guard = InFlightStreamResetGuard {
+                completed: false,
+                tracker,
+                abort_conn: abort,
+            };
+            let res = dispatch_http_request(req, peer_addr, st).await;
+            guard.completed = true;
+            res
+        }
+    });
+
+    tokio::select! {
+        res = builder.serve_connection(io, svc) => {
+            if let Err(err) = res {
+                tracing::debug!("wot-web connection {peer_addr} ended: {err}");
+            }
+        }
+        () = abort_conn.notified() => {
+            tracing::warn!(
+                "wot-web terminating connection {peer_addr}: exceeded HTTP/2 stream reset limit ({max_resets_per_min}/min)"
+            );
+        }
     }
 }

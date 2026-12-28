@@ -26,7 +26,7 @@ test_expect_success PYTHON3 'categorized help, wot schema --category code-explor
   wot schema --category code-explore --json >"$TRASH_DIRECTORY/schema_code.json" &&
   test_json_check "$TRASH_DIRECTORY/schema_code.json" "
     data[\"schema_version\"] == 1
-    and {c[\"name\"] for c in data[\"commands\"]} == {\"search\", \"symbols\"}
+    and {c[\"name\"] for c in data[\"commands\"]} == {\"inspect\", \"blame\", \"search\", \"symbols\"}
     and all(c[\"category\"] == \"code-explore\" and c[\"safe_for_agents\"] is True and c[\"works_in_plain_mode\"] is True for c in data[\"commands\"])
   " &&
   test_assert_clean_wot_language "$TRASH_DIRECTORY/schema_code.json" &&
@@ -353,19 +353,15 @@ test_expect_success PYTHON3 'wot symbols --ingest ingests canonical .scip protob
     # Verify per-path overlay/source_blob_id invalidation on INGESTED_REV when ONLY crates/alpha/src/lib.rs changes:
     # alpha SCIP record is invalidated while untouched beta SCIP record stays active (ast+scip)
     python3 - .wot-ws/local_store "$INGESTED_REV" <<-\PYEOF &&
-	import json, struct, subprocess, sys
+	import sys
+	from wot_engine_helper import DEFAULT_SESSION_CTX, engine_call
 	store_dir, rev_id = sys.argv[1], sys.argv[2]
-	session_ctx = json.dumps({
-	    "principal_kind": "User", "user_id": "alice", "user_name": "Alice Author", "user_email": "alice@example.com",
-	    "via": [], "grant": {"repos": "All", "ro_prefixes": [""], "rw_prefixes": [""], "deny_prefixes": [], "cli_allow": None, "allow_owners_approval": True},
-	    "expires_ns": 4000000000000000000, "revoked": False, "login_key_fp": [0]*32, "login_ns": 1, "hw_flags": 0
-	})
-	req = {
+	rep = engine_call(store_dir, {
 	    "v": 1,
 	    "req_id": "scip-ov-1",
 	    "op": "api_call",
 	    "method": "symbols",
-	    "caller_principal": session_ctx,
+	    "caller_principal": DEFAULT_SESSION_CTX,
 	    "args": {
 	        "repo": "search_repo",
 	        "at": f"rev:{rev_id}",
@@ -378,14 +374,7 @@ test_expect_success PYTHON3 'wot symbols --ingest ingests canonical .scip protob
 	            }
 	        },
 	    },
-	}
-	jb = json.dumps(req).encode("utf-8")
-	frame = struct.pack(">II", 4 + len(jb), len(jb)) + jb
-	p = subprocess.run(["wot-engine", "--store", store_dir], input=frame, capture_output=True, timeout=15)
-	assert p.returncode == 0, p.stderr.decode()
-	fl, jl = struct.unpack(">II", p.stdout[:8])
-	rep = json.loads(p.stdout[8:8+jl].decode("utf-8"))
-	assert rep["ok"] is True, rep
+	})
 	names = {s["name"] for s in rep["data"]["symbols"]}
 	assert "scip_enriched_fn" not in names, f"stale SCIP symbol leaked for modified path: {names}"
 	assert "fresh_after_edit" in names, f"overlay AST symbol missing: {names}"

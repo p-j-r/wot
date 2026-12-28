@@ -17,13 +17,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install protobuf compiler
-        shell: pwsh
-        run: |
-          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
-            choco install protoc -y --no-progress
-          }
-
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 

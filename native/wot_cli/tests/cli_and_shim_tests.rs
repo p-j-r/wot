@@ -1603,15 +1603,60 @@ fn bug_1_plain_mode_enforces_agent_token_and_protected_paths_in_process_and_daem
     let ws_dir = td.path().join("ws_bug1");
     fs::create_dir_all(&ws_dir).unwrap();
 
-    // Opening a brand new plain workspace while WOT_AGENT_TOKEN is set must fail closed (exit 3).
-    let open_blocked = isolated_wot_cmd(&state_dir, td.path())
-        .env("WOT_AGENT_TOKEN", "any-token")
-        .args(["open", "repo-bug1", ws_dir.to_str().unwrap(), "--plain"])
+    // Wave 2A A.2: Opening a brand-new plain workspace under WOT_AGENT_TOKEN succeeds, seeds a
+    // repo-scoped AgentSession for that token, allows read-only verify --local, blocks wrong tokens,
+    // and enforces protected-path refusal (`OWNERS`).
+    let ws_agent_dir = td.path().join("ws_agent_plain");
+    fs::create_dir_all(&ws_agent_dir).unwrap();
+    let agent_open = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_AGENT_TOKEN", "seeded-plain-agent-token")
+        .args(["open", "repo-agent-plain", ws_agent_dir.to_str().unwrap(), "--plain"])
         .output()
         .unwrap();
-    assert_eq!(open_blocked.status.code(), Some(3));
+    assert_eq!(
+        agent_open.status.code(),
+        Some(0),
+        "wot open --plain under WOT_AGENT_TOKEN failed: {}",
+        String::from_utf8_lossy(&agent_open.stderr)
+    );
+    let agent_verify = Command::new(wot_bin())
+        .current_dir(&ws_agent_dir)
+        .args(["--plain", "verify", "--local"])
+        .env("WOT_STATE_DIR", &state_dir)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .env("WOT_AGENT_TOKEN", "seeded-plain-agent-token")
+        .env_remove("WOT_CONFIG")
+        .output()
+        .unwrap();
+    assert_eq!(
+        agent_verify.status.code(),
+        Some(0),
+        "wot verify --local under WOT_AGENT_TOKEN failed: {}",
+        String::from_utf8_lossy(&agent_verify.stderr)
+    );
+    let wrong_tok_st = Command::new(wot_bin())
+        .current_dir(&ws_agent_dir)
+        .args(["--plain", "st"])
+        .env("WOT_STATE_DIR", &state_dir)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .env("WOT_AGENT_TOKEN", "different-untrusted-token")
+        .env_remove("WOT_CONFIG")
+        .output()
+        .unwrap();
+    assert_eq!(wrong_tok_st.status.code(), Some(3));
+    fs::write(ws_agent_dir.join("OWNERS"), b"root_owners = [\"hijack\"]\n").unwrap();
+    let protected_blocked = Command::new(wot_bin())
+        .current_dir(&ws_agent_dir)
+        .args(["--plain", "st"])
+        .env("WOT_STATE_DIR", &state_dir)
+        .env("WOT_NO_AUTO_DAEMON", "1")
+        .env("WOT_AGENT_TOKEN", "seeded-plain-agent-token")
+        .env_remove("WOT_CONFIG")
+        .output()
+        .unwrap();
+    assert_eq!(protected_blocked.status.code(), Some(3));
 
-    // User opens plain workspace legitimately.
+    // User opens plain workspace legitimately (without WOT_AGENT_TOKEN).
     let open_ok = isolated_wot_cmd(&state_dir, td.path())
         .args(["open", "repo-bug1", ws_dir.to_str().unwrap(), "--plain"])
         .output()
@@ -2209,6 +2254,28 @@ fn kek_cli_init_rotate_and_help_schema_parity() {
     assert_eq!(rot_v["active_kek_id"], 2);
     assert_eq!(rot_v["key_count"], 2);
 
+    // All `wot [admin] kek` subcommands must refuse WOT_AGENT_TOKEN with exit 3.
+    let agent_kek_path = kek_path.parent().unwrap().join("agent_blocked.kek");
+    for kek_args in [
+        &["kek", "init", "--path", agent_kek_path.to_str().unwrap()][..],
+        &["kek", "rotate", "--path", kek_path.to_str().unwrap()],
+        &["admin", "kek", "init", "--path", agent_kek_path.to_str().unwrap()],
+        &["admin", "kek", "rotate", "--path", kek_path.to_str().unwrap()],
+    ] {
+        let blocked = Command::new(wot_bin())
+            .env("WOT_AGENT_TOKEN", "agent-tok-no-kek")
+            .args(kek_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            blocked.status.code(),
+            Some(3),
+            "expected {:?} to refuse WOT_AGENT_TOKEN: {}",
+            kek_args,
+            String::from_utf8_lossy(&blocked.stderr)
+        );
+    }
+
     let kek_help = Command::new(wot_bin()).args(["kek", "--help"]).output().unwrap();
     assert_eq!(kek_help.status.code(), Some(0));
     let schema_out = Command::new(wot_bin())
@@ -2222,7 +2289,20 @@ fn kek_cli_init_rotate_and_help_schema_parity() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c["name"] == "kek" && c["safe_for_agents"] == false)
+            .any(|c| c["name"] == "admin" && c["safe_for_agents"] == false)
+    );
+    assert!(
+        schema_v["legacy_admin_aliases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| {
+                a["name"] == "kek"
+                    && a["canonical"] == "wot admin kek"
+                    && a["safe_for_agents"] == false
+            }),
+        "expected kek in legacy_admin_aliases: {}",
+        schema_v["legacy_admin_aliases"]
     );
 }
 
@@ -3078,19 +3158,11 @@ fn cli_bundle_accepts_compound_at_revsets_and_warns_on_invalid_repo_config() {
         let mut opts = wot_git::import::ImportOptions::new("demo");
         opts.assign_main_seq = true;
         let rep = wot_git::import::import_path(&store, &bare, &opts).unwrap();
-        let mut txn = wot_vcs::RefTxn::new(&store);
-        txn.cas(&wot_vcs::RefCas {
-            repo: "demo".to_owned(),
-            ref_name: "main".to_owned(),
-            expected_seq: 0,
-            expected_head: None,
-            new_rev: rep.tip_rev,
-            who: "alice".to_owned(),
-            when_ns: 1,
-            reason: "seed main".to_owned(),
-        })
-        .unwrap();
-        store.commit_durable(&txn.batch).unwrap();
+        let head = wot_vcs::read_ref_head(&store, "demo", "main")
+            .unwrap()
+            .expect("import_path with assign_main_seq must populate RefHeads(main)");
+        assert_eq!(head.seq, 1);
+        assert_eq!(head.head, rep.tip_rev);
     }
 
     let ws = td.path().join("ws");
@@ -3617,5 +3689,251 @@ fn cli_code_search_symbols_map_impact_and_check_dry_run_plain_e2e() {
         .iter()
         .filter_map(|c| c["name"].as_str())
         .collect();
-    assert_eq!(names, vec!["search", "symbols"]);
+    assert_eq!(names, vec!["inspect", "blame", "search", "symbols"]);
+
+    // Verify new `wot inspect map`, `wot inspect impact`, and `wot inspect ws` subcommands work.
+    let insp_map = run_wot(&["--json", "inspect", "map"]);
+    assert_eq!(
+        insp_map.status.code(),
+        Some(0),
+        "inspect map failed: {}",
+        String::from_utf8_lossy(&insp_map.stderr)
+    );
+    let insp_ws = run_wot(&["--json", "inspect", "ws"]);
+    assert_eq!(
+        insp_ws.status.code(),
+        Some(0),
+        "inspect ws failed: {}",
+        String::from_utf8_lossy(&insp_ws.stderr)
+    );
+}
+
+#[test]
+fn wave2a_cli_auth_blame_revert_recover_history_fields_and_tui_guards() {
+    use std::collections::BTreeSet;
+
+    let td = tempfile::tempdir().unwrap();
+    let state_dir = td.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let ws_dir = td.path().join("ws_wave2a");
+    fs::create_dir_all(&ws_dir).unwrap();
+
+    // 1. `wot --json auth status` emits ONE unified 14-field JSON schema across all 3 states and
+    //    NEVER leaks `session_token` or raw token strings.
+    let auth_none_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["--json", "auth", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(auth_none_out.status.code(), Some(0));
+    let auth_none: serde_json::Value = serde_json::from_slice(&auth_none_out.stdout).unwrap();
+    assert_eq!(auth_none["authenticated"], false);
+
+    let secret_user_tok = "RAW_SECRET_SESSION_TOKEN_DO_NOT_LEAK";
+    let stored = wot_cli::auth::StoredSession {
+        user_id: "alice".to_owned(),
+        session_token: secret_user_tok.to_owned(),
+        expires_ns: i64::MAX / 2,
+        hw_flags: 1,
+        brain_spki_sha256: "11".repeat(32),
+        key_kind: "ssh-ed25519".to_owned(),
+        pubkey_openssh: "ssh-ed25519 AAAA".to_owned(),
+        key_fp_hex: "22".repeat(32),
+        brain_addr: "https://127.0.0.1:9418".to_owned(),
+        login_ns: 1_800_000_000_000_000_000,
+    };
+    let sess_file = state_dir.join("session.json");
+    fs::write(&sess_file, serde_json::to_vec_pretty(&stored).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&sess_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let auth_user_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["--json", "auth", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(auth_user_out.status.code(), Some(0));
+    let auth_user_str = String::from_utf8_lossy(&auth_user_out.stdout);
+    assert!(!auth_user_str.contains(secret_user_tok));
+    assert!(!auth_user_str.contains("\"session_token\""));
+    let auth_user: serde_json::Value = serde_json::from_slice(&auth_user_out.stdout).unwrap();
+    assert_eq!(auth_user["authenticated"], true);
+    assert_eq!(auth_user["principal_kind"], "user");
+
+    let secret_agent_tok = "RAW_SECRET_AGENT_TOKEN_DO_NOT_LEAK";
+    let auth_agent_out = isolated_wot_cmd(&state_dir, td.path())
+        .env("WOT_AGENT_TOKEN", secret_agent_tok)
+        .args(["--json", "auth", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(auth_agent_out.status.code(), Some(0));
+    let auth_agent_str = String::from_utf8_lossy(&auth_agent_out.stdout);
+    assert!(!auth_agent_str.contains(secret_agent_tok));
+    assert!(!auth_agent_str.contains(secret_user_tok));
+    assert!(!auth_agent_str.contains("\"session_token\""));
+    let auth_agent: serde_json::Value = serde_json::from_slice(&auth_agent_out.stdout).unwrap();
+    assert_eq!(auth_agent["authenticated"], true);
+    assert_eq!(auth_agent["principal_kind"], "agent_session");
+
+    let k_none: BTreeSet<_> = auth_none.as_object().unwrap().keys().cloned().collect();
+    let k_user: BTreeSet<_> = auth_user.as_object().unwrap().keys().cloned().collect();
+    let k_agent: BTreeSet<_> = auth_agent.as_object().unwrap().keys().cloned().collect();
+    assert_eq!(k_none, k_user);
+    assert_eq!(k_user, k_agent);
+
+    // 2. Open plain workspace, test `blame`, `revert` (`--hunk` and `--all`), `recover --list`
+    //    after `drop`, `history --restore --dry-run`, `st` unsynced output, `--fields` without
+    //    `--json`, `-m "--json"`, and TUI non-TTY / `--json` guards!
+    let open_out = isolated_wot_cmd(&state_dir, td.path())
+        .args(["open", "repo-w2a", ws_dir.to_str().unwrap(), "--plain"])
+        .output()
+        .unwrap();
+    assert_eq!(open_out.status.code(), Some(0));
+
+    let run_plain = |args: &[&str]| {
+        Command::new(wot_bin())
+            .current_dir(&ws_dir)
+            .env("WOT_STATE_DIR", &state_dir)
+            .env("WOT_NO_AUTO_DAEMON", "1")
+            .env_remove("WOT_CONFIG")
+            .env_remove("WOT_AGENT_TOKEN")
+            .arg("--plain")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    fs::write(
+        ws_dir.join("hello.txt"),
+        b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
+    )
+    .unwrap();
+    assert_eq!(run_plain(&["desc", "-m", "seed lines"]).status.code(), Some(0));
+
+    // `wot st` human output mentions unsynced change(s).
+    let st_human = run_plain(&["st"]);
+    assert_eq!(st_human.status.code(), Some(0));
+    let st_txt = String::from_utf8_lossy(&st_human.stdout);
+    assert!(
+        st_txt.to_ascii_lowercase().contains("unsynced"),
+        "expected unsynced in wot st: {st_txt}"
+    );
+
+    // `wot blame` (human + JSON + line range).
+    let blame_json_out = run_plain(&["--json", "blame", "hello.txt", "--start-line", "2", "--end-line", "4"]);
+    assert_eq!(
+        blame_json_out.status.code(),
+        Some(0),
+        "blame failed: {}",
+        String::from_utf8_lossy(&blame_json_out.stderr)
+    );
+    let blame_v: serde_json::Value = serde_json::from_slice(&blame_json_out.stdout).unwrap();
+    let lines = blame_v["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["line_no"], 2);
+    assert_eq!(lines[0]["text"], "line2");
+    assert_eq!(run_plain(&["blame", "hello.txt"]).status.code(), Some(0));
+
+    // Start stacked change, modify two separated hunks (>= 7 unchanged lines apart), revert hunk 0, then revert `--all`.
+    assert_eq!(run_plain(&["start", "-m", "edit hello"]).status.code(), Some(0));
+    fs::write(
+        ws_dir.join("hello.txt"),
+        b"HUNK0\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nHUNK1\n",
+    )
+    .unwrap();
+    let rev_h0 = run_plain(&["revert", "hello.txt", "--hunk", "0"]);
+    assert_eq!(
+        rev_h0.status.code(),
+        Some(0),
+        "revert --hunk 0 failed: {}",
+        String::from_utf8_lossy(&rev_h0.stderr)
+    );
+    let after_h0 = fs::read_to_string(ws_dir.join("hello.txt")).unwrap();
+    assert!(after_h0.starts_with("line1\n") && after_h0.ends_with("HUNK1\n"), "got: {after_h0}");
+
+    let rev_all = run_plain(&["revert", "hello.txt", "--all"]);
+    assert_eq!(rev_all.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(ws_dir.join("hello.txt")).unwrap(),
+        "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
+    );
+
+    // Write file on `@`, drop `@`, and verify `wot recover --list --json` lists the dropped change!
+    fs::write(ws_dir.join("dropped_treasure.txt"), b"keep me recoverable\n").unwrap();
+    assert_eq!(run_plain(&["st"]).status.code(), Some(0));
+    let drop_out = run_plain(&["drop", "@"]);
+    assert_eq!(
+        drop_out.status.code(),
+        Some(0),
+        "drop failed: {}",
+        String::from_utf8_lossy(&drop_out.stderr)
+    );
+    assert!(!ws_dir.join("dropped_treasure.txt").exists());
+    let rec_list_out = run_plain(&["--json", "recover", "--list"]);
+    assert_eq!(rec_list_out.status.code(), Some(0));
+    let rec_v: serde_json::Value = serde_json::from_slice(&rec_list_out.stdout).unwrap();
+    let cands = rec_v["candidates"].as_array().unwrap();
+    assert!(
+        cands.iter().any(|c| {
+            c["changed_files"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|f| f.as_str().is_some_and(|s| s.contains("dropped_treasure.txt"))))
+        }),
+        "expected dropped_treasure.txt in recover --list right after wot drop: {rec_v}"
+    );
+
+    // `wot history --restore <op_id> --dry-run --json` makes zero mutations and reports `would_mutate: true`.
+    let hist_out = run_plain(&["--json", "history"]);
+    assert_eq!(hist_out.status.code(), Some(0));
+    let hist_v: serde_json::Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+    let first_op_id = hist_v["entries"][0]["op_id"].as_str().unwrap();
+    let hist_dry = run_plain(&["--json", "history", "--restore", first_op_id, "--dry-run"]);
+    assert_eq!(
+        hist_dry.status.code(),
+        Some(0),
+        "history --restore --dry-run failed: {}",
+        String::from_utf8_lossy(&hist_dry.stderr)
+    );
+    let hd_v: serde_json::Value = serde_json::from_slice(&hist_dry.stdout).unwrap();
+    assert_eq!(hd_v["dry_run"], true);
+    assert_eq!(hd_v["action"], "history_restore");
+    assert_eq!(hd_v["would_mutate"], true);
+
+    // `--fields` validates unknown fields EVEN when `--json` is omitted (exit 2).
+    let bad_fields_no_json = run_plain(&["st", "--fields", "totally_bogus_field"]);
+    assert_eq!(bad_fields_no_json.status.code(), Some(2));
+
+    // `-m "--json"` on an invalid command/workspace must NOT trigger JSON stderr output.
+    let non_ws = td.path().join("not_a_ws");
+    fs::create_dir_all(&non_ws).unwrap();
+    let flag_val_err = Command::new(wot_bin())
+        .current_dir(&non_ws)
+        .env("WOT_STATE_DIR", &state_dir)
+        .args(["desc", "-m", "--json"])
+        .output()
+        .unwrap();
+    assert_ne!(flag_val_err.status.code(), Some(0));
+    let err_stderr = String::from_utf8_lossy(&flag_val_err.stderr);
+    assert!(
+        !err_stderr.trim_start().starts_with('{'),
+        "`-m --json` must emit human 3-part stderr, not JSON: {err_stderr}"
+    );
+
+    // TUI commands refuse `--json` and non-TTY subprocess execution cleanly with exit 2.
+    for tui_args in [
+        &["graph", "--tui"][..],
+        &["--json", "graph", "--tui"],
+        &["split", "-i"],
+        &["--json", "split", "-i"],
+    ] {
+        let tui_out = run_plain(tui_args);
+        assert_eq!(
+            tui_out.status.code(),
+            Some(2),
+            "expected {:?} to refuse non-TTY/--json with exit 2: {}",
+            tui_args,
+            String::from_utf8_lossy(&tui_out.stderr)
+        );
+    }
 }

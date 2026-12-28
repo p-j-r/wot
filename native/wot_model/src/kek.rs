@@ -138,6 +138,7 @@ impl S3EncMeta {
             Some(v) => v.as_u32()?,
             None => kek_id,
         };
+        r.finish().map_err(KekError::InvalidMeta)?;
         Ok(Self {
             kek_id,
             wrap_nonce,
@@ -558,4 +559,36 @@ pub fn decrypt_stream_chunk(
         )
         .map_err(|_| KekError::Crypto("STREAM chunk authentication failed"))?;
     Ok(plain.to_vec())
+}
+
+#[cfg(test)]
+mod finish_tests {
+    use super::*;
+
+    #[test]
+    fn s3_enc_meta_decode_rejects_trailing_unknown_cbor_keys() {
+        let meta = S3EncMeta {
+            kek_id: 1,
+            wrap_nonce: [0x11; 12],
+            wrapped_dek: vec![0x22; 32 + GCM_TAG_LEN],
+            nonce_prefix: [0x33; 4],
+            chunk_size: 65_536,
+            plaintext_len: 1024,
+            plaintext_blake3: [0x44; 32],
+            cipher: STREAM_CIPHER_NAME.to_owned(),
+            aad_kek_id: 1,
+        };
+        let valid = meta.encode().unwrap();
+        assert_eq!(S3EncMeta::decode(&valid).unwrap(), meta);
+
+        let CborValue::Map(entries) = CborValue::decode(&valid).unwrap() else {
+            panic!("expected map");
+        };
+        let mut tampered = IntKeyMap::new();
+        for (k, v) in entries {
+            tampered.insert(k.as_u64().unwrap(), v);
+        }
+        tampered.insert(99, CborValue::uint(1));
+        assert!(S3EncMeta::decode(&tampered.encode().unwrap()).is_err());
+    }
 }

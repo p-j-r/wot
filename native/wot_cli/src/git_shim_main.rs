@@ -26,11 +26,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use wot_cache_mount::plain::list_unignored_workspace_files;
-use wot_derived::RepoConfig;
 use wot_model::{SENTINEL_WOT_WS, ScratchPathMatcher, normalize_scratch_pattern};
 use wot_workstation::ShimState;
-
-const DEFAULT_SCRATCH_PATHS: &[&str] = &["target/", "node_modules/", ".venv/", "dist/"];
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -444,91 +441,20 @@ fn resolve_explicit_clone_or_init_dest(
 
 static WARNED_CONFIG_PATHS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
-/// Load `[workspace].scratch_paths` from `<ws_root>/.wot/config.toml` merged with defaults,
-/// returning `(paths, optional_warning)` when `.wot/config.toml` exists but cannot be read/parsed.
+/// Load `[workspace].scratch_paths` from `<ws_root>/.wot/config.toml` merged with defaults via the
+/// shared [`wot_workstation::load_repo_scratch_paths_with_warning`] loader, normalizing patterns to
+/// `/`-separated relative paths without leading/trailing `/`.
 fn load_workspace_scratch_paths_with_warning(ws_root: &Path) -> (Vec<String>, Option<String>) {
+    let (raw_paths, warning) = wot_workstation::load_repo_scratch_paths_with_warning(ws_root);
     let mut out = Vec::new();
-    let mut push_unique = |raw: &str| {
-        if let Some(norm) = normalize_scratch_pattern(raw)
+    for raw in raw_paths {
+        if let Some(norm) = normalize_scratch_pattern(&raw)
             && !out.iter().any(|existing: &String| existing == &norm)
         {
             out.push(norm);
         }
-    };
-    for def in DEFAULT_SCRATCH_PATHS {
-        push_unique(def);
     }
-    let dot_wot = ws_root.join(".wot");
-    match fs::symlink_metadata(&dot_wot) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (out, None),
-        Err(e) => {
-            return (
-                out,
-                Some(format!(
-                    "could not inspect .wot directory (falling back to default scratch_paths): {e}"
-                )),
-            );
-        }
-        Ok(meta) => {
-            if is_symlink_or_reparse(&dot_wot) {
-                return (
-                    out,
-                    Some(
-                        "ignoring .wot/config.toml: .wot is a symlink (falling back to default scratch_paths)"
-                            .to_owned(),
-                    ),
-                );
-            }
-            if !meta.is_dir() {
-                return (
-                    out,
-                    Some(
-                        "ignoring .wot/config.toml: .wot is not a directory (falling back to default scratch_paths)"
-                            .to_owned(),
-                    ),
-                );
-            }
-        }
-    }
-    let cfg_path = dot_wot.join("config.toml");
-    match fs::symlink_metadata(&cfg_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (out, None),
-        Err(e) => (
-            out,
-            Some(format!(
-                "could not inspect .wot/config.toml (falling back to default scratch_paths): {e}"
-            )),
-        ),
-        Ok(_) if is_symlink_or_reparse(&cfg_path) => (
-            out,
-            Some(
-                "ignoring .wot/config.toml: file is a symlink (falling back to default scratch_paths)"
-                    .to_owned(),
-            ),
-        ),
-        Ok(_) => match read_small_file_nofollow_result(&cfg_path, 1024 * 1024) {
-            Err(e) => (
-                out,
-                Some(format!(
-                    "could not read .wot/config.toml (falling back to default scratch_paths): {e}"
-                )),
-            ),
-            Ok(text) => match RepoConfig::from_toml_layers(Some(&text), None) {
-                Ok(cfg) => {
-                    for sp in &cfg.workspace.scratch_paths {
-                        push_unique(sp);
-                    }
-                    (out, None)
-                }
-                Err(e) => (
-                    out,
-                    Some(format!(
-                        "invalid .wot/config.toml (falling back to default scratch_paths): {e}"
-                    )),
-                ),
-            },
-        },
-    }
+    (out, warning)
 }
 
 /// Load `[workspace].scratch_paths` from `<ws_root>/.wot/config.toml` merged with defaults,
@@ -845,32 +771,6 @@ fn is_no_spawn_mode() -> bool {
 
 fn entry_mtime(p: &Path) -> Option<SystemTime> {
     fs::symlink_metadata(p).ok()?.modified().ok()
-}
-
-fn read_small_file_nofollow_result(path: &Path, max_bytes: u64) -> Result<String, String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(0x0020_0000);
-    }
-    let mut f = opts.open(path).map_err(|e| e.to_string())?;
-    let meta = f.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() {
-        return Err("not a regular file".to_owned());
-    }
-    if meta.len() > max_bytes {
-        return Err(format!("exceeds {max_bytes} bytes"));
-    }
-    let mut buf = String::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    f.read_to_string(&mut buf).map_err(|e| e.to_string())?;
-    Ok(buf)
 }
 
 fn dir_has_newer_mtime(

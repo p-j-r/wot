@@ -1,9 +1,11 @@
 {
   "$defs": {
     "BatchRequest": {
+      "additionalProperties": false,
       "properties": {
-        "items": {
+        "ops": {
           "items": {
+            "additionalProperties": false,
             "properties": {
               "args": {
                 "type": "object"
@@ -30,10 +32,15 @@
           },
           "maxItems": 16,
           "type": "array"
+        },
+        "v": {
+          "const": 1,
+          "type": "integer"
         }
       },
       "required": [
-        "items"
+        "v",
+        "ops"
       ],
       "type": "object"
     },
@@ -72,7 +79,7 @@
             "type": "string"
           },
           "verdict": {
-            "description": "approve | request_changes",
+            "description": "approve | reject | request_changes",
             "type": "string"
           }
         },
@@ -89,7 +96,8 @@
           "verdict",
           "approved_dirs",
           "missing_dirs",
-          "ready"
+          "ready",
+          "approval"
         ],
         "x-wot-batch-cost": null,
         "x-wot-default-fields": [
@@ -97,7 +105,8 @@
           "revision_id",
           "verdict",
           "approved_dirs",
-          "ready"
+          "ready",
+          "approval"
         ],
         "x-wot-mutating": true,
         "x-wot-read-plane": false
@@ -393,13 +402,62 @@
         "type": "object",
         "x-wot-allowed-fields": [
           "comment_id",
+          "comment_seq",
           "thread_id",
           "created_ns"
         ],
         "x-wot-batch-cost": null,
         "x-wot-default-fields": [
           "comment_id",
+          "comment_seq",
           "thread_id"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
+      },
+      "comment_resolve": {
+        "additionalProperties": false,
+        "description": "Resolve or reopen an inline review comment thread on a change.",
+        "properties": {
+          "change_id": {
+            "description": "Change UUID",
+            "format": "uuid",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          },
+          "resolved": {
+            "description": "Target resolution state (default true)",
+            "type": "boolean"
+          },
+          "thread_id": {
+            "description": "Review comment thread UUID",
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "change_id",
+          "thread_id"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "change_id",
+          "thread_id",
+          "resolved",
+          "status",
+          "updated_ns"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "change_id",
+          "thread_id",
+          "resolved",
+          "status"
         ],
         "x-wot-mutating": true,
         "x-wot-read-plane": false
@@ -544,12 +602,12 @@
         "description": "Compute bounded structural diff between two selectors.",
         "properties": {
           "a": {
-            "description": "Base selector",
+            "description": "Base selector (defaults to main@tip)",
             "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
             "type": "string"
           },
           "b": {
-            "description": "Target selector",
+            "description": "Target selector (defaults to main@tip)",
             "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
             "type": "string"
           },
@@ -575,15 +633,14 @@
           }
         },
         "required": [
-          "repo",
-          "a",
-          "b"
+          "repo"
         ],
         "type": "object",
         "x-wot-allowed-fields": [
           "a",
           "b",
           "files",
+          "changes",
           "hunks",
           "stats",
           "truncated",
@@ -594,6 +651,7 @@
           "a",
           "b",
           "files",
+          "changes",
           "truncated",
           "next_cursor"
         ],
@@ -714,11 +772,13 @@
         ],
         "type": "object",
         "x-wot-allowed-fields": [
-          "names"
+          "names",
+          "export_names"
         ],
         "x-wot-batch-cost": 1,
         "x-wot-default-fields": [
-          "names"
+          "names",
+          "export_names"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -799,6 +859,38 @@
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
+      },
+      "flaky_clear": {
+        "additionalProperties": false,
+        "description": "Clear a quarantined flaky check (admin/owner action).",
+        "properties": {
+          "check_name": {
+            "description": "Quarantined check name to clear",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository identifier",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "check_name"
+        ],
+        "type": "object",
+        "x-wot-allowed-fields": [
+          "repo",
+          "check_name",
+          "cleared"
+        ],
+        "x-wot-batch-cost": null,
+        "x-wot-default-fields": [
+          "repo",
+          "check_name",
+          "cleared"
+        ],
+        "x-wot-mutating": true,
+        "x-wot-read-plane": false
       },
       "fold_change": {
         "additionalProperties": false,
@@ -1010,7 +1102,7 @@
         "description": "List directory entries at a revision with bounded pagination.",
         "properties": {
           "at": {
-            "description": "Target revision selector",
+            "description": "Target revision selector (defaults to main@tip)",
             "pattern": "^(main@([0-9]+|tip)|rev:blake3:[0-9a-f]{64}|change:[0-9a-fA-F-]{36}|k_to_z:[k-z]{1,32}|ws:.+)$",
             "type": "string"
           },
@@ -1019,7 +1111,7 @@
             "type": "string"
           },
           "dir": {
-            "description": "Canonical directory path",
+            "description": "Canonical directory path (defaults to repo root)",
             "type": "string"
           },
           "limit": {
@@ -1033,9 +1125,7 @@
           }
         },
         "required": [
-          "repo",
-          "dir",
-          "at"
+          "repo"
         ],
         "type": "object",
         "x-wot-allowed-fields": [
@@ -1085,11 +1175,14 @@
         "type": "object",
         "x-wot-allowed-fields": [
           "items",
+          "entries",
+          "truncated",
           "next_cursor"
         ],
         "x-wot-batch-cost": 2,
         "x-wot-default-fields": [
           "items",
+          "entries",
           "next_cursor"
         ],
         "x-wot-mutating": false,
@@ -1218,11 +1311,13 @@
         "type": "object",
         "x-wot-allowed-fields": [
           "rev",
+          "merge_base",
           "main_seq"
         ],
         "x-wot-batch-cost": 1,
         "x-wot-default-fields": [
-          "rev"
+          "rev",
+          "merge_base"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -1317,19 +1412,21 @@
           }
         },
         "required": [
-          "repo",
-          "paths"
+          "repo"
         ],
         "type": "object",
         "x-wot-allowed-fields": [
+          "active",
           "overlaps",
           "open_changes",
           "local_active"
         ],
         "x-wot-batch-cost": 2,
         "x-wot-default-fields": [
+          "active",
           "overlaps",
-          "open_changes"
+          "open_changes",
+          "local_active"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -1424,11 +1521,13 @@
         "required": [],
         "type": "object",
         "x-wot-allowed-fields": [
+          "acl_epoch",
           "reloaded",
           "acl_domain_hash"
         ],
         "x-wot-batch-cost": null,
         "x-wot-default-fields": [
+          "acl_epoch",
           "reloaded",
           "acl_domain_hash"
         ],
@@ -1642,7 +1741,8 @@
         "type": "object",
         "x-wot-allowed-fields": [
           "repo",
-          "allow_direct_push"
+          "allow_direct_push",
+          "push_policy"
         ],
         "x-wot-batch-cost": null,
         "x-wot-default-fields": [
@@ -1672,6 +1772,28 @@
         ],
         "type": "object",
         "x-wot-allowed-fields": [
+          "id",
+          "rev",
+          "tree",
+          "description",
+          "by",
+          "by_name",
+          "by_email",
+          "co_authors",
+          "parents",
+          "predecessors",
+          "main_seq",
+          "change_id",
+          "change_prefix",
+          "author_ns",
+          "commit_ns",
+          "timestamps",
+          "changed",
+          "changed_paths"
+        ],
+        "x-wot-batch-cost": 1,
+        "x-wot-default-fields": [
+          "id",
           "rev",
           "tree",
           "description",
@@ -1679,17 +1801,9 @@
           "parents",
           "main_seq",
           "change_id",
-          "timestamps",
+          "change_prefix",
+          "changed",
           "changed_paths"
-        ],
-        "x-wot-batch-cost": 1,
-        "x-wot-default-fields": [
-          "rev",
-          "tree",
-          "description",
-          "by",
-          "parents",
-          "main_seq"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -1760,7 +1874,7 @@
       },
       "stat": {
         "additionalProperties": false,
-        "description": "Return entry kind, object digest, and size metadata.",
+        "description": "Return entry kind, object digest, size, and epoch metadata.",
         "properties": {
           "at": {
             "description": "Target revision selector",
@@ -1788,14 +1902,23 @@
           "size",
           "id",
           "mode",
-          "purged"
+          "executable",
+          "purged",
+          "acl_epoch",
+          "purge_epoch",
+          "acl_domain_hash"
         ],
         "x-wot-batch-cost": 1,
         "x-wot-default-fields": [
           "path",
           "kind",
           "size",
-          "id"
+          "id",
+          "executable",
+          "purged",
+          "acl_epoch",
+          "purge_epoch",
+          "acl_domain_hash"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -1821,6 +1944,10 @@
           "repo": {
             "description": "Repository identifier",
             "type": "string"
+          },
+          "revset": {
+            "description": "Optional revset filter expression",
+            "type": "string"
           }
         },
         "required": [
@@ -1832,14 +1959,41 @@
           "changes",
           "main_seq",
           "open_changes",
-          "next_cursor"
+          "next_cursor",
+          "change_id",
+          "change_prefix",
+          "status",
+          "rev_id",
+          "description",
+          "owner",
+          "conflicts",
+          "approvals",
+          "approvals_satisfied",
+          "missing_approvals",
+          "checks",
+          "split_parent",
+          "imported_from",
+          "revisions",
+          "landing_mode"
         ],
         "x-wot-batch-cost": 2,
         "x-wot-default-fields": [
           "repo",
           "changes",
           "main_seq",
-          "next_cursor"
+          "next_cursor",
+          "change_id",
+          "change_prefix",
+          "status",
+          "rev_id",
+          "description",
+          "owner",
+          "conflicts",
+          "approvals",
+          "approvals_satisfied",
+          "missing_approvals",
+          "checks",
+          "landing_mode"
         ],
         "x-wot-mutating": false,
         "x-wot-read-plane": true
@@ -1874,16 +2028,27 @@
         ],
         "type": "object",
         "x-wot-allowed-fields": [
+          "state",
+          "repo",
           "change_id",
+          "rev",
+          "mode",
+          "queued",
           "main_seq",
           "landed_rev",
           "landed_stack"
         ],
         "x-wot-batch-cost": null,
         "x-wot-default-fields": [
+          "state",
+          "repo",
           "change_id",
+          "rev",
+          "mode",
+          "queued",
           "main_seq",
-          "landed_rev"
+          "landed_rev",
+          "landed_stack"
         ],
         "x-wot-mutating": true,
         "x-wot-read-plane": false
@@ -2878,16 +3043,16 @@
             "required": true
           },
           {
-            "description": "Canonical directory path",
+            "description": "Canonical directory path (defaults to repo root)",
             "kind": "string",
             "name": "dir",
-            "required": true
+            "required": false
           },
           {
-            "description": "Target revision selector",
+            "description": "Target revision selector (defaults to main@tip)",
             "kind": "at_selector",
             "name": "at",
-            "required": true
+            "required": false
           },
           {
             "description": "Opaque pagination cursor",
@@ -2913,7 +3078,11 @@
           "size",
           "id",
           "mode",
-          "purged"
+          "executable",
+          "purged",
+          "acl_epoch",
+          "purge_epoch",
+          "acl_domain_hash"
         ],
         "batch_cost": 1,
         "channel": "shared",
@@ -2921,9 +3090,14 @@
           "path",
           "kind",
           "size",
-          "id"
+          "id",
+          "executable",
+          "purged",
+          "acl_epoch",
+          "purge_epoch",
+          "acl_domain_hash"
         ],
-        "description": "Return entry kind, object digest, and size metadata.",
+        "description": "Return entry kind, object digest, size, and epoch metadata.",
         "hardware_key_check": false,
         "mutating": false,
         "name": "stat",
@@ -2953,6 +3127,29 @@
       },
       {
         "allowed_fields": [
+          "id",
+          "rev",
+          "tree",
+          "description",
+          "by",
+          "by_name",
+          "by_email",
+          "co_authors",
+          "parents",
+          "predecessors",
+          "main_seq",
+          "change_id",
+          "change_prefix",
+          "author_ns",
+          "commit_ns",
+          "timestamps",
+          "changed",
+          "changed_paths"
+        ],
+        "batch_cost": 1,
+        "channel": "shared",
+        "default_fields": [
+          "id",
           "rev",
           "tree",
           "description",
@@ -2960,18 +3157,9 @@
           "parents",
           "main_seq",
           "change_id",
-          "timestamps",
+          "change_prefix",
+          "changed",
           "changed_paths"
-        ],
-        "batch_cost": 1,
-        "channel": "shared",
-        "default_fields": [
-          "rev",
-          "tree",
-          "description",
-          "by",
-          "parents",
-          "main_seq"
         ],
         "description": "Inspect an immutable revision object.",
         "hardware_key_check": false,
@@ -3000,6 +3188,7 @@
           "a",
           "b",
           "files",
+          "changes",
           "hunks",
           "stats",
           "truncated",
@@ -3011,6 +3200,7 @@
           "a",
           "b",
           "files",
+          "changes",
           "truncated",
           "next_cursor"
         ],
@@ -3026,16 +3216,16 @@
             "required": true
           },
           {
-            "description": "Base selector",
+            "description": "Base selector (defaults to main@tip)",
             "kind": "at_selector",
             "name": "a",
-            "required": true
+            "required": false
           },
           {
-            "description": "Target selector",
+            "description": "Target selector (defaults to main@tip)",
             "kind": "at_selector",
             "name": "b",
-            "required": true
+            "required": false
           },
           {
             "description": "Optional path filter",
@@ -3063,12 +3253,15 @@
       {
         "allowed_fields": [
           "items",
+          "entries",
+          "truncated",
           "next_cursor"
         ],
         "batch_cost": 2,
         "channel": "shared",
         "default_fields": [
           "items",
+          "entries",
           "next_cursor"
         ],
         "description": "Evaluate a bounded revision history log or revset slice.",
@@ -3169,12 +3362,14 @@
       {
         "allowed_fields": [
           "rev",
+          "merge_base",
           "main_seq"
         ],
         "batch_cost": 1,
         "channel": "shared",
         "default_fields": [
-          "rev"
+          "rev",
+          "merge_base"
         ],
         "description": "Find nearest common ancestor revision.",
         "hardware_key_check": false,
@@ -3646,7 +3841,22 @@
           "changes",
           "main_seq",
           "open_changes",
-          "next_cursor"
+          "next_cursor",
+          "change_id",
+          "change_prefix",
+          "status",
+          "rev_id",
+          "description",
+          "owner",
+          "conflicts",
+          "approvals",
+          "approvals_satisfied",
+          "missing_approvals",
+          "checks",
+          "split_parent",
+          "imported_from",
+          "revisions",
+          "landing_mode"
         ],
         "batch_cost": 2,
         "channel": "shared",
@@ -3654,7 +3864,19 @@
           "repo",
           "changes",
           "main_seq",
-          "next_cursor"
+          "next_cursor",
+          "change_id",
+          "change_prefix",
+          "status",
+          "rev_id",
+          "description",
+          "owner",
+          "conflicts",
+          "approvals",
+          "approvals_satisfied",
+          "missing_approvals",
+          "checks",
+          "landing_mode"
         ],
         "description": "Read open changes, stack dependencies, approvals, and checks.",
         "hardware_key_check": false,
@@ -3671,6 +3893,12 @@
             "description": "Optional single change filter",
             "kind": "uuid",
             "name": "change_id",
+            "required": false
+          },
+          {
+            "description": "Optional revset filter expression",
+            "kind": "string",
+            "name": "revset",
             "required": false
           },
           {
@@ -3961,6 +4189,7 @@
       },
       {
         "allowed_fields": [
+          "active",
           "overlaps",
           "open_changes",
           "local_active"
@@ -3968,8 +4197,10 @@
         "batch_cost": 2,
         "channel": "shared",
         "default_fields": [
+          "active",
           "overlaps",
-          "open_changes"
+          "open_changes",
+          "local_active"
         ],
         "description": "Detect ACL-visible overlapping active work across open changes and workspaces.",
         "hardware_key_check": false,
@@ -3986,7 +4217,7 @@
             "description": "Paths to check for overlap",
             "kind": "string_array",
             "name": "paths",
-            "required": true
+            "required": false
           }
         ],
         "read_plane_eligible": true,
@@ -4026,12 +4257,14 @@
       },
       {
         "allowed_fields": [
-          "names"
+          "names",
+          "export_names"
         ],
         "batch_cost": 1,
         "channel": "shared",
         "default_fields": [
-          "names"
+          "names",
+          "export_names"
         ],
         "description": "List configured mutable Git export names for a repository.",
         "hardware_key_check": false,
@@ -4514,7 +4747,8 @@
           "verdict",
           "approved_dirs",
           "missing_dirs",
-          "ready"
+          "ready",
+          "approval"
         ],
         "batch_cost": null,
         "channel": "shared",
@@ -4523,7 +4757,8 @@
           "revision_id",
           "verdict",
           "approved_dirs",
-          "ready"
+          "ready",
+          "approval"
         ],
         "description": "Record scoped directory owner approval on a specific revision.",
         "hardware_key_check": true,
@@ -4549,7 +4784,7 @@
             "required": true
           },
           {
-            "description": "approve | request_changes",
+            "description": "approve | reject | request_changes",
             "kind": "string",
             "name": "verdict",
             "required": true
@@ -4654,7 +4889,12 @@
       },
       {
         "allowed_fields": [
+          "state",
+          "repo",
           "change_id",
+          "rev",
+          "mode",
+          "queued",
           "main_seq",
           "landed_rev",
           "landed_stack"
@@ -4662,9 +4902,15 @@
         "batch_cost": null,
         "channel": "shared",
         "default_fields": [
+          "state",
+          "repo",
           "change_id",
+          "rev",
+          "mode",
+          "queued",
           "main_seq",
-          "landed_rev"
+          "landed_rev",
+          "landed_stack"
         ],
         "description": "Land an approved change (or stack) onto main atomically.",
         "hardware_key_check": true,
@@ -4703,6 +4949,7 @@
       {
         "allowed_fields": [
           "comment_id",
+          "comment_seq",
           "thread_id",
           "created_ns"
         ],
@@ -4710,6 +4957,7 @@
         "channel": "shared",
         "default_fields": [
           "comment_id",
+          "comment_seq",
           "thread_id"
         ],
         "description": "Post an inline review comment or reply on a change revision.",
@@ -4763,6 +5011,57 @@
             "description": "Single-use upload lease IDs",
             "kind": "string_array",
             "name": "upload_ids",
+            "required": false
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": false,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "change_id",
+          "thread_id",
+          "resolved",
+          "status",
+          "updated_ns"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "change_id",
+          "thread_id",
+          "resolved",
+          "status"
+        ],
+        "description": "Resolve or reopen an inline review comment thread on a change.",
+        "hardware_key_check": false,
+        "mutating": true,
+        "name": "comment_resolve",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Change UUID",
+            "kind": "uuid",
+            "name": "change_id",
+            "required": true
+          },
+          {
+            "description": "Review comment thread UUID",
+            "kind": "uuid",
+            "name": "thread_id",
+            "required": true
+          },
+          {
+            "description": "Target resolution state (default true)",
+            "kind": "boolean",
+            "name": "resolved",
             "required": false
           }
         ],
@@ -5531,7 +5830,43 @@
       {
         "allowed_fields": [
           "repo",
-          "allow_direct_push"
+          "check_name",
+          "cleared"
+        ],
+        "batch_cost": null,
+        "channel": "shared",
+        "default_fields": [
+          "repo",
+          "check_name",
+          "cleared"
+        ],
+        "description": "Clear a quarantined flaky check (admin/owner action).",
+        "hardware_key_check": true,
+        "mutating": true,
+        "name": "flaky_clear",
+        "params": [
+          {
+            "description": "Repository identifier",
+            "kind": "string",
+            "name": "repo",
+            "required": true
+          },
+          {
+            "description": "Quarantined check name to clear",
+            "kind": "string",
+            "name": "check_name",
+            "required": true
+          }
+        ],
+        "read_plane_eligible": false,
+        "requires_user_session": true,
+        "supports_cursor": false
+      },
+      {
+        "allowed_fields": [
+          "repo",
+          "allow_direct_push",
+          "push_policy"
         ],
         "batch_cost": null,
         "channel": "shared",
@@ -5641,12 +5976,14 @@
       },
       {
         "allowed_fields": [
+          "acl_epoch",
           "reloaded",
           "acl_domain_hash"
         ],
         "batch_cost": null,
         "channel": "internal_or_cli",
         "default_fields": [
+          "acl_epoch",
           "reloaded",
           "acl_domain_hash"
         ],
@@ -5700,76 +6037,88 @@
     "sse_events": [
       {
         "acl_scoped": true,
-        "description": "Emitted when main advances after landing.",
-        "event": "main_advanced",
+        "description": "Emitted when a change lands and advances main.",
+        "event": "change_landed",
         "payload_fields": [
           "event_seq",
           "repo",
-          "main_seq",
-          "rev"
+          "change_id",
+          "revision_id",
+          "main_seq"
         ],
         "redacted_for_non_owners": false
       },
       {
         "acl_scoped": true,
-        "description": "Emitted when an open change is created, amended, rebased, or dropped.",
-        "event": "change_updated",
+        "description": "Emitted when a required verification check fails on a change.",
+        "event": "change_failed_check",
         "payload_fields": [
           "event_seq",
           "repo",
           "change_id",
-          "rev",
-          "status"
+          "revision_id",
+          "check_name"
         ],
         "redacted_for_non_owners": false
       },
       {
         "acl_scoped": true,
-        "description": "Emitted when a verification check finishes.",
-        "event": "check_finished",
+        "description": "Emitted when landing requires scoped directory owner approval.",
+        "event": "approval_requested",
         "payload_fields": [
           "event_seq",
           "repo",
-          "change_id",
-          "check_name",
-          "passed"
+          "change_id"
         ],
         "redacted_for_non_owners": false
       },
       {
         "acl_scoped": true,
-        "description": "Emitted when a rebase or merge introduces structured conflicts.",
-        "event": "workspace_conflict",
+        "description": "Emitted when a commit, rebase, or merge records structured conflicts.",
+        "event": "change_conflicted",
         "payload_fields": [
           "event_seq",
           "repo",
           "change_id",
+          "revision_id",
           "paths"
         ],
         "redacted_for_non_owners": false
       },
       {
         "acl_scoped": true,
-        "description": "Emitted when a review comment is posted.",
-        "event": "review_comment",
+        "description": "Emitted when an inline review comment or reply is posted.",
+        "event": "review_commented",
         "payload_fields": [
           "event_seq",
           "repo",
           "change_id",
-          "thread_id",
-          "author"
+          "thread_id"
         ],
         "redacted_for_non_owners": false
       },
       {
         "acl_scoped": true,
-        "description": "Emitted when change ownership is handed off.",
-        "event": "handoff",
+        "description": "Emitted when change ownership / next-step responsibility is handed off.",
+        "event": "handoff_requested",
         "payload_fields": [
           "event_seq",
           "repo",
           "change_id",
-          "target"
+          "from_principal",
+          "to_principal"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when post-submit bisection identifies a culprit main_seq.",
+        "event": "post_submit_culprit",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "culprit_seq",
+          "check_name"
         ],
         "redacted_for_non_owners": false
       },
@@ -5789,7 +6138,7 @@
       },
       {
         "acl_scoped": true,
-        "description": "Emitted when an issue is edited, linked, closed, reopened, or auto-closed on land.",
+        "description": "Emitted when an issue is edited, linked, closed, reopened, locked, or auto-closed on land.",
         "event": "issue_updated",
         "payload_fields": [
           "event_seq",
@@ -5828,6 +6177,18 @@
       },
       {
         "acl_scoped": true,
+        "description": "Emitted when a discussion is edited, linked, closed, reopened, or locked.",
+        "event": "discussion_updated",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "num",
+          "status"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
         "description": "Emitted when a discussion receives a reply or accepted answer.",
         "event": "discussion_commented",
         "payload_fields": [
@@ -5861,6 +6222,58 @@
           "epoch"
         ],
         "redacted_for_non_owners": true
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when overlapping active work changes across open changes or workspaces.",
+        "event": "radar_updated",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "paths"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a change enters, advances, or exits the Landing Train.",
+        "event": "landing_queue_updated",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "state",
+          "mode"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when an owner review verdict (approve | reject | request_changes) is recorded.",
+        "event": "approval_recorded",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "revision_id",
+          "verdict",
+          "by"
+        ],
+        "redacted_for_non_owners": false
+      },
+      {
+        "acl_scoped": true,
+        "description": "Emitted when a verification check finishes.",
+        "event": "check_completed",
+        "payload_fields": [
+          "event_seq",
+          "repo",
+          "change_id",
+          "revision_id",
+          "check_name",
+          "passed"
+        ],
+        "redacted_for_non_owners": false
       },
       {
         "acl_scoped": false,

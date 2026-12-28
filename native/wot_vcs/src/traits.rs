@@ -27,7 +27,7 @@ use wot_revset::RevsetError;
 use wot_search::SearchError;
 use wot_store::fjall_kv::{
     LeaseEntry, LeaseKind, MainSeqEntry, change_ids_fwd_key, change_ids_rev_key, change_meta_key,
-    lease_key, main_seq_key, ref_heads_key, ref_logs_key,
+    lease_key, ref_heads_key, ref_logs_key,
 };
 use wot_store::{KvPartition, StoreBackend, StoreError, WriteBatch, shard_for_ref};
 
@@ -554,6 +554,7 @@ fn via_from_cbor(v: &CborValue) -> VcsResult<Vec<ViaEntry>> {
         let mut r = reader(item)?;
         let kind = PrincipalKind::from_u8(req(&mut r, 0)?.as_u8()?)?;
         let id = text(req(&mut r, 1)?)?;
+        finish(r)?;
         out.push(ViaEntry { kind, id });
     }
     Ok(out)
@@ -565,6 +566,10 @@ pub(crate) fn corrupt(msg: impl Into<String>) -> VcsError {
 
 pub(crate) fn reader(v: &CborValue) -> VcsResult<IntMapReader<'_>> {
     IntMapReader::from_value(v).map_err(corrupt)
+}
+
+pub(crate) fn finish(r: IntMapReader<'_>) -> VcsResult<()> {
+    r.finish().map_err(corrupt)
 }
 
 pub(crate) fn req<'a>(r: &mut IntMapReader<'a>, k: u64) -> VcsResult<&'a CborValue> {
@@ -646,6 +651,7 @@ pub fn decode_grant_cbor(b: &[u8]) -> VcsResult<DelegationGrant> {
         .map(|x| text_array(x).map(|v| v.into_iter().collect()))
         .transpose()?;
     let allow_owners_approval = boolean(req(&mut r, 5)?)?;
+    finish(r)?;
     Ok(DelegationGrant {
         repos,
         ro_prefixes,
@@ -677,13 +683,15 @@ impl UserRecord {
             CborValue::Array(a) => a.iter().map(bytes).collect::<VcsResult<Vec<_>>>()?,
             _ => return Err(corrupt("login_keys")),
         };
-        Ok(Self {
+        let out = Self {
             display_name: text(req(&mut r, 0)?)?,
             email: text(req(&mut r, 1)?)?,
             login_keys: keys,
             brain_owner: boolean(req(&mut r, 3)?)?,
             disabled: boolean(req(&mut r, 4)?)?,
-        })
+        };
+        finish(r)?;
+        Ok(out)
     }
 }
 
@@ -715,7 +723,7 @@ impl SessionRecord {
     pub fn decode(b: &[u8]) -> VcsResult<Self> {
         let v = CborValue::decode(b)?;
         let mut r = reader(&v)?;
-        Ok(Self {
+        let out = Self {
             principal_kind: PrincipalKind::from_u8(req(&mut r, 0)?.as_u8()?)?,
             user_id: text(req(&mut r, 1)?)?,
             via: r.take_opt(2).map(via_from_cbor).transpose()?.unwrap_or_default(),
@@ -738,7 +746,9 @@ impl SessionRecord {
                 .map(|v| v.as_u8().map_err(VcsError::from))
                 .transpose()?
                 .unwrap_or(CHANNEL_CLI),
-        })
+        };
+        finish(r)?;
+        Ok(out)
     }
 
     /// Record for a session context (used when `wotd` hands the engine a pre-authenticated context).
@@ -778,13 +788,15 @@ impl MachineRecord {
     pub fn decode(b: &[u8]) -> VcsResult<Self> {
         let v = CborValue::decode(b)?;
         let mut r = reader(&v)?;
-        Ok(Self {
+        let out = Self {
             device_pubkey: arr32(req(&mut r, 0)?)?,
             capabilities: text_array(req(&mut r, 1)?)?,
             paired_by_user_id: text(req(&mut r, 2)?)?,
             paired_ns: req(&mut r, 3)?.as_i64()?,
             revoked: boolean(req(&mut r, 4)?)?,
-        })
+        };
+        finish(r)?;
+        Ok(out)
     }
 }
 
@@ -804,13 +816,15 @@ impl RepoRecord {
     pub fn decode(b: &[u8]) -> VcsResult<Self> {
         let v = CborValue::decode(b)?;
         let mut r = reader(&v)?;
-        Ok(Self {
+        let out = Self {
             remote_url: r.take_opt(0).map(text).transpose()?,
             push_policy: req(&mut r, 1)?.as_u8()?,
             last_green_main: req(&mut r, 2)?.as_u64()?,
             last_full_ns: req(&mut r, 3)?.as_i64()?,
             acl_epoch: req(&mut r, 4)?.as_u64()?,
-        })
+        };
+        finish(r)?;
+        Ok(out)
     }
 }
 
@@ -930,7 +944,7 @@ pub fn change_ref_name(cid: &ChangeId) -> String {
 /// Shard of `main`, `main_seq` and `land_intent` rows of `repo`.
 #[must_use]
 pub fn main_shard(repo: &str) -> u8 {
-    shard_for_ref(repo, "main")
+    wot_store::repo_main_seq_shard(repo)
 }
 
 /// `change_meta` key (`shard_for_ref(repo, "change/<uuid>")`).
@@ -942,7 +956,7 @@ pub fn change_meta_kv_key(repo: &str, cid: &ChangeId) -> Vec<u8> {
 /// `main_seq` key in the repo's `main` shard.
 #[must_use]
 pub fn main_seq_kv_key(repo: &str, seq: u64) -> Vec<u8> {
-    main_seq_key(main_shard(repo), repo, seq)
+    wot_store::repo_main_seq_key(repo, seq)
 }
 
 /// `land_intent` key in the repo's `main` shard.
@@ -953,10 +967,7 @@ pub fn land_intent_kv_key(repo: &str, batch_id: u64) -> Vec<u8> {
 
 /// Read one `main_seq` row.
 pub fn main_entry(store: &dyn StoreBackend, repo: &str, seq: u64) -> VcsResult<Option<MainSeqEntry>> {
-    store
-        .kv_get(KvPartition::MainSeq, &main_seq_kv_key(repo, seq))?
-        .map(|v| MainSeqEntry::decode(&v).map_err(VcsError::from))
-        .transpose()
+    Ok(wot_store::lookup_main_seq_entry(store, repo, seq)?)
 }
 
 /// All `main_seq` rows of `repo` with `seq > since`, ascending.
@@ -965,10 +976,9 @@ pub fn main_entries_since(
     repo: &str,
     since: u64,
 ) -> VcsResult<Vec<(u64, MainSeqEntry)>> {
-    let prefix = main_seq_key(main_shard(repo), repo, 0);
-    let prefix = &prefix[..prefix.len() - 8];
+    let prefix = wot_store::main_seq_prefix(main_shard(repo), repo);
     let mut out = Vec::new();
-    for (k, v) in store.kv_prefix_scan(KvPartition::MainSeq, prefix)? {
+    for (k, v) in store.kv_prefix_scan(KvPartition::MainSeq, &prefix)? {
         if k.len() != prefix.len() + 8 {
             continue;
         }
@@ -1090,19 +1100,22 @@ impl ChangeMeta {
         let mut or = reader(ov)?;
         let owner_user_id = text(req(&mut or, 0)?)?;
         let owner_via = or.take_opt(1).map(via_from_cbor).transpose()?.unwrap_or_default();
+        finish(or)?;
         let approvals = match r.take_opt(3) {
             Some(CborValue::Array(a)) => a
                 .iter()
                 .map(|x| {
                     let mut ar = reader(x)?;
-                    Ok(Approval {
+                    let app = Approval {
                         rev: oid(req(&mut ar, 0)?)?,
                         by_principal: text(req(&mut ar, 1)?)?,
                         verdict: Verdict::from_u8(req(&mut ar, 2)?.as_u8()?)?,
                         ts_ns: req(&mut ar, 3)?.as_i64()?,
                         hw_key: boolean(req(&mut ar, 4)?)?,
                         approved_dirs: ar.take_opt(5).map(text_array).transpose()?.unwrap_or_default(),
-                    })
+                    };
+                    finish(ar)?;
+                    Ok(app)
                 })
                 .collect::<VcsResult<Vec<_>>>()?,
             Some(_) => return Err(corrupt("approvals")),
@@ -1119,13 +1132,16 @@ impl ChangeMeta {
             .take_opt(6)
             .map(|x| {
                 let mut ir = reader(x)?;
-                Ok::<_, VcsError>(ImportedFrom {
+                let imp = ImportedFrom {
                     source_brain_id: text(req(&mut ir, 0)?)?,
                     importer_user_id: text(req(&mut ir, 1)?)?,
                     verified: boolean(req(&mut ir, 2)?)?,
-                })
+                };
+                finish(ir)?;
+                Ok::<_, VcsError>(imp)
             })
             .transpose()?;
+        finish(r)?;
         Ok(Self {
             revisions,
             description,
@@ -1212,11 +1228,13 @@ impl RefHead {
     pub fn decode(b: &[u8]) -> VcsResult<Self> {
         let v = CborValue::decode(b)?;
         let mut r = reader(&v)?;
-        Ok(Self {
+        let out = Self {
             head: oid(req(&mut r, 0)?)?,
             seq: req(&mut r, 1)?.as_u64()?,
             log_tip: Sha256Id::from_bytes(arr32(req(&mut r, 2)?)?),
-        })
+        };
+        finish(r)?;
+        Ok(out)
     }
 }
 
@@ -1251,7 +1269,7 @@ impl RefLogRow {
     pub fn decode(repo: &str, ref_name: &str, seq: u64, b: &[u8]) -> VcsResult<Self> {
         let v = CborValue::decode(b)?;
         let mut r = reader(&v)?;
-        Ok(Self {
+        let out = Self {
             repo: repo.to_owned(),
             ref_name: ref_name.to_owned(),
             seq,
@@ -1262,7 +1280,9 @@ impl RefLogRow {
             old_rev: oid(req(&mut r, 4)?)?,
             new_rev: oid(req(&mut r, 5)?)?,
             entry_sha256: Sha256Id::from_bytes(arr32(req(&mut r, 6)?)?),
-        })
+        };
+        finish(r)?;
+        Ok(out)
     }
 
     /// Recompute `entry_sha256` (genesis rows use the genesis formula).

@@ -48,7 +48,9 @@ async fn main() {
 
     let static_assets = if let Some(dir) = &validated.static_dir {
         match StaticAssetStore::load_verified(dir, &validated.raw.static_manifest_pubkey_hex) {
-            Ok(store) => Some(store),
+            Ok(store) => {
+                Some(store.with_blob_sandbox_origin(validated.blob_sandbox_origin.clone()))
+            }
             Err(e) => {
                 eprintln!("wot-web: static asset verification failed: {e}");
                 process::exit(2);
@@ -60,7 +62,7 @@ async fn main() {
 
     let tls_acceptor = match validated.raw.tls_mode {
         TlsMode::PlainLoopbackOnly => None,
-        TlsMode::Pem | TlsMode::Acme => {
+        TlsMode::Pem => {
             match build_tls_server_config(&validated.raw.tls_cert_path, &validated.raw.tls_key_path) {
                 Ok(cfg) => Some(TlsAcceptor::from(Arc::new(cfg))),
                 Err(e) => {
@@ -68,6 +70,12 @@ async fn main() {
                     process::exit(2);
                 }
             }
+        }
+        TlsMode::Acme => {
+            eprintln!(
+                "wot-web: tls_mode = \"acme\" is not implemented; provision TLS certificates externally and use tls_mode = \"pem\""
+            );
+            process::exit(2);
         }
     };
 

@@ -21,7 +21,7 @@ fn emit_cli_error(err: &CliError, json_out: bool) {
 }
 
 fn main() -> StdExitCode {
-    let raw_json_flag = std::env::args_os().any(|a| a == "--json");
+    let raw_json_flag = wot_cli::raw_argv_requests_json(std::env::args_os());
     let matches = match cli_command().try_get_matches() {
         Ok(m) => m,
         Err(err) => {
@@ -56,7 +56,7 @@ fn main() -> StdExitCode {
         }
     };
 
-    let json_out = cli.json || raw_json_flag;
+    let json_out = cli.json;
     match dispatch(cli) {
         Ok(()) => ExitCode::Ok.into_process_exit_code(),
         Err(err) => {

@@ -60,6 +60,12 @@ jobs:
         working-directory: native
         run: cargo build --release --bins
 
+      - name: Verify generated API schema and TS client have zero drift
+        if: runner.os == 'Linux'
+        run: |
+          cd native && cargo run --release -p wot_proto --example gen_schema
+          cd .. && git diff --exit-code web/src/api/wot-api.schema.json web/src/api/client.ts
+
       - name: Run Rust workspace tests
         working-directory: native
         run: cargo test --workspace --release --no-fail-fast
@@ -77,6 +83,7 @@ jobs:
             native/target/release/wot-git-shim
             native/target/release/wot-node
             native/target/release/wot-sandbox-exec
+            native/target/release/wot-web
 
       - name: Upload release binaries (Windows)
         if: runner.os == 'Windows'
@@ -91,6 +98,7 @@ jobs:
             native/target/release/wot-git-shim.exe
             native/target/release/wot-node.exe
             native/target/release/wot-sandbox-exec.exe
+            native/target/release/wot-web.exe
 
   erlang:
     name: Erlang/OTP (${{ matrix.os }})
@@ -110,9 +118,17 @@ jobs:
           name: wot-native-bins-${{ matrix.os }}
           path: apps/wot_core/priv/bin
 
-      - name: Mark native binaries executable
+      - name: Scope priv/bin strictly to server binaries (Unix)
         if: runner.os != 'Windows'
-        run: chmod +x apps/wot_core/priv/bin/wot apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git apps/wot_core/priv/bin/wot-git-shim apps/wot_core/priv/bin/wot-node apps/wot_core/priv/bin/wot-sandbox-exec
+        run: |
+          rm -f apps/wot_core/priv/bin/wot apps/wot_core/priv/bin/wot-git-shim apps/wot_core/priv/bin/wot-node apps/wot_core/priv/bin/wot-sandbox-exec apps/wot_core/priv/bin/wot-web
+          chmod +x apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git
+
+      - name: Scope priv/bin strictly to server binaries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue apps/wot_core/priv/bin/wot.exe, apps/wot_core/priv/bin/wot-git-shim.exe, apps/wot_core/priv/bin/wot-node.exe, apps/wot_core/priv/bin/wot-sandbox-exec.exe, apps/wot_core/priv/bin/wot-web.exe
 
       - name: Setup Erlang/OTP and rebar3
         uses: erlef/setup-beam@v1
@@ -162,7 +178,7 @@ jobs:
           path: apps/wot_core/priv/bin
 
       - name: Mark native binaries executable
-        run: chmod +x apps/wot_core/priv/bin/wot apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git apps/wot_core/priv/bin/wot-git-shim apps/wot_core/priv/bin/wot-node apps/wot_core/priv/bin/wot-sandbox-exec
+        run: chmod +x apps/wot_core/priv/bin/wot apps/wot_core/priv/bin/wot-engine apps/wot_core/priv/bin/wot-git apps/wot_core/priv/bin/wot-git-shim apps/wot_core/priv/bin/wot-node apps/wot_core/priv/bin/wot-sandbox-exec apps/wot_core/priv/bin/wot-web
 
       - name: Run TAP black-box test suite
         run: prove -j4 test/t/t[0-9]*.sh
@@ -193,10 +209,20 @@ jobs:
 
   ide:
     name: IDE extensions
+    needs: rust
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download staged native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: wot-native-bins-ubuntu-latest
+          path: /tmp/wot-ide-bins
+
+      - name: Mark wot binary executable
+        run: chmod +x /tmp/wot-ide-bins/wot /tmp/wot-ide-bins/wot-git-shim
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -299,45 +325,111 @@ jobs:
             });
           '
 
+      - name: Run VSCodium ScmSocketClient against live wot _daemon
+        run: |
+          WS_PARENT="/tmp/wot-ide-live-$$"
+          mkdir -p "$WS_PARENT"
+          export WOT_STATE_DIR="$WS_PARENT/state"
+          export WOT_USER_ID="ide-ci"
+          export WOT_USER_NAME="IDE CI"
+          export WOT_USER_EMAIL="ide-ci@example.com"
+          /tmp/wot-ide-bins/wot open --plain "$WS_PARENT/ws"
+          printf 'pub fn live_scm() {}\n' > "$WS_PARENT/ws/lib.rs"
+          /tmp/wot-ide-bins/wot _daemon --plain-ws "$WS_PARENT/ws" --idle-timeout-secs 15 >/dev/null 2>&1 &
+          DAEMON_PID=$!
+          trap 'kill "$DAEMON_PID" 2>/dev/null || true; rm -rf "$WS_PARENT"' EXIT
+          for _ in $(seq 1 100); do
+            [ -S "$WS_PARENT/ws/.wot-ws/scm.sock" ] && [ -s "$WS_PARENT/ws/.wot-ws/daemon.cookie" ] && break
+            sleep 0.05
+          done
+          test -S "$WS_PARENT/ws/.wot-ws/scm.sock"
+          test -s "$WS_PARENT/ws/.wot-ws/daemon.cookie"
+          WOT_LIVE_WS="$WS_PARENT/ws" node -e '
+            const assert = require("assert");
+            const Module = require("module");
+            const fs = require("fs");
+            const path = require("path");
+            const origLoad = Module._load;
+            Module._load = function (req) {
+              if (req === "vscode") return {};
+              return origLoad.apply(this, arguments);
+            };
+            const ext = require("/tmp/wot-vsc-ci-out/extension.js");
+            const ws = fs.realpathSync(process.env.WOT_LIVE_WS);
+            const client = new ext.ScmSocketClient({
+              socketPath: path.join(ws, ".wot-ws", "scm.sock"),
+              cookie: fs.readFileSync(path.join(ws, ".wot-ws", "daemon.cookie"), "utf8").trim(),
+              protocol: "frame",
+            });
+            (async () => {
+              const st = await client.scmStatus(ws);
+              assert.ok(Array.isArray(st.changed), "expected st.changed array from live wot _daemon");
+              assert.ok(st.changed.some((e) => e.path === "lib.rs"), "expected lib.rs in live scm_status");
+            })().catch((err) => {
+              console.error(err);
+              process.exit(1);
+            });
+          '
+
       - name: Syntax-check Neovim plugin
         run: luac5.1 -p ide/neovim-wot/lua/wot/init.lua
 
-  web:
-    name: Web Forge UI & Gateway (Linux)
+  web-integration:
+    name: Web Forge UI & Gateway Integration (Linux)
+    needs: rust
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Download staged native binaries
+        uses: actions/download-artifact@v4
         with:
-          components: clippy
+          name: wot-native-bins-ubuntu-latest
+          path: /tmp/wot-web-bins
+
+      - name: Mark wot-web binary executable
+        run: chmod +x /tmp/wot-web-bins/wot-web
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22'
 
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "native -> target"
-
-      - name: Verify generated API schema and TS client have zero drift
-        run: |
-          cd native && cargo run --release -p wot_proto --example gen_schema
-          cd .. && git diff --exit-code web/src/api/wot-api.schema.json web/src/api/client.ts
-
       - name: Build and test signed Web UI bundle
         working-directory: web
         run: |
           npm ci
           npm run build
+          test -s dist/static_manifest.json && test -s dist/static_manifest.pubkey.hex
           npm test
 
-      - name: Clippy and integration tests for wot-web
-        working-directory: native
+      - name: Verify live wot-web serves signed bundle and enforces CSP/CSRF
         run: |
-          cargo clippy -p wot_web --all-targets -- -D warnings
-          cargo test --release -p wot_web
+          PUBKEY_HEX="$(tr -d ' \n\r' < web/dist/static_manifest.pubkey.hex)"
+          CFG_FILE="/tmp/wot-web-ci-$$.toml"
+          cat > "$CFG_FILE" <<EOF
+          [web]
+          enabled = true
+          listen_addr = "127.0.0.1:18443"
+          tls_mode = "plain_loopback_only"
+          public_origin = "http://127.0.0.1:18443"
+          static_dir = "$PWD/web/dist"
+          static_manifest_pubkey_hex = "$PUBKEY_HEX"
+
+          [web.upstream]
+          wotd_unix_socket = "/tmp/wot-web-ci-unused-$$.sock"
+          EOF
+          /tmp/wot-web-bins/wot-web --config "$CFG_FILE" >/tmp/wot-web-ci.log 2>&1 &
+          WEB_PID=$!
+          trap 'kill "$WEB_PID" 2>/dev/null || true; rm -f "$CFG_FILE"' EXIT
+          for _ in $(seq 1 100); do
+            if curl -fsSI http://127.0.0.1:18443/ >/tmp/wot-web-hdrs.txt 2>/dev/null; then
+              break
+            fi
+            sleep 0.05
+          done
+          grep -qi '^content-security-policy:' /tmp/wot-web-hdrs.txt
+          curl -fsS http://127.0.0.1:18443/ | grep -q '<div id="app">'
+          RPC_CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18443/api/v1/rpc -H 'Content-Type: application/json' -d '{"method":"status","params":{}}')"
+          test "$RPC_CODE" = "403"

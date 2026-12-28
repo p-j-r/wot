@@ -131,6 +131,108 @@ test_expect_success GIT 'differential comparison between wot-git-shim and real g
   unset WOT_GIT_STATUS_PORCELAIN WOT_TAG
 '
 
+test_expect_success GIT 'live --plain store wot-git-shim queries via .wot-ws/shim-state.json and .wot-ws/base-rev without WOT_REV' '
+  has_prereq PYTHON3 &&
+  LIVE_SRC="$TRASH_DIRECTORY/live_git_src" &&
+  LIVE_WS="$TRASH_DIRECTORY/live_plain_ws" &&
+  mkdir -p "$LIVE_SRC/src" "$LIVE_SRC/bin" "$LIVE_WS/.wot-ws" &&
+  printf "hello live shim\n" >"$LIVE_SRC/README.md" &&
+  printf "pub fn live_fn() -> i32 { 42 }\n" >"$LIVE_SRC/src/lib.rs" &&
+  printf "#!/bin/sh\necho live\n" >"$LIVE_SRC/bin/tool.sh" &&
+  chmod +x "$LIVE_SRC/bin/tool.sh" &&
+  (
+    cd "$LIVE_SRC" &&
+    git_clean init -q . &&
+    git_clean add -A &&
+    GIT_AUTHOR_DATE="1700000200 +0000" GIT_COMMITTER_DATE="1700000200 +0000" \
+      git_clean commit -q -m "imported base commit"
+  ) &&
+  SRC_GIT_SHA="$(git_clean -C "$LIVE_SRC" rev-parse HEAD)" &&
+
+  (
+    unset WOT_WORKSPACE WOT_WS_ID WOT_REV WOT_BRANCH WOT_CHANGE_PREFIX WOT_DESC WOT_AUTHOR_NAME WOT_AUTHOR_EMAIL WOT_TAG WOT_GIT_STATUS_PORCELAIN WOT_GIT_DIFF WOT_SHIM_NO_SPAWN || true &&
+
+    # 1. Import real Git history into <ws>/.wot-ws/local_store BEFORE wot open --plain
+    wot-git import --store "$LIVE_WS/.wot-ws/local_store" --repo shimlive --source "$LIVE_SRC" >"$TRASH_DIRECTORY/live_import.json" &&
+    IMPORTED_WOT_HEX="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"tip_rev\"].split(\":\", 1)[-1])" "$TRASH_DIRECTORY/live_import.json")" &&
+
+    wot open --plain --json shimlive "$LIVE_WS" >"$TRASH_DIRECTORY/live_open.json" &&
+    test_path_is_file "$LIVE_WS/.wot-ws/shim-state.json" &&
+    test_path_is_file "$LIVE_WS/.wot-ws/base-rev" &&
+
+    # 2. Verify .wot-ws/base-rev points to imported Wot BLAKE3 main@tip and shim-state.json holds Wot rev_id_40 & k..z prefix
+    python3 - "$LIVE_WS" "$IMPORTED_WOT_HEX" "$SRC_GIT_SHA" <<\PYEOF &&
+import json, os, re, sys
+ws, imp_hex, git_sha = sys.argv[1:4]
+shim = json.load(open(os.path.join(ws, ".wot-ws", "shim-state.json"), encoding="utf-8"))
+base = json.load(open(os.path.join(ws, ".wot-ws", "base-rev"), encoding="utf-8"))
+assert base["v"] == 1
+assert base["base_rev"] == imp_hex
+assert base["short_base_rev"] == imp_hex[:12]
+assert base["parent_revs"] == [imp_hex]
+assert shim["v"] == 1
+assert re.fullmatch(r"[0-9a-f]{40}", shim["rev_id_40"])
+assert shim["rev_id_40"] != git_sha, "live shim-state.json must carry Wot BLAKE3 rev_id_40, not Git SHA-1"
+assert shim["short_rev"] == shim["rev_id_40"][:12]
+assert re.fullmatch(r"[k-z]{4,}", shim["change_prefix"])
+PYEOF
+
+    # 3. Describe @ via real `wot desc` and verify live read-only queries without WOT_REV
+    (cd "$LIVE_WS" && wot desc -m "feat: live shim workspace") &&
+    LIVE_REV40="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"rev_id_40\"])" "$LIVE_WS/.wot-ws/shim-state.json")" &&
+    LIVE_SHORT="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"short_rev\"])" "$LIVE_WS/.wot-ws/shim-state.json")" &&
+    LIVE_PREFIX="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"change_prefix\"])" "$LIVE_WS/.wot-ws/shim-state.json")" &&
+
+    [ "$(cd "$LIVE_WS" && wot-git-shim rev-parse HEAD)" = "$LIVE_REV40" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim rev-parse --short HEAD)" = "$LIVE_SHORT" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim rev-parse --abbrev-ref HEAD)" = "$LIVE_PREFIX" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim branch --show-current)" = "$LIVE_PREFIX" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim symbolic-ref --short HEAD)" = "$LIVE_PREFIX" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim describe --always)" = "$LIVE_PREFIX" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim describe --always --abbrev=12)" = "$LIVE_SHORT" ] &&
+    (cd "$LIVE_WS" && test_expect_code 1 wot-git-shim describe) &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim log -n 1 --format="%H %h %s")" = "$LIVE_REV40 $LIVE_SHORT feat: live shim workspace" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim rev-list --count HEAD)" = "2" ] &&
+    [ -z "$(cd "$LIVE_WS" && wot-git-shim status --porcelain)" ] &&
+    (cd "$LIVE_WS" && wot-git-shim diff --quiet) &&
+
+    (cd "$LIVE_SRC" && git_clean ls-files) >"$TRASH_DIRECTORY/live_git_ls" &&
+    (cd "$LIVE_WS" && wot-git-shim ls-files) >"$TRASH_DIRECTORY/live_shim_ls" &&
+    test_cmp "$TRASH_DIRECTORY/live_git_ls" "$TRASH_DIRECTORY/live_shim_ls" &&
+
+    # 4. Exercise load_or_refresh_shim_state: delete shim-state.json, edit disk files without calling `wot st`,
+    #    and verify wot-git-shim auto-refreshes shim-state.json while keeping .wot-ws/base-rev byte-identical.
+    cp "$LIVE_WS/.wot-ws/base-rev" "$TRASH_DIRECTORY/live_base_before" &&
+    rm -f "$LIVE_WS/.wot-ws/shim-state.json" &&
+
+    # WOT_SHIM_NO_SPAWN=1 must fail closed when shim-state.json is absent and WOT_REV is unset
+    (cd "$LIVE_WS" && test_expect_code 1 env WOT_SHIM_NO_SPAWN=1 wot-git-shim rev-parse HEAD 2>"$TRASH_DIRECTORY/no_spawn.err") &&
+    test_grep "WOT_SHIM_NO_SPAWN=1" "$TRASH_DIRECTORY/no_spawn.err" &&
+
+    printf "appended line\n" >>"$LIVE_WS/README.md" &&
+    printf "pub fn extra() {}\n" >"$LIVE_WS/src/extra.rs" &&
+
+    (cd "$LIVE_WS" && wot-git-shim status --porcelain) >"$TRASH_DIRECTORY/live_dirty_st" &&
+    test_path_is_file "$LIVE_WS/.wot-ws/shim-state.json" &&
+    test_grep "^M  README\\.md$" "$TRASH_DIRECTORY/live_dirty_st" &&
+    test_grep "^A  src/extra\\.rs$" "$TRASH_DIRECTORY/live_dirty_st" &&
+
+    NEW_REV40="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"rev_id_40\"])" "$LIVE_WS/.wot-ws/shim-state.json")" &&
+    [ "$NEW_REV40" != "$LIVE_REV40" ] &&
+    [ "$(cd "$LIVE_WS" && env WOT_SHIM_NO_SPAWN=1 wot-git-shim rev-parse HEAD)" = "$NEW_REV40" ] &&
+    [ "$(cd "$LIVE_WS" && wot-git-shim describe --always --dirty)" = "${LIVE_PREFIX}-dirty" ] &&
+    (cd "$LIVE_WS" && test_expect_code 1 wot-git-shim diff --quiet) &&
+    (cd "$LIVE_WS" && wot-git-shim diff --name-only) >"$TRASH_DIRECTORY/live_diff_names" &&
+    test_grep "^README\\.md$" "$TRASH_DIRECTORY/live_diff_names" &&
+    test_grep "^src/extra\\.rs$" "$TRASH_DIRECTORY/live_diff_names" &&
+    (cd "$LIVE_WS" && wot-git-shim diff) >"$TRASH_DIRECTORY/live_diff_patch" &&
+    test_grep "appended line" "$TRASH_DIRECTORY/live_diff_patch" &&
+
+    # .wot-ws/base-rev must stay untouched across dirty working-copy edits on @
+    test_cmp "$TRASH_DIRECTORY/live_base_before" "$LIVE_WS/.wot-ws/base-rev"
+  )
+'
+
 test_expect_success 'all 26 mutating git verbs and diff --output exit 1 with plain-English Wot instructions' '
   for verb in \
     commit push pull fetch merge rebase checkout switch reset revert cherry-pick \

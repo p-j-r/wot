@@ -5791,6 +5791,7 @@ dependencies = [
  "toml",
  "wot_model",
  "wot_proto",
+ "wot_search",
  "wot_store",
 ]
 
@@ -5906,6 +5907,8 @@ dependencies = [
  "tracing",
  "windows-sys 0.101.0",
  "wot_cache_mount",
+ "wot_derived",
+ "wot_merge",
  "wot_model",
  "wot_proto",
  "wot_store",
@@ -5923,12 +5926,15 @@ dependencies = [
  "hex",
  "proptest",
  "rand 0.10.5",
+ "rcgen",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "ssh-key",
  "thiserror 2.0.21",
  "uuid",
+ "x509-parser",
 ]
 
 [[package]]
@@ -5974,6 +5980,7 @@ dependencies = [
 name = "wot_search"
 version = "0.3.0"
 dependencies = [
+ "globset",
  "rand 0.10.5",
  "regex",
  "serde",
@@ -5995,7 +6002,6 @@ dependencies = [
  "fjall",
  "hex",
  "proptest",
- "rand 0.10.5",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -6118,9 +6124,11 @@ dependencies = [
  "windows-sys 0.101.0",
  "wot_cache_mount",
  "wot_derived",
+ "wot_git",
  "wot_merge",
  "wot_model",
  "wot_proto",
+ "wot_reapi",
  "wot_revset",
  "wot_search",
  "wot_store",

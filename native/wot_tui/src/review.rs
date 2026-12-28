@@ -254,6 +254,7 @@ impl ReviewState {
             }
             KeyCode::Char('a') => self.try_verdict(WireVerdict::Approve),
             KeyCode::Char('x') => self.try_verdict(WireVerdict::RequestChanges),
+            KeyCode::Char('R') => self.try_verdict(WireVerdict::Reject),
             KeyCode::Char('q') | KeyCode::Esc => ReviewAction::Quit,
             _ => ReviewAction::None,
         };
@@ -372,7 +373,7 @@ impl ReviewState {
         frame.render_widget(bottom, chunks[2]);
 
         let help = Paragraph::new(
-            "j/k: line | n/p: file | c: comment | r: reply | a: approve | x: request changes | q: quit",
+            "j/k: line | n/p: file | c: comment | r: reply | a: approve | x: request changes | R: reject | q: quit",
         )
         .style(Style::default().fg(Color::Gray));
         frame.render_widget(help, chunks[3]);
@@ -424,6 +425,8 @@ mod tests {
         assert_eq!(act, ReviewAction::None);
         let x_act = agent_rev.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
         assert_eq!(x_act, ReviewAction::None);
+        let r_act = agent_rev.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_eq!(r_act, ReviewAction::None);
         assert!(agent_rev.approval_verdict.is_none());
         assert!(agent_rev
             .error_banner
@@ -458,5 +461,13 @@ mod tests {
         let buf = format!("{:?}", terminal.backend().buffer());
         assert!(buf.contains("APPROVED"));
         assert!(buf.contains("lgtm?"));
+        assert!(buf.contains("R: reject"));
+
+        let rej_act = user_rev.handle_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::SHIFT));
+        assert_eq!(rej_act, ReviewAction::Approve(WireVerdict::Reject));
+        assert_eq!(user_rev.approval_verdict, Some(WireVerdict::Reject));
+        terminal.draw(|f| user_rev.render(f, f.area())).unwrap();
+        let buf_rej = format!("{:?}", terminal.backend().buffer());
+        assert!(buf_rej.contains("REJECTED"));
     }
 }

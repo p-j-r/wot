@@ -125,11 +125,11 @@ fi
 _wot_target="${CARGO_TARGET_DIR:-target}"
 case "$_wot_target" in /*) ;; *) _wot_target="$WOT_ROOT/native/$_wot_target" ;; esac
 if [ -z "$BIN_DIR" ]; then
-  if [ -x "$WOT_ROOT/apps/wot_core/priv/bin/wot" ]; then
-    BIN_DIR="$WOT_ROOT/apps/wot_core/priv/bin"
-  elif [ -x "$_wot_target/release/wot" ]; then
+  if [ -x "$_wot_target/release/wot" ] && [ -x "$_wot_target/release/wot-git" ] && [ -x "$_wot_target/release/wot-git-shim" ]; then
     BIN_DIR="$_wot_target/release"
-  elif [ -x "$_wot_target/debug/wot" ]; then
+  elif [ -x "$WOT_ROOT/apps/wot_core/priv/bin/wot" ] && [ -x "$WOT_ROOT/apps/wot_core/priv/bin/wot-git" ] && [ -x "$WOT_ROOT/apps/wot_core/priv/bin/wot-git-shim" ]; then
+    BIN_DIR="$WOT_ROOT/apps/wot_core/priv/bin"
+  elif [ -x "$_wot_target/debug/wot" ] && [ -x "$_wot_target/debug/wot-git" ] && [ -x "$_wot_target/debug/wot-git-shim" ]; then
     BIN_DIR="$_wot_target/debug"
   else
     echo "error: cannot find compiled wot binaries; run 'cargo build --release --bins'" >&2
@@ -305,8 +305,9 @@ if d["violations"]:
 echo "==> [3/7] Importing into fresh Wot store (wot-git import)"
 wot-git "${IMPORT_ARGS[@]}" >"$WORK_ROOT/import.json"
 TIP_IMPORTED="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["tip_git_oid"])' "$WORK_ROOT/import.json")"
+TIP_WOT_REV_HEX="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["tip_rev"].split(":", 1)[-1])' "$WORK_ROOT/import.json")"
 IMPORTED_COUNT="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["imported"])' "$WORK_ROOT/import.json")"
-echo "    imported=$IMPORTED_COUNT tip_git_oid=$TIP_IMPORTED"
+echo "    imported=$IMPORTED_COUNT tip_git_oid=$TIP_IMPORTED tip_wot_rev=${TIP_WOT_REV_HEX:0:12}"
 
 echo "==> [4/7] Verifying Wot store integrity (wot verify)"
 VERIFY_ARGS=(verify --store "$WORK_ROOT/store" --strict --full --json)
@@ -405,5 +406,63 @@ if (cd "$WS_SHIM" && wot-git-shim commit -m "nope" >/dev/null 2>&1); then
   echo "ERROR: wot-git-shim commit unexpectedly succeeded" >&2
   exit 1
 fi
+
+echo "==> [7b/7] Live --plain store wot-git-shim checks (.wot-ws/shim-state.json & .wot-ws/base-rev, without WOT_REV)"
+WS_LIVE="$WORK_ROOT/ws_live"
+mkdir -p "$WS_LIVE/.wot-ws"
+cp -R "$WORK_ROOT/store" "$WS_LIVE/.wot-ws/local_store"
+(
+  unset WOT_WORKSPACE WOT_WS_ID WOT_REV WOT_BRANCH WOT_DESC WOT_AUTHOR_NAME WOT_AUTHOR_EMAIL WOT_TAG WOT_GIT_STATUS_PORCELAIN WOT_GIT_DIFF || true
+  wot open --plain corpus "$WS_LIVE" >/dev/null
+
+  python3 - "$WS_LIVE" "$TIP_WOT_REV_HEX" <<'PYEOF'
+import json, os, re, sys
+ws_live, tip_wot_hex = sys.argv[1], sys.argv[2]
+shim_path = os.path.join(ws_live, ".wot-ws", "shim-state.json")
+base_path = os.path.join(ws_live, ".wot-ws", "base-rev")
+assert os.path.isfile(shim_path), f"missing {shim_path}"
+assert os.path.isfile(base_path), f"missing {base_path}"
+shim = json.load(open(shim_path, encoding="utf-8"))
+base = json.load(open(base_path, encoding="utf-8"))
+assert base["v"] == 1
+assert base["base_rev"] == tip_wot_hex, f"base_rev {base['base_rev']} != imported tip {tip_wot_hex}"
+assert base["short_base_rev"] == tip_wot_hex[:12]
+assert base["parent_revs"] == [tip_wot_hex]
+assert shim["v"] == 1
+assert re.fullmatch(r"[0-9a-f]{40}", shim["rev_id_40"]), f"bad rev_id_40: {shim['rev_id_40']}"
+assert shim["short_rev"] == shim["rev_id_40"][:12]
+assert re.fullmatch(r"[k-z]{4,}", shim["change_prefix"]), f"bad change_prefix: {shim['change_prefix']}"
+PYEOF
+
+  EXPECTED_REV40="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["rev_id_40"])' "$WS_LIVE/.wot-ws/shim-state.json")"
+  EXPECTED_SHORT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["short_rev"])' "$WS_LIVE/.wot-ws/shim-state.json")"
+  EXPECTED_PREFIX="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["change_prefix"])' "$WS_LIVE/.wot-ws/shim-state.json")"
+
+  [ "$(cd "$WS_LIVE" && wot-git-shim rev-parse HEAD)" = "$EXPECTED_REV40" ]
+  [ "$(cd "$WS_LIVE" && wot-git-shim rev-parse --short HEAD)" = "$EXPECTED_SHORT" ]
+  [ "$(cd "$WS_LIVE" && wot-git-shim rev-parse --abbrev-ref HEAD)" = "$EXPECTED_PREFIX" ]
+  [ "$(cd "$WS_LIVE" && wot-git-shim describe --always)" = "$EXPECTED_PREFIX" ]
+  [ "$(cd "$WS_LIVE" && wot-git-shim describe --always --abbrev=12)" = "$EXPECTED_SHORT" ]
+  [ -z "$(cd "$WS_LIVE" && wot-git-shim status --porcelain)" ]
+  (cd "$WS_LIVE" && wot-git-shim diff --quiet)
+
+  (cd "$WS_LIVE" && wot-git-shim ls-files) >"$WORK_ROOT/live_shim_files.txt"
+  diff -u "$WORK_ROOT/git_files.txt" "$WORK_ROOT/live_shim_files.txt"
+
+  # Exercise load_or_refresh_shim_state by removing shim-state.json and writing a new file on disk
+  cp "$WS_LIVE/.wot-ws/base-rev" "$WORK_ROOT/base_rev_before.json"
+  rm -f "$WS_LIVE/.wot-ws/shim-state.json"
+  printf "live shim refresh probe\n" >"$WS_LIVE/__wot_live_shim_probe__.txt"
+
+  LIVE_PORCELAIN="$(cd "$WS_LIVE" && wot-git-shim status --porcelain)"
+  [ -f "$WS_LIVE/.wot-ws/shim-state.json" ]
+  printf "%s\n" "$LIVE_PORCELAIN" | grep -q "__wot_live_shim_probe__\\.txt"
+  [ "$(cd "$WS_LIVE" && wot-git-shim describe --always --dirty)" = "${EXPECTED_PREFIX}-dirty" ]
+  if (cd "$WS_LIVE" && wot-git-shim diff --quiet); then
+    echo "ERROR: dirty live workspace unexpectedly exited 0 on diff --quiet" >&2
+    exit 1
+  fi
+  diff -u "$WORK_ROOT/base_rev_before.json" "$WS_LIVE/.wot-ws/base-rev"
+)
 
 echo "PASS: upstream Git corpus verification succeeded (tip=$TIP_EXPORTED)"

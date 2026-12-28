@@ -1570,13 +1570,20 @@ fn phase3_sharded_scip_with_v030_fallback_and_blame_range_cap_enforced() {
     let rev_id = store_rev(&store, root_tree, vec![], vec![], by, "scip & blame");
     put_main_seq_entry(&store, repo, 1, &rev_id, &root_tree, 100).unwrap();
 
-    // 2. Verify sharded SCIP writes [0x00] manifest + [0x01] per-file + [0x02] symbol buckets, NOT monolithic key.
+    // 2. Verify unified symbol indexing caches pathless `kind = 8 / 0x01` `BlobFragment`s and writes ZERO legacy `kind = 6` rows.
     let idx = load_or_build_scip_index(&store, repo, &rev_id).unwrap();
     assert!(idx.records.len() >= 3);
-    assert!(store.kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id)).unwrap().is_some());
-    assert!(store.kv_get(KvPartition::Derived, &scip_file_shard_key(repo, &rev_id, "pub/mod.rs")).unwrap().is_some());
-    assert!(store.kv_get(KvPartition::Derived, &scip_symbol_shard_key(repo, &rev_id, "open_symbol")).unwrap().is_some());
+    assert!(store.kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id)).unwrap().is_none());
+    assert!(store.kv_get(KvPartition::Derived, &scip_file_shard_key(repo, &rev_id, "pub/mod.rs")).unwrap().is_none());
+    assert!(store.kv_get(KvPartition::Derived, &scip_symbol_shard_key(repo, &rev_id, "open_symbol")).unwrap().is_none());
     assert!(store.kv_get(KvPartition::Derived, &scip_index_key(repo, &rev_id)).unwrap().is_none());
+    let cg_frags = store
+        .kv_prefix_scan(
+            KvPartition::Derived,
+            &wot_derived::derived_key(repo, wot_derived::DERIVED_KIND_CODE_GRAPH, &[0x01]),
+        )
+        .unwrap();
+    assert!(cg_frags.len() >= 2);
 
     // Verify ACL filtering on sharded O(1) symbol lookup!
     let acls = AclConfig::parse_toml(
@@ -1788,13 +1795,17 @@ write = ["alice"]
     assert_eq!(bob_call_cold[0].kind, SymbolKind::Unknown);
     assert!(
         store
-            .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))
+            .kv_prefix_scan(
+                KvPartition::Derived,
+                &wot_derived::derived_key(repo, wot_derived::DERIVED_KIND_CODE_GRAPH, &[0x01]),
+            )
             .unwrap()
-            .is_none(),
-        "restricted caller must not persist a partial SCIP cache"
+            .is_empty(),
+        "restricted caller must not persist a partial fragment cache"
     );
 
-    // 2. Unrestricted query populates full cache; `alice` sees `secret/b.rs` definition + linked reference.
+    // 2. Unrestricted query populates `kind = 8 / 0x01` fragment cache (with zero `kind = 6` writes);
+    //    `alice` sees `secret/b.rs` definition + linked reference.
     let alice_vault =
         symbols_with_acl(&store, Some(&acls), "alice", repo, "HiddenOnlyVault", &AtSelector::Main(1))
             .unwrap();
@@ -1804,7 +1815,16 @@ write = ["alice"]
         store
             .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))
             .unwrap()
-            .is_some()
+            .is_none()
+    );
+    assert!(
+        !store
+            .kv_prefix_scan(
+                KvPartition::Derived,
+                &wot_derived::derived_key(repo, wot_derived::DERIVED_KIND_CODE_GRAPH, &[0x01]),
+            )
+            .unwrap()
+            .is_empty()
     );
 
     // 3. Warm query by `bob` AFTER cache is populated STILL leaks zero `secret/b.rs` metadata!
@@ -2119,5 +2139,311 @@ inputs = ["services/api/**/*.go"]
     assert_eq!(
         wot_derived::resolve_check_target_packages(&graph, &go_check).unwrap(),
         BTreeSet::from(["go:example.com/api@services/api".to_owned()])
+    );
+}
+
+#[test]
+fn unified_kind8_derived_eliminates_kind4_kind5_kind6_dual_writes_and_preserves_overlay_and_purge() {
+    let dir = tempdir().unwrap();
+    let store = wot_store::FjallPackStore::open(dir.path()).unwrap();
+    let repo = "unified-kind8";
+    let alice = ByChain::user("alice", "Alice", "alice@wot.test");
+
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    files.insert(
+        "Cargo.toml".into(),
+        b"[package]\nname = \"unified\"\nversion = \"0.1.0\"\n".to_vec(),
+    );
+    files.insert("OWNERS".into(), b"owners = [\"alice\"]\n".to_vec());
+    files.insert(
+        ".wot/config.toml".into(),
+        br#"
+[workspace]
+warm_seed = "cargo check --workspace"
+disk_budget = "8GiB"
+scratch_paths = ["extra_build/"]
+
+[checks]
+landing_mode = "post_submit"
+registry_allowlist = ["https://crates.io", "registry.npmjs.org"]
+"#
+        .to_vec(),
+    );
+    files.insert(
+        ".wot/checks/unit.toml".into(),
+        b"name = \"unit\"\nkind = \"test\"\ncmd = [\"cargo\", \"test\"]\ninputs = [\"src/**\"]\n"
+            .to_vec(),
+    );
+    files.insert(
+        "src/lib.rs".into(),
+        b"pub struct UnifiedEngine {}\npub fn boot_engine() -> UnifiedEngine { UnifiedEngine {} }\n"
+            .to_vec(),
+    );
+    files.insert(
+        "web/client.ts".into(),
+        b"export interface TsTransport { send(): void; }\nexport class HttpTransport implements TsTransport { send(): void {} }\n"
+            .to_vec(),
+    );
+    files.insert(
+        "py/worker.py".into(),
+        b"class PyJobRunner:\n    def execute_job(self):\n        return 1\n".to_vec(),
+    );
+    files.insert(
+        "go/service.go".into(),
+        b"package service\ntype GoDispatcher struct{}\nfunc RunDispatcher() {}\n".to_vec(),
+    );
+    files.insert(
+        "secret/purge_me.rs".into(),
+        b"pub fn top_secret_purge_target() {}\n".to_vec(),
+    );
+
+    let tree_id = store_tree(&store, &files);
+    let rev_id = store_rev(&store, tree_id, vec![], vec![], alice, "unified seed");
+    put_main_seq_entry(&store, repo, 1, &rev_id, &tree_id, 100).unwrap();
+
+    // 1. `derive_step` populates `kind = 8` (`0x05` + `0x08`) and writes ZERO legacy `kind = 4` or `kind = 5` rows.
+    assert_eq!(derive_step(&store, repo, 1).unwrap(), 1);
+    assert!(
+        store
+            .kv_get(KvPartition::Derived, &wot_derived::pkg_graph_key(repo))
+            .unwrap()
+            .is_none(),
+        "derive_step must not write legacy kind = 4 pkg_graph"
+    );
+    assert!(
+        store
+            .kv_get(KvPartition::Derived, &wot_derived::owners_map_key(repo))
+            .unwrap()
+            .is_none(),
+        "derive_step must not write legacy kind = 5 owners_map"
+    );
+    let pg = read_pkg_graph(&store, repo).unwrap().unwrap();
+    assert!(pg.packages.contains_key("cargo:unified@"));
+    let om = read_owners_map(&store, repo).unwrap().unwrap();
+    assert!(om.is_root_owner("alice", None, &[]));
+    assert_eq!(
+        om.config.workspace.warm_seed.as_deref(),
+        Some("cargo check --workspace")
+    );
+    assert_eq!(
+        om.config.workspace.disk_budget_bytes().unwrap(),
+        Some(8 * 1024 * 1024 * 1024)
+    );
+    assert_eq!(
+        om.config.workspace.effective_scratch_paths(),
+        vec![
+            "target/".to_owned(),
+            "node_modules/".to_owned(),
+            ".venv/".to_owned(),
+            "dist/".to_owned(),
+            "extra_build/".to_owned(),
+        ]
+    );
+    assert_eq!(om.config.checks.landing_mode, "post_submit");
+    assert_eq!(
+        om.config.checks.registry_allowlist,
+        vec!["https://crates.io".to_owned(), "registry.npmjs.org".to_owned()]
+    );
+    let ratified = read_ratified_checks_at_main_tip(&store, repo).unwrap();
+    assert_eq!(ratified.len(), 1);
+    assert_eq!(ratified[0].name, "unit");
+
+    // 2. Multi-language `lang_scan` symbol queries (Rust, TypeScript, Python, Go) with zero `kind = 6` writes.
+    assert!(!symbols(&store, repo, "UnifiedEngine", &AtSelector::Main(1)).unwrap().is_empty());
+    assert!(!symbols(&store, repo, "TsTransport", &AtSelector::Main(1)).unwrap().is_empty());
+    assert!(!symbols(&store, repo, "PyJobRunner", &AtSelector::Main(1)).unwrap().is_empty());
+    assert!(!symbols(&store, repo, "GoDispatcher", &AtSelector::Main(1)).unwrap().is_empty());
+
+    // 3. `.scip` ingestion writes `kind = 8 / 0x06` ONLY (zero `kind = 6` writes) and invalidates per-path on dirty `@` overlay.
+    let scip_bytes = wot_derived::encode_scip_protobuf_ext(&[wot_derived::ScipExtProtoDoc {
+        relative_path: "src/lib.rs".into(),
+        language: "rust".into(),
+        records: vec![wot_derived::ScipRecV2 {
+            record: SymbolRecord {
+                name: "ScipPreciseEngine".into(),
+                symbol: "rust-analyzer cargo unified 0.1.0 ScipPreciseEngine#".into(),
+                role: SymbolRole::Definition,
+                kind: SymbolKind::Struct,
+                path: "src/lib.rs".into(),
+                line: 1,
+                column: 12,
+                end_line: 1,
+                end_column: 29,
+                language: "rust".into(),
+            },
+            enclosing_start_line: Some(1),
+            enclosing_end_line: Some(1),
+            doc_byte_len: Some(42),
+        }],
+        relationships: Vec::new(),
+        documentation: BTreeMap::from([(
+            "rust-analyzer cargo unified 0.1.0 ScipPreciseEngine#".to_owned(),
+            vec!["123456789012345678901234567890123456789012".to_owned()],
+        )]),
+    }]);
+    wot_derived::ingest_scip_ext_for_rev(&store, repo, &rev_id, &scip_bytes).unwrap();
+    assert!(
+        store
+            .kv_prefix_scan(
+                KvPartition::Derived,
+                &wot_derived::derived_key(repo, wot_derived::DERIVED_KIND_SCIP, &[]),
+            )
+            .unwrap()
+            .is_empty(),
+        ".scip ingestion must not dual-write into legacy kind = 6"
+    );
+
+    let scip_q = wot_derived::query_symbols_extended(
+        &store,
+        repo,
+        &AtSelector::Main(1),
+        &wot_derived::SymbolQueryOptions {
+            query: "ScipPreciseEngine".into(),
+            ..Default::default()
+        },
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(scip_q.index_tier, "ast+scip");
+    assert_eq!(scip_q.symbols.len(), 1);
+    assert_eq!(scip_q.symbols[0].doc_byte_len, Some(42));
+
+    // Seed dirty `WsRec` overlay modifying `src/lib.rs` -> invalidates stale `.scip` for `src/lib.rs` and scans AST!
+    let mut overlay_entry = wot_model::IntKeyMap::new();
+    overlay_entry.insert(0, wot_model::CborValue::uint(0));
+    overlay_entry.insert(
+        1,
+        wot_model::CborValue::bytes(b"pub fn live_overlay_replacement() {}\n".to_vec()),
+    );
+    let mut ws_rec = wot_model::IntKeyMap::new();
+    ws_rec.insert(0, wot_model::CborValue::text(repo));
+    ws_rec.insert(1, wot_model::CborValue::uint(0));
+    ws_rec.insert(3, wot_model::CborValue::bytes(rev_id.as_bytes().to_vec()));
+    ws_rec.insert(
+        5,
+        wot_model::CborValue::Map(vec![(
+            wot_model::CborValue::text("src/lib.rs"),
+            overlay_entry.into_value(),
+        )]),
+    );
+    store
+        .kv_put(KvPartition::WsRec, b"ws-overlay-check", &ws_rec.encode().unwrap())
+        .unwrap();
+
+    assert!(
+        symbols(
+            &store,
+            repo,
+            "ScipPreciseEngine",
+            &AtSelector::Ws("ws-overlay-check".into()),
+        )
+        .unwrap()
+        .is_empty(),
+        "dirty overlay on src/lib.rs must invalidate stale .scip record for src/lib.rs"
+    );
+    assert_eq!(
+        symbols(
+            &store,
+            repo,
+            "live_overlay_replacement",
+            &AtSelector::Ws("ws-overlay-check".into()),
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+
+    // 4. Seed a legacy `kind = 6` row on disk, purge `secret/purge_me.rs`, and verify `kind = 6` + `kind = 8` scrub cleanly!
+    store
+        .kv_put(
+            KvPartition::Derived,
+            &scip_index_key(repo, &rev_id),
+            b"legacy-kind6-top_secret_purge_target",
+        )
+        .unwrap();
+    let WotObject::Tree(root_t) = store.get_model_object(&tree_id).unwrap() else {
+        panic!("expected root tree");
+    };
+    let sec_dir_id = match root_t
+        .entries
+        .iter()
+        .find(|e| e.name == b"secret")
+        .unwrap()
+        .id
+    {
+        wot_model::EntryId::Wot(id) => id,
+        _ => panic!("expected tree id"),
+    };
+    let WotObject::Tree(sec_t) = store.get_model_object(&sec_dir_id).unwrap() else {
+        panic!("expected secret tree");
+    };
+    let purge_blob_id = match sec_t.entries[0].id {
+        wot_model::EntryId::Wot(id) => id,
+        _ => panic!("expected blob id"),
+    };
+    let purge_rep = store.purge_blob_with_chunks(&purge_blob_id, 900).unwrap();
+    let mut gone: std::collections::HashSet<ObjectId> =
+        purge_rep.scrubbed_chunks.into_iter().collect();
+    gone.insert(purge_blob_id);
+    let scrub =
+        wot_derived::purge_code_graph_and_scip_for_blobs(&store, &[repo.to_owned()], &gone)
+            .unwrap();
+    assert!(scrub.kind6_dropped > 0);
+    assert!(
+        store
+            .kv_get(KvPartition::Derived, &scip_index_key(repo, &rev_id))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn repo_config_validates_warm_seed_disk_budget_landing_mode_and_registry_allowlist() {
+    use wot_derived::{LandingMode, RepoConfig, parse_disk_budget_bytes};
+
+    assert_eq!(parse_disk_budget_bytes("512MiB").unwrap(), 512 * 1024 * 1024);
+    assert_eq!(parse_disk_budget_bytes("20GB").unwrap(), 20_000_000_000);
+    assert!(parse_disk_budget_bytes("0B").is_err());
+    assert!(parse_disk_budget_bytes("not-a-size").is_err());
+
+    let valid = RepoConfig::from_toml_layers(
+        Some(
+            r#"
+[workspace]
+warm_seed = "cargo test --no-run"
+disk_budget = "12GiB"
+
+[checks]
+landing_mode = "direct"
+registry_allowlist = ["https://crates.io", "proxy.golang.org"]
+"#,
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(valid.checks.parsed_landing_mode().unwrap(), LandingMode::Direct);
+    assert_eq!(
+        valid.workspace.disk_budget_bytes().unwrap(),
+        Some(12 * 1024 * 1024 * 1024)
+    );
+
+    assert!(
+        RepoConfig::from_toml_layers(Some("[workspace]\nwarm_seed = \"   \"\n"), None).is_err()
+    );
+    assert!(
+        RepoConfig::from_toml_layers(Some("[workspace]\ndisk_budget = \"banana\"\n"), None)
+            .is_err()
+    );
+    assert!(
+        RepoConfig::from_toml_layers(Some("[checks]\nlanding_mode = \"invalid_mode\"\n"), None)
+            .is_err()
+    );
+    assert!(
+        RepoConfig::from_toml_layers(
+            Some("[checks]\nregistry_allowlist = [\"ftp://invalid.example\"]\n"),
+            None,
+        )
+        .is_err()
     );
 }

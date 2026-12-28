@@ -682,6 +682,123 @@ pub async fn call_brain_op(
         })
 }
 
+/// Send an arbitrary JSON wire envelope (e.g. extended `git_*` bridge ops) via
+/// [`wot_workstation::TlsBrainClient::call_json_raw`].
+pub async fn call_brain_json_op(
+    addr: &str,
+    pinned_pubkey: [u8; 32],
+    token: Option<&str>,
+    action_name: &str,
+    body: serde_json::Value,
+    payload: Vec<u8>,
+) -> Result<(serde_json::Value, Vec<u8>), CliError> {
+    let unix_path = addr
+        .strip_prefix("unix://")
+        .or_else(|| addr.strip_prefix("unix:"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let p = Path::new(addr);
+            if addr.contains('/') || p.exists() {
+                Some(p.to_path_buf())
+            } else {
+                None
+            }
+        });
+
+    let client = match unix_path {
+        Some(sock_path) => TlsBrainClient::new_unix(sock_path).map_err(|e| {
+            let mut err = CliError::from(e);
+            err.context.push(format!("brain: {addr}"));
+            err
+        })?,
+        None => TlsBrainClient::new(addr, pinned_pubkey).map_err(|e| {
+            let mut err = CliError::from(e);
+            err.context.push(format!("brain: {addr}"));
+            err
+        })?,
+    };
+
+    client
+        .call_json_raw(action_name, token, body, payload)
+        .await
+        .map_err(|e| {
+            let code = e.wire_code();
+            let reason = e.to_string();
+            let next_cmd = suggested_next_command(code, &reason);
+            CliError::from_wire(code, reason, vec![format!("brain: {addr}")], next_cmd)
+        })
+}
+
+/// Build the unified, redacted JSON representation for `wot --json auth status` and
+/// `wot --json auth login` across all authentication states (never exposing raw bearer
+/// `session_token` values on stdout).
+#[must_use]
+pub fn build_unified_auth_json(
+    cfg: &WorkstationConfig,
+    agent_token_opt: Option<&str>,
+    stored_opt: Option<&StoredSession>,
+) -> serde_json::Value {
+    let session_path = session_file_path(cfg).display().to_string();
+    if let Some(agent_tok) = agent_token_opt.filter(|s| !s.is_empty()) {
+        let fp = hex::encode(Sha256::digest(agent_tok.as_bytes()));
+        return serde_json::json!({
+            "authenticated": true,
+            "principal_kind": "agent_session",
+            "user_id": cfg.user.user_id,
+            "token_source": "WOT_AGENT_TOKEN",
+            "token_redacted": true,
+            "token_sha256_prefix": &fp[..12],
+            "brain_addr": cfg.workstation.brain_addr,
+            "brain_spki_sha256": serde_json::Value::Null,
+            "key_kind": serde_json::Value::Null,
+            "key_fp_hex": serde_json::Value::Null,
+            "hw_flags": 0u8,
+            "fido2_hardware": false,
+            "login_ns": serde_json::Value::Null,
+            "expires_ns": serde_json::Value::Null,
+            "session_path": session_path,
+        });
+    }
+    if let Some(s) = stored_opt {
+        let fp = hex::encode(Sha256::digest(s.session_token.as_bytes()));
+        let fido2 = (s.hw_flags & 1) != 0 || s.key_kind.starts_with("sk-");
+        return serde_json::json!({
+            "authenticated": true,
+            "principal_kind": "user",
+            "user_id": s.user_id,
+            "token_source": "session_file",
+            "token_redacted": true,
+            "token_sha256_prefix": &fp[..12],
+            "brain_addr": s.brain_addr,
+            "brain_spki_sha256": s.brain_spki_sha256,
+            "key_kind": s.key_kind,
+            "key_fp_hex": s.key_fp_hex,
+            "hw_flags": s.hw_flags,
+            "fido2_hardware": fido2,
+            "login_ns": s.login_ns,
+            "expires_ns": s.expires_ns,
+            "session_path": session_path,
+        });
+    }
+    serde_json::json!({
+        "authenticated": false,
+        "principal_kind": serde_json::Value::Null,
+        "user_id": cfg.user.user_id,
+        "token_source": serde_json::Value::Null,
+        "token_redacted": true,
+        "token_sha256_prefix": serde_json::Value::Null,
+        "brain_addr": cfg.workstation.brain_addr,
+        "brain_spki_sha256": serde_json::Value::Null,
+        "key_kind": serde_json::Value::Null,
+        "key_fp_hex": serde_json::Value::Null,
+        "hw_flags": 0u8,
+        "fido2_hardware": false,
+        "login_ns": serde_json::Value::Null,
+        "expires_ns": serde_json::Value::Null,
+        "session_path": session_path,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

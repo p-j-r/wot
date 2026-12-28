@@ -28,7 +28,8 @@
     t_gc_preserves_young_transitive_leased_sweeps_unreachable_in_one_cycle/1,
     t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect/1,
     t_store_verify_clean_strict_and_unreachable/1,
-    t_gc_binary_keys_and_collect_gc_roots_fail_closed/1
+    t_gc_binary_keys_and_collect_gc_roots_fail_closed/1,
+    t_cas_attachment_purge_advances_epoch_tombs_and_live_hw_policy/1
 ]).
 
 all() ->
@@ -36,7 +37,8 @@ all() ->
         t_gc_preserves_young_transitive_leased_sweeps_unreachable_in_one_cycle,
         t_purge_permissions_shared_chunks_epoch_tomb_and_disconnected_reconnect,
         t_store_verify_clean_strict_and_unreachable,
-        t_gc_binary_keys_and_collect_gc_roots_fail_closed
+        t_gc_binary_keys_and_collect_gc_roots_fail_closed,
+        t_cas_attachment_purge_advances_epoch_tombs_and_live_hw_policy
     ].
 
 init_per_suite(Config) ->
@@ -568,6 +570,75 @@ t_gc_binary_keys_and_collect_gc_roots_fail_closed(_Config) ->
     ?assertNot(lists:member(LeasedBinId, Swept)),
     ?assertMatch({ok, _}, wot_ct_helpers:get_raw_object(LeasedBinId)),
     ?assertMatch({ok, _}, wot_ct_helpers:get_raw_object(RevId)),
+    ok.
+
+t_cas_attachment_purge_advances_epoch_tombs_and_live_hw_policy(_Config) ->
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    Repo = <<"cas_att_purge_repo">>,
+    {ok, #{<<"change_id">> := Cid, <<"rev_id">> := RevId}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"README.md">>, <<"hello\n">>, <<"init">>),
+    {ok, _} = wot_land:submit(Repo, Cid, RevId, false, AliceCtx),
+    ok = wot_land:sync_wait(Repo),
+
+    %% Stage a CAS attachment and attach it to a thread
+    AttBytes = <<"SENSITIVE_CAS_ATTACHMENT_PAYLOAD_99182">>,
+    {ok, StageData} = wot_api_srv:dispatch(AliceCtx, <<"attachment_stage">>, #{
+        <<"repo">> => Repo,
+        <<"filename">> => <<"leak.txt">>,
+        <<"content_type">> => <<"text/plain">>
+    }, AttBytes),
+    UploadId = maps:get(<<"upload_id">>, StageData),
+    AttId = maps:get(<<"attachment_id">>, StageData),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"thread_create">>, #{
+        <<"repo">> => Repo,
+        <<"kind">> => <<"issue">>,
+        <<"title">> => <<"Contains CAS attachment">>,
+        <<"body">> => <<"see attached">>,
+        <<"upload_ids">> => [UploadId]
+    }, <<>>),
+    {ok, AttInfo} = wot_api_srv:dispatch(AliceCtx, <<"attachment_info">>, #{
+        <<"repo">> => Repo,
+        <<"attachment_id">> => AttId
+    }, <<>>),
+    AttBlobId = maps:get(<<"blob_id">>, AttInfo),
+    ?assertEqual(<<"cas">>, maps:get(<<"storage_kind">>, AttInfo)),
+
+    Epoch0 = wot_gc:purge_epoch(),
+    {ok, _, EvSeq0, _} = wot_events:events_since(0, #{caller_ctx => AliceCtx, repo => Repo}),
+
+    %% Purging via `attachment_s3_purge` routes CAS attachments through `wot_gc:purge/3`
+    {ok, PurgeData} = wot_api_srv:dispatch(AliceCtx, <<"attachment_s3_purge">>, #{
+        <<"repo">> => Repo,
+        <<"attachment_id">> => AttId
+    }, <<>>),
+    ?assertEqual(true, maps:get(<<"purged">>, PurgeData)),
+    Epoch1 = wot_gc:purge_epoch(),
+    ?assert(Epoch1 > Epoch0),
+    ?assertEqual(Epoch1, maps:get(<<"epoch">>, PurgeData)),
+
+    %% `wot_gc:tombs_since/1` (`machine_hello` tombs) contains the purged CAS blob!
+    Tombs = wot_gc:tombs_since(Epoch0),
+    ?assert(lists:any(fun(T) -> maps:get(<<"blob_id">>, T, <<>>) =:= AttBlobId end, Tombs)),
+
+    %% Both `purge_epoch_advanced` and `attachment_purged` SSE domain events were emitted!
+    {ok, EventsAfter, _, false} = wot_events:events_since(EvSeq0, #{caller_ctx => AliceCtx, repo => Repo}),
+    EventNames = [maps:get(<<"event">>, E, <<>>) || E <- EventsAfter],
+    ?assert(lists:member(<<"purge_epoch_advanced">>, EventNames)),
+    ?assert(lists:member(<<"attachment_purged">>, EventNames)),
+
+    %% Live HW-key policy toggle via `wot_auth:set_hardware_key_policy/2` is immediately honored by `wot_gc:purge/3`
+    {ok, DummyBlobId, _} = wot_ct_helpers:put_raw_object(
+        wot_ct_helpers:encode_blob_inline_cbor(<<"live_hw_policy_blob">>)
+    ),
+    ok = wot_auth:set_hardware_key_policy(true, 900),
+    try
+        ?assertEqual({error, hardware_key_required}, wot_gc:purge(Repo, DummyBlobId, AliceCtx))
+    after
+        ok = wot_auth:set_hardware_key_policy(false, 900)
+    end,
     ok.
 
 %%--------------------------------------------------------------------

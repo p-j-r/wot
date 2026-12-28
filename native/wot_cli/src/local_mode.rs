@@ -4,19 +4,21 @@
 //! `fold`, `move`, `drop`, `resolve`, `undo`, `redo`, `history`, `bundle`) against a local plain
 //! workspace stored under `.wot-ws/` without requiring a remote brain or background daemon.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::Path;
 
 use wot_cache_mount::cow::{ClonePolicy, SymlinkMode};
 use wot_model::{
-    CborValue, ChangeId, ChangeStatus, IntKeyMap, Provenance, RevisionObject, SENTINEL_WOT_WS,
-    SessionContext, Timestamps, TreeObject, WotObject,
+    CborValue, ChangeId, ChangeStatus, DelegationGrant, IntKeyMap, PrincipalKind, Provenance,
+    RepoScope, RevisionObject, SENTINEL_WOT_WS, SessionContext, Timestamps, TreeObject, ViaEntry,
+    WotObject,
 };
 use wot_proto::{WireErrorCode, WsCmdAction};
 use wot_store::fjall_kv::{MainSeqEntry, main_seq_key, ws_rec_key};
 use wot_store::{KvPartition, StoreBackend, shard_for_ref};
+use wot_vcs::traits::{CHANNEL_AGENT, SessionRecord, UserRecord, token_sha256};
 use wot_vcs::{ChangeMeta, RefTxn, change_ref_name, principal_of, read_change_meta, stage_change_meta};
 use wot_workstation::daemon::resolve_agent_session_from_store;
 use wot_workstation::ws_sync::handle_ws_cmd;
@@ -27,7 +29,6 @@ use wot_workstation::{
     local_ops::WsStateRecord,
 };
 
-use crate::auth::ensure_not_agent_token;
 use crate::{
     CliError, WorkspaceMarker, WorkspaceMarkerMode, write_workspace_marker,
 };
@@ -72,6 +73,76 @@ fn portable_marker_subpath(ws_root: &Path, default_path: &Path, actual_path: &Pa
     Some(actual_path.to_string_lossy().into_owned())
 }
 
+fn resolve_or_seed_plain_agent_caller(
+    daemon: &WorkstationDaemon,
+    repo_id: &str,
+    caller: &SessionContext,
+) -> Result<SessionContext, CliError> {
+    let Some(tok) = env::var("WOT_AGENT_TOKEN").ok().filter(|s| !s.is_empty()) else {
+        return Ok(caller.clone());
+    };
+    let store = daemon.local_store().as_ref();
+    let existing_sessions = store
+        .kv_prefix_scan(KvPartition::Sessions, &[])
+        .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?;
+    if !existing_sessions.is_empty() {
+        return Ok(resolve_agent_session_from_store(store, &tok)?);
+    }
+
+    if store
+        .kv_get(KvPartition::Users, caller.user_id.as_bytes())
+        .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?
+        .is_none()
+    {
+        let user_rec = UserRecord {
+            display_name: caller.user_name.clone(),
+            email: caller.user_email.clone(),
+            login_keys: Vec::new(),
+            brain_owner: false,
+            disabled: false,
+        };
+        let encoded_user = user_rec
+            .encode()
+            .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?;
+        store
+            .kv_put(KvPartition::Users, caller.user_id.as_bytes(), &encoded_user)
+            .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?;
+    }
+
+    let grant = DelegationGrant {
+        repos: RepoScope::Allow([repo_id.to_owned()].into_iter().collect()),
+        ro_prefixes: [String::new()].into_iter().collect(),
+        rw_prefixes: [String::new()].into_iter().collect(),
+        deny_prefixes: BTreeSet::new(),
+        cli_allow: None,
+        allow_owners_approval: false,
+    };
+    let sess_rec = SessionRecord {
+        principal_kind: PrincipalKind::AgentSession,
+        user_id: caller.user_id.clone(),
+        via: vec![ViaEntry {
+            kind: PrincipalKind::AgentSession,
+            id: "plain-agent".to_owned(),
+        }],
+        grant: Some(grant),
+        expires_ns: i64::MAX,
+        revoked: false,
+        login_key_fp: [0u8; 32],
+        login_ns: now_ns(),
+        hw_flags: 0,
+        auth_method_u8: 0,
+        channel_u8: CHANNEL_AGENT,
+    };
+    let encoded_sess = sess_rec
+        .encode()
+        .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?;
+    store
+        .kv_put(KvPartition::Sessions, &token_sha256(&tok), &encoded_sess)
+        .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?;
+
+    Ok(resolve_agent_session_from_store(store, &tok)?)
+}
+
 /// Initialize a fresh G1 plain local workspace at `ws_root` without a brain, preserving and
 /// materializing pre-imported `main` history (`MainSeq`) when present in `local_store`.
 pub async fn init_plain_workspace(
@@ -81,13 +152,14 @@ pub async fn init_plain_workspace(
     ws_id: &str,
     caller: &SessionContext,
 ) -> Result<OpenWorkspaceReport, CliError> {
-    ensure_not_agent_token("wot open --plain")?;
     fs::create_dir_all(ws_root)?;
     let ws_root_abs = fs::canonicalize(ws_root).unwrap_or_else(|_| {
         std::env::current_dir().map_or_else(|_| ws_root.to_path_buf(), |cwd| cwd.join(ws_root))
     });
     let cfg = plain_config_for_workspace(base_cfg, &ws_root_abs, None);
     let daemon = WorkstationDaemon::open(cfg.clone())?;
+    let effective_caller = resolve_or_seed_plain_agent_caller(&daemon, repo_id, caller)?;
+    let caller = &effective_caller;
 
     if wot_vcs::main_tip(daemon.local_store().as_ref(), repo_id)
         .map_err(|e| CliError::from(wot_workstation::WorkstationError::from(e)))?

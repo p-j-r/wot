@@ -4,11 +4,13 @@ on:
   push:
     branches: [main]
     paths:
+      - 'README.md'
       - 'book.toml'
       - 'docs/**'
       - '.github/workflows/docs.yml'
   pull_request:
     paths:
+      - 'README.md'
       - 'book.toml'
       - 'docs/**'
       - '.github/workflows/docs.yml'

@@ -2,65 +2,6 @@
 TEST_DESCRIPTION='Diff (text, --path, multi-hunk, binary/mode), clean 3-way rebase via move --onto, origin-labelled conflict markers, .wot-conflict.* sidecars, resolve flags, and delete-vs-modify conflicts'
 . "$(dirname "$0")/test-lib.sh"
 
-start_ws_daemon() {
-  local ws_dir="$1"
-  local repo_id="$2"
-  local toml="$ws_dir/.wot-ws/workspace.toml"
-  python3 - "$toml" "$ws_dir" "$repo_id" <<\PYEOF || return 1
-import json, os, sys
-toml_path, ws_dir, repo_id = sys.argv[1:4]
-txt = open(toml_path, "r", encoding="utf-8").read()
-ws_id = [l.split('"')[1] for l in txt.splitlines() if l.startswith("ws_id")][0]
-open(toml_path, "w", encoding="utf-8").write(txt.replace('mode = "plain"', 'mode = "local_full"'))
-with open(os.path.join(ws_dir, ".wot-ws", "workspaces.json"), "w", encoding="utf-8") as f:
-    json.dump([{
-        "ws_id": ws_id,
-        "repo_id": repo_id,
-        "ws_root": ws_dir,
-        "sparse_paths": None,
-        "scratch_paths": [],
-        "main_seq": 1,
-    }], f)
-PYEOF
-  (
-    cd "$ws_dir" &&
-    WOT_LOCAL_STORE_DIR=".wot-ws/local_store" exec wot _daemon >/dev/null 2>&1 &
-    echo $! >"$ws_dir/.wot-ws/daemon.pid"
-  ) &&
-  DAEMON_PID="$(cat "$ws_dir/.wot-ws/daemon.pid")" &&
-  python3 - "$ws_dir/.wot-ws/daemon.cookie" <<\PYEOF
-import os, sys, time
-cookie = sys.argv[1]
-for _ in range(100):
-    if os.path.exists(cookie):
-        sys.exit(0)
-    time.sleep(0.05)
-sys.exit(1)
-PYEOF
-}
-
-stop_ws_daemon() {
-  if [ -n "${DAEMON_PID:-}" ]; then
-    kill -TERM "$DAEMON_PID" 2>/dev/null || kill "$DAEMON_PID" 2>/dev/null || true
-    python3 - "$DAEMON_PID" <<\PYEOF
-import os, signal, sys, time
-pid = int(sys.argv[1])
-for i in range(100):
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        sys.exit(0)
-    if i == 50:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            sys.exit(0)
-    time.sleep(0.05)
-PYEOF
-    DAEMON_PID=""
-  fi
-}
-
 test_expect_success PYTHON3 'wot diff covers text, multi-hunk, --path filter, binary NUL, exec mode, and --json' '
   wot open --plain diff_repo "$TRASH_DIRECTORY/work/ws" &&
   (

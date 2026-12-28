@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use ed25519_dalek::{Signature as Ed25519Signature, SigningKey, VerifyingKey};
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError, PeerIncompatible, ServerConfig, SignatureScheme};
@@ -32,9 +32,12 @@ use wot_cache_mount::cache::{EpochTomb, ObjectCache, PURGED_STUB, RegisteredWork
 use wot_cache_mount::cow::{AclMask, HostFs, MaterializeOptions, MountEntry, MountEntryKind, materialize_tree};
 use wot_cache_mount::mtime::{LedgerEvent, MtimeLedger};
 use wot_cache_mount::plain::{BaseEntry, ChangeKind, ScanOptions, scan_workspace_changes};
-use wot_cache_mount::quota::{DEFAULT_HARD_BYTES, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SOFT_BYTES, QuotaConfig, QuotaMonitor, QuotaReport};
+use wot_cache_mount::quota::{
+    DEFAULT_HARD_BYTES, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SOFT_BYTES, PollerHandle, QuotaConfig,
+    QuotaMonitor, QuotaReport, QuotaVerdict,
+};
 use wot_cache_mount::sccache_proxy::{
-    BuildContext, MemorySharedSccache, SccacheCounters, SccacheProxy, SccacheStats, SharedSccache,
+    BuildContext, SccacheCounters, SccacheProxy, SccacheStats, SharedSccache,
 };
 use wot_cache_mount::{CacheConfig, CacheMountError, WorkspaceMode, now_ns};
 use wot_model::{
@@ -43,11 +46,14 @@ use wot_model::{
 };
 use wot_proto::bao::{BaoStreamVerifier, encode_all_chunks, total_chunk_groups};
 use wot_proto::ops::{MachineHelloResp, MissedTomb};
+use wot_proto::tls::{
+    PinnedEd25519ServerCertVerifier, extract_ed25519_pubkey_from_cert,
+    verify_ed25519_tls13_signature,
+};
 use wot_proto::{
     BaoChunkPacket, Frame, FrameError, FrameLimits, MachineCapability, ObjectId, WireError,
     WireErrorCode, WireOp, WireReply, WireRequest, try_decode_frame,
 };
-use x509_parser::prelude::FromDer;
 
 pub mod sandbox;
 pub mod signer;
@@ -58,9 +64,6 @@ use crate::signer::{CapabilitySet, ResultSigner, SignerError, load_signing_key};
 
 /// Boxed `Send` future used by the object-safe [`BrainNodeClient`] trait.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// OID for Ed25519 (`1.3.101.112`) in X.509 SubjectPublicKeyInfo.
-const OID_ED25519: &str = "1.3.101.112";
 
 /// Errors returned by `wot_node`.
 #[derive(Debug, Error)]
@@ -153,6 +156,47 @@ pub struct NodeConfig {
     pub real_git_bin: PathBuf,
     #[serde(default)]
     pub workspaces_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+}
+
+/// Platform-aware default path for `node.toml`:
+/// - On Windows: `%PROGRAMDATA%\wot-node\node.toml` (falling back to `%APPDATA%\wot-node\node.toml`,
+///   then `C:\ProgramData\wot-node\node.toml`).
+/// - On Unix/macOS: `$XDG_CONFIG_HOME/wot-node/node.toml` when `XDG_CONFIG_HOME` is set and
+///   `/etc/wot-node/node.toml` is absent, otherwise `/etc/wot-node/node.toml`.
+#[must_use]
+pub fn default_node_config_path() -> PathBuf {
+    default_node_config_path_with(
+        cfg!(windows),
+        std::env::var_os("PROGRAMDATA").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        Path::new("/etc/wot-node/node.toml").exists(),
+    )
+}
+
+#[must_use]
+pub fn default_node_config_path_with(
+    is_windows: bool,
+    program_data: Option<PathBuf>,
+    app_data: Option<PathBuf>,
+    xdg_config_home: Option<PathBuf>,
+    etc_exists: bool,
+) -> PathBuf {
+    if is_windows {
+        let base = program_data
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| app_data.filter(|p| !p.as_os_str().is_empty()))
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        return base.join("wot-node").join("node.toml");
+    }
+    if !etc_exists
+        && let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty())
+    {
+        return xdg.join("wot-node").join("node.toml");
+    }
+    PathBuf::from("/etc/wot-node/node.toml")
 }
 
 const fn default_cache_max_bytes() -> u64 {
@@ -271,92 +315,6 @@ impl TlsIdentity {
     }
 }
 
-fn extract_ed25519_pubkey_from_cert(cert: &CertificateDer<'_>) -> Result<[u8; 32], TlsError> {
-    let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref())
-        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-    let spki = parsed.public_key();
-    if spki.algorithm.algorithm.to_id_string() != OID_ED25519 {
-        return Err(TlsError::InvalidCertificate(CertificateError::BadEncoding));
-    }
-    let bytes: [u8; 32] = spki
-        .subject_public_key
-        .data
-        .as_ref()
-        .try_into()
-        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-    Ok(bytes)
-}
-
-fn verify_ed25519_tls13(
-    message: &[u8],
-    cert: &CertificateDer<'_>,
-    dss: &DigitallySignedStruct,
-) -> Result<HandshakeSignatureValid, TlsError> {
-    if dss.scheme != SignatureScheme::ED25519 {
-        return Err(TlsError::InvalidCertificate(CertificateError::BadSignature));
-    }
-    let pk = extract_ed25519_pubkey_from_cert(cert)?;
-    let vk = VerifyingKey::from_bytes(&pk)
-        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadEncoding))?;
-    let sig_bytes: [u8; 64] = dss
-        .signature()
-        .try_into()
-        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
-    let sig = Ed25519Signature::from_bytes(&sig_bytes);
-    vk.verify_strict(message, &sig)
-        .map_err(|_| TlsError::InvalidCertificate(CertificateError::BadSignature))?;
-    Ok(HandshakeSignatureValid::assertion())
-}
-
-/// Verifies the server certificate by exact `brain_ed25519_pubkey` pinning (no CA bundle needed).
-#[derive(Debug)]
-struct PinnedBrainCertVerifier {
-    expected_pubkey: [u8; 32],
-}
-
-impl ServerCertVerifier for PinnedBrainCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let actual = extract_ed25519_pubkey_from_cert(end_entity)?;
-        if actual != self.expected_pubkey {
-            return Err(TlsError::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_ed25519_tls13(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
-    }
-}
-
 /// Verifies client machine certificates by pinned device Ed25519 pubkey.
 #[derive(Debug)]
 struct MachineClientCertVerifier {
@@ -383,7 +341,7 @@ impl ClientCertVerifier for MachineClientCertVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, TlsError> {
-        let actual = extract_ed25519_pubkey_from_cert(end_entity)?;
+        let actual = extract_ed25519_pubkey_from_cert(end_entity.as_ref())?;
         if !self.allowed_pubkeys.contains(&actual) {
             return Err(TlsError::InvalidCertificate(
                 CertificateError::ApplicationVerificationFailure,
@@ -407,7 +365,7 @@ impl ClientCertVerifier for MachineClientCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        verify_ed25519_tls13(message, cert, dss)
+        verify_ed25519_tls13_signature(message, cert.as_ref(), dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -429,15 +387,13 @@ pub fn build_mtls_client_config(
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| NodeError::Tls(e.to_string()))?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedBrainCertVerifier {
-            expected_pubkey: brain_pubkey,
-        }))
+        .with_custom_certificate_verifier(PinnedEd25519ServerCertVerifier::arc(brain_pubkey))
         .with_client_auth_cert(
             vec![ident.cert_der],
             PrivateKeyDer::Pkcs8(ident.key_der),
         )
         .map_err(|e| NodeError::Tls(e.to_string()))?;
-    cfg.alpn_protocols = vec![b"wot-node-v1".to_vec()];
+    cfg.alpn_protocols = vec![b"wot-v1".to_vec()];
     Ok(cfg)
 }
 
@@ -460,7 +416,7 @@ pub fn build_mtls_server_config(
         .with_client_cert_verifier(verifier)
         .with_single_cert(vec![ident.cert_der], PrivateKeyDer::Pkcs8(ident.key_der))
         .map_err(|e| NodeError::Tls(e.to_string()))?;
-    cfg.alpn_protocols = vec![b"wot-node-v1".to_vec()];
+    cfg.alpn_protocols = vec![b"wot-v1".to_vec()];
     Ok(cfg)
 }
 
@@ -528,6 +484,113 @@ pub trait BrainNodeClient: Send + Sync {
         key_hex: &str,
         input_root: ObjectId,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, NodeError>>;
+
+    /// `sccache_put` into the brain's shared `main` cache under `acl_domain_hash`.
+    fn sccache_put(
+        &self,
+        key_hex: &str,
+        acl_domain_hash: ObjectId,
+        bytes: &[u8],
+    ) -> BoxFuture<'_, Result<(), NodeError>> {
+        let _ = (key_hex, acl_domain_hash, bytes);
+        Box::pin(async {
+            Err(NodeError::Wire {
+                code: WireErrorCode::NotFound,
+                message: "sccache_put not implemented by BrainNodeClient".into(),
+            })
+        })
+    }
+}
+
+fn validate_sccache_key_hex(key_hex: &str) -> Result<(), NodeError> {
+    if !(8..=128).contains(&key_hex.len()) || !key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(NodeError::Wire {
+            code: WireErrorCode::PathInvalid,
+            message: "invalid sccache `key_hex` (expected 8..=128 ASCII hex digits)".into(),
+        });
+    }
+    Ok(())
+}
+
+/// [`SharedSccache`] adapter backed by a [`BrainNodeClient`] (`sccache_get` / `sccache_put`).
+pub struct BrainSharedSccache {
+    brain: Arc<dyn BrainNodeClient>,
+}
+
+impl std::fmt::Debug for BrainSharedSccache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BrainSharedSccache").finish_non_exhaustive()
+    }
+}
+
+impl BrainSharedSccache {
+    #[must_use]
+    pub fn new(brain: Arc<dyn BrainNodeClient>) -> Self {
+        Self { brain }
+    }
+}
+
+impl SharedSccache for BrainSharedSccache {
+    fn get(&self, acl_domain_hash: &ObjectId, key_hex: &str) -> Option<Vec<u8>> {
+        if validate_sccache_key_hex(key_hex).is_err() {
+            return None;
+        }
+        let brain = Arc::clone(&self.brain);
+        let acl = *acl_domain_hash;
+        let key = key_hex.to_owned();
+        if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            return tokio::task::block_in_place(|| handle.block_on(brain.sccache_get(&key, acl)))
+                .ok()
+                .flatten();
+        }
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .and_then(|rt| rt.block_on(brain.sccache_get(&key, acl)).ok())
+                    .flatten()
+            })
+            .join()
+            .ok()
+            .flatten()
+        })
+    }
+
+    fn put(
+        &self,
+        acl_domain_hash: &ObjectId,
+        key_hex: &str,
+        bytes: &[u8],
+    ) -> wot_cache_mount::Result<()> {
+        validate_sccache_key_hex(key_hex)
+            .map_err(|e| CacheMountError::Io(std::io::Error::other(e.to_string())))?;
+        let brain = Arc::clone(&self.brain);
+        let acl = *acl_domain_hash;
+        let key = key_hex.to_owned();
+        let data = bytes.to_vec();
+        let res = if let Ok(handle) = tokio::runtime::Handle::try_current()
+            && handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+        {
+            tokio::task::block_in_place(|| handle.block_on(brain.sccache_put(&key, acl, &data)))
+        } else {
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(NodeError::Io)?;
+                    rt.block_on(brain.sccache_put(&key, acl, &data))
+                })
+                .join()
+                .map_err(|_| NodeError::BrainUnreachable("sccache_put worker panicked".into()))?
+            })
+        };
+        res.map_err(|e| CacheMountError::Io(std::io::Error::other(e.to_string())))
+    }
 }
 
 /// Real mTLS 1.3 client connecting to `brain_addr` over `tokio-rustls`.
@@ -585,10 +648,18 @@ impl MtlsBrainClient {
         &self,
         op: WireOp,
     ) -> Result<(WireReply<serde_json::Value>, Vec<u8>), NodeError> {
+        self.call_single_with_payload(op, Vec::new()).await
+    }
+
+    async fn call_single_with_payload(
+        &self,
+        op: WireOp,
+        payload: Vec<u8>,
+    ) -> Result<(WireReply<serde_json::Value>, Vec<u8>), NodeError> {
         let mut stream = self.connect().await?;
         let req_id = next_unique_id("req");
         let req = WireRequest::new(&req_id, None, op);
-        let frame = Frame::from_header(&req, Vec::new(), self.limits)?;
+        let frame = Frame::from_header(&req, payload, self.limits)?;
         write_async_frame(&mut stream, &frame, self.limits).await?;
         let mut buf = Vec::new();
         let resp_frame = read_async_frame(&mut stream, &mut buf, self.limits)
@@ -745,6 +816,7 @@ impl BrainNodeClient for MtlsBrainClient {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, NodeError>> {
         let key_hex = key_hex.to_owned();
         Box::pin(async move {
+            validate_sccache_key_hex(&key_hex)?;
             let (reply, raw) = self
                 .call_single(WireOp::SccacheGet {
                     key_hex,
@@ -759,6 +831,33 @@ impl BrainNodeClient for MtlsBrainClient {
             if hit { Ok(Some(raw)) } else { Ok(None) }
         })
     }
+
+    fn sccache_put(
+        &self,
+        key_hex: &str,
+        acl_domain_hash: ObjectId,
+        bytes: &[u8],
+    ) -> BoxFuture<'_, Result<(), NodeError>> {
+        let key_hex = key_hex.to_owned();
+        let payload = bytes.to_vec();
+        Box::pin(async move {
+            validate_sccache_key_hex(&key_hex)?;
+            let _ = self
+                .call_single_with_payload(
+                    WireOp::SccachePut {
+                        key_hex,
+                        input_root: None,
+                        acl_domain_hash: Some(acl_domain_hash),
+                        repo: None,
+                        input_root_prefix: None,
+                        data_b64: None,
+                    },
+                    payload,
+                )
+                .await?;
+            Ok(())
+        })
+    }
 }
 
 /// In-process / loopback brain state shared by both [`InProcessBrainClient`] and
@@ -769,6 +868,7 @@ pub struct LoopbackBrain {
     purged: Mutex<Vec<MissedTomb>>,
     purge_epoch: Mutex<u64>,
     sccache: Mutex<HashMap<String, Vec<u8>>>,
+    sccache_by_domain: Mutex<HashMap<(ObjectId, String), Vec<u8>>>,
 }
 
 impl LoopbackBrain {
@@ -893,16 +993,44 @@ impl BrainNodeClient for InProcessBrainClient {
     fn sccache_get(
         &self,
         key_hex: &str,
-        _input_root: ObjectId,
+        input_root: ObjectId,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, NodeError>> {
+        if let Err(e) = validate_sccache_key_hex(key_hex) {
+            return Box::pin(async move { Err(e) });
+        }
         let hit = self
             .brain
-            .sccache
+            .sccache_by_domain
             .lock()
-            .expect("sccache lock")
-            .get(key_hex)
-            .cloned();
+            .expect("sccache domain lock")
+            .get(&(input_root, key_hex.to_owned()))
+            .cloned()
+            .or_else(|| {
+                self.brain
+                    .sccache
+                    .lock()
+                    .expect("sccache lock")
+                    .get(key_hex)
+                    .cloned()
+            });
         Box::pin(async move { Ok(hit) })
+    }
+
+    fn sccache_put(
+        &self,
+        key_hex: &str,
+        acl_domain_hash: ObjectId,
+        bytes: &[u8],
+    ) -> BoxFuture<'_, Result<(), NodeError>> {
+        if let Err(e) = validate_sccache_key_hex(key_hex) {
+            return Box::pin(async move { Err(e) });
+        }
+        self.brain
+            .sccache_by_domain
+            .lock()
+            .expect("sccache domain lock")
+            .insert((acl_domain_hash, key_hex.to_owned()), bytes.to_vec());
+        Box::pin(async move { Ok(()) })
     }
 }
 
@@ -998,13 +1126,86 @@ pub async fn spawn_mtls_loopback_brain(
                                         }
                                     }
                                 }
-                                WireOp::SccacheGet { key_hex, .. } => {
-                                    let hit = br.sccache.lock().expect("sc lock").get(&key_hex).cloned();
+                                WireOp::SccacheGet { key_hex, input_root } => {
+                                    if let Err(e) = validate_sccache_key_hex(&key_hex) {
+                                        let reply: WireReply<serde_json::Value> =
+                                            WireReply::err_code(&req.req_id, e.wire_code(), e.to_string());
+                                        if let Ok(f) = Frame::from_header(&reply, Vec::new(), limits) {
+                                            let _ = write_async_frame(&mut tls, &f, limits).await;
+                                        }
+                                        continue;
+                                    }
+                                    let hit = br
+                                        .sccache_by_domain
+                                        .lock()
+                                        .expect("sc domain lock")
+                                        .get(&(input_root, key_hex.clone()))
+                                        .cloned()
+                                        .or_else(|| {
+                                            br.sccache.lock().expect("sc lock").get(&key_hex).cloned()
+                                        });
                                     let (reply, raw) = match hit {
                                         Some(b) => (WireReply::ok(&req.req_id, serde_json::json!({"hit": true})), b),
                                         None => (WireReply::ok(&req.req_id, serde_json::json!({"hit": false})), Vec::new()),
                                     };
                                     if let Ok(f) = Frame::from_header(&reply, raw, limits) {
+                                        let _ = write_async_frame(&mut tls, &f, limits).await;
+                                    }
+                                }
+                                WireOp::SccachePut {
+                                    key_hex,
+                                    input_root,
+                                    acl_domain_hash,
+                                    data_b64,
+                                    ..
+                                } => {
+                                    if let Err(e) = validate_sccache_key_hex(&key_hex) {
+                                        let reply: WireReply<serde_json::Value> =
+                                            WireReply::err_code(&req.req_id, e.wire_code(), e.to_string());
+                                        if let Ok(f) = Frame::from_header(&reply, Vec::new(), limits) {
+                                            let _ = write_async_frame(&mut tls, &f, limits).await;
+                                        }
+                                        continue;
+                                    }
+                                    let domain = acl_domain_hash
+                                        .or(input_root)
+                                        .unwrap_or(ObjectId::ZERO);
+                                    let bytes = if !frame.raw_payload.is_empty() {
+                                        frame.raw_payload.clone()
+                                    } else if let Some(b64_str) = data_b64 {
+                                        use base64::Engine as _;
+                                        match base64::engine::general_purpose::STANDARD.decode(b64_str.as_bytes()) {
+                                            Ok(b) => b,
+                                            Err(e) => {
+                                                let reply: WireReply<serde_json::Value> =
+                                                    WireReply::err_code(
+                                                        &req.req_id,
+                                                        WireErrorCode::PathInvalid,
+                                                        format!("invalid data_b64: {e}"),
+                                                    );
+                                                if let Ok(f) = Frame::from_header(&reply, Vec::new(), limits) {
+                                                    let _ = write_async_frame(&mut tls, &f, limits).await;
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let len = bytes.len();
+                                    br.sccache_by_domain
+                                        .lock()
+                                        .expect("sc domain lock")
+                                        .insert((domain, key_hex), bytes);
+                                    let reply = WireReply::ok(
+                                        &req.req_id,
+                                        serde_json::json!({
+                                            "stored": true,
+                                            "bytes": len,
+                                            "acl_domain_hash": domain,
+                                        }),
+                                    );
+                                    if let Ok(f) = Frame::from_header(&reply, Vec::new(), limits) {
                                         let _ = write_async_frame(&mut tls, &f, limits).await;
                                     }
                                 }
@@ -1132,6 +1333,7 @@ pub struct WsOpenParams {
     pub change_label: String,
     pub base_label: String,
     pub scratch_paths: Vec<String>,
+    pub pgid: Option<i32>,
 }
 
 impl Default for WsOpenParams {
@@ -1145,7 +1347,8 @@ impl Default for WsOpenParams {
             mode: WorkspaceMode::AgentManaged,
             change_label: "kmqw".to_owned(),
             base_label: "main@1".to_owned(),
-            scratch_paths: vec!["target/".into(), "node_modules/".into(), ".venv/".into(), "dist/".into()],
+            scratch_paths: wot_derived::owners::default_scratch_paths(),
+            pgid: None,
         }
     }
 }
@@ -1200,6 +1403,7 @@ pub struct WotNode {
     signer: Option<ResultSigner>,
     cache: Arc<ObjectCache>,
     quota: Arc<QuotaMonitor>,
+    quota_reports: Arc<RwLock<HashMap<String, QuotaReport>>>,
     brain: Arc<dyn BrainNodeClient>,
     shared_sccache: Arc<dyn SharedSccache>,
     sccache_counters: Arc<SccacheCounters>,
@@ -1258,8 +1462,70 @@ impl WotNode {
             poll_interval: Duration::from_millis(cfg.quota_poll_ms),
             ..QuotaConfig::default()
         }));
-        let protected = ProtectedPathMatcher::new::<[&str; 0], &str>([])
+        let protected = ProtectedPathMatcher::new(&cfg.protected_paths)
             .map_err(|e| NodeError::Config(e.to_string()))?;
+
+        let meta_dir = ws_base.join("meta");
+        let mut loaded_workspaces = HashMap::new();
+        for dir_entry in fs::read_dir(&meta_dir)? {
+            let dir_entry = dir_entry?;
+            let meta_path = dir_entry.path();
+            let Some(file_name) = meta_path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !file_name.ends_with(".json") || file_name.ends_with(".json.tmp") {
+                continue;
+            }
+            let raw = fs::read(&meta_path)?;
+            let persisted: PersistedWsState = serde_json::from_slice(&raw).map_err(|e| {
+                NodeError::Config(format!(
+                    "failed to reload workspace metadata {}: {e}",
+                    meta_path.display()
+                ))
+            })?;
+            validate_ws_id(&persisted.ws_id)?;
+            let ws_id = persisted.ws_id.clone();
+            let root = ws_base.join(&ws_id).join("work");
+            let scratch_dir = ws_base.join(&ws_id).join("scratch");
+            let base_scan_entries =
+                build_base_entries(&persisted.current_entries, &persisted.mtime_ledger);
+            let scan_opts = ScanOptions {
+                scratch_paths: persisted.scratch_paths.clone(),
+                unmounted_prefixes: persisted.unmounted_prefixes.clone(),
+                force_rehash: false,
+            };
+            if persisted.state == WsState::Awake {
+                fs::create_dir_all(&root)?;
+                fs::create_dir_all(&scratch_dir)?;
+                let manifest: BTreeMap<String, ObjectId> = persisted
+                    .current_entries
+                    .iter()
+                    .filter_map(|(p, st)| match st {
+                        MaterializedState::File { blob, .. } => Some((p.clone(), *blob)),
+                        MaterializedState::Symlink { .. } => None,
+                    })
+                    .collect();
+                cache.register_workspace(RegisteredWorkspace {
+                    ws_id: ws_id.clone(),
+                    kind: WorkspaceKind::Checkout,
+                    root: root.clone(),
+                    manifest,
+                })?;
+                quota.register(&ws_id, persisted.mode, &root, Some(scratch_dir.clone()));
+            }
+            let rt = WsRuntime {
+                root,
+                scratch_dir,
+                meta_path,
+                persisted,
+                base_scan_entries,
+                scan_opts,
+            };
+            loaded_workspaces.insert(ws_id, Arc::new(Mutex::new(rt)));
+        }
+
+        let shared_sccache: Arc<dyn SharedSccache> =
+            Arc::new(BrainSharedSccache::new(Arc::clone(&brain)));
 
         Ok(Self {
             cfg,
@@ -1268,12 +1534,65 @@ impl WotNode {
             signer,
             cache,
             quota,
+            quota_reports: Arc::default(),
             brain,
-            shared_sccache: Arc::new(MemorySharedSccache::new()),
+            shared_sccache,
             sccache_counters: Arc::default(),
             brain_purge_epoch: Mutex::new(0),
-            workspaces: RwLock::new(HashMap::new()),
+            workspaces: RwLock::new(loaded_workspaces),
             protected,
+        })
+    }
+
+    /// Access the shared `sccache` backend.
+    #[must_use]
+    pub fn shared_sccache(&self) -> &Arc<dyn SharedSccache> {
+        &self.shared_sccache
+    }
+
+    /// Attach an OS process group (`pgid`) to `ws_id` so hard-quota enforcement terminates
+    /// runaway jobs via `killpg`.
+    pub fn attach_workspace_pgid(&self, ws_id: &str, pgid: i32) -> Result<(), NodeError> {
+        let _ = self.get_ws(ws_id)?;
+        self.quota.attach_process_group(ws_id, pgid);
+        Ok(())
+    }
+
+    /// Latest quota poller report observed for `ws_id`, if any.
+    #[must_use]
+    pub fn last_quota_report(&self, ws_id: &str) -> Option<QuotaReport> {
+        self.quota_reports
+            .read()
+            .expect("quota reports lock")
+            .get(ws_id)
+            .cloned()
+    }
+
+    /// Spawn the background workspace quota poller recording reports and emitting structured
+    /// stderr diagnostics on soft/hard quota breaches.
+    #[must_use]
+    pub fn spawn_quota_poller(&self) -> PollerHandle {
+        let reports = Arc::clone(&self.quota_reports);
+        self.quota.spawn_poller(move |rep| {
+            match &rep.verdict {
+                QuotaVerdict::Ok => {}
+                QuotaVerdict::SoftExceeded => {
+                    eprintln!(
+                        "wot-node: workspace {} exceeded soft quota (used={} bytes, overlay={}, scratch={})",
+                        rep.ws_id, rep.used_bytes, rep.overlay_bytes, rep.scratch_bytes
+                    );
+                }
+                QuotaVerdict::HardExceeded(actions) => {
+                    eprintln!(
+                        "wot-node: workspace {} exceeded hard quota (used={} bytes, actions={actions:?})",
+                        rep.ws_id, rep.used_bytes
+                    );
+                }
+            }
+            reports
+                .write()
+                .expect("quota reports lock")
+                .insert(rep.ws_id.clone(), rep.clone());
         })
     }
 
@@ -1568,6 +1887,9 @@ impl WotNode {
         })?;
         self.quota
             .register(&ws_id, params.mode, &root, Some(scratch_dir.clone()));
+        if let Some(pgid) = params.pgid {
+            self.quota.attach_process_group(&ws_id, pgid);
+        }
 
         let unmounted_prefixes = rep.opaque_subtrees.clone();
         let scan_opts = ScanOptions {
@@ -2792,7 +3114,8 @@ struct MergedText {
     has_conflict: bool,
 }
 
-/// Simple deterministic line-level 3-way merge producing jj-style origin-labeled markers (§8.1).
+/// Hunk-level deterministic 3-way text merge backed by [`wot_merge::three_way_merge_text`],
+/// producing jj-style origin-labeled markers (§8.1) only around conflicting hunks.
 fn three_way_text_merge(
     base: &str,
     mine: &str,
@@ -2801,76 +3124,48 @@ fn three_way_text_merge(
     base_label: &str,
     inc_label: &str,
 ) -> MergedText {
-    if mine == incoming {
-        return MergedText {
-            text: mine.to_owned(),
+    match wot_merge::three_way_merge_text(base.as_bytes(), mine.as_bytes(), incoming.as_bytes()) {
+        wot_merge::TextMergeOutcome::Clean(bytes) => MergedText {
+            text: String::from_utf8_lossy(&bytes).into_owned(),
             has_conflict: false,
-        };
-    }
-    if mine == base {
-        return MergedText {
-            text: incoming.to_owned(),
-            has_conflict: false,
-        };
-    }
-    if incoming == base {
-        return MergedText {
-            text: mine.to_owned(),
-            has_conflict: false,
-        };
-    }
-
-    let b_lines: Vec<&str> = base.lines().collect();
-    let m_lines: Vec<&str> = mine.lines().collect();
-    let t_lines: Vec<&str> = incoming.lines().collect();
-
-    // Find common prefix and common suffix across all three versions; emit clean lines outside
-    // the conflicted span and jj-style markers for the divergent middle span.
-    let min_len = b_lines.len().min(m_lines.len()).min(t_lines.len());
-    let mut prefix = 0;
-    while prefix < min_len
-        && b_lines[prefix] == m_lines[prefix]
-        && b_lines[prefix] == t_lines[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0;
-    while suffix + prefix < min_len
-        && b_lines[b_lines.len() - 1 - suffix] == m_lines[m_lines.len() - 1 - suffix]
-        && b_lines[b_lines.len() - 1 - suffix] == t_lines[t_lines.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-
-    let mut out = String::new();
-    for line in &b_lines[..prefix] {
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push_str(&format!("<<<<<<< {mine_label}\n"));
-    for line in &m_lines[prefix..m_lines.len() - suffix] {
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push_str(&format!("||||||| {base_label}\n"));
-    for line in &b_lines[prefix..b_lines.len() - suffix] {
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push_str("=======\n");
-    for line in &t_lines[prefix..t_lines.len() - suffix] {
-        out.push_str(line);
-        out.push('\n');
-    }
-    out.push_str(&format!(">>>>>>> {inc_label}\n"));
-    for line in &b_lines[b_lines.len() - suffix..] {
-        out.push_str(line);
-        out.push('\n');
-    }
-
-    MergedText {
-        text: out,
-        has_conflict: true,
+        },
+        wot_merge::TextMergeOutcome::Conflicted { hunks } => {
+            let push_chunk_lines = |out: &mut String, bytes: &[u8]| {
+                if bytes.is_empty() {
+                    return;
+                }
+                let s = String::from_utf8_lossy(bytes);
+                out.push_str(&s);
+                if !s.ends_with('\n') {
+                    out.push('\n');
+                }
+            };
+            let mut out = String::new();
+            for hunk in hunks {
+                match hunk {
+                    wot_merge::MergeHunk::Clean(bytes) => {
+                        out.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    wot_merge::MergeHunk::Conflict {
+                        base: b_bytes,
+                        rebased: m_bytes,
+                        onto: inc_bytes,
+                    } => {
+                        out.push_str(&format!("<<<<<<< {mine_label}\n"));
+                        push_chunk_lines(&mut out, &m_bytes);
+                        out.push_str(&format!("||||||| {base_label}\n"));
+                        push_chunk_lines(&mut out, &b_bytes);
+                        out.push_str("=======\n");
+                        push_chunk_lines(&mut out, &inc_bytes);
+                        out.push_str(&format!(">>>>>>> {inc_label}\n"));
+                    }
+                }
+            }
+            MergedText {
+                text: out,
+                has_conflict: true,
+            }
+        }
     }
 }
 

@@ -1531,6 +1531,25 @@ fn purge_code_graph_and_scip_for_blobs_leaves_zero_residuals_in_derived() {
         documentation: BTreeMap::new(),
     }]);
     ingest_scip_ext_for_rev(&store, repo, &rev_id, &scip_proto).unwrap();
+    // Verify `.scip` ingestion and `load_or_build_scip_index` wrote ZERO legacy `kind = 6` rows!
+    assert!(
+        store
+            .kv_prefix_scan(
+                KvPartition::Derived,
+                &wot_derived::derived_key(repo, DERIVED_KIND_SCIP, &[]),
+            )
+            .unwrap()
+            .is_empty(),
+        "symbol indexing and .scip ingestion must not dual-write into legacy kind = 6"
+    );
+    // Seed a pre-existing legacy on-disk `kind = 6` row to verify legacy `kind = 6` purge scrubbing remains active!
+    store
+        .kv_put(
+            KvPartition::Derived,
+            &wot_derived::scip_index_key(repo, &rev_id),
+            secret_ident.as_bytes(),
+        )
+        .unwrap();
 
     let secret_blob = find_blob_id_in_tree(&store, &tree_id, secret_path);
     let keep_blob = find_blob_id_in_tree(&store, &tree_id, keep_path);

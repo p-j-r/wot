@@ -495,7 +495,8 @@ t_impact_live_radar_fusion_dedup_and_acl_grant_filtering(Config) ->
         rw => []
     }, 600),
 
-    %% Populate live `wot_radar` workspace activity:
+    %% Populate live `wot_radar` workspace activity (with explicit `radar_mock_enabled = true`):
+    ok = application:set_env(wot_api, radar_mock_enabled, true),
     %% 1. `ws_expanded_app` edits `crates/public/app/handler.rs` (NOT the initial requested
     %%    `crates/public/app/core.rs`, but an expanded caller path in `impact` `nodes`!).
     ok = wot_radar:update_workspace(<<"ws_expanded_app">>, Repo, [
@@ -903,6 +904,19 @@ stop_all_wot_apps() ->
             end
         end,
         [wot_events, wot_api_srv, wot_auth, wot_audit]
+    ),
+    lists:foreach(
+        fun(Name) ->
+            case whereis(Name) of
+                Pid when is_pid(Pid) ->
+                    try gen_server:stop(Pid, normal, 5000)
+                    catch _:_ -> ok
+                    end;
+                undefined ->
+                    ok
+            end
+        end,
+        [wot_place, wot_radar, wot_gc, wot_land, wot_derive, wot_engine_port]
     ),
     ok.
 

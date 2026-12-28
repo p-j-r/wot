@@ -11,8 +11,9 @@ pub mod trigram;
 
 pub use delta::{
     CandidateBlobSource, DeltaUpsert, OverlayDelta, OverlayFileState, PersistedTrigramDelta,
-    build_landing_delta, delta_key, diff_trees_for_search, index_main_landing,
-    merge_deltas_and_overlay, read_persisted_deltas_range, stage_landing_trigram_step,
+    build_landing_delta, build_landing_delta_from_diff, delta_key, diff_trees_for_search,
+    index_main_landing, index_main_seq, merge_deltas_and_overlay, read_persisted_deltas_range,
+    stage_landing_trigram_step, stage_landing_trigram_with_diff,
 };
 pub use query::{
     AclEvaluator, AclPathRule, AclRules, DEFAULT_SEARCH_DEADLINE, MAX_LINE_TEXT_BYTES,
@@ -23,10 +24,12 @@ pub use query::{
 };
 pub use trigram::{
     CHECKPOINT_INTERVAL, CheckpointDoc, CheckpointMeta, DERIVED_KIND_TRIGRAM,
-    MAX_INDEXABLE_BLOB_BYTES, SUBKEY_CHECKPOINT_META, SUBKEY_DELTA_PREFIX, SUBKEY_DOCTABLE_PREFIX,
-    SUBKEY_POSTINGS_PREFIX, SearchError, TrigramQuery, as_indexable_utf8, build_derived_key,
+    MAX_INDEXABLE_BLOB_BYTES, MAX_RETAINED_CHECKPOINTS, SUBKEY_CHECKPOINT_HISTORY_PREFIX,
+    SUBKEY_CHECKPOINT_META, SUBKEY_DELTA_PREFIX, SUBKEY_DOCTABLE_PREFIX, SUBKEY_POSTINGS_PREFIX,
+    SearchError, TrigramQuery, as_indexable_utf8, build_derived_key, checkpoint_history_key,
     collect_tree_file_blobs, decode_posting_list, doc_table_key, encode_posting_list,
     extract_trigram_query, extract_trigrams, load_searchable_blob, pack_trigrams, posting_key,
     purge_trigram_blob, read_all_checkpoint_docs, read_checkpoint_doc, read_checkpoint_meta,
-    read_posting_list, stage_checkpoint, trigram_key, unpack_trigrams, write_checkpoint,
+    read_posting_list, read_retained_checkpoint_history, stage_checkpoint, trigram_key,
+    unpack_trigrams, write_checkpoint,
 };

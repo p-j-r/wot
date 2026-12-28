@@ -15,6 +15,9 @@ pub const MAX_INDEXABLE_BLOB_BYTES: usize = 1_048_576;
 /// Default landing interval between full trigram checkpoints (`main@C` every 100 landings, §22.2 item 7).
 pub const CHECKPOINT_INTERVAL: u64 = 100;
 
+/// Maximum number of full trigram checkpoints retained per repository (`4`).
+pub const MAX_RETAINED_CHECKPOINTS: usize = 4;
+
 /// `KvPartition::Derived` kind discriminant for trigram search (`3`, §20.1).
 pub const DERIVED_KIND_TRIGRAM: u8 = 3;
 
@@ -29,6 +32,9 @@ pub const SUBKEY_DOCTABLE_PREFIX: u8 = 0x02;
 
 /// Subkey prefix `0x03 | main_seq_u64` for incremental `main@C+1..tip` deltas.
 pub const SUBKEY_DELTA_PREFIX: u8 = 0x03;
+
+/// Subkey prefix `0x04 | checkpoint_seq_u64` for retained checkpoint history metadata (capped at [`MAX_RETAINED_CHECKPOINTS`]).
+pub const SUBKEY_CHECKPOINT_HISTORY_PREFIX: u8 = 0x04;
 
 /// Errors returned by trigram indexing and code search operations.
 #[derive(Debug, Error)]
@@ -413,8 +419,34 @@ pub fn read_all_checkpoint_docs(
     Ok(docs)
 }
 
+/// Build the `0x04 | checkpoint_seq_u64_be(8)` checkpoint history key under `KvPartition::Derived` (`kind = 3`).
+#[must_use]
+pub fn checkpoint_history_key(repo: &str, checkpoint_seq: u64) -> Vec<u8> {
+    let mut sub = [0u8; 9];
+    sub[0] = SUBKEY_CHECKPOINT_HISTORY_PREFIX;
+    sub[1..].copy_from_slice(&checkpoint_seq.to_be_bytes());
+    trigram_key(repo, &sub)
+}
+
+/// Read all retained checkpoint metadata rows (`0x04 | checkpoint_seq_u64`) for `repo` in ascending sequence order.
+pub fn read_retained_checkpoint_history(
+    store: &dyn StoreBackend,
+    repo: &str,
+) -> Result<Vec<CheckpointMeta>, SearchError> {
+    let prefix = trigram_key(repo, &[SUBKEY_CHECKPOINT_HISTORY_PREFIX]);
+    let mut out = Vec::new();
+    for (k, v) in store.kv_prefix_scan(KvPartition::Derived, &prefix)? {
+        if k.len() == prefix.len() + 8 {
+            out.push(CheckpointMeta::from_cbor_bytes(&v)?);
+        }
+    }
+    out.sort_by_key(|m| m.checkpoint_seq);
+    Ok(out)
+}
+
 /// Stage a full `main@C` trigram checkpoint into `batch`, deleting old postings, doc entries,
-/// and deltas with `main_seq <= checkpoint_seq`.
+/// deltas with `main_seq <= checkpoint_seq` (both persisted and earlier in `batch`), and pruning
+/// checkpoint history (`0x04|*`) to at most [`MAX_RETAINED_CHECKPOINTS`].
 pub fn stage_checkpoint(
     store: &dyn StoreBackend,
     batch: &mut WriteBatch,
@@ -423,16 +455,43 @@ pub fn stage_checkpoint(
     checkpoint_rev: ObjectId,
     tree_id: &ObjectId,
 ) -> Result<CheckpointMeta, SearchError> {
-    // Remove previous checkpoint postings (0x01|*) and doc table (0x02|*), plus deltas <= checkpoint_seq (0x03|*).
+    let meta_key = trigram_key(repo, &[SUBKEY_CHECKPOINT_META]);
     let postings_prefix = trigram_key(repo, &[SUBKEY_POSTINGS_PREFIX]);
+    let docs_prefix = trigram_key(repo, &[SUBKEY_DOCTABLE_PREFIX]);
+    let deltas_prefix = trigram_key(repo, &[SUBKEY_DELTA_PREFIX]);
+    let history_prefix = trigram_key(repo, &[SUBKEY_CHECKPOINT_HISTORY_PREFIX]);
+
+    // Drop any earlier trigram puts (`0x00`, `0x01|*`, `0x02|*`, or `0x03|s` with `s <= checkpoint_seq`)
+    // already staged in this same `WriteBatch` (e.g. during multi-step `derive_step`).
+    batch.ops.retain(|op| match op {
+        wot_store::BatchOp::Put {
+            partition: KvPartition::Derived,
+            key,
+            ..
+        } => {
+            if *key == meta_key
+                || key.starts_with(&postings_prefix)
+                || key.starts_with(&docs_prefix)
+            {
+                return false;
+            }
+            if key.starts_with(&deltas_prefix) && key.len() == deltas_prefix.len() + 8 {
+                let s =
+                    u64::from_be_bytes(key[deltas_prefix.len()..].try_into().expect("8-byte seq"));
+                return s > checkpoint_seq;
+            }
+            true
+        }
+        _ => true,
+    });
+
+    // Remove previous persisted checkpoint postings (0x01|*) and doc table (0x02|*), plus deltas <= checkpoint_seq (0x03|*).
     for (k, _) in store.kv_prefix_scan(KvPartition::Derived, &postings_prefix)? {
         batch.delete(KvPartition::Derived, k);
     }
-    let docs_prefix = trigram_key(repo, &[SUBKEY_DOCTABLE_PREFIX]);
     for (k, _) in store.kv_prefix_scan(KvPartition::Derived, &docs_prefix)? {
         batch.delete(KvPartition::Derived, k);
     }
-    let deltas_prefix = trigram_key(repo, &[SUBKEY_DELTA_PREFIX]);
     for (k, _) in store.kv_prefix_scan(KvPartition::Derived, &deltas_prefix)? {
         if k.len() == deltas_prefix.len() + 8 {
             let seq_bytes: [u8; 8] = k[deltas_prefix.len()..].try_into().expect("8-byte seq");
@@ -482,11 +541,66 @@ pub fn stage_checkpoint(
         checkpoint_rev,
         doc_count: doc_id,
     };
+    let meta_bytes = meta.to_cbor_bytes()?;
+    batch.put(KvPartition::Derived, meta_key, meta_bytes.clone());
     batch.put(
         KvPartition::Derived,
-        trigram_key(repo, &[SUBKEY_CHECKPOINT_META]),
-        meta.to_cbor_bytes()?,
+        checkpoint_history_key(repo, checkpoint_seq),
+        meta_bytes,
     );
+
+    // Prune retained checkpoint history (`0x04|*`) across persisted rows + in-batch ops to `MAX_RETAINED_CHECKPOINTS`.
+    let mut retained_seqs = BTreeSet::new();
+    for (k, _) in store.kv_prefix_scan(KvPartition::Derived, &history_prefix)? {
+        if k.len() == history_prefix.len() + 8 {
+            let seq =
+                u64::from_be_bytes(k[history_prefix.len()..].try_into().expect("8-byte seq"));
+            retained_seqs.insert(seq);
+        }
+    }
+    for op in &batch.ops {
+        match op {
+            wot_store::BatchOp::Put {
+                partition: KvPartition::Derived,
+                key,
+                ..
+            } if key.starts_with(&history_prefix) && key.len() == history_prefix.len() + 8 => {
+                let seq = u64::from_be_bytes(
+                    key[history_prefix.len()..].try_into().expect("8-byte seq"),
+                );
+                retained_seqs.insert(seq);
+            }
+            wot_store::BatchOp::Delete {
+                partition: KvPartition::Derived,
+                key,
+            } if key.starts_with(&history_prefix) && key.len() == history_prefix.len() + 8 => {
+                let seq = u64::from_be_bytes(
+                    key[history_prefix.len()..].try_into().expect("8-byte seq"),
+                );
+                retained_seqs.remove(&seq);
+            }
+            _ => {}
+        }
+    }
+    if retained_seqs.len() > MAX_RETAINED_CHECKPOINTS {
+        let excess = retained_seqs.len() - MAX_RETAINED_CHECKPOINTS;
+        let evict_seqs: Vec<u64> = retained_seqs.into_iter().take(excess).collect();
+        for evict_seq in evict_seqs {
+            let evict_key = checkpoint_history_key(repo, evict_seq);
+            batch.ops.retain(|op| {
+                !matches!(
+                    op,
+                    wot_store::BatchOp::Put {
+                        partition: KvPartition::Derived,
+                        key,
+                        ..
+                    } if *key == evict_key
+                )
+            });
+            batch.delete(KvPartition::Derived, evict_key);
+        }
+    }
+
     Ok(meta)
 }
 

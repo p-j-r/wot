@@ -13,11 +13,13 @@ use wot_model::{CborError, CborValue, EntryId, EntryKind, IntKeyMap, IntMapReade
 use wot_proto::{AtSelector, ObjectId};
 use wot_store::{KvPartition, StoreBackend, StoreError, WriteBatch};
 
+use crate::code_graph::blob_fragment_key;
 use crate::history::blake3_trunc8;
 use crate::lang_scan::{
-    LangId, MAX_GRAPH_BLOB_BYTES, hydrate_signature_span, is_skip_dir_name, scan_blob_fragment,
+    BLOB_FRAGMENT_SCHEMA_VER, BlobFragment, DefFrag, LangId, MAX_GRAPH_BLOB_BYTES, RefKind,
+    hydrate_signature_span, is_skip_dir_name, scan_blob_fragment,
 };
-use crate::owners::{AclConfig, read_raw_blob_opt, read_utf8_blob_opt};
+use crate::owners::{AclConfig, read_raw_blob_opt};
 use crate::{
     DERIVED_KIND_CODE_GRAPH, DERIVED_KIND_SCIP, DerivedError, WsOverlayFile, derived_key,
     resolve_at_with_overlay,
@@ -232,68 +234,32 @@ fn scip_file_shard_prefix(repo: &str, rev_id: &ObjectId) -> Vec<u8> {
     derived_key(repo, DERIVED_KIND_SCIP, &sub)
 }
 
-fn scip_symbol_shard_prefix(repo: &str, rev_id: &ObjectId) -> Vec<u8> {
-    let mut sub = Vec::with_capacity(33);
-    sub.push(0x02);
-    sub.extend_from_slice(rev_id.as_bytes());
-    derived_key(repo, DERIVED_KIND_SCIP, &sub)
-}
-
-fn persist_sharded_scip_index(
+/// Read pre-existing legacy `kind = 6` SCIP rows (sharded `0x00`/`0x01` or monolithic `rev_id`)
+/// when present on disk. New indexing and `.scip` ingestion never write `kind = 6`.
+fn read_legacy_kind6_scip_index(
     store: &dyn StoreBackend,
     repo: &str,
     rev_id: &ObjectId,
-    index: &ScipRevIndex,
-) -> Result<(), DerivedError> {
-    let mut batch = WriteBatch::new();
-    for pfx in [scip_file_shard_prefix(repo, rev_id), scip_symbol_shard_prefix(repo, rev_id)] {
-        for (old_k, _) in store.kv_prefix_scan(KvPartition::Derived, &pfx)? {
-            batch.delete(KvPartition::Derived, old_k);
+) -> Result<Option<ScipRevIndex>, DerivedError> {
+    if store
+        .kv_get(KvPartition::Derived, &scip_manifest_key(repo, rev_id))?
+        .is_some()
+    {
+        let mut records = Vec::new();
+        for (_k, val) in
+            store.kv_prefix_scan(KvPartition::Derived, &scip_file_shard_prefix(repo, rev_id))?
+        {
+            let shard = ScipRevIndex::from_cbor_bytes(&val)?;
+            records.extend(shard.records);
         }
+        let mut index = ScipRevIndex { records };
+        index.normalize();
+        return Ok(Some(index));
     }
-
-    let mut by_file: BTreeMap<[u8; 8], Vec<SymbolRecord>> = BTreeMap::new();
-    let mut by_sym: BTreeMap<[u8; 8], Vec<SymbolRecord>> = BTreeMap::new();
-    for rec in &index.records {
-        by_file
-            .entry(blake3_trunc8(rec.path.as_bytes()))
-            .or_default()
-            .push(rec.clone());
-        let name_h = blake3_trunc8(rec.name.as_bytes());
-        by_sym.entry(name_h).or_default().push(rec.clone());
-        let sym_h = blake3_trunc8(rec.symbol.as_bytes());
-        if sym_h != name_h {
-            by_sym.entry(sym_h).or_default().push(rec.clone());
-        }
+    if let Some(bytes) = store.kv_get(KvPartition::Derived, &scip_index_key(repo, rev_id))? {
+        return ScipRevIndex::from_cbor_bytes(&bytes).map(Some);
     }
-
-    let file_pfx = scip_file_shard_prefix(repo, rev_id);
-    for (fh, recs) in &by_file {
-        let mut k = file_pfx.clone();
-        k.extend_from_slice(fh);
-        let shard = ScipRevIndex {
-            records: recs.clone(),
-        };
-        batch.put(KvPartition::Derived, k, shard.to_cbor_bytes()?);
-    }
-
-    let sym_pfx = scip_symbol_shard_prefix(repo, rev_id);
-    for (sh, recs) in &by_sym {
-        let mut k = sym_pfx.clone();
-        k.extend_from_slice(sh);
-        let mut shard = ScipRevIndex {
-            records: recs.clone(),
-        };
-        shard.normalize();
-        batch.put(KvPartition::Derived, k, shard.to_cbor_bytes()?);
-    }
-
-    let mut m = IntKeyMap::new();
-    m.insert(0, CborValue::uint(by_file.len() as u64));
-    m.insert(1, CborValue::uint(index.records.len() as u64));
-    batch.put(KvPartition::Derived, scip_manifest_key(repo, rev_id), m.encode()?);
-    store.kv_write_batch(batch)?;
-    Ok(())
+    Ok(None)
 }
 
 impl ScipRevIndex {
@@ -475,71 +441,27 @@ pub fn symbols_with_filter(
     let resolved = resolve_at_with_overlay(store, repo, at)?;
     let deadline = read_only.then(|| Instant::now() + READ_ONLY_SCIP_DEADLINE);
 
-    if !resolved.overlay.is_empty() {
-        let base_tree = match resolved.base_rev {
-            Some(rev_id) => Some(load_revision_tree_id(store, &rev_id)?),
-            None => None,
-        };
-        let idx = build_scip_index_with_overlay(
-            store,
-            base_tree.as_ref(),
-            &resolved.overlay,
-            can_see,
-            deadline,
-        )?;
-        return Ok(idx.query(name));
-    }
-
-    let Some(rev_id) = resolved.base_rev else {
+    if resolved.base_rev.is_none() && resolved.overlay.is_empty() {
         return Ok(Vec::new());
-    };
-
-    // Fast O(1) sharded or legacy lookup when persisted index exists.
-    let cached_hits = if store
-        .kv_get(KvPartition::Derived, &scip_manifest_key(repo, &rev_id))?
-        .is_some()
-    {
-        Some(
-            match store.kv_get(
-                KvPartition::Derived,
-                &scip_symbol_shard_key(repo, &rev_id, name),
-            )? {
-                Some(bytes) => ScipRevIndex::from_cbor_bytes(&bytes)?.query(name),
-                None => Vec::new(),
-            },
-        )
-    } else if let Some(legacy) = store.kv_get(KvPartition::Derived, &scip_index_key(repo, &rev_id))?
-    {
-        Some(ScipRevIndex::from_cbor_bytes(&legacy)?.query(name))
-    } else {
-        None
-    };
-
-    if let Some(hits) = cached_hits {
-        if let Some(pred) = can_see {
-            let touches_denied = hits.iter().any(|rec| {
-                !pred(&rec.path)
-                    || wot_symbol_def_path(&rec.symbol).is_some_and(|def_path| !pred(def_path))
-            });
-            if touches_denied {
-                // Re-evaluate purely over the caller's visible subgraph so cross-file references
-                // in readable files never resolve to or leak `SymbolId`/`SymbolKind` from denied files.
-                let tree_id = load_revision_tree_id(store, &rev_id)?;
-                let (idx, _) =
-                    build_scip_index_from_tree_inner(store, &tree_id, Some(pred), deadline)?;
-                return Ok(idx.query(name));
-            }
-        }
-        return Ok(hits);
     }
-
-    let tree_id = load_revision_tree_id(store, &rev_id)?;
-    let (index, any_denied_or_capped) =
-        build_scip_index_from_tree_inner(store, &tree_id, can_see, deadline)?;
-    if !read_only && !any_denied_or_capped {
-        persist_sharded_scip_index(store, repo, &rev_id, &index)?;
-    }
-    Ok(index.query(name))
+    let base_tree = match resolved.base_rev {
+        Some(rev_id) => Some(load_revision_tree_id(store, &rev_id)?),
+        None => None,
+    };
+    let (hits, _tier, _tree_blobs) = load_unified_symbol_hits(
+        store,
+        repo,
+        resolved.base_rev.as_ref(),
+        base_tree.as_ref(),
+        &resolved.overlay,
+        can_see,
+        deadline,
+        read_only,
+    )?;
+    let idx = ScipRevIndex {
+        records: hits.into_iter().map(|h| h.record).collect(),
+    };
+    Ok(idx.query(name))
 }
 
 fn load_revision_tree_id(
@@ -556,7 +478,7 @@ fn load_revision_tree_id(
 }
 
 fn wot_symbol_def_path(sym: &str) -> Option<&str> {
-    // Matches `make_def_record` descriptor format: `"wot <lang> <path> <name><suffix>"`.
+    // Matches `def_symbol_descriptor` format: `"wot <lang> <path> <name><suffix>"`.
     let rest = sym.strip_prefix("wot ")?;
     let (_lang, after_lang) = rest.split_once(' ')?;
     let (path, _descriptor) = after_lang.rsplit_once(' ')?;
@@ -567,8 +489,8 @@ fn wot_symbol_def_path(sym: &str) -> Option<&str> {
     }
 }
 
-/// Load a cached `ScipRevIndex` for `(repo, rev_id)`, or extract & persist sharded records from
-/// the revision's Rust / TypeScript sources (plus any `.scip` binary index files in the tree).
+/// Load a `ScipRevIndex` for `(repo, rev_id)` using unified `kind = 8` (`0x01` `BlobFragment` +
+/// `0x06` `ScipExtShard`), caching pathless `0x01` fragments per blob without writing `kind = 6`.
 pub fn load_or_build_scip_index(
     store: &dyn StoreBackend,
     repo: &str,
@@ -578,47 +500,50 @@ pub fn load_or_build_scip_index(
 }
 
 /// Read-only-aware variant of [`load_or_build_scip_index`]. When `read_only == true`, evaluates
-/// uncached revisions purely in memory (bounded by [`READ_ONLY_SCIP_DEADLINE`]) without writing
-/// any shards or manifests to `KvPartition::Derived`.
+/// uncached blobs purely in memory (bounded by [`READ_ONLY_SCIP_DEADLINE`]) without writing to
+/// `KvPartition::Derived`. Never writes `kind = 6` rows.
 pub fn load_or_build_scip_index_with_mode(
     store: &dyn StoreBackend,
     repo: &str,
     rev_id: &ObjectId,
     read_only: bool,
 ) -> Result<ScipRevIndex, DerivedError> {
-    if store
-        .kv_get(KvPartition::Derived, &scip_manifest_key(repo, rev_id))?
-        .is_some()
-    {
-        let mut records = Vec::new();
-        for (_k, val) in
-            store.kv_prefix_scan(KvPartition::Derived, &scip_file_shard_prefix(repo, rev_id))?
-        {
-            let shard = ScipRevIndex::from_cbor_bytes(&val)?;
-            records.extend(shard.records);
-        }
-        let mut index = ScipRevIndex { records };
-        index.normalize();
-        return Ok(index);
-    }
-
-    let legacy_key = scip_index_key(repo, rev_id);
-    if let Some(bytes) = store.kv_get(KvPartition::Derived, &legacy_key)? {
-        return ScipRevIndex::from_cbor_bytes(&bytes);
-    }
-
-    let tree_id = load_revision_tree_id(store, rev_id)?;
+    let empty_overlay = BTreeMap::new();
     let deadline = read_only.then(|| Instant::now() + READ_ONLY_SCIP_DEADLINE);
-    let (index, any_capped) = build_scip_index_from_tree_inner(store, &tree_id, None, deadline)?;
-    if !read_only && !any_capped {
-        persist_sharded_scip_index(store, repo, rev_id, &index)?;
-    }
+    let tree_opt = match load_revision_tree_id(store, rev_id) {
+        Ok(tid) => Some(tid),
+        Err(e) => {
+            // Support synthetic `rev_id` tests that ingested `0x06` shards or legacy `kind = 6` rows
+            // without storing a full `RevisionObject`.
+            let pfx = scip_ext_shard_prefix(repo, rev_id);
+            if !store.kv_prefix_scan(KvPartition::Derived, &pfx)?.is_empty() {
+                None
+            } else if let Some(legacy) = read_legacy_kind6_scip_index(store, repo, rev_id)? {
+                return Ok(legacy);
+            } else {
+                return Err(e);
+            }
+        }
+    };
+    let (hits, _tier, _tree_blobs) = load_unified_symbol_hits(
+        store,
+        repo,
+        Some(rev_id),
+        tree_opt.as_ref(),
+        &empty_overlay,
+        None,
+        deadline,
+        read_only,
+    )?;
+    let mut index = ScipRevIndex {
+        records: hits.into_iter().map(|h| h.record).collect(),
+    };
+    index.normalize();
     Ok(index)
 }
 
-/// Ingest an external standard `.scip` binary protobuf payload into `(repo, rev_id)`, merging with
-/// any existing records for `rev_id` and persisting BOTH sharded entries in `KvPartition::Derived`
-/// (`kind = 6`) AND `source_blob_id`-stamped `ScipExtShard` records (`kind = 8 / 0x06`).
+/// Ingest an external standard `.scip` binary protobuf payload into `(repo, rev_id)`, persisting
+/// `source_blob_id`-stamped `ScipExtShard` records (`kind = 8 / 0x06`) without writing `kind = 6`.
 pub fn ingest_scip_binary_for_rev(
     store: &dyn StoreBackend,
     repo: &str,
@@ -644,327 +569,574 @@ pub fn build_scip_index_from_tree_filtered(
     root_tree_id: &ObjectId,
     can_see: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<ScipRevIndex, DerivedError> {
-    Ok(build_scip_index_from_tree_inner(store, root_tree_id, can_see, None)?.0)
-}
-
-fn build_scip_index_from_tree_inner(
-    store: &dyn StoreBackend,
-    root_tree_id: &ObjectId,
-    can_see: Option<&dyn Fn(&str) -> bool>,
-    deadline: Option<Instant>,
-) -> Result<(ScipRevIndex, bool), DerivedError> {
-    let mut source_files: BTreeMap<String, String> = BTreeMap::new();
-    let mut scip_binaries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut omitted = false;
-    collect_scip_and_source_files(
+    let empty_overlay = BTreeMap::new();
+    let (hits, _tier, _tree_blobs) = load_unified_symbol_hits(
         store,
-        root_tree_id,
         "",
+        None,
+        Some(root_tree_id),
+        &empty_overlay,
         can_see,
-        deadline,
-        &mut source_files,
-        &mut scip_binaries,
-        &mut omitted,
+        None,
+        true,
     )?;
-
-    let index = finalize_scip_from_maps(&source_files, &scip_binaries, can_see);
-    Ok((index, omitted))
+    let mut idx = ScipRevIndex {
+        records: hits.into_iter().map(|h| h.record).collect(),
+    };
+    idx.normalize();
+    Ok(idx)
 }
 
-fn build_scip_index_with_overlay(
+type UnifiedSymbolLoad = (Vec<SymbolHit>, String, BTreeMap<String, ObjectId>);
+
+/// Unified `kind = 8` (`0x01` `BlobFragment` + `0x06` `ScipExtShard`) symbol loader & builder.
+#[allow(clippy::too_many_arguments)]
+fn load_unified_symbol_hits(
     store: &dyn StoreBackend,
-    base_tree_id: Option<&ObjectId>,
+    repo: &str,
+    base_rev: Option<&ObjectId>,
+    base_tree: Option<&ObjectId>,
     overlay: &BTreeMap<String, Option<WsOverlayFile>>,
     can_see: Option<&dyn Fn(&str) -> bool>,
     deadline: Option<Instant>,
-) -> Result<ScipRevIndex, DerivedError> {
-    let mut source_files: BTreeMap<String, String> = BTreeMap::new();
-    let mut scip_binaries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut omitted = false;
-    if let Some(tree_id) = base_tree_id {
-        collect_scip_and_source_files(
-            store,
-            tree_id,
-            "",
-            can_see,
-            deadline,
-            &mut source_files,
-            &mut scip_binaries,
-            &mut omitted,
-        )?;
+    read_only: bool,
+) -> Result<UnifiedSymbolLoad, DerivedError> {
+    let mut tree_blobs: BTreeMap<String, ObjectId> = BTreeMap::new();
+    if let Some(tid) = base_tree {
+        collect_tree_blob_ids(store, tid, "", &mut tree_blobs)?;
     }
 
-    for (path, entry_opt) in overlay {
+    let mut omitted = false;
+    let mut fresh_scip_paths: BTreeSet<String> = BTreeSet::new();
+    let mut scip_ext_hits: Vec<SymbolHit> = Vec::new();
+
+    // 1. Load fresh `kind = 8 / 0x06` `ScipExtShard` records matching current `(path, source_blob_id)`.
+    if let Some(rev_id) = base_rev
+        && !repo.is_empty()
+    {
+        let pfx = scip_ext_shard_prefix(repo, rev_id);
+        let mut denied_scip_syms: BTreeSet<String> = BTreeSet::new();
+        let mut raw_entries: Vec<ScipExtFileEntry> = Vec::new();
+        for (_k, raw) in store.kv_prefix_scan(KvPartition::Derived, &pfx)? {
+            let Ok(shard) = ScipExtShard::from_cbor_bytes(&raw) else {
+                continue;
+            };
+            for entry in shard.entries {
+                if let Some(pred) = can_see
+                    && !pred(&entry.path)
+                {
+                    omitted = true;
+                    for r2 in &entry.records {
+                        if r2.record.role == SymbolRole::Definition {
+                            denied_scip_syms.insert(r2.record.symbol.clone());
+                        }
+                    }
+                    continue;
+                }
+                raw_entries.push(entry);
+            }
+        }
+        for entry in raw_entries {
+            // Any dirty `@` overlay on `entry.path` invalidates `.scip` authority for that path alone.
+            if overlay.contains_key(&entry.path) {
+                continue;
+            }
+            let current_blob = tree_blobs.get(&entry.path).copied().unwrap_or(ObjectId::ZERO);
+            if entry.source_blob_id != ObjectId::ZERO
+                && !tree_blobs.is_empty()
+                && entry.source_blob_id != current_blob
+            {
+                continue;
+            }
+            fresh_scip_paths.insert(entry.path.clone());
+            for r2 in entry.records {
+                if denied_scip_syms.contains(&r2.record.symbol) {
+                    continue;
+                }
+                if let Some(pred) = can_see
+                    && wot_symbol_def_path(&r2.record.symbol).is_some_and(|dp| !pred(dp))
+                {
+                    continue;
+                }
+                scip_ext_hits.push(SymbolHit {
+                    record: r2.record,
+                    signature: None,
+                    enclosing_start_line: r2.enclosing_start_line,
+                    enclosing_end_line: r2.enclosing_end_line,
+                    doc_byte_len: r2.doc_byte_len,
+                });
+            }
+        }
+    }
+
+    let index_tier = if fresh_scip_paths.is_empty() {
+        "ast".to_owned()
+    } else {
+        "ast+scip".to_owned()
+    };
+
+    // 2. Collect visible effective paths (`tree_blobs` + `overlay`), loading or scanning `0x01` `BlobFragment`s.
+    let mut candidate_paths: BTreeSet<String> = tree_blobs.keys().cloned().collect();
+    for path in overlay.keys() {
+        candidate_paths.insert(path.clone());
+    }
+
+    let mut frags_by_path: BTreeMap<String, BlobFragment> = BTreeMap::new();
+    let mut newly_scanned_blobs: BTreeMap<ObjectId, BlobFragment> = BTreeMap::new();
+    let mut scip_binaries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for path in candidate_paths {
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            omitted = true;
             break;
         }
-        source_files.remove(path);
-        scip_binaries.remove(path);
         if let Some(pred) = can_see
-            && !pred(path)
+            && !pred(&path)
         {
+            omitted = true;
             continue;
         }
-        let Some(entry) = entry_opt else {
+        if fresh_scip_paths.contains(&path) {
             continue;
+        }
+
+        enum SourceTarget<'a> {
+            Stored(ObjectId),
+            Inline(&'a [u8]),
+        }
+
+        let target = match overlay.get(&path) {
+            Some(None) => continue,
+            Some(Some(WsOverlayFile::Blob { blob_id, .. })) => SourceTarget::Stored(*blob_id),
+            Some(Some(WsOverlayFile::Inline { bytes, .. })) => SourceTarget::Inline(bytes),
+            None => match tree_blobs.get(&path) {
+                Some(bid) => SourceTarget::Stored(*bid),
+                None => continue,
+            },
         };
-        match entry {
-            WsOverlayFile::Blob { blob_id, .. } => {
-                if path.ends_with(".scip") {
-                    if let Some(bin) = read_raw_blob_opt(store, blob_id)?
+
+        if path.ends_with(".scip") {
+            match target {
+                SourceTarget::Stored(bid) => {
+                    if let Some(bin) = read_raw_blob_opt(store, &bid)?
                         && bin.len() <= MAX_SCIP_SOURCE_BYTES
                     {
-                        scip_binaries.insert(path.clone(), bin);
+                        scip_binaries.insert(path, bin);
                     }
-                } else if (is_rust_path(path) || is_typescript_path(path))
-                    && let Some(text) = read_utf8_blob_opt(store, blob_id)?
-                    && text.len() <= MAX_SCIP_SOURCE_BYTES
-                {
-                    source_files.insert(path.clone(), text);
                 }
-            }
-            WsOverlayFile::Inline { bytes, .. } => {
-                if path.ends_with(".scip") {
+                SourceTarget::Inline(bytes) => {
                     if bytes.len() <= MAX_SCIP_SOURCE_BYTES {
-                        scip_binaries.insert(path.clone(), bytes.clone());
-                    }
-                } else if (is_rust_path(path) || is_typescript_path(path))
-                    && bytes.len() <= MAX_SCIP_SOURCE_BYTES
-                    && !bytes.contains(&0)
-                    && let Ok(text) = std::str::from_utf8(bytes)
-                {
-                    source_files.insert(path.clone(), text.to_owned());
-                }
-            }
-        }
-    }
-
-    Ok(finalize_scip_from_maps(&source_files, &scip_binaries, can_see))
-}
-
-fn finalize_scip_from_maps(
-    source_files: &BTreeMap<String, String>,
-    scip_binaries: &BTreeMap<String, Vec<u8>>,
-    can_see: Option<&dyn Fn(&str) -> bool>,
-) -> ScipRevIndex {
-    let mut index = build_scip_index_from_sources(source_files);
-    for bin in scip_binaries.values() {
-        if let Ok(parsed) = parse_scip_protobuf_bytes(bin) {
-            if let Some(pred) = can_see {
-                let mut denied_syms = BTreeSet::new();
-                for rec in &parsed.records {
-                    if !pred(&rec.path) {
-                        if rec.role == SymbolRole::Definition {
-                            denied_syms.insert(rec.symbol.clone());
-                        }
-                    } else if wot_symbol_def_path(&rec.symbol).is_some_and(|dp| !pred(dp)) {
-                        denied_syms.insert(rec.symbol.clone());
+                        scip_binaries.insert(path, bytes.to_vec());
                     }
                 }
-                index.records.extend(
-                    parsed
-                        .records
-                        .into_iter()
-                        .filter(|rec| pred(&rec.path) && !denied_syms.contains(&rec.symbol)),
-                );
-            } else {
-                index.records.extend(parsed.records);
             }
+            continue;
         }
-    }
-    index.normalize();
-    index
-}
 
-#[allow(clippy::too_many_arguments)]
-fn collect_scip_and_source_files(
-    store: &dyn StoreBackend,
-    tree_id: &ObjectId,
-    prefix: &str,
-    can_see: Option<&dyn Fn(&str) -> bool>,
-    deadline: Option<Instant>,
-    sources: &mut BTreeMap<String, String>,
-    scip_bins: &mut BTreeMap<String, Vec<u8>>,
-    omitted: &mut bool,
-) -> Result<(), DerivedError> {
-    if deadline.is_some_and(|dl| Instant::now() >= dl) {
-        *omitted = true;
-        return Ok(());
-    }
-    let obj = match store.get_model_object(tree_id) {
-        Ok(o) => o,
-        Err(StoreError::Purged(_)) => return Ok(()),
-        Err(e) => return Err(DerivedError::Store(e)),
-    };
-    let WotObject::Tree(tree) = obj else {
-        return Err(DerivedError::CorruptData(format!(
-            "expected Tree at {tree_id}"
-        )));
-    };
-    for e in tree.entries {
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            *omitted = true;
-            return Ok(());
-        }
-        let Ok(name) = std::str::from_utf8(&e.name) else {
-            continue;
-        };
-        if is_skip_dir_name(name) {
+        let lang = LangId::from_path(&path);
+        if lang == LangId::Unknown {
             continue;
         }
-        let full = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        match (e.kind, e.id) {
-            (EntryKind::Tree, EntryId::Wot(sub_id)) => {
-                collect_scip_and_source_files(
-                    store, &sub_id, &full, can_see, deadline, sources, scip_bins, omitted,
-                )?;
-            }
-            (EntryKind::File | EntryKind::Exec, EntryId::Wot(blob_id)) => {
-                if let Some(pred) = can_see
-                    && !pred(&full)
-                {
-                    *omitted = true;
-                    continue;
-                }
-                if e.size > MAX_SCIP_SOURCE_BYTES as u64 {
-                    continue;
-                }
-                if full.ends_with(".scip") {
-                    if let Some(bin) = read_raw_blob_opt(store, &blob_id)?
-                        && bin.len() <= MAX_SCIP_SOURCE_BYTES
+
+        match target {
+            SourceTarget::Stored(bid) => {
+                let cached = if !repo.is_empty() {
+                    if let Some(existing) = newly_scanned_blobs.get(&bid) {
+                        Some(existing.clone())
+                    } else if let Some(raw_cbor) =
+                        store.kv_get(KvPartition::Derived, &blob_fragment_key(repo, &bid))?
+                        && let Ok(frag) = BlobFragment::from_cbor_bytes(&raw_cbor)
+                        && frag.schema_ver == BLOB_FRAGMENT_SCHEMA_VER
                     {
-                        scip_bins.insert(full, bin);
+                        Some(frag)
+                    } else {
+                        None
                     }
-                } else if (is_rust_path(&full) || is_typescript_path(&full))
-                    && let Some(text) = read_utf8_blob_opt(store, &blob_id)?
-                    && text.len() <= MAX_SCIP_SOURCE_BYTES
+                } else {
+                    None
+                };
+
+                if let Some(frag) = cached {
+                    frags_by_path.insert(path, frag);
+                } else if let Some(raw) = read_raw_blob_opt(store, &bid)?
+                    && raw.len() <= MAX_SCIP_SOURCE_BYTES
                 {
-                    sources.insert(full, text);
+                    let frag = scan_blob_fragment(lang, &raw);
+                    newly_scanned_blobs.insert(bid, frag.clone());
+                    frags_by_path.insert(path, frag);
                 }
             }
-            _ => {}
+            SourceTarget::Inline(bytes) => {
+                if bytes.len() <= MAX_SCIP_SOURCE_BYTES {
+                    let frag = scan_blob_fragment(lang, bytes);
+                    frags_by_path.insert(path, frag);
+                }
+            }
         }
     }
-    Ok(())
+
+    // Persist pathless `kind = 8 / 0x01` `BlobFragment` rows when unrestricted, non-overlay, and writable.
+    if !read_only && !repo.is_empty() && overlay.is_empty() && !omitted && !newly_scanned_blobs.is_empty()
+    {
+        let mut batch = WriteBatch::new();
+        for (bid, frag) in &newly_scanned_blobs {
+            batch.put(
+                KvPartition::Derived,
+                blob_fragment_key(repo, bid),
+                frag.to_cbor_bytes()?,
+            );
+        }
+        store.kv_write_batch(batch)?;
+    }
+
+    // Legacy `kind = 6` read-only fallback if a pre-existing store has `kind = 6` rows and no `kind = 8` / tree files.
+    if frags_by_path.is_empty()
+        && scip_ext_hits.is_empty()
+        && scip_binaries.is_empty()
+        && overlay.is_empty()
+        && !repo.is_empty()
+        && let Some(rev_id) = base_rev
+        && let Some(legacy) = read_legacy_kind6_scip_index(store, repo, rev_id)?
+    {
+        let mut legacy_hits = Vec::new();
+        for rec in legacy.records {
+            if let Some(pred) = can_see
+                && (!pred(&rec.path)
+                    || wot_symbol_def_path(&rec.symbol).is_some_and(|dp| !pred(dp)))
+            {
+                continue;
+            }
+            legacy_hits.push(SymbolHit {
+                record: rec,
+                signature: None,
+                enclosing_start_line: None,
+                enclosing_end_line: None,
+                doc_byte_len: None,
+            });
+        }
+        return Ok((legacy_hits, index_tier, tree_blobs));
+    }
+
+    // 3. Merge AST `BlobFragment`s (7 language families) + fresh `0x06` SCIP hits + tree `.scip` blobs.
+    let mut hits = build_symbol_hits_from_fragments_and_scip(&frags_by_path, scip_ext_hits);
+
+    for bin in scip_binaries.values() {
+        if let Ok(parsed) = parse_scip_protobuf_ext(bin) {
+            let mut denied_syms = BTreeSet::new();
+            if let Some(pred) = can_see {
+                for (doc_path, (recs, _)) in &parsed.by_path {
+                    for r2 in recs {
+                        if !pred(doc_path) {
+                            if r2.record.role == SymbolRole::Definition {
+                                denied_syms.insert(r2.record.symbol.clone());
+                            }
+                        } else if wot_symbol_def_path(&r2.record.symbol).is_some_and(|dp| !pred(dp))
+                        {
+                            denied_syms.insert(r2.record.symbol.clone());
+                        }
+                    }
+                }
+            }
+            for (doc_path, (recs, _)) in parsed.by_path {
+                if let Some(pred) = can_see
+                    && !pred(&doc_path)
+                {
+                    continue;
+                }
+                for r2 in recs {
+                    if denied_syms.contains(&r2.record.symbol) {
+                        continue;
+                    }
+                    hits.push(SymbolHit {
+                        record: r2.record,
+                        signature: None,
+                        enclosing_start_line: r2.enclosing_start_line,
+                        enclosing_end_line: r2.enclosing_end_line,
+                        doc_byte_len: r2.doc_byte_len,
+                    });
+                }
+            }
+        }
+    }
+
+    sort_and_dedup_symbol_hits(&mut hits);
+    Ok((hits, index_tier, tree_blobs))
 }
 
-fn is_rust_path(path: &str) -> bool {
-    path.ends_with(".rs")
+// ── Unified `lang_scan` (`LangSpec` 7-Language) -> `code_graph` Symbol Builder ─
+
+fn def_symbol_descriptor(lang_str: &str, path: &str, def: &DefFrag) -> String {
+    let suffix = match def.kind {
+        SymbolKind::Function | SymbolKind::Method => "().",
+        SymbolKind::Module => "/",
+        SymbolKind::Constant | SymbolKind::Variable => ".",
+        _ => "#",
+    };
+    format!("wot {lang_str} {path} {}{suffix}", def.name)
 }
 
-fn is_typescript_path(path: &str) -> bool {
-    path.ends_with(".ts")
-        || path.ends_with(".tsx")
-        || path.ends_with(".mts")
-        || path.ends_with(".cts")
-}
-
-// ── Lightweight Lexical/AST Symbol Extractor for Rust & TypeScript ──────────
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LexTokenKind {
-    Ident(String),
-    Punct(char),
-}
-
-#[derive(Debug, Clone)]
-struct LexToken {
-    kind: LexTokenKind,
-    line: u32,
-    col: u32,
-    end_col: u32,
-}
-
-/// Extract `ScipRevIndex` (`Definition`s and `Reference`s) from an in-memory map of `.rs` and `.ts`/`.tsx` files.
+/// Extract `ScipRevIndex` (`Definition`s and `Reference`s) from an in-memory map of source files
+/// across all languages supported by [`crate::lang_scan`] (Rust, TypeScript, JavaScript, Python,
+/// Go, C/C++, Erlang).
 #[must_use]
 pub fn build_scip_index_from_sources(files: &BTreeMap<String, String>) -> ScipRevIndex {
-    let mut tokenized_files: Vec<(&str, bool, Vec<LexToken>)> = Vec::new();
+    let mut frags = BTreeMap::new();
     for (path, src) in files {
-        if is_rust_path(path) {
-            tokenized_files.push((path.as_str(), true, lex_source(src, true)));
-        } else if is_typescript_path(path) {
-            tokenized_files.push((path.as_str(), false, lex_source(src, false)));
+        let lang = LangId::from_path(path);
+        if lang != LangId::Unknown && src.len() <= MAX_SCIP_SOURCE_BYTES && !src.as_bytes().contains(&0)
+        {
+            frags.insert(path.clone(), scan_blob_fragment(lang, src.as_bytes()));
         }
     }
+    let hits = build_symbol_hits_from_fragments_and_scip(&frags, Vec::new());
+    let mut idx = ScipRevIndex {
+        records: hits.into_iter().map(|h| h.record).collect(),
+    };
+    idx.normalize();
+    idx
+}
 
-    let mut records: Vec<SymbolRecord> = Vec::new();
+fn build_symbol_hits_from_fragments_and_scip(
+    frags: &BTreeMap<String, BlobFragment>,
+    seed_scip_hits: Vec<SymbolHit>,
+) -> Vec<SymbolHit> {
+    let mut hits: Vec<SymbolHit> = Vec::new();
     // Map `symbol_name -> Vec<(canonical_symbol_id, SymbolKind, def_path)>` so multiple definitions
     // sharing a bare identifier across files/modules are never collapsed first-definition-wins.
     let mut defined_symbols: BTreeMap<String, Vec<(String, SymbolKind, String)>> = BTreeMap::new();
     // Track exact `(path, line, col)` of definitions so Pass 2 does not duplicate them as references.
     let mut def_positions: BTreeSet<(String, u32, u32)> = BTreeSet::new();
 
-    // Pass 1: Extract all `Definition` records across Rust and TypeScript files.
-    for &(path, is_rust, ref tokens) in &tokenized_files {
-        let defs = if is_rust {
-            extract_rust_definitions(path, tokens)
-        } else {
-            extract_ts_definitions(path, tokens)
-        };
-        for def in defs {
-            def_positions.insert((def.path.clone(), def.line, def.column));
-            let bucket = defined_symbols.entry(def.name.clone()).or_default();
-            let cand = (def.symbol.clone(), def.kind, def.path.clone());
+    for hit in seed_scip_hits {
+        if hit.record.role == SymbolRole::Definition {
+            def_positions.insert((
+                hit.record.path.clone(),
+                hit.record.line,
+                hit.record.column,
+            ));
+            let bucket = defined_symbols
+                .entry(hit.record.name.clone())
+                .or_default();
+            let cand = (
+                hit.record.symbol.clone(),
+                hit.record.kind,
+                hit.record.path.clone(),
+            );
             if !bucket.contains(&cand) {
                 bucket.push(cand);
             }
-            records.push(def);
+        }
+        hits.push(hit);
+    }
+
+    // Pass 1: Extract all `Definition` records across all `BlobFragment`s.
+    for (path, frag) in frags {
+        let lang_str = frag.lang.as_str();
+        for def in &frag.defs {
+            let sym_id = def_symbol_descriptor(lang_str, path, def);
+            def_positions.insert((path.clone(), def.start_line, def.start_col));
+            let bucket = defined_symbols.entry(def.name.clone()).or_default();
+            let cand = (sym_id.clone(), def.kind, path.clone());
+            if !bucket.contains(&cand) {
+                bucket.push(cand);
+            }
+            hits.push(SymbolHit {
+                record: SymbolRecord {
+                    name: def.name.clone(),
+                    symbol: sym_id,
+                    role: SymbolRole::Definition,
+                    kind: def.kind,
+                    path: path.clone(),
+                    line: def.start_line,
+                    column: def.start_col,
+                    end_line: def.end_line,
+                    end_column: def.end_col,
+                    language: lang_str.to_owned(),
+                },
+                signature: None,
+                enclosing_start_line: Some(def.start_line),
+                enclosing_end_line: Some(def.end_line),
+                doc_byte_len: None,
+            });
         }
     }
 
-    // Pass 2: Extract `Reference` records for all defined symbols + call/type/import sites.
-    for &(path, is_rust, ref tokens) in &tokenized_files {
-        let lang = if is_rust { "rust" } else { "typescript" };
-        for (idx, tok) in tokens.iter().enumerate() {
-            let LexTokenKind::Ident(ref ident) = tok.kind else {
-                continue;
-            };
-            if is_keyword(ident, is_rust) {
-                continue;
-            };
-            if def_positions.contains(&(path.to_owned(), tok.line, tok.col)) {
+    // Pass 2: Resolve `Reference` records from `frag.refs`, `frag.imports`, and `frag.rels`.
+    for (path, frag) in frags {
+        let lang_str = frag.lang.as_str();
+
+        for rf in &frag.refs {
+            if def_positions.contains(&(path.clone(), rf.line, rf.col)) {
                 continue;
             }
-
-            if let Some(defs) = defined_symbols.get(ident) {
-                let (sym_id, kind) = resolve_candidate_definition(defs, path, lang, ident, tokens, idx);
-                records.push(SymbolRecord {
-                    name: ident.clone(),
-                    symbol: sym_id,
-                    role: SymbolRole::Reference,
-                    kind,
-                    path: path.to_owned(),
-                    line: tok.line,
-                    column: tok.col,
-                    end_line: tok.line,
-                    end_column: tok.end_col,
-                    language: lang.to_owned(),
+            let qual = rf.qualifier.last().map(String::as_str);
+            if let Some(defs) = defined_symbols.get(&rf.raw_name) {
+                let (sym_id, kind) =
+                    resolve_fragment_definition(defs, path, lang_str, &rf.raw_name, qual);
+                hits.push(SymbolHit {
+                    record: SymbolRecord {
+                        name: rf.raw_name.clone(),
+                        symbol: sym_id,
+                        role: SymbolRole::Reference,
+                        kind,
+                        path: path.clone(),
+                        line: rf.line,
+                        column: rf.col,
+                        end_line: rf.line,
+                        end_column: rf.col + rf.raw_name.len() as u32,
+                        language: lang_str.to_owned(),
+                    },
+                    signature: None,
+                    enclosing_start_line: None,
+                    enclosing_end_line: None,
+                    doc_byte_len: None,
                 });
-            } else if is_likely_external_symbol_ref(tokens, idx, is_rust) {
-                let sym_id = format!("wot {lang} external {ident}#");
-                records.push(SymbolRecord {
-                    name: ident.clone(),
-                    symbol: sym_id,
-                    role: SymbolRole::Reference,
-                    kind: SymbolKind::Unknown,
-                    path: path.to_owned(),
-                    line: tok.line,
-                    column: tok.col,
-                    end_line: tok.line,
-                    end_column: tok.end_col,
-                    language: lang.to_owned(),
+            } else if matches!(rf.ref_kind, RefKind::Call | RefKind::MethodCall) {
+                hits.push(SymbolHit {
+                    record: SymbolRecord {
+                        name: rf.raw_name.clone(),
+                        symbol: format!("wot {lang_str} external {}#", rf.raw_name),
+                        role: SymbolRole::Reference,
+                        kind: SymbolKind::Unknown,
+                        path: path.clone(),
+                        line: rf.line,
+                        column: rf.col,
+                        end_line: rf.line,
+                        end_column: rf.col + rf.raw_name.len() as u32,
+                        language: lang_str.to_owned(),
+                    },
+                    signature: None,
+                    enclosing_start_line: None,
+                    enclosing_end_line: None,
+                    doc_byte_len: None,
+                });
+            }
+        }
+
+        for imp in &frag.imports {
+            let imp_qual = imp
+                .raw_spec
+                .rsplit(['/', ':', '.'])
+                .find(|seg| !seg.is_empty() && !matches!(*seg, "ts" | "tsx" | "js" | "jsx" | "rs" | "py" | "go"));
+            for item in &imp.items {
+                if item.is_glob || item.orig == "*" || item.orig.is_empty() {
+                    continue;
+                }
+                if let Some(defs) = defined_symbols.get(&item.orig) {
+                    let (sym_id, kind) =
+                        resolve_fragment_definition(defs, path, lang_str, &item.orig, imp_qual);
+                    hits.push(SymbolHit {
+                        record: SymbolRecord {
+                            name: item.orig.clone(),
+                            symbol: sym_id,
+                            role: SymbolRole::Reference,
+                            kind,
+                            path: path.clone(),
+                            line: imp.line,
+                            column: 1,
+                            end_line: imp.line,
+                            end_column: 1 + item.orig.len() as u32,
+                            language: lang_str.to_owned(),
+                        },
+                        signature: None,
+                        enclosing_start_line: None,
+                        enclosing_end_line: None,
+                        doc_byte_len: None,
+                    });
+                }
+            }
+        }
+
+        for rel in &frag.rels {
+            let head = rel
+                .target_expr
+                .split(['<', '['])
+                .next()
+                .unwrap_or(&rel.target_expr)
+                .trim();
+            if head.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = head
+                .split([':', '.'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            let Some(&target_ident) = parts.last() else {
+                continue;
+            };
+            let rel_qual = (parts.len() >= 2).then(|| parts[parts.len() - 2]);
+            if let Some(defs) = defined_symbols.get(target_ident) {
+                let (sym_id, kind) =
+                    resolve_fragment_definition(defs, path, lang_str, target_ident, rel_qual);
+                hits.push(SymbolHit {
+                    record: SymbolRecord {
+                        name: target_ident.to_owned(),
+                        symbol: sym_id,
+                        role: SymbolRole::Reference,
+                        kind,
+                        path: path.clone(),
+                        line: rel.line,
+                        column: 1,
+                        end_line: rel.line,
+                        end_column: 1 + target_ident.len() as u32,
+                        language: lang_str.to_owned(),
+                    },
+                    signature: None,
+                    enclosing_start_line: None,
+                    enclosing_end_line: None,
+                    doc_byte_len: None,
                 });
             }
         }
     }
 
-    let mut idx = ScipRevIndex { records };
-    idx.normalize();
-    idx
+    sort_and_dedup_symbol_hits(&mut hits);
+    hits
+}
+
+fn sort_and_dedup_symbol_hits(hits: &mut Vec<SymbolHit>) {
+    hits.sort_by(|a, b| {
+        (
+            a.record.role,
+            a.record.path.as_str(),
+            a.record.line,
+            a.record.column,
+            a.record.name.as_str(),
+            a.record.symbol.as_str(),
+        )
+            .cmp(&(
+                b.record.role,
+                b.record.path.as_str(),
+                b.record.line,
+                b.record.column,
+                b.record.name.as_str(),
+                b.record.symbol.as_str(),
+            ))
+    });
+    let mut deduped: Vec<SymbolHit> = Vec::with_capacity(hits.len());
+    for hit in hits.drain(..) {
+        if let Some(last) = deduped.last_mut()
+            && last.record.role == hit.record.role
+            && last.record.path == hit.record.path
+            && last.record.line == hit.record.line
+            && last.record.column == hit.record.column
+            && last.record.name == hit.record.name
+        {
+            if last.signature.is_none() && hit.signature.is_some() {
+                last.signature = hit.signature;
+            }
+            if last.enclosing_start_line.is_none() {
+                last.enclosing_start_line = hit.enclosing_start_line;
+                last.enclosing_end_line = hit.enclosing_end_line;
+            }
+            if last.doc_byte_len.is_none() {
+                last.doc_byte_len = hit.doc_byte_len;
+            }
+            continue;
+        }
+        deduped.push(hit);
+    }
+    *hits = deduped;
 }
 
 fn scip_parent_dir(path: &str) -> &str {
@@ -976,10 +1148,7 @@ fn scip_parent_dir(path: &str) -> &str {
 
 fn path_matches_qualifier(def_path: &str, qualifier: &str) -> bool {
     let file_name = def_path.rsplit('/').next().unwrap_or(def_path);
-    let stem = file_name
-        .split('.')
-        .next()
-        .unwrap_or(file_name);
+    let stem = file_name.split('.').next().unwrap_or(file_name);
     if stem == qualifier {
         return true;
     }
@@ -995,35 +1164,20 @@ fn path_matches_qualifier(def_path: &str, qualifier: &str) -> bool {
         .any(|seg| seg == qualifier || seg.replace('-', "_") == qualifier)
 }
 
-fn resolve_candidate_definition(
+fn resolve_fragment_definition(
     defs: &[(String, SymbolKind, String)],
     caller_path: &str,
     lang: &str,
     ident: &str,
-    tokens: &[LexToken],
-    idx: usize,
+    qualifier: Option<&str>,
 ) -> (String, SymbolKind) {
     if defs.len() == 1 || defs.iter().all(|(s, _, _)| s == &defs[0].0) {
         return (defs[0].0.clone(), defs[0].1);
     }
 
     // 1. Prefer an explicit qualifier (`qual::Ident` or `qual.Ident`) matching a unique module/file.
-    let qualifier = if idx >= 3
-        && matches!(tokens[idx - 1].kind, LexTokenKind::Punct(':'))
-        && matches!(tokens[idx - 2].kind, LexTokenKind::Punct(':'))
-        && let LexTokenKind::Ident(ref q) = tokens[idx - 3].kind
-    {
-        Some(q.as_str())
-    } else if idx >= 2
-        && matches!(tokens[idx - 1].kind, LexTokenKind::Punct('.'))
-        && let LexTokenKind::Ident(ref q) = tokens[idx - 2].kind
-    {
-        Some(q.as_str())
-    } else {
-        None
-    };
     if let Some(q) = qualifier
-        && !matches!(q, "self" | "Self" | "crate" | "super" | "this")
+        && !matches!(q, "" | "self" | "Self" | "crate" | "super" | "this")
     {
         let qual_matches: Vec<&(String, SymbolKind, String)> = defs
             .iter()
@@ -1060,531 +1214,6 @@ fn resolve_candidate_definition(
         SymbolKind::Unknown
     };
     (format!("wot {lang} ambiguous {ident}#"), uniform_kind)
-}
-
-fn extract_rust_definitions(path: &str, tokens: &[LexToken]) -> Vec<SymbolRecord> {
-    let mut out = Vec::new();
-    let mut brace_depth: i32 = 0;
-    let mut impl_or_trait_depth: Option<i32> = None;
-
-    let mut i = 0;
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            LexTokenKind::Punct('{') => {
-                brace_depth += 1;
-                i += 1;
-                continue;
-            }
-            LexTokenKind::Punct('}') => {
-                if impl_or_trait_depth == Some(brace_depth) {
-                    impl_or_trait_depth = None;
-                }
-                brace_depth = (brace_depth - 1).max(0);
-                i += 1;
-                continue;
-            }
-            LexTokenKind::Ident(kw) => {
-                if kw == "impl" {
-                    // Mark next `{` at `brace_depth + 1` as an `impl` body so `fn` inside becomes `Method`.
-                    impl_or_trait_depth = Some(brace_depth + 1);
-                    i += 1;
-                    continue;
-                }
-                if kw == "macro_rules"
-                    && i + 2 < tokens.len()
-                    && matches!(tokens[i + 1].kind, LexTokenKind::Punct('!'))
-                    && let LexTokenKind::Ident(ref name) = tokens[i + 2].kind
-                {
-                    out.push(make_def_record(
-                        path,
-                        "rust",
-                        name,
-                        SymbolKind::Macro,
-                        &tokens[i + 2],
-                    ));
-                    i += 3;
-                    continue;
-                }
-
-                let kind_opt = match kw.as_str() {
-                    "fn" => Some(if impl_or_trait_depth.is_some() {
-                        SymbolKind::Method
-                    } else {
-                        SymbolKind::Function
-                    }),
-                    "struct" => Some(SymbolKind::Struct),
-                    "enum" => Some(SymbolKind::Enum),
-                    "trait" => {
-                        impl_or_trait_depth = Some(brace_depth + 1);
-                        Some(SymbolKind::Trait)
-                    }
-                    "type" => Some(SymbolKind::TypeAlias),
-                    "const" => Some(SymbolKind::Constant),
-                    "static" => Some(SymbolKind::Constant),
-                    "mod" => Some(SymbolKind::Module),
-                    _ => None,
-                };
-
-                if let Some(sym_kind) = kind_opt
-                    && i + 1 < tokens.len()
-                    && let LexTokenKind::Ident(ref name) = tokens[i + 1].kind
-                    && !is_keyword(name, true)
-                {
-                    out.push(make_def_record(path, "rust", name, sym_kind, &tokens[i + 1]));
-                    i += 2;
-                    continue;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    out
-}
-
-fn extract_ts_definitions(path: &str, tokens: &[LexToken]) -> Vec<SymbolRecord> {
-    let mut out = Vec::new();
-    let mut brace_depth: i32 = 0;
-    let mut paren_depth: i32 = 0;
-    let mut class_or_iface_depth: Option<i32> = None;
-
-    let mut i = 0;
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            LexTokenKind::Punct('{') => {
-                brace_depth += 1;
-                i += 1;
-                continue;
-            }
-            LexTokenKind::Punct('}') => {
-                if class_or_iface_depth == Some(brace_depth) {
-                    class_or_iface_depth = None;
-                }
-                brace_depth = (brace_depth - 1).max(0);
-                i += 1;
-                continue;
-            }
-            LexTokenKind::Punct('(') => {
-                paren_depth += 1;
-                i += 1;
-                continue;
-            }
-            LexTokenKind::Punct(')') => {
-                paren_depth = (paren_depth - 1).max(0);
-                i += 1;
-                continue;
-            }
-            LexTokenKind::Ident(kw) => {
-                let kind_opt = match kw.as_str() {
-                    "function" => Some(SymbolKind::Function),
-                    "class" => {
-                        class_or_iface_depth = Some(brace_depth + 1);
-                        Some(SymbolKind::Class)
-                    }
-                    "interface" => {
-                        class_or_iface_depth = Some(brace_depth + 1);
-                        Some(SymbolKind::Interface)
-                    }
-                    "type" => Some(SymbolKind::TypeAlias),
-                    "enum" => Some(SymbolKind::Enum),
-                    "namespace" | "module" => Some(SymbolKind::Module),
-                    "const" if brace_depth == 0 && paren_depth == 0 => Some(SymbolKind::Constant),
-                    "let" | "var" if brace_depth == 0 && paren_depth == 0 => {
-                        Some(SymbolKind::Variable)
-                    }
-                    _ => None,
-                };
-
-                if let Some(sym_kind) = kind_opt {
-                    // Handle `function* gen()` generator star
-                    let target_idx = if kw == "function"
-                        && i + 2 < tokens.len()
-                        && matches!(tokens[i + 1].kind, LexTokenKind::Punct('*'))
-                    {
-                        i + 2
-                    } else {
-                        i + 1
-                    };
-                    if target_idx < tokens.len()
-                        && let LexTokenKind::Ident(ref name) = tokens[target_idx].kind
-                        && !is_keyword(name, false)
-                    {
-                        out.push(make_def_record(
-                            path,
-                            "typescript",
-                            name,
-                            sym_kind,
-                            &tokens[target_idx],
-                        ));
-                        i = target_idx + 1;
-                        continue;
-                    }
-                }
-
-                // Class / interface method declaration: inside class/interface body (`brace_depth == class_depth`),
-                // `methodName(` or `methodName<T>(` when not a control-flow keyword.
-                if class_or_iface_depth == Some(brace_depth)
-                    && paren_depth == 0
-                    && !is_keyword(kw, false)
-                    && kw != "constructor"
-                    && i + 1 < tokens.len()
-                    && matches!(tokens[i + 1].kind, LexTokenKind::Punct('(' | '<'))
-                    && (i == 0 || !matches!(tokens[i - 1].kind, LexTokenKind::Punct('.')))
-                {
-                    out.push(make_def_record(
-                        path,
-                        "typescript",
-                        kw,
-                        SymbolKind::Method,
-                        &tokens[i],
-                    ));
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    out
-}
-
-fn make_def_record(
-    path: &str,
-    lang: &str,
-    name: &str,
-    kind: SymbolKind,
-    tok: &LexToken,
-) -> SymbolRecord {
-    let suffix = match kind {
-        SymbolKind::Function | SymbolKind::Method => "().",
-        SymbolKind::Module => "/",
-        SymbolKind::Constant | SymbolKind::Variable => ".",
-        _ => "#",
-    };
-    SymbolRecord {
-        name: name.to_owned(),
-        symbol: format!("wot {lang} {path} {name}{suffix}"),
-        role: SymbolRole::Definition,
-        kind,
-        path: path.to_owned(),
-        line: tok.line,
-        column: tok.col,
-        end_line: tok.line,
-        end_column: tok.end_col,
-        language: lang.to_owned(),
-    }
-}
-
-fn is_likely_external_symbol_ref(tokens: &[LexToken], idx: usize, _is_rust: bool) -> bool {
-    // Function/method call `foo(...)` or path/member `Foo::bar` or `new Foo`
-    if idx + 1 < tokens.len()
-        && matches!(tokens[idx + 1].kind, LexTokenKind::Punct('(' | '!'))
-    {
-        return true;
-    }
-    if idx > 0
-        && let LexTokenKind::Ident(ref prev) = tokens[idx - 1].kind
-        && matches!(prev.as_str(), "new" | "use" | "import")
-    {
-        return true;
-    }
-    false
-}
-
-fn is_keyword(ident: &str, is_rust: bool) -> bool {
-    if is_rust {
-        matches!(
-            ident,
-            "as" | "async"
-                | "await"
-                | "break"
-                | "const"
-                | "continue"
-                | "crate"
-                | "dyn"
-                | "else"
-                | "enum"
-                | "extern"
-                | "false"
-                | "fn"
-                | "for"
-                | "if"
-                | "impl"
-                | "in"
-                | "let"
-                | "loop"
-                | "match"
-                | "mod"
-                | "move"
-                | "mut"
-                | "pub"
-                | "ref"
-                | "return"
-                | "self"
-                | "Self"
-                | "static"
-                | "struct"
-                | "super"
-                | "trait"
-                | "true"
-                | "type"
-                | "unsafe"
-                | "use"
-                | "where"
-                | "while"
-        )
-    } else {
-        matches!(
-            ident,
-            "as" | "async"
-                | "await"
-                | "break"
-                | "case"
-                | "catch"
-                | "class"
-                | "const"
-                | "continue"
-                | "debugger"
-                | "declare"
-                | "default"
-                | "delete"
-                | "do"
-                | "else"
-                | "enum"
-                | "export"
-                | "extends"
-                | "false"
-                | "finally"
-                | "for"
-                | "from"
-                | "function"
-                | "get"
-                | "if"
-                | "implements"
-                | "import"
-                | "in"
-                | "instanceof"
-                | "interface"
-                | "keyof"
-                | "let"
-                | "module"
-                | "namespace"
-                | "new"
-                | "null"
-                | "of"
-                | "private"
-                | "protected"
-                | "public"
-                | "readonly"
-                | "return"
-                | "set"
-                | "static"
-                | "super"
-                | "switch"
-                | "this"
-                | "throw"
-                | "true"
-                | "try"
-                | "type"
-                | "typeof"
-                | "undefined"
-                | "var"
-                | "void"
-                | "while"
-                | "with"
-                | "yield"
-        )
-    }
-}
-
-/// Comment- and string-aware lexical scanner for Rust and TypeScript tracking 1-based `(line, col)`.
-fn lex_source(src: &str, is_rust: bool) -> Vec<LexToken> {
-    let chars: Vec<char> = src.chars().collect();
-    let n = chars.len();
-    let mut i = 0usize;
-    let mut line: u32 = 1;
-    let mut col: u32 = 1;
-    let mut out = Vec::new();
-
-    let advance = |idx: &mut usize, ln: &mut u32, cl: &mut u32, ch: char| {
-        *idx += 1;
-        if ch == '\n' {
-            *ln += 1;
-            *cl = 1;
-        } else {
-            *cl += 1;
-        }
-    };
-
-    while i < n {
-        let ch = chars[i];
-
-        // Whitespace
-        if ch.is_whitespace() {
-            advance(&mut i, &mut line, &mut col, ch);
-            continue;
-        }
-
-        // Line comment `//...`
-        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
-            while i < n && chars[i] != '\n' {
-                let c = chars[i];
-                advance(&mut i, &mut line, &mut col, c);
-            }
-            continue;
-        }
-
-        // Block comment `/* ... */` (supports nested block comments in Rust)
-        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
-            advance(&mut i, &mut line, &mut col, '/');
-            advance(&mut i, &mut line, &mut col, '*');
-            let mut depth = 1usize;
-            while i < n && depth > 0 {
-                if is_rust && chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
-                    depth += 1;
-                    advance(&mut i, &mut line, &mut col, '/');
-                    advance(&mut i, &mut line, &mut col, '*');
-                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
-                    depth -= 1;
-                    advance(&mut i, &mut line, &mut col, '*');
-                    advance(&mut i, &mut line, &mut col, '/');
-                } else {
-                    let c = chars[i];
-                    advance(&mut i, &mut line, &mut col, c);
-                }
-            }
-            continue;
-        }
-
-        // Rust raw string literal `r#"..."#` or `br#"..."#`
-        if is_rust && (ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r')) {
-            let mut probe = i + 1 + usize::from(ch == 'b');
-            let mut hashes = 0usize;
-            while probe < n && chars[probe] == '#' {
-                hashes += 1;
-                probe += 1;
-            }
-            if probe < n && chars[probe] == '"' {
-                while i <= probe {
-                    let c = chars[i];
-                    advance(&mut i, &mut line, &mut col, c);
-                }
-                'raw: while i < n {
-                    let c = chars[i];
-                    advance(&mut i, &mut line, &mut col, c);
-                    if c == '"' {
-                        let mut matched = 0usize;
-                        while matched < hashes && i + matched < n && chars[i + matched] == '#' {
-                            matched += 1;
-                        }
-                        if matched == hashes {
-                            for _ in 0..hashes {
-                                advance(&mut i, &mut line, &mut col, '#');
-                            }
-                            break 'raw;
-                        }
-                    }
-                }
-                continue;
-            }
-        }
-
-        // Quoted strings (`"..."`, TypeScript `'...'` and `` `...` ``)
-        if ch == '"' || (!is_rust && (ch == '\'' || ch == '`')) {
-            let quote = ch;
-            advance(&mut i, &mut line, &mut col, quote);
-            while i < n {
-                let c = chars[i];
-                advance(&mut i, &mut line, &mut col, c);
-                if c == '\\' && i < n {
-                    let esc = chars[i];
-                    advance(&mut i, &mut line, &mut col, esc);
-                } else if c == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        // Rust `'x'` / `'\n'` char literal vs `'lifetime`
-        if is_rust && ch == '\'' {
-            let is_char_lit = if i + 2 < n && chars[i + 1] != '\\' && chars[i + 2] == '\'' {
-                true
-            } else if i + 1 < n && chars[i + 1] == '\\' {
-                // Scan short escape up to closing `'` on same line
-                let mut p = i + 2;
-                let mut found = false;
-                while p < n && p <= i + 10 && chars[p] != '\n' {
-                    if chars[p] == '\'' {
-                        found = true;
-                        break;
-                    }
-                    p += 1;
-                }
-                found
-            } else {
-                false
-            };
-
-            if is_char_lit {
-                advance(&mut i, &mut line, &mut col, '\'');
-                while i < n {
-                    let c = chars[i];
-                    advance(&mut i, &mut line, &mut col, c);
-                    if c == '\\' && i < n {
-                        let esc = chars[i];
-                        advance(&mut i, &mut line, &mut col, esc);
-                    } else if c == '\'' {
-                        break;
-                    }
-                }
-                continue;
-            } else {
-                // Lifetime `'a`: skip `'` and lifetime identifier cleanly.
-                advance(&mut i, &mut line, &mut col, '\'');
-                while i < n && (chars[i].is_alphanumeric() || chars[i] == '_') {
-                    let c = chars[i];
-                    advance(&mut i, &mut line, &mut col, c);
-                }
-                continue;
-            }
-        }
-
-        // Identifier
-        if ch.is_alphabetic() || ch == '_' || (!is_rust && ch == '$') {
-            let start_line = line;
-            let start_col = col;
-            let mut ident = String::new();
-            while i < n
-                && (chars[i].is_alphanumeric()
-                    || chars[i] == '_'
-                    || (!is_rust && chars[i] == '$'))
-            {
-                let c = chars[i];
-                ident.push(c);
-                advance(&mut i, &mut line, &mut col, c);
-            }
-            out.push(LexToken {
-                kind: LexTokenKind::Ident(ident),
-                line: start_line,
-                col: start_col,
-                end_col: col,
-            });
-            continue;
-        }
-
-        // Punctuation
-        let p_line = line;
-        let p_col = col;
-        advance(&mut i, &mut line, &mut col, ch);
-        out.push(LexToken {
-            kind: LexTokenKind::Punct(ch),
-            line: p_line,
-            col: p_col,
-            end_col: col,
-        });
-    }
-
-    out
 }
 
 // ── Standard `.scip` Binary Protobuf Wire-Format Ingestion & Encoder ────────
@@ -1893,7 +1522,8 @@ pub struct ScipIngestReport {
 /// Ingest a canonical `.scip` binary protobuf into `(repo, rev_id)`, writing BOTH:
 /// - `kind = 6` sharded symbol & file records (`0x00`, `0x01`, `0x02`), and
 /// - `kind = 8 / 0x06` `ScipExtShard` buckets stamped with each file's `source_blob_id`
-///   from `rev_id`'s root tree (so dirty `@` edits automatically invalidate stale `.scip` data).
+///   from `rev_id`'s root tree (so dirty `@` edits automatically invalidate stale `.scip` data),
+///   without dual-writing into legacy `kind = 6`.
 pub fn ingest_scip_ext_for_rev(
     store: &dyn StoreBackend,
     repo: &str,
@@ -1911,29 +1541,7 @@ pub fn ingest_scip_ext_for_rev(
         let _ = collect_tree_blob_ids(store, &tree_id, "", &mut tree_blobs);
     }
 
-    // 1. Merge & persist `kind = 6` sharded SCIP index.
-    let mut merged = parsed.index;
-    if store
-        .kv_get(KvPartition::Derived, &scip_manifest_key(repo, rev_id))?
-        .is_some()
-    {
-        for (_k, val) in
-            store.kv_prefix_scan(KvPartition::Derived, &scip_file_shard_prefix(repo, rev_id))?
-        {
-            merged
-                .records
-                .extend(ScipRevIndex::from_cbor_bytes(&val)?.records);
-        }
-    } else if let Some(existing_cbor) =
-        store.kv_get(KvPartition::Derived, &scip_index_key(repo, rev_id))?
-    {
-        let existing = ScipRevIndex::from_cbor_bytes(&existing_cbor)?;
-        merged.records.extend(existing.records);
-    }
-    merged.normalize();
-    persist_sharded_scip_index(store, repo, rev_id, &merged)?;
-
-    // 2. Persist `kind = 8 / 0x06` `ScipExtShard` buckets grouped by `blake3_trunc8(path)`.
+    // Persist `kind = 8 / 0x06` `ScipExtShard` buckets grouped by `blake3_trunc8(path)` (zero `kind = 6` writes).
     let mut buckets: BTreeMap<[u8; 8], ScipExtShard> = BTreeMap::new();
     for (path, (mut recs, mut edges)) in parsed.by_path {
         let ph = blake3_trunc8(path.as_bytes());
@@ -1970,6 +1578,24 @@ pub fn ingest_scip_ext_for_rev(
         }
         store.kv_write_batch(batch)?;
     }
+
+    let merged = match load_or_build_scip_index_with_mode(store, repo, rev_id, true) {
+        Ok(idx) => idx,
+        Err(_) => {
+            let mut records = parsed.index.records;
+            let pfx = scip_ext_shard_prefix(repo, rev_id);
+            for (_k, raw) in store.kv_prefix_scan(KvPartition::Derived, &pfx)? {
+                if let Ok(shard) = ScipExtShard::from_cbor_bytes(&raw) {
+                    for entry in shard.entries {
+                        records.extend(entry.records.into_iter().map(|r2| r2.record));
+                    }
+                }
+            }
+            let mut idx = ScipRevIndex { records };
+            idx.normalize();
+            idx
+        }
+    };
 
     Ok(ScipIngestReport {
         index: merged,
@@ -2717,231 +2343,22 @@ pub fn query_symbols_extended(
         None => None,
     };
 
-    // Collect effective file map `(path -> blob_or_inline)` for visible files so we can validate
-    // `ScipExtShard.source_blob_id`, scan all 8 `LangSpec` languages, and lazily hydrate signatures.
-    let mut tree_blobs: BTreeMap<String, ObjectId> = BTreeMap::new();
-    if let Some(ref tid) = base_tree {
-        collect_tree_blob_ids(store, tid, "", &mut tree_blobs)?;
-    }
+    let deadline = Some(Instant::now() + READ_ONLY_SCIP_DEADLINE);
+    let (all_hits, index_tier, tree_blobs) = load_unified_symbol_hits(
+        store,
+        repo,
+        resolved.base_rev.as_ref(),
+        base_tree.as_ref(),
+        &resolved.overlay,
+        can_see,
+        deadline,
+        read_only,
+    )?;
 
-    // Check fresh `ScipExtShard` rows (`kind = 8 / 0x06`) matching current `(path, source_blob_id)`.
-    let mut fresh_scip_paths: BTreeSet<String> = BTreeSet::new();
-    let mut scip_ext_hits: Vec<SymbolHit> = Vec::new();
-    if let Some(rev_id) = resolved.base_rev {
-        let pfx = scip_ext_shard_prefix(repo, &rev_id);
-        for (_k, raw) in store.kv_prefix_scan(KvPartition::Derived, &pfx)? {
-            let Ok(shard) = ScipExtShard::from_cbor_bytes(&raw) else {
-                continue;
-            };
-            for entry in shard.entries {
-                if let Some(pred) = can_see
-                    && !pred(&entry.path)
-                {
-                    continue;
-                }
-                // Any dirty `@` overlay on `entry.path` invalidates `.scip` authority for that path alone.
-                if resolved.overlay.contains_key(&entry.path) {
-                    continue;
-                }
-                let current_blob = tree_blobs.get(&entry.path).copied().unwrap_or(ObjectId::ZERO);
-                if entry.source_blob_id != ObjectId::ZERO && entry.source_blob_id != current_blob {
-                    continue;
-                }
-                fresh_scip_paths.insert(entry.path.clone());
-                for r2 in entry.records {
-                    if let Some(pred) = can_see
-                        && wot_symbol_def_path(&r2.record.symbol).is_some_and(|dp| !pred(dp))
-                    {
-                        continue;
-                    }
-                    if matches_symbol_query(&r2.record, opts, path_globset.as_ref()) {
-                        scip_ext_hits.push(SymbolHit {
-                            record: r2.record,
-                            signature: None,
-                            enclosing_start_line: r2.enclosing_start_line,
-                            enclosing_end_line: r2.enclosing_end_line,
-                            doc_byte_len: r2.doc_byte_len,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    let index_tier = if fresh_scip_paths.is_empty() {
-        "ast".to_owned()
-    } else {
-        "ast+scip".to_owned()
-    };
-
-    // Fast path for exact non-prefix query when no overlay, no extra lang files, and cached `kind = 6` exists:
-    let mut hits: Vec<SymbolHit> = scip_ext_hits;
-    if !opts.prefix && !opts.query.is_empty() {
-        let base_recs = symbols_with_filter(store, repo, &opts.query, at, can_see, read_only)?;
-        for rec in base_recs {
-            if fresh_scip_paths.contains(&rec.path) {
-                continue;
-            }
-            if matches_symbol_query(&rec, opts, path_globset.as_ref()) {
-                hits.push(SymbolHit {
-                    record: rec,
-                    signature: None,
-                    enclosing_start_line: None,
-                    enclosing_end_line: None,
-                    doc_byte_len: None,
-                });
-            }
-        }
-    }
-
-    // Also include all 8 `LangSpec` languages (Python, Go, C/C++, Erlang, JS, plus Rust/TS for prefix queries)
-    // directly over the visible tree + `@` overlay without writing to `store`.
-    let need_full_lang_scan = opts.prefix || opts.query.is_empty() || hits.is_empty();
-    let mut visible_paths: BTreeSet<String> = tree_blobs.keys().cloned().collect();
-    for (p, ov) in &resolved.overlay {
-        if ov.is_some() {
-            visible_paths.insert(p.clone());
-        } else {
-            visible_paths.remove(p);
-        }
-    }
-
-    let deadline = Instant::now() + READ_ONLY_SCIP_DEADLINE;
-    for path in &visible_paths {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if fresh_scip_paths.contains(path) {
-            continue;
-        }
-        if let Some(pred) = can_see
-            && !pred(path)
-        {
-            continue;
-        }
-        if let Some(ref gs) = path_globset
-            && !gs.is_match(path)
-        {
-            continue;
-        }
-        let lang = LangId::from_path(path);
-        if lang == LangId::Unknown {
-            continue;
-        }
-        // If we already ran `symbols_with_filter` for Rust/TS exact queries, skip duplicating Rust/TS.
-        if !need_full_lang_scan && matches!(lang, LangId::Rust | LangId::TypeScript) {
-            continue;
-        }
-        let Some(raw) = load_effective_blob_bytes(store, &tree_blobs, &resolved.overlay, path)?
-        else {
-            continue;
-        };
-        let frag = scan_blob_fragment(lang, &raw);
-        let lang_str = lang.as_str();
-        for def in &frag.defs {
-            let suffix = match def.kind {
-                SymbolKind::Function | SymbolKind::Method => "().",
-                SymbolKind::Module => "/",
-                SymbolKind::Constant | SymbolKind::Variable => ".",
-                _ => "#",
-            };
-            let rec = SymbolRecord {
-                name: def.name.clone(),
-                symbol: format!("wot {lang_str} {path} {}{suffix}", def.name),
-                role: SymbolRole::Definition,
-                kind: def.kind,
-                path: path.clone(),
-                line: def.start_line,
-                column: def.start_col,
-                end_line: def.end_line,
-                end_column: def.end_col,
-                language: lang_str.to_owned(),
-            };
-            if matches_symbol_query(&rec, opts, path_globset.as_ref()) {
-                let sig = if opts.include_signatures {
-                    hydrate_signature_span(&raw, def.sig_start_byte, def.sig_end_byte)
-                } else {
-                    None
-                };
-                hits.push(SymbolHit {
-                    record: rec,
-                    signature: sig,
-                    enclosing_start_line: Some(def.start_line),
-                    enclosing_end_line: Some(def.end_line),
-                    doc_byte_len: None,
-                });
-            }
-        }
-        if opts.role != Some(SymbolRole::Definition) {
-            for rf in &frag.refs {
-                let rec = SymbolRecord {
-                    name: rf.raw_name.clone(),
-                    symbol: format!("wot {lang_str} ref {}", rf.raw_name),
-                    role: SymbolRole::Reference,
-                    kind: SymbolKind::Unknown,
-                    path: path.clone(),
-                    line: rf.line,
-                    column: rf.col,
-                    end_line: rf.line,
-                    end_column: rf.col + rf.raw_name.len() as u32,
-                    language: lang_str.to_owned(),
-                };
-                if matches_symbol_query(&rec, opts, path_globset.as_ref()) {
-                    hits.push(SymbolHit {
-                        record: rec,
-                        signature: None,
-                        enclosing_start_line: None,
-                        enclosing_end_line: None,
-                        doc_byte_len: None,
-                    });
-                }
-            }
-        }
-    }
-
-    // Sort deterministically (`Definition` before `Reference`, then `path`, `line`, `column`, `name`).
-    hits.sort_by(|a, b| {
-        (
-            a.record.role,
-            a.record.path.as_str(),
-            a.record.line,
-            a.record.column,
-            a.record.name.as_str(),
-            a.record.symbol.as_str(),
-        )
-            .cmp(&(
-                b.record.role,
-                b.record.path.as_str(),
-                b.record.line,
-                b.record.column,
-                b.record.name.as_str(),
-                b.record.symbol.as_str(),
-            ))
-    });
-    // Deduplicate identical `(role, path, line, column, name)` keeping richer entry (e.g. one with signature).
-    let mut deduped: Vec<SymbolHit> = Vec::with_capacity(hits.len());
-    for hit in hits {
-        if let Some(last) = deduped.last_mut()
-            && last.record.role == hit.record.role
-            && last.record.path == hit.record.path
-            && last.record.line == hit.record.line
-            && last.record.column == hit.record.column
-            && last.record.name == hit.record.name
-        {
-            if last.signature.is_none() && hit.signature.is_some() {
-                last.signature = hit.signature;
-            }
-            if last.enclosing_start_line.is_none() {
-                last.enclosing_start_line = hit.enclosing_start_line;
-                last.enclosing_end_line = hit.enclosing_end_line;
-            }
-            if last.doc_byte_len.is_none() {
-                last.doc_byte_len = hit.doc_byte_len;
-            }
-            continue;
-        }
-        deduped.push(hit);
-    }
+    let deduped: Vec<SymbolHit> = all_hits
+        .into_iter()
+        .filter(|h| matches_symbol_query(&h.record, opts, path_globset.as_ref()))
+        .collect();
 
     let total = deduped.len();
     let start = offset.min(total);
@@ -2968,7 +2385,24 @@ pub fn query_symbols_extended(
                         .flatten()
                     });
                 if let Some(raw) = raw_opt.as_deref() {
-                    hit.signature = extract_line_signature_from_bytes(raw, hit.record.line);
+                    let lang = LangId::from_path(&hit.record.path);
+                    if lang != LangId::Unknown {
+                        let frag = scan_blob_fragment(lang, raw);
+                        if let Some(def) = frag
+                            .defs
+                            .iter()
+                            .find(|d| d.start_line == hit.record.line && d.name == hit.record.name)
+                        {
+                            hit.signature = hydrate_signature_span(
+                                raw,
+                                def.sig_start_byte,
+                                def.sig_end_byte,
+                            );
+                        }
+                    }
+                    if hit.signature.is_none() {
+                        hit.signature = extract_line_signature_from_bytes(raw, hit.record.line);
+                    }
                 }
             }
         }

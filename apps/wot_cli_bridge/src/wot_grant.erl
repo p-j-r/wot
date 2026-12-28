@@ -318,10 +318,12 @@ is_mutating_method(Method0) ->
         <<"comments">> -> false;
         <<"stream_blob">> -> false;
         <<"export_name_list">> -> false;
+        <<"events_since">> -> false;
+        <<"batch_read">> -> false;
         <<"status">> -> false;
         <<"radar">> -> false;
         <<"sync_pull">> -> false;
-        <<"check">> -> false;
+        <<"check">> -> true;
         <<"build">> -> false;
         <<"auth_challenge">> -> false;
         <<"auth_verify">> -> false;
@@ -336,7 +338,7 @@ is_mutating_method(Method0) ->
         <<"get_obj_chunk">> -> false;
         <<"get_obj_end">> -> false;
         <<"action_cache_lookup">> -> false;
-        <<"git_export">> -> false;
+        <<"git_export">> -> true;
         <<"verify">> -> false;
         <<"store_verify">> -> false;
         <<"thread_list">> -> false;
@@ -355,23 +357,23 @@ is_mutating_method(Method0) ->
 -spec encode_cbor(term()) -> binary().
 encode_cbor(GrantTerm) ->
     G = normalize(GrantTerm),
-    Pairs0 = [
-        {1, {array, [{text, P} || P <- lists:usort(maps:get(ro, G))]}},
-        {2, {array, [{text, P} || P <- lists:usort(maps:get(rw, G))]}},
-        {3, {array, [{text, P} || P <- lists:usort(maps:get(deny, G))]}},
-        {5, {bool, maps:get(allow_owners_approval, G, false) =:= true}}
-    ],
-    Pairs1 = case maps:get(repos, G, all) of
-        all -> Pairs0;
+    M0 = #{
+        1 => lists:usort(maps:get(ro, G)),
+        2 => lists:usort(maps:get(rw, G)),
+        3 => lists:usort(maps:get(deny, G)),
+        5 => maps:get(allow_owners_approval, G, false) =:= true
+    },
+    M1 = case maps:get(repos, G, all) of
+        all -> M0;
         Repos when is_list(Repos) ->
-            [{0, {array, [{text, R} || R <- lists:usort(Repos)]}} | Pairs0]
+            M0#{0 => lists:usort(Repos)}
     end,
-    Pairs2 = case maps:get(cli_allow, G, all) of
-        all -> Pairs1;
+    M2 = case maps:get(cli_allow, G, all) of
+        all -> M1;
         Cli when is_list(Cli) ->
-            Pairs1 ++ [{4, {array, [{text, C} || C <- lists:usort(Cli)]}}]
+            M1#{4 => lists:usort(Cli)}
     end,
-    cbor_encode_int_map(Pairs2).
+    wot_cbor:encode(M2).
 
 %% @doc Decode `grant_cbor` deterministic CBOR bytes into a normalized `grant()`.
 -spec decode_cbor(binary()) -> {ok, grant()} | {error, invalid_grant}.
@@ -383,9 +385,8 @@ decode_cbor(Bin) when is_binary(Bin) ->
 
 decode_cbor_with_explicit(Bin) when is_binary(Bin) ->
     try
-        case cbor_decode_exact(Bin) of
-            {map, Pairs} ->
-                M = maps:from_list(Pairs),
+        case wot_cbor:decode(Bin) of
+            M when is_map(M) ->
                 {Repos, Exp0} = case maps:find(0, M) of
                     error -> {all, []};
                     {ok, RVal} -> {decode_text_list(RVal), [repos]}
@@ -398,7 +399,7 @@ decode_cbor_with_explicit(Bin) when is_binary(Bin) ->
                     {ok, CVal} -> {decode_text_list(CVal), [cli_allow]}
                 end,
                 AllowOwners = case maps:get(5, M) of
-                    {bool, B} -> B;
+                    B when is_boolean(B) -> B;
                     _ -> erlang:error(bad_bool)
                 end,
                 Profile = case {Rw, Ro} of
@@ -1094,41 +1095,91 @@ is_gated_forge_op(<<"thread_lock">>, _ArgsMap) -> true;
 is_gated_forge_op(<<"thread_edit">>, ArgsMap) -> has_triage_fields(ArgsMap);
 is_gated_forge_op(_, _) -> false.
 
-forge_scope_aliases(<<"thread_list">>, _Args) -> [<<"issue:read">>, <<"discussion:read">>];
-forge_scope_aliases(<<"thread_get">>, _Args) -> [<<"issue:read">>, <<"discussion:read">>];
-forge_scope_aliases(<<"attachment_info">>, _Args) -> [<<"attachment:read">>];
-forge_scope_aliases(<<"attachment_s3_read_meta">>, _Args) -> [<<"attachment:read">>];
-forge_scope_aliases(<<"stream_blob">>, _Args) -> [<<"attachment:read">>];
-forge_scope_aliases(<<"thread_create">>, _Args) -> [<<"issue:create">>, <<"discussion:comment">>];
-forge_scope_aliases(<<"thread_post_create">>, _Args) -> [<<"issue:comment">>, <<"discussion:comment">>];
-forge_scope_aliases(<<"thread_edit">>, Args) ->
-    case has_triage_fields(Args) of
-        true -> [<<"issue:triage">>];
-        false -> [<<"issue:create">>, <<"discussion:comment">>]
+extract_thread_kind(ArgsMap) when is_map(ArgsMap) ->
+    Raw = case maps:get(<<"kind">>, ArgsMap, maps:get(kind, ArgsMap, undefined)) of
+        undefined -> maps:get(<<"thread_kind">>, ArgsMap, maps:get(thread_kind, ArgsMap, undefined));
+        V -> V
+    end,
+    case Raw of
+        undefined -> undefined;
+        null -> undefined;
+        _ ->
+            case string:lowercase(to_bin(Raw)) of
+                <<"discussion">> -> <<"discussion">>;
+                <<"issue">> -> <<"issue">>;
+                _ -> undefined
+            end
     end;
-forge_scope_aliases(<<"thread_link_change">>, _Args) -> [<<"issue:link">>];
-forge_scope_aliases(<<"thread_close">>, _Args) -> [<<"issue:close">>];
-forge_scope_aliases(<<"thread_reopen">>, _Args) -> [<<"issue:reopen">>];
-forge_scope_aliases(<<"thread_promote">>, _Args) -> [<<"issue:triage">>];
-forge_scope_aliases(<<"thread_accept_answer">>, _Args) -> [<<"discussion:accept_answer">>];
-forge_scope_aliases(<<"thread_lock">>, _Args) -> [<<"discussion:lock">>];
-forge_scope_aliases(<<"attachment_stage">>, _Args) -> [<<"attachment:upload">>];
-forge_scope_aliases(<<"attachment_upload_init">>, _Args) -> [<<"attachment:upload">>];
-forge_scope_aliases(<<"attachment_upload_chunk">>, _Args) -> [<<"attachment:upload">>];
-forge_scope_aliases(<<"attachment_upload_finish">>, _Args) -> [<<"attachment:upload">>];
-forge_scope_aliases(<<"attachment_s3_stage">>, _Args) -> [<<"attachment:upload">>];
-forge_scope_aliases(<<"attachment_s3_complete">>, _Args) -> [<<"attachment:upload">>];
-forge_scope_aliases(_, _Args) -> [].
+extract_thread_kind(_) ->
+    undefined.
+
+%% Returns either `[ScopeBin]` (any-of) or `{all_of, [ScopeBin]}` when an unfiltered
+%% operation spans both issue and discussion namespaces.
+forge_scope_requirement(<<"thread_list">>, Args) ->
+    case extract_thread_kind(Args) of
+        <<"discussion">> -> [<<"discussion:read">>];
+        <<"issue">> -> [<<"issue:read">>];
+        undefined -> {all_of, [<<"issue:read">>, <<"discussion:read">>]}
+    end;
+forge_scope_requirement(<<"thread_get">>, Args) ->
+    case extract_thread_kind(Args) of
+        <<"discussion">> -> [<<"discussion:read">>];
+        <<"issue">> -> [<<"issue:read">>];
+        undefined -> {all_of, [<<"issue:read">>, <<"discussion:read">>]}
+    end;
+forge_scope_requirement(<<"attachment_info">>, _Args) ->
+    [<<"attachment:read">>];
+forge_scope_requirement(<<"attachment_s3_read_meta">>, _Args) ->
+    [<<"attachment:read">>];
+forge_scope_requirement(<<"stream_blob">>, _Args) ->
+    [<<"attachment:read">>];
+forge_scope_requirement(<<"thread_create">>, Args) ->
+    case extract_thread_kind(Args) of
+        <<"discussion">> -> [<<"discussion:create">>];
+        _ -> [<<"issue:create">>]
+    end;
+forge_scope_requirement(<<"thread_post_create">>, Args) ->
+    case extract_thread_kind(Args) of
+        <<"discussion">> -> [<<"discussion:comment">>];
+        <<"issue">> -> [<<"issue:comment">>];
+        undefined -> {all_of, [<<"issue:comment">>, <<"discussion:comment">>]}
+    end;
+forge_scope_requirement(<<"thread_edit">>, Args) ->
+    case has_triage_fields(Args) of
+        true ->
+            [<<"issue:triage">>];
+        false ->
+            case extract_thread_kind(Args) of
+                <<"discussion">> -> [<<"discussion:create">>, <<"discussion:comment">>];
+                <<"issue">> -> [<<"issue:create">>];
+                undefined -> {all_of, [<<"issue:create">>, <<"discussion:create">>]}
+            end
+    end;
+forge_scope_requirement(<<"thread_link_change">>, _Args) -> [<<"issue:link">>];
+forge_scope_requirement(<<"thread_close">>, _Args) -> [<<"issue:close">>];
+forge_scope_requirement(<<"thread_reopen">>, _Args) -> [<<"issue:reopen">>];
+forge_scope_requirement(<<"thread_promote">>, _Args) -> [<<"issue:triage">>];
+forge_scope_requirement(<<"thread_accept_answer">>, _Args) -> [<<"discussion:accept_answer">>];
+forge_scope_requirement(<<"thread_lock">>, _Args) -> [<<"discussion:lock">>];
+forge_scope_requirement(<<"attachment_stage">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_requirement(<<"attachment_upload_init">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_requirement(<<"attachment_upload_chunk">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_requirement(<<"attachment_upload_finish">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_requirement(<<"attachment_s3_stage">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_requirement(<<"attachment_s3_complete">>, _Args) -> [<<"attachment:upload">>];
+forge_scope_requirement(_, _Args) -> [].
 
 check_cli_allowed(all, Method, ArgsMap) ->
     not is_gated_forge_op(Method, ArgsMap);
 check_cli_allowed(Allowed, Method, ArgsMap) when is_list(Allowed) ->
     lists:member(Method, Allowed)
         orelse lists:member(<<"*">>, Allowed)
-        orelse lists:any(
-            fun(Alias) -> lists:member(Alias, Allowed) end,
-            forge_scope_aliases(Method, ArgsMap)
-        ).
+        orelse case forge_scope_requirement(Method, ArgsMap) of
+            {all_of, ReqScopes} ->
+                lists:all(fun(S) -> lists:member(S, Allowed) end, ReqScopes);
+            AnyScopes when is_list(AnyScopes) ->
+                lists:any(fun(Alias) -> lists:member(Alias, Allowed) end, AnyScopes)
+        end.
 
 check_repo_allowed(all, _RepoOpt) ->
     true;
@@ -1377,111 +1428,8 @@ intersect_prefixes(ListA, ListB) ->
     ],
     dedup_preserve([P || {true, P} <- Pairs]).
 
-%%--------------------------------------------------------------------
-%% Minimal RFC 8949 Core Deterministic CBOR Codec for `grant_cbor`
-%%--------------------------------------------------------------------
-
-cbor_encode_int_map(Pairs) ->
-    EncodedPairs = lists:map(
-        fun({K, V}) ->
-            KB = cbor_encode_val({uint, K}),
-            VB = cbor_encode_val(V),
-            {KB, VB}
-        end,
-        Pairs
-    ),
-    Sorted = lists:sort(fun({KA, _}, {KB, _}) -> KA =< KB end, EncodedPairs),
-    Head = cbor_head(5, length(Sorted)),
-    iolist_to_binary([Head | [[KA, VA] || {KA, VA} <- Sorted]]).
-
-cbor_encode_val({uint, N}) when is_integer(N), N >= 0 ->
-    cbor_head(0, N);
-cbor_encode_val({text, Bin}) when is_binary(Bin) ->
-    [cbor_head(3, byte_size(Bin)), Bin];
-cbor_encode_val({bytes, Bin}) when is_binary(Bin) ->
-    [cbor_head(2, byte_size(Bin)), Bin];
-cbor_encode_val({bool, false}) ->
-    <<16#f4>>;
-cbor_encode_val({bool, true}) ->
-    <<16#f5>>;
-cbor_encode_val({array, Items}) when is_list(Items) ->
-    [cbor_head(4, length(Items)) | [cbor_encode_val(I) || I <- Items]].
-
-cbor_head(Major, N) when N < 24 ->
-    <<Major:3, N:5>>;
-cbor_head(Major, N) when N =< 16#ff ->
-    <<Major:3, 24:5, N:8/big>>;
-cbor_head(Major, N) when N =< 16#ffff ->
-    <<Major:3, 25:5, N:16/big>>;
-cbor_head(Major, N) when N =< 16#ffffffff ->
-    <<Major:3, 26:5, N:32/big>>;
-cbor_head(Major, N) ->
-    <<Major:3, 27:5, N:64/big>>.
-
-cbor_decode_exact(Bin) ->
-    {Val, <<>>} = cbor_decode_item(Bin),
-    Val.
-
-cbor_decode_item(<<Major:3, Ai:5, Rest0/binary>>) ->
-    {Arg, Rest} = cbor_decode_arg(Ai, Rest0),
-    case Major of
-        0 ->
-            {Arg, Rest};
-        1 ->
-            {-1 - Arg, Rest};
-        2 ->
-            <<B:Arg/binary, Tail/binary>> = Rest,
-            {{bytes, B}, Tail};
-        3 ->
-            <<T:Arg/binary, Tail/binary>> = Rest,
-            case unicode:characters_to_binary(T, utf8, utf8) of
-                T -> {{text, T}, Tail};
-                _ -> erlang:error(invalid_utf8)
-            end;
-        4 ->
-            {Items, Tail} = cbor_decode_n(Arg, Rest, []),
-            {{array, Items}, Tail};
-        5 ->
-            {Pairs, Tail} = cbor_decode_pairs(Arg, Rest, <<>>, []),
-            {{map, Pairs}, Tail};
-        7 when Ai =:= 20 ->
-            {{bool, false}, Rest};
-        7 when Ai =:= 21 ->
-            {{bool, true}, Rest}
-    end.
-
-cbor_decode_arg(Ai, Rest) when Ai < 24 ->
-    {Ai, Rest};
-cbor_decode_arg(24, <<N:8/big, Rest/binary>>) when N >= 24 ->
-    {N, Rest};
-cbor_decode_arg(25, <<N:16/big, Rest/binary>>) when N > 16#ff ->
-    {N, Rest};
-cbor_decode_arg(26, <<N:32/big, Rest/binary>>) when N > 16#ffff ->
-    {N, Rest};
-cbor_decode_arg(27, <<N:64/big, Rest/binary>>) when N > 16#ffffffff ->
-    {N, Rest}.
-
-cbor_decode_n(0, Rest, Acc) ->
-    {lists:reverse(Acc), Rest};
-cbor_decode_n(N, Rest, Acc) ->
-    {Item, Rest1} = cbor_decode_item(Rest),
-    cbor_decode_n(N - 1, Rest1, [Item | Acc]).
-
-cbor_decode_pairs(0, Rest, _PrevKeyBytes, Acc) ->
-    {lists:reverse(Acc), Rest};
-cbor_decode_pairs(N, Rest, PrevKeyBytes, Acc) ->
-    {Key, Rest1} = cbor_decode_item(Rest),
-    KeyLen = byte_size(Rest) - byte_size(Rest1),
-    KeyBytes = binary:part(Rest, 0, KeyLen),
-    case PrevKeyBytes =/= <<>> andalso KeyBytes =< PrevKeyBytes of
-        true -> erlang:error(unsorted_or_duplicate_cbor_keys);
-        false -> ok
-    end,
-    {Val, Rest2} = cbor_decode_item(Rest1),
-    cbor_decode_pairs(N - 1, Rest2, KeyBytes, [{Key, Val} | Acc]).
-
-decode_text_list({array, Items}) ->
-    [T || {text, T} <- lists:map(fun({text, _} = X) -> X end, Items)].
+decode_text_list(Items) when is_list(Items) ->
+    lists:map(fun(T) when is_binary(T) -> T end, Items).
 
 %%--------------------------------------------------------------------
 %% Generic Utilities

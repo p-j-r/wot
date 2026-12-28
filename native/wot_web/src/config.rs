@@ -383,6 +383,7 @@ pub struct ValidatedWebConfig {
     pub listen_addr: SocketAddr,
     pub public_origin: String,
     pub public_host: String,
+    pub blob_sandbox_origin: Option<String>,
     pub trusted_proxies: Vec<IpCidr>,
     pub effective_max_batch_ops: usize,
     pub effective_max_batch_cost: u16,
@@ -476,19 +477,89 @@ impl WebConfig {
                 }
             }
             TlsMode::Acme => {
-                if scheme != "https" {
-                    return Err(ConfigError::Invalid(
-                        "tls_mode = acme requires https:// in web.public_origin".to_owned(),
-                    ));
-                }
+                return Err(ConfigError::Invalid(
+                    "tls_mode = \"acme\" is not implemented; provision TLS certificates externally and set tls_mode = \"pem\""
+                        .to_owned(),
+                ));
             }
         }
+
+        let blob_sandbox_origin = if self.blob_sandbox_origin.trim().is_empty() {
+            None
+        } else {
+            let sb_trimmed = self
+                .blob_sandbox_origin
+                .trim()
+                .trim_end_matches('/')
+                .to_owned();
+            let (sb_scheme, sb_authority) = sb_trimmed.split_once("://").ok_or_else(|| {
+                ConfigError::Invalid(format!(
+                    "web.blob_sandbox_origin must include scheme: `{sb_trimmed}`"
+                ))
+            })?;
+            if sb_authority.is_empty()
+                || sb_authority.contains('/')
+                || sb_authority.contains('?')
+                || sb_authority.contains('#')
+                || sb_authority.contains('@')
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "invalid web.blob_sandbox_origin authority `{sb_authority}`"
+                )));
+            }
+            match self.tls_mode {
+                TlsMode::Pem if sb_scheme != "https" => {
+                    return Err(ConfigError::Invalid(
+                        "tls_mode = pem requires https:// in web.blob_sandbox_origin".to_owned(),
+                    ));
+                }
+                TlsMode::PlainLoopbackOnly if sb_scheme != "http" && sb_scheme != "https" => {
+                    return Err(ConfigError::Invalid(format!(
+                        "unsupported scheme `{sb_scheme}` in web.blob_sandbox_origin"
+                    )));
+                }
+                _ => {}
+            }
+            if sb_trimmed.eq_ignore_ascii_case(&origin_trimmed) {
+                return Err(ConfigError::Invalid(
+                    "web.blob_sandbox_origin must be an isolated origin distinct from web.public_origin"
+                        .to_owned(),
+                ));
+            }
+            Some(sb_trimmed)
+        };
 
         if self.auth.cookie_name.trim().is_empty() {
             return Err(ConfigError::Invalid(
                 "web.auth.cookie_name cannot be empty".to_owned(),
             ));
         }
+        if self.auth.oidc.enabled {
+            return Err(ConfigError::Invalid(
+                "web.auth.oidc.enabled = true is not implemented; disable [web.auth.oidc] or use CLI/WebAuthn login"
+                    .to_owned(),
+            ));
+        }
+        if self.auth.session_ttl_secs == 0 || self.auth.session_ttl_secs > 30 * 86_400 {
+            return Err(ConfigError::Invalid(
+                "web.auth.session_ttl_secs must be within 1..=2592000".to_owned(),
+            ));
+        }
+        if self.auth.session_idle_secs == 0
+            || self.auth.session_idle_secs > self.auth.session_ttl_secs
+        {
+            return Err(ConfigError::Invalid(
+                "web.auth.session_idle_secs must be >= 1 and <= web.auth.session_ttl_secs"
+                    .to_owned(),
+            ));
+        }
+        if self.auth.max_sessions_per_user == 0 || self.auth.max_sessions_per_user > 256 {
+            return Err(ConfigError::Invalid(
+                "web.auth.max_sessions_per_user must be within 1..=256".to_owned(),
+            ));
+        }
+
+        validate_upstream_settings(&self.upstream)?;
 
         let mut trusted_proxies = Vec::with_capacity(self.trusted_proxies.len());
         for raw in &self.trusted_proxies {
@@ -545,6 +616,7 @@ impl WebConfig {
             listen_addr,
             public_origin: origin_trimmed,
             public_host,
+            blob_sandbox_origin,
             trusted_proxies,
             effective_max_batch_ops: self.max_batch_ops.clamp(1, MAX_BATCH_ITEMS),
             effective_max_batch_cost: self.max_batch_cost.clamp(1, MAX_BATCH_COST),
@@ -552,6 +624,58 @@ impl WebConfig {
             static_dir,
         })
     }
+}
+
+/// Validate `[web.upstream]` fail-closed pairing and mTLS requirements.
+pub fn validate_upstream_settings(upstream: &WebUpstreamConfig) -> Result<(), ConfigError> {
+    let has_uds = upstream
+        .wotd_unix_socket
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_tls = upstream
+        .wotd_tls_addr
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_cert = upstream
+        .mtls_client_cert_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let has_key = upstream
+        .mtls_client_key_path
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+
+    if has_uds && has_tls {
+        return Err(ConfigError::Invalid(
+            "web.upstream cannot configure both wotd_unix_socket and wotd_tls_addr simultaneously"
+                .to_owned(),
+        ));
+    }
+    if has_cert != has_key {
+        return Err(ConfigError::Invalid(
+            "web.upstream.mtls_client_cert_path and mtls_client_key_path must both be configured together"
+                .to_owned(),
+        ));
+    }
+    if has_tls {
+        if upstream.brain_ed25519_pubkey.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "web.upstream.brain_ed25519_pubkey is required when wotd_tls_addr is configured"
+                    .to_owned(),
+            ));
+        }
+        if !has_cert || !has_key {
+            return Err(ConfigError::Invalid(
+                "web.upstream.mtls_client_cert_path and mtls_client_key_path are required when wotd_tls_addr is configured (wotd requires paired mTLS machine certs for web channel and WebAuthn)"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn is_strict_loopback(ip: IpAddr) -> bool {

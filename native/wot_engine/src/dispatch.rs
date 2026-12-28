@@ -398,10 +398,12 @@ fn try_frame_from_value(header: &Value, payload: Vec<u8>) -> OpResult<Frame> {
         .map_err(|e| OpError::from(e.to_wire_error()))
 }
 
+#[allow(dead_code)]
 fn ok_frame(req_id: &str, data: Value) -> Frame {
     ok_frame_with_payload(req_id, data, Vec::new())
 }
 
+#[allow(dead_code)]
 fn ok_frame_with_payload(req_id: &str, data: Value, payload: Vec<u8>) -> Frame {
     frame_from_value(
         &json!({"v": WIRE_PROTOCOL_VERSION, "req_id": req_id, "ok": true, "data": data}),
@@ -703,36 +705,6 @@ impl EngineDispatcher {
                 &OpError::invalid("unsupported envelope version"),
             )];
         }
-        let op_name = header.get("op").and_then(Value::as_str).unwrap_or("");
-        if matches!(
-            op_name,
-            "reload_acls" | "collect_gc_roots" | "git_check_push"
-        ) {
-            if read_only {
-                return vec![err_frame(
-                    &req_id,
-                    &OpError::new(
-                        WireErrorCode::GrantDenied,
-                        format!("op `{op_name}` is forbidden on the read plane"),
-                    ),
-                )];
-            }
-            if req_id.is_empty() {
-                return vec![err_frame(&req_id, &OpError::invalid("req_id must be non-empty"))];
-            }
-            let result = catch_unwind(AssertUnwindSafe(|| match op_name {
-                "reload_acls" => self.reload_acls(&header).map(|d| vec![ok_frame(&req_id, d)]),
-                "collect_gc_roots" => self.collect_gc_roots().map(|d| vec![ok_frame(&req_id, d)]),
-                "git_check_push" => self.git_op(&header).map(|d| vec![ok_frame(&req_id, d)]),
-                _ => unreachable!(),
-            }));
-            return match result {
-                Ok(Ok(frames)) => frames,
-                Ok(Err(e)) => vec![err_frame(&req_id, &e)],
-                Err(panic) => Self::panic_reply(&req_id, panic),
-            };
-        }
-
         let req: WireRequest = match serde_json::from_value(header.clone()) {
             Ok(r) => r,
             Err(e) => {
@@ -916,7 +888,7 @@ impl EngineDispatcher {
                 id,
                 offset,
                 len,
-                attachment_id: _,
+                attachment_id,
             } => self.stream_blob(
                 rid,
                 header,
@@ -926,6 +898,7 @@ impl EngineDispatcher {
                 *id,
                 *offset,
                 *len,
+                attachment_id.as_deref(),
             ),
             WireOp::ActionCacheLookup {
                 action_id,
@@ -942,20 +915,51 @@ impl EngineDispatcher {
                 message,
                 sig,
             } => one(sshsig_verify(pubkey, namespace, message, sig)),
+            WireOp::ReloadAcls { .. } => one(self.reload_acls(header)),
+            WireOp::CollectGcRoots {} => one(self.collect_gc_roots()),
             WireOp::GitImport { .. }
             | WireOp::GitExport { .. }
             | WireOp::GitReadMap { .. }
-            | WireOp::GitWriteMap { .. } => one(self.git_op(header)),
+            | WireOp::GitWriteMap { .. }
+            | WireOp::GitCheckPush { .. } => one(self.git_op(header)),
             WireOp::SccacheGet {
                 key_hex,
                 input_root,
             } => self.sccache_get(rid, header, key_hex, *input_root),
+            WireOp::SccachePut {
+                key_hex,
+                input_root,
+                acl_domain_hash,
+                repo,
+                input_root_prefix,
+                data_b64,
+            } => one(self.sccache_put(
+                header,
+                key_hex,
+                *input_root,
+                *acl_domain_hash,
+                repo.as_deref(),
+                input_root_prefix.as_deref(),
+                data_b64.as_deref(),
+                payload,
+            )),
             WireOp::Search { .. }
             | WireOp::Symbols { .. }
             | WireOp::SymbolsIngest { .. }
             | WireOp::Map { .. }
             | WireOp::Impact { .. } => self.dispatch_code_query_op(req, header, payload, false),
             other => {
+                if let Some((method, allow_default_brain)) = Self::vcs_method_for_wire_op(other) {
+                    return self.dispatch_direct_vcs_op(
+                        rid,
+                        method,
+                        allow_default_brain,
+                        req,
+                        header,
+                        payload,
+                        false,
+                    );
+                }
                 let name = serde_json::to_value(other)
                     .ok()
                     .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
@@ -1545,19 +1549,31 @@ impl EngineDispatcher {
         rid: &str,
         header: &Value,
         key_hex: &str,
-        _input_root: ObjectId,
+        input_root: ObjectId,
     ) -> OpResult<Vec<Frame>> {
-        if key_hex.is_empty()
-            || key_hex.len() > 128
+        if !(8..=128).contains(&key_hex.len())
             || !key_hex.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(OpError::invalid("invalid sccache `key_hex`"));
+        }
+        if input_root != ObjectId::ZERO && self.store.is_purged(&input_root)? {
+            return Err(OpError::new(
+                WireErrorCode::Purged,
+                format!("input_root {input_root} has been purged"),
+            ));
         }
         let prefix = header
             .get("input_root_prefix")
             .and_then(Value::as_str)
             .or_else(|| header.get("path_prefix").and_then(Value::as_str))
             .unwrap_or("");
+        let explicit_acl_hash = match header.get("acl_domain_hash") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                serde_json::from_value::<ObjectId>(v.clone())
+                    .map_err(|e| OpError::invalid(format!("invalid `acl_domain_hash`: {e}")))?,
+            ),
+        };
         let explicit_repo = match header.get("repo") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) => {
@@ -1567,10 +1583,31 @@ impl EngineDispatcher {
             Some(_) => return Err(OpError::invalid("`repo` must be a string")),
         };
 
+        if let Some(acl_hash) = explicit_acl_hash {
+            if let Some(frame) = self.try_sccache_hit_by_acl_hash(
+                rid,
+                key_hex,
+                acl_hash,
+                explicit_repo.as_deref().unwrap_or(""),
+            )? {
+                return Ok(vec![frame]);
+            }
+            return Ok(vec![try_ok_frame(rid, json!({"hit": false}))?]);
+        }
+
+        let input_root_in_store =
+            input_root != ObjectId::ZERO && self.store.has_obj(&input_root)?;
+        if input_root != ObjectId::ZERO && !input_root_in_store && explicit_repo.is_none() {
+            if let Some(frame) =
+                self.try_sccache_hit_by_acl_hash(rid, key_hex, input_root, "")?
+            {
+                return Ok(vec![frame]);
+            }
+            return Ok(vec![try_ok_frame(rid, json!({"hit": false}))?]);
+        }
+
         let cfg = self.cfg_snapshot();
-        let candidates: Vec<String> = if let Some(r) = explicit_repo {
-            vec![r]
-        } else {
+        let all_known_repos = || -> OpResult<Vec<String>> {
             let mut repos = BTreeSet::new();
             for (k, _) in self.store.kv_prefix_scan(KvPartition::Repos, &[])? {
                 if let Ok(r) = std::str::from_utf8(&k)
@@ -1579,11 +1616,56 @@ impl EngineDispatcher {
                     repos.insert(r.to_owned());
                 }
             }
+            for (k, _) in self.store.kv_prefix_scan(KvPartition::MainSeq, &[])? {
+                if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 1)
+                    && validate_repo_id(r).is_ok()
+                {
+                    repos.insert(r.to_owned());
+                }
+            }
+            for (k, _) in self.store.kv_prefix_scan(KvPartition::RefHeads, &[])? {
+                if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 1)
+                    && validate_repo_id(r).is_ok()
+                {
+                    repos.insert(r.to_owned());
+                }
+            }
             repos.extend(cfg.acls.repos.keys().cloned());
-            if repos.is_empty() {
+            Ok(repos.into_iter().collect())
+        };
+
+        let candidates: Vec<String> = if let Some(r) = explicit_repo {
+            if input_root_in_store {
+                let known = all_known_repos()?;
+                let r_owns = self.repo_owns_input_root(&r, &input_root)?;
+                if !r_owns
+                    && known
+                        .iter()
+                        .any(|other| other != &r && self.repo_owns_input_root(other, &input_root).unwrap_or(false))
+                {
+                    return Ok(vec![try_ok_frame(rid, json!({"hit": false}))?]);
+                }
+            }
+            vec![r]
+        } else if input_root_in_store {
+            let known = all_known_repos()?;
+            let mut matched = Vec::new();
+            for r in &known {
+                if self.repo_owns_input_root(r, &input_root)? {
+                    matched.push(r.clone());
+                }
+            }
+            if matched.is_empty() && known.is_empty() {
                 vec![String::new()]
             } else {
-                repos.into_iter().collect()
+                matched
+            }
+        } else {
+            let known = all_known_repos()?;
+            if known.is_empty() {
+                vec![String::new()]
+            } else {
+                known
             }
         };
 
@@ -1596,80 +1678,266 @@ impl EngineDispatcher {
             };
             let effective_epoch = cfg.acl_epoch.max(repo_epoch);
             let acl_hash = cfg.acls.acl_domain_hash(&r, effective_epoch, prefix);
-            let acl_bytes = acl_hash.to_bytes();
-            let cache_key = sccache_cache_key(&acl_bytes, key_hex);
-            let Some(v) = self
-                .store
-                .kv_get(KvPartition::SccacheCache, &cache_key)?
-            else {
-                continue;
-            };
-            let Ok(entry) = CacheEntry::decode(&v) else {
-                self.store.kv_delete(KvPartition::SccacheCache, &cache_key)?;
-                continue;
-            };
-            let bytes = match self.load_sccache_blob_bytes(&entry.id) {
-                Ok(Some(b)) => b,
-                Ok(None) | Err(_) => {
-                    let mut batch = WriteBatch::new();
-                    batch.delete(KvPartition::SccacheCache, cache_key);
-                    batch.delete(
-                        KvPartition::SccacheLru,
-                        sccache_lru_key(entry.last_used_ns, &acl_bytes, key_hex),
-                    );
-                    self.store.kv_write_batch(batch)?;
-                    return Ok(vec![try_ok_frame(rid, json!({"hit": false}))?]);
-                }
-            };
-            if bytes.len() > FrameLimits::default().max_stream_chunk {
-                return Err(OpError::new(
-                    WireErrorCode::SizeLimitExceeded,
-                    format!(
-                        "sccache entry {} ({} bytes) exceeds frame chunk limit",
-                        entry.id,
-                        bytes.len()
-                    ),
-                ));
+            if let Some(frame) =
+                self.try_sccache_hit_by_acl_hash(rid, key_hex, acl_hash, &r)?
+            {
+                return Ok(vec![frame]);
             }
-            let now = self
-                .monotonic_now_ns()
-                .max(entry.last_used_ns.saturating_add(1));
-            let updated = CacheEntry {
-                last_used_ns: now,
-                ..entry
-            };
-            let mut batch = WriteBatch::new();
-            batch.delete(
-                KvPartition::SccacheLru,
-                sccache_lru_key(entry.last_used_ns, &acl_bytes, key_hex),
-            );
-            batch.put(
-                KvPartition::SccacheLru,
-                sccache_lru_key(now, &acl_bytes, key_hex),
-                Vec::new(),
-            );
-            batch.put(
-                KvPartition::SccacheCache,
-                cache_key,
-                updated.encode().to_vec(),
-            );
-            self.store.kv_write_batch(batch)?;
-
-            return Ok(vec![try_ok_frame_with_payload(
-                rid,
-                json!({
-                    "hit": true,
-                    "repo": r,
-                    "blob_id": entry.id,
-                    "bytes": bytes.len(),
-                    "last_used_ns": now,
-                    "acl_domain_hash": acl_hash,
-                }),
-                bytes,
-            )?]);
         }
 
         Ok(vec![try_ok_frame(rid, json!({"hit": false}))?])
+    }
+
+    fn try_sccache_hit_by_acl_hash(
+        &self,
+        rid: &str,
+        key_hex: &str,
+        acl_hash: ObjectId,
+        repo_label: &str,
+    ) -> OpResult<Option<Frame>> {
+        let acl_bytes = acl_hash.to_bytes();
+        let cache_key = sccache_cache_key(&acl_bytes, key_hex);
+        let Some(v) = self
+            .store
+            .kv_get(KvPartition::SccacheCache, &cache_key)?
+        else {
+            return Ok(None);
+        };
+        let Ok(entry) = CacheEntry::decode(&v) else {
+            self.store.kv_delete(KvPartition::SccacheCache, &cache_key)?;
+            return Ok(None);
+        };
+        let bytes = match self.load_sccache_blob_bytes(&entry.id) {
+            Ok(Some(b)) => b,
+            Ok(None) | Err(_) => {
+                let mut batch = WriteBatch::new();
+                batch.delete(KvPartition::SccacheCache, cache_key);
+                batch.delete(
+                    KvPartition::SccacheLru,
+                    sccache_lru_key(entry.last_used_ns, &acl_bytes, key_hex),
+                );
+                self.store.kv_write_batch(batch)?;
+                return Ok(None);
+            }
+        };
+        if bytes.len() > FrameLimits::default().max_stream_chunk {
+            return Err(OpError::new(
+                WireErrorCode::SizeLimitExceeded,
+                format!(
+                    "sccache entry {} ({} bytes) exceeds frame chunk limit",
+                    entry.id,
+                    bytes.len()
+                ),
+            ));
+        }
+        let now = self
+            .monotonic_now_ns()
+            .max(entry.last_used_ns.saturating_add(1));
+        let updated = CacheEntry {
+            last_used_ns: now,
+            ..entry
+        };
+        let mut batch = WriteBatch::new();
+        batch.delete(
+            KvPartition::SccacheLru,
+            sccache_lru_key(entry.last_used_ns, &acl_bytes, key_hex),
+        );
+        batch.put(
+            KvPartition::SccacheLru,
+            sccache_lru_key(now, &acl_bytes, key_hex),
+            Vec::new(),
+        );
+        batch.put(
+            KvPartition::SccacheCache,
+            cache_key,
+            updated.encode().to_vec(),
+        );
+        self.store.kv_write_batch(batch)?;
+
+        Ok(Some(try_ok_frame_with_payload(
+            rid,
+            json!({
+                "hit": true,
+                "repo": repo_label,
+                "blob_id": entry.id,
+                "bytes": bytes.len(),
+                "last_used_ns": now,
+                "acl_domain_hash": acl_hash,
+            }),
+            bytes,
+        )?))
+    }
+
+    fn repo_owns_input_root(&self, repo: &str, input_root: &ObjectId) -> OpResult<bool> {
+        if repo.is_empty() {
+            return Ok(false);
+        }
+        let mut target = HashSet::new();
+        target.insert(*input_root);
+        let full_key = main_seq_key(main_shard(repo), repo, 0);
+        let prefix = &full_key[..full_key.len() - 8];
+        let mut visited = HashSet::new();
+        for (_, v) in self.store.kv_prefix_scan(KvPartition::MainSeq, prefix)? {
+            if let Ok(entry) = MainSeqEntry::decode(&v)
+                && (entry.tree == *input_root
+                    || entry.revision == *input_root
+                    || self.object_reaches_purged_with_visited(
+                        entry.tree,
+                        &target,
+                        &mut visited,
+                    ))
+            {
+                return Ok(true);
+            }
+        }
+        for (k, v) in self.store.kv_prefix_scan(KvPartition::RefHeads, &[])? {
+            let Some((r_name, _, _)) = parse_len_prefixed_repo(&k, 1) else {
+                continue;
+            };
+            if r_name != repo {
+                continue;
+            }
+            if let Ok(head) = wot_vcs::RefHead::decode(&v)
+                && (head.head == *input_root
+                    || self.object_reaches_purged_with_visited(
+                        head.head,
+                        &target,
+                        &mut visited,
+                    ))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sccache_put(
+        &self,
+        header: &Value,
+        key_hex: &str,
+        input_root: Option<ObjectId>,
+        acl_domain_hash: Option<ObjectId>,
+        repo: Option<&str>,
+        input_root_prefix: Option<&str>,
+        data_b64: Option<&str>,
+        payload: &[u8],
+    ) -> OpResult<Value> {
+        if !(8..=128).contains(&key_hex.len())
+            || !key_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(OpError::invalid("invalid sccache `key_hex`"));
+        }
+        if let Some(root) = input_root
+            && root != ObjectId::ZERO
+            && self.store.is_purged(&root)?
+        {
+            return Err(OpError::new(
+                WireErrorCode::Purged,
+                format!("input_root {root} has been purged"),
+            ));
+        }
+        let bytes = if !payload.is_empty() {
+            payload.to_vec()
+        } else if let Some(encoded) = data_b64 {
+            b64(encoded, "data_b64")?
+        } else {
+            Vec::new()
+        };
+        if bytes.len() > FrameLimits::default().max_stream_chunk {
+            return Err(OpError::new(
+                WireErrorCode::SizeLimitExceeded,
+                format!(
+                    "sccache payload ({} bytes) exceeds frame chunk limit",
+                    bytes.len()
+                ),
+            ));
+        }
+        let acl_hash = if let Some(h) = acl_domain_hash {
+            h
+        } else {
+            let prefix = input_root_prefix
+                .or_else(|| header.get("path_prefix").and_then(Value::as_str))
+                .unwrap_or("");
+            let r = if let Some(r_str) = repo {
+                check_repo_id(r_str)?;
+                r_str.to_owned()
+            } else if let Some(root) = input_root
+                && root != ObjectId::ZERO
+                && self.store.has_obj(&root)?
+            {
+                let mut found = None;
+                for (k, _) in self.store.kv_prefix_scan(KvPartition::Repos, &[])? {
+                    if let Ok(cand) = std::str::from_utf8(&k)
+                        && validate_repo_id(cand).is_ok()
+                        && self.repo_owns_input_root(cand, &root)?
+                    {
+                        found = Some(cand.to_owned());
+                        break;
+                    }
+                }
+                found.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let cfg = self.cfg_snapshot();
+            let dir = KvPrincipalDirectory::new(self.backend());
+            let repo_epoch = if r.is_empty() {
+                0
+            } else {
+                dir.repo(&r)?.map_or(0, |rec| rec.acl_epoch)
+            };
+            cfg.acls
+                .acl_domain_hash(&r, cfg.acl_epoch.max(repo_epoch), prefix)
+        };
+
+        let cbor = WotObject::Blob(BlobObject::Inline(bytes.clone()))
+            .to_cbor_bytes()
+            .map_err(|e| OpError::invalid(format!("failed to encode sccache blob: {e}")))?;
+        let expected_id = ObjectId::hash_bytes(&cbor);
+        if self.store.is_purged(&expected_id)? {
+            return Err(OpError::new(
+                WireErrorCode::Purged,
+                format!("sccache artifact blob {expected_id} has been purged"),
+            ));
+        }
+        let blob_id = self.store.put_obj(&cbor)?;
+        let acl_bytes = acl_hash.to_bytes();
+        let cache_key = sccache_cache_key(&acl_bytes, key_hex);
+        let now = self.monotonic_now_ns();
+        let mut batch = WriteBatch::new();
+        if let Some(old_raw) = self.store.kv_get(KvPartition::SccacheCache, &cache_key)?
+            && let Ok(old) = CacheEntry::decode(&old_raw)
+        {
+            batch.delete(
+                KvPartition::SccacheLru,
+                sccache_lru_key(old.last_used_ns, &acl_bytes, key_hex),
+            );
+        }
+        let entry = CacheEntry {
+            id: blob_id,
+            last_used_ns: now,
+            bytes: bytes.len() as u64,
+        };
+        batch.put(
+            KvPartition::SccacheCache,
+            cache_key,
+            entry.encode().to_vec(),
+        );
+        batch.put(
+            KvPartition::SccacheLru,
+            sccache_lru_key(now, &acl_bytes, key_hex),
+            Vec::new(),
+        );
+        self.store.kv_write_batch(batch)?;
+
+        Ok(json!({
+            "stored": true,
+            "blob_id": blob_id,
+            "bytes": bytes.len(),
+            "last_used_ns": now,
+            "acl_domain_hash": acl_hash,
+        }))
     }
 
     fn load_sccache_blob_bytes(&self, id: &ObjectId) -> OpResult<Option<Vec<u8>>> {
@@ -1736,8 +2004,13 @@ impl EngineDispatcher {
         }))
     }
 
-    fn collect_all_repos(&self, seed_repo: &str) -> OpResult<BTreeSet<String>> {
+    fn collect_all_repos_with_derived(
+        &self,
+        seed_repo: &str,
+        derived_entries: &[KvEntry],
+    ) -> OpResult<(BTreeSet<String>, BTreeSet<String>)> {
         let mut repos = BTreeSet::new();
+        let mut repos_with_trigram = BTreeSet::new();
         repos.insert(seed_repo.to_owned());
         for (k, _) in self.store.kv_prefix_scan(KvPartition::Repos, &[])? {
             if let Ok(r) = std::str::from_utf8(&k)
@@ -1746,9 +2019,12 @@ impl EngineDispatcher {
                 repos.insert(r.to_owned());
             }
         }
-        for (k, _) in self.store.kv_prefix_scan(KvPartition::Derived, &[])? {
-            if let Some((r, _, _)) = parse_len_prefixed_repo(&k, 0) {
+        for (k, _) in derived_entries {
+            if let Some((r, kind, _)) = parse_len_prefixed_repo(k, 0) {
                 repos.insert(r.to_owned());
+                if kind == wot_derived::DERIVED_KIND_TRIGRAM {
+                    repos_with_trigram.insert(r.to_owned());
+                }
             }
         }
         for (k, _) in self.store.kv_prefix_scan(KvPartition::MainSeq, &[])? {
@@ -1761,7 +2037,7 @@ impl EngineDispatcher {
                 repos.insert(r.to_owned());
             }
         }
-        Ok(repos)
+        Ok((repos, repos_with_trigram))
     }
 
     fn repo_main_reaches_purged(
@@ -1822,28 +2098,14 @@ impl EngineDispatcher {
         gone.push(blob_id);
         let gone_set: HashSet<ObjectId> = gone.iter().copied().collect();
 
-        let repos = self.collect_all_repos(repo)?;
+        let derived_entries = self.store.kv_prefix_scan(KvPartition::Derived, &[])?;
+        let (repos, repos_with_trigram) =
+            self.collect_all_repos_with_derived(repo, &derived_entries)?;
         let mut derived_rows = 0usize;
-        let repo_vec: Vec<String> = repos.iter().cloned().collect();
-        let cg_rep = wot_derived::purge_code_graph_and_scip_for_blobs(
-            self.backend(),
-            &repo_vec,
-            &gone_set,
-        )
-        .map_err(VcsError::from)?;
-        derived_rows +=
-            cg_rep.kind3_dropped + cg_rep.kind6_dropped + cg_rep.kind8_dropped + cg_rep.kind8_rewritten;
-
         let mut blame_rows = 0usize;
-        for r in &repos {
-            wot_search::purge_trigram_blob(self.backend(), r, &blob_id).map_err(VcsError::from)?;
-            blame_rows += wot_derived::purge_blame_cache(self.backend(), r, None)
-                .map_err(VcsError::from)?;
-        }
-
         let mut batch = WriteBatch::new();
         let mut repo_tainted_cache: HashMap<String, bool> = HashMap::new();
-        for (k, _) in self.store.kv_prefix_scan(KvPartition::Derived, &[])? {
+        for (k, v) in derived_entries {
             let Some((r_name, kind, subkey)) = parse_len_prefixed_repo(&k, 0) else {
                 continue;
             };
@@ -1875,7 +2137,15 @@ impl EngineDispatcher {
                         derived_rows += 1;
                     }
                 }
-                wot_derived::DERIVED_KIND_PKG_GRAPH | wot_derived::DERIVED_KIND_OWNERS
+                wot_derived::DERIVED_KIND_CHECK_RUNS => {
+                    if self.check_run_row_reaches_purged(subkey, &v, &gone_set) {
+                        batch.delete(KvPartition::Derived, k);
+                        derived_rows += 1;
+                    }
+                }
+                wot_derived::DERIVED_KIND_HISTORY
+                | wot_derived::DERIVED_KIND_PKG_GRAPH
+                | wot_derived::DERIVED_KIND_OWNERS
                     if self.repo_main_reaches_purged(r_name, &gone_set, &mut repo_tainted_cache) =>
                 {
                     batch.delete(KvPartition::Derived, k);
@@ -1888,6 +2158,20 @@ impl EngineDispatcher {
             self.store.kv_write_batch(batch)?;
         }
 
+        let repo_vec: Vec<String> = repos.iter().cloned().collect();
+        let cg_rep = wot_derived::purge_code_graph_and_scip_for_blobs(
+            self.backend(),
+            &repo_vec,
+            &gone_set,
+        )
+        .map_err(VcsError::from)?;
+        derived_rows +=
+            cg_rep.kind3_dropped + cg_rep.kind6_dropped + cg_rep.kind8_dropped + cg_rep.kind8_rewritten;
+        for r in &repos_with_trigram {
+            wot_search::purge_trigram_blob(self.backend(), r, &blob_id).map_err(VcsError::from)?;
+        }
+
+        let reapi_rows = self.drop_reapi_digest_refs(&gone_set)?;
         let sccache_rows = self.drop_sccache_refs(&gone_set)?;
         let cache_rows = self.drop_action_cache_refs(&gone)?;
         let media_rows = self.mark_external_media_purged(&gone_set, rep.epoch, purged_ns)?;
@@ -1901,6 +2185,7 @@ impl EngineDispatcher {
                 "epoch": rep.epoch,
                 "repos_scrubbed": repos.len(),
                 "derived_rows_dropped": derived_rows,
+                "reapi_digest_rows_dropped": reapi_rows,
                 "sccache_rows_dropped": sccache_rows,
                 "action_cache_rows_dropped": cache_rows,
                 "external_media_purged": media_rows,
@@ -1917,11 +2202,99 @@ impl EngineDispatcher {
             "segments_rewritten": rep.segments_rewritten,
             "blame_rows_dropped": blame_rows,
             "derived_rows_dropped": derived_rows,
+            "reapi_digest_rows_dropped": reapi_rows,
             "sccache_rows_dropped": sccache_rows,
             "action_cache_rows_dropped": cache_rows,
             "external_media_purged": media_rows,
             "repos_scrubbed": repos.len(),
         }))
+    }
+
+    fn check_run_row_reaches_purged(
+        &self,
+        subkey: &[u8],
+        val: &[u8],
+        gone_set: &HashSet<ObjectId>,
+    ) -> bool {
+        let rev_bytes = if subkey.len() == 48 {
+            Some(&subkey[16..48])
+        } else if subkey.len() == 32 {
+            Some(subkey)
+        } else {
+            None
+        };
+        if let Some(rb) = rev_bytes
+            && let Ok(rev_id) = ObjectId::from_slice(rb)
+            && self.object_reaches_purged(rev_id, gone_set)
+        {
+            return true;
+        }
+        let Ok(parsed) = serde_json::from_slice::<Value>(val) else {
+            return true;
+        };
+        self.json_value_reaches_purged(&parsed, gone_set)
+    }
+
+    fn json_value_reaches_purged(&self, val: &Value, gone_set: &HashSet<ObjectId>) -> bool {
+        match val {
+            Value::String(s) => {
+                let hex_part = s.strip_prefix("blake3:").unwrap_or(s.as_str());
+                if hex_part.len() == 64
+                    && let Ok(oid) = ObjectId::from_hex(hex_part)
+                {
+                    if gone_set.contains(&oid) || self.object_reaches_purged(oid, gone_set) {
+                        return true;
+                    }
+                    if let Ok(WotObject::ActionResult(ar)) = self.store.get_model_object(&oid) {
+                        let c = &ar.core;
+                        if [
+                            Some(c.action_id),
+                            Some(c.stdout),
+                            Some(c.stderr),
+                            Some(c.output_tree),
+                            c.diagnostics,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .any(|root| self.object_reaches_purged(root, gone_set))
+                        {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Value::Array(items) => items
+                .iter()
+                .any(|item| self.json_value_reaches_purged(item, gone_set)),
+            Value::Object(map) => map
+                .values()
+                .any(|item| self.json_value_reaches_purged(item, gone_set)),
+            _ => false,
+        }
+    }
+
+    fn drop_reapi_digest_refs(&self, gone_set: &HashSet<ObjectId>) -> OpResult<usize> {
+        let mut batch = WriteBatch::new();
+        let mut n = 0usize;
+        for (k, v) in self.store.kv_prefix_scan(KvPartition::ReapiDigestMap, &[])? {
+            let refs_gone = match ObjectId::from_slice(&v) {
+                Ok(oid) => {
+                    gone_set.contains(&oid)
+                        || self.store.is_purged(&oid)?
+                        || self.object_reaches_purged(oid, gone_set)
+                }
+                Err(_) => true,
+            };
+            if refs_gone {
+                batch.delete(KvPartition::ReapiDigestMap, k);
+                n += 1;
+            }
+        }
+        if !batch.is_empty() {
+            self.store.kv_write_batch(batch)?;
+        }
+        Ok(n)
     }
 
     fn mark_external_media_purged(
@@ -2238,7 +2611,7 @@ impl EngineDispatcher {
                 id,
                 offset,
                 len,
-                attachment_id: _,
+                attachment_id,
             } => self.stream_blob(
                 rid,
                 header,
@@ -2248,6 +2621,7 @@ impl EngineDispatcher {
                 *id,
                 *offset,
                 *len,
+                attachment_id.as_deref(),
             ),
             WireOp::Search { .. }
             | WireOp::Symbols { .. }
@@ -2258,6 +2632,13 @@ impl EngineDispatcher {
                 "op `symbols_ingest` is forbidden on the read plane",
             )),
             other => {
+                if let Some((method, _)) = Self::vcs_method_for_wire_op(other)
+                    && is_read_plane_method(method)
+                {
+                    return self.dispatch_direct_vcs_op(
+                        rid, method, false, req, header, &[], true,
+                    );
+                }
                 let name = serde_json::to_value(other)
                     .ok()
                     .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
@@ -2268,6 +2649,121 @@ impl EngineDispatcher {
                 ))
             }
         }
+    }
+
+    fn vcs_method_for_wire_op(op: &WireOp) -> Option<(&'static str, bool)> {
+        match op {
+            WireOp::Read { .. } => Some(("read", false)),
+            WireOp::List { .. } => Some(("list", false)),
+            WireOp::Stat { .. } => Some(("stat", false)),
+            WireOp::Diff { .. } => Some(("diff", false)),
+            WireOp::Show { .. } => Some(("show", false)),
+            WireOp::Log { .. } => Some(("log", false)),
+            WireOp::Blame { .. } => Some(("blame", false)),
+            WireOp::MergeBase { .. } => Some(("merge_base", false)),
+            WireOp::ResolvePrefix { .. } => Some(("resolve_prefix", false)),
+            WireOp::Findings { .. } => Some(("findings", false)),
+            WireOp::Commit { .. } => Some(("commit", false)),
+            WireOp::ChangeCreate { .. } => Some(("change_create", false)),
+            WireOp::ChangeAmend { .. } => Some(("change_amend", false)),
+            WireOp::MoveChange { .. } => Some(("move_change", false)),
+            WireOp::SplitChange { .. } => Some(("split_change", false)),
+            WireOp::SplitByOwner { .. } => Some(("split_by_owner", false)),
+            WireOp::FoldChange { .. } => Some(("fold_change", false)),
+            WireOp::Describe { .. } => Some(("describe", false)),
+            WireOp::UndoChange { .. } => Some(("undo_change", false)),
+            WireOp::ResolveConflict { .. } => Some(("resolve_conflict", false)),
+            WireOp::DropChange { .. } => Some(("drop_change", false)),
+            WireOp::ExportNameSet { .. } => Some(("export_name_set", false)),
+            WireOp::ExportNameList { .. } => Some(("export_name_list", false)),
+            WireOp::ExportNameDelete { .. } => Some(("export_name_delete", false)),
+            WireOp::Handoff { .. } => Some(("handoff", false)),
+            WireOp::Approve { .. } => Some(("approve", false)),
+            WireOp::Comment { .. } => Some(("comment", false)),
+            WireOp::Comments { .. } => Some(("comments", false)),
+            WireOp::CommentResolve { .. } => Some(("comment_resolve", false)),
+            WireOp::Check { .. } => Some(("check", false)),
+            WireOp::Submit { .. } => Some(("submit", false)),
+            WireOp::Land { .. } => Some(("land", false)),
+            WireOp::Status { .. } => Some(("status", false)),
+            WireOp::Radar { .. } => Some(("radar", false)),
+            WireOp::Pin { .. } => Some(("pin", false)),
+            WireOp::Unpin { .. } => Some(("unpin", false)),
+            WireOp::ReleaseCreate { .. } => Some(("release_create", false)),
+            WireOp::ReleaseCherryPick { .. } => Some(("release_cherry_pick", false)),
+            WireOp::SyncPull { .. } => Some(("sync_pull", false)),
+            WireOp::SyncPush { .. } => Some(("sync_push", false)),
+            WireOp::BundleImport { .. } => Some(("bundle_import", false)),
+            WireOp::ThreadCreate { .. } => Some(("thread_create", false)),
+            WireOp::ThreadList { .. } => Some(("thread_list", false)),
+            WireOp::ThreadGet { .. } => Some(("thread_get", false)),
+            WireOp::ThreadEdit { .. } => Some(("thread_edit", false)),
+            WireOp::ThreadPostCreate { .. } => Some(("thread_post_create", false)),
+            WireOp::ThreadLinkChange { .. } => Some(("thread_link_change", false)),
+            WireOp::ThreadClose { .. } => Some(("thread_close", false)),
+            WireOp::ThreadReopen { .. } => Some(("thread_reopen", false)),
+            WireOp::ThreadPromote { .. } => Some(("thread_promote", false)),
+            WireOp::ThreadAcceptAnswer { .. } => Some(("thread_accept_answer", false)),
+            WireOp::ThreadLock { .. } => Some(("thread_lock", false)),
+            WireOp::AttachmentStage { .. } => Some(("attachment_stage", false)),
+            WireOp::AttachmentInfo { .. } => Some(("attachment_info", false)),
+            WireOp::AttachmentUploadInit { .. } => Some(("attachment_upload_init", false)),
+            WireOp::AttachmentUploadChunk { .. } => Some(("attachment_upload_chunk", false)),
+            WireOp::AttachmentUploadFinish { .. } => Some(("attachment_upload_finish", false)),
+            WireOp::AttachmentS3Stage { .. } => Some(("attachment_s3_stage", true)),
+            WireOp::AttachmentS3Complete { .. } => Some(("attachment_s3_complete", true)),
+            WireOp::AttachmentS3ReadMeta { .. } => Some(("attachment_s3_read_meta", true)),
+            WireOp::AttachmentS3Purge { .. } => Some(("attachment_s3_purge", true)),
+            WireOp::AttachmentS3PurgeOutboxList {} => Some(("attachment_s3_purge_outbox_list", true)),
+            WireOp::AttachmentS3PurgeOutboxAck { .. } => Some(("attachment_s3_purge_outbox_ack", true)),
+            WireOp::AttachmentS3ListDeks { .. } => Some(("attachment_s3_list_deks", true)),
+            WireOp::AttachmentS3Rewrap { .. } => Some(("attachment_s3_rewrap", true)),
+            WireOp::AttachmentS3ReapOrphans { .. } => Some(("attachment_s3_reap_orphans", true)),
+            WireOp::ForgeOnChangeLanded { .. } => Some(("forge_on_change_landed", true)),
+            _ => None,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_direct_vcs_op(
+        &self,
+        rid: &str,
+        method: &str,
+        allow_default_brain: bool,
+        req: &WireRequest,
+        header: &Value,
+        payload: &[u8],
+        read_only: bool,
+    ) -> OpResult<Vec<Frame>> {
+        let mut args = header.clone();
+        if let Some(repo) = args.get("repo").and_then(Value::as_str) {
+            check_repo_id(repo)?;
+        }
+        if let Some(obj) = args.as_object_mut() {
+            for k in ENVELOPE_KEYS {
+                obj.remove(k);
+            }
+            obj.remove("caller_principal");
+        }
+        let agent_tok = Self::effective_agent_token(req);
+        let (vcs, ctx) = if let Some(principal) =
+            self.resolve_optional_principal(header, req.token.as_deref(), agent_tok)
+        {
+            let vcs = self.vcs_for_mode(read_only);
+            let ctx = vcs.resolve_caller(&principal)?;
+            (vcs, ctx)
+        } else if allow_default_brain && !read_only {
+            let vcs = self.vcs_for_mode(false);
+            let ctx = vcs.resolve_caller(RESERVED_BRAIN_USER_ID)?;
+            (vcs, ctx)
+        } else {
+            return Err(OpError::new(
+                WireErrorCode::Unauthenticated,
+                "request requires caller_principal, token, or agent_token",
+            ));
+        };
+        let reply = vcs.api_call(method, &ctx, args, payload)?;
+        Self::frame_api_reply(rid, reply)
     }
 
     fn authenticate_request_caller(
@@ -2596,34 +3092,30 @@ impl EngineDispatcher {
         id: ObjectId,
         offset: Option<u64>,
         len: Option<u64>,
+        attachment_id: Option<&str>,
     ) -> OpResult<Vec<Frame>> {
-        let resolved_agent_ctx = match agent_token.filter(|s| !s.is_empty()) {
-            Some(tok) => Some(self.vcs_for_mode(true).resolve_caller(&format!("token:{tok}"))?),
-            None => None,
+        let vcs = self.vcs_for_mode(true);
+        let ctx = match agent_token.filter(|s| !s.is_empty()) {
+            Some(tok) => vcs.resolve_caller(&format!("token:{tok}"))?,
+            None => {
+                let Some(principal) = self.resolve_optional_principal(header, token, None) else {
+                    return Err(OpError::new(
+                        WireErrorCode::Unauthenticated,
+                        "stream_blob requires caller_principal, token, or agent_token",
+                    ));
+                };
+                vcs.resolve_caller(&principal)?
+            }
         };
         if let Some(r) = repo {
             check_repo_id(r)?;
-            let vcs = self.vcs_for_mode(true);
-            let ctx = match resolved_agent_ctx {
-                Some(c) => c,
-                None => {
-                    let Some(principal) = self.resolve_optional_principal(header, token, None)
-                    else {
-                        return Err(OpError::new(
-                            WireErrorCode::Unauthenticated,
-                            "repo-scoped stream_blob requires caller_principal, token, or agent_token",
-                        ));
-                    };
-                    vcs.resolve_caller(&principal)?
-                }
-            };
-            vcs.check_repo(&ctx, r)?;
-        } else if resolved_agent_ctx.is_some() {
+        } else if agent_token.is_some_and(|s| !s.is_empty()) {
             return Err(OpError::new(
                 WireErrorCode::GrantDenied,
                 "agent_token stream_blob requires explicit `repo` scope",
             ));
         }
+        vcs.authorize_stream_blob(&ctx, repo, &id, attachment_id)?;
 
         let (epoch, obj) = self
             .store
@@ -3229,8 +3721,19 @@ where
 }
 
 fn is_read_plane_method(method: &str) -> bool {
+    let canonical = match method {
+        "change_comments" => "comments",
+        "attachment_get" => "attachment_info",
+        other => other,
+    };
+    if matches!(
+        canonical,
+        "thread_list" | "thread_get" | "attachment_info"
+    ) {
+        return true;
+    }
     let ir = build_api_schema_ir();
-    find_op_spec(&ir, method).is_some_and(|spec| !spec.mutating && spec.read_plane_eligible)
+    find_op_spec(&ir, canonical).is_some_and(|spec| !spec.mutating && spec.read_plane_eligible)
 }
 
 fn is_forbidden_ssrf_ip(ip: IpAddr) -> bool {
@@ -6623,5 +7126,498 @@ rules = [{ path_prefix = "", read = ["*"], write = ["*"] }]
         let rp_val = rp_reply.header_value().unwrap();
         assert_eq!(rp_val["ok"], false);
         assert_eq!(rp_val["err"]["code"], "grant_denied");
+    }
+
+    #[test]
+    fn stream_blob_enforces_mandatory_auth_repo_scope_and_attachment_acls() {
+        let acls = AclConfig::parse_toml(
+            r#"
+[[repos.r.rules]]
+path_prefix = ""
+read = ["alice", "bob"]
+write = ["alice", "bob"]
+
+[[repos.r.rules]]
+path_prefix = "secret"
+read = ["alice"]
+write = ["alice"]
+"#,
+        )
+        .unwrap();
+        let cfg = VcsConfig {
+            acls,
+            ..VcsConfig::default()
+        };
+        let (_dir, d) = setup_with(cfg);
+        let dir = KvPrincipalDirectory::new(d.backend());
+        for (uid, name) in [("alice", "Alice"), ("bob", "Bob")] {
+            let key = format!("k-{uid}").into_bytes();
+            let fp = login_key_fingerprint(&key);
+            dir.put_user(
+                uid,
+                &UserRecord {
+                    display_name: name.into(),
+                    email: format!("{uid}@example.com"),
+                    login_keys: vec![key],
+                    brain_owner: false,
+                    disabled: false,
+                },
+            )
+            .unwrap();
+            dir.put_session(
+                &format!("tok-{uid}"),
+                &SessionRecord {
+                    principal_kind: wot_model::PrincipalKind::User,
+                    user_id: uid.into(),
+                    via: Vec::new(),
+                    grant: None,
+                    expires_ns: i64::MAX / 2,
+                    revoked: false,
+                    login_key_fp: fp,
+                    login_ns: 1,
+                    hw_flags: 0,
+                    auth_method_u8: 0,
+                    channel_u8: 0,
+                },
+            )
+            .unwrap();
+        }
+        // Agent token for alice WITHOUT `attachment:read` in `cli_allow`.
+        let mut no_att_grant = wot_model::DelegationGrant::full_user_grant();
+        no_att_grant.cli_allow = Some(BTreeSet::from(["read".to_owned(), "stat".to_owned()]));
+        let alice_fp = login_key_fingerprint(b"k-alice");
+        dir.put_session(
+            "tok-agt-no-att",
+            &SessionRecord {
+                principal_kind: wot_model::PrincipalKind::AgentSession,
+                user_id: "alice".into(),
+                via: Vec::new(),
+                grant: Some(no_att_grant),
+                expires_ns: i64::MAX / 2,
+                revoked: false,
+                login_key_fp: alice_fp,
+                login_ns: 1,
+                hw_flags: 0,
+                auth_method_u8: 0,
+                channel_u8: 0,
+            },
+        )
+        .unwrap();
+
+        let secret_bytes = b"confidential attachment payload";
+        let blob_id = d
+            .store
+            .put_model_object(&WotObject::Blob(BlobObject::Inline(secret_bytes.to_vec())))
+            .unwrap();
+
+        // 1. Unauthenticated request with BOTH `repo: None` and `agent_token: None` MUST fail closed.
+        let (code, _, _) = err(&call(
+            &d,
+            "stream_blob",
+            json!({ "id": blob_id }),
+        ));
+        assert_eq!(code, "unauthenticated");
+
+        // 2. Authenticated non-brain user omitting `repo` MUST be denied (`grant_denied`).
+        let (code, _, _) = err(&call(
+            &d,
+            "stream_blob",
+            json!({ "id": blob_id, "token": "tok-alice" }),
+        ));
+        assert_eq!(code, "grant_denied");
+
+        // 3. Upload & attach `blob_id` to an issue scoped under `secret/doc.md`.
+        let init_rep = ok(&call_raw(
+            &d,
+            &header(
+                "attachment_stage",
+                json!({
+                    "token": "tok-alice",
+                    "repo": "r",
+                    "filename": "trace.txt",
+                    "content_type": "text/plain",
+                    "data_b64": B64.encode(secret_bytes)
+                }),
+            ),
+            Vec::new(),
+        ));
+        let att_id = init_rep["upload_id"]
+            .as_str()
+            .or_else(|| init_rep["attachment_id"].as_str())
+            .unwrap()
+            .to_owned();
+        let staged_blob_id: ObjectId = serde_json::from_value(init_rep["blob_id"].clone()).unwrap();
+
+        let _issue = ok(&call(
+            &d,
+            "thread_create",
+            json!({
+                "token": "tok-alice",
+                "repo": "r",
+                "kind": "issue",
+                "title": "Secret bug",
+                "body": "See attachment",
+                "path_scope": "secret/doc.md",
+                "upload_ids": [att_id]
+            }),
+        ));
+
+        // 4. Bob lacks ACL read on `secret/**` -> denied whether passing `attachment_id` OR omitting it!
+        let (code_bob_att, _, _) = err(&call(
+            &d,
+            "stream_blob",
+            json!({
+                "token": "tok-bob",
+                "repo": "r",
+                "id": staged_blob_id,
+                "attachment_id": att_id
+            }),
+        ));
+        assert!(
+            matches!(code_bob_att.as_str(), "acl_denied" | "grant_denied"),
+            "unexpected bob att code: {code_bob_att}"
+        );
+
+        let (code_bob_raw, _, _) = err(&call(
+            &d,
+            "stream_blob",
+            json!({
+                "token": "tok-bob",
+                "repo": "r",
+                "id": staged_blob_id
+            }),
+        ));
+        assert!(
+            matches!(code_bob_raw.as_str(), "acl_denied" | "grant_denied"),
+            "unexpected bob raw code: {code_bob_raw}"
+        );
+
+        // 5. Agent lacking `attachment:read` grant scope -> denied!
+        let (code_agt, _, _) = err(&call(
+            &d,
+            "stream_blob",
+            json!({
+                "agent_token": "tok-agt-no-att",
+                "repo": "r",
+                "id": staged_blob_id,
+                "attachment_id": att_id
+            }),
+        ));
+        assert_eq!(code_agt, "grant_denied");
+
+        // 6. Unknown `attachment_id` -> `not_found`!
+        let (code_missing, _, _) = err(&call(
+            &d,
+            "stream_blob",
+            json!({
+                "token": "tok-alice",
+                "repo": "r",
+                "id": staged_blob_id,
+                "attachment_id": "0193a8b2-ffff-7fff-8fff-ffffffffffff"
+            }),
+        ));
+        assert_eq!(code_missing, "not_found");
+
+        // 7. Authorized Alice succeeds and receives exact attachment bytes.
+        let replies = call(
+            &d,
+            "stream_blob",
+            json!({
+                "token": "tok-alice",
+                "repo": "r",
+                "id": staged_blob_id,
+                "attachment_id": att_id
+            }),
+        );
+        assert_eq!(replies[0].0["ok"], true);
+        assert_eq!(replies[0].1, secret_bytes);
+    }
+
+    #[test]
+    fn purge_blob_scrubs_reapi_digest_map_and_derived_check_runs_and_history() {
+        let (_dir, d) = setup();
+        let bad_blob = d
+            .store
+            .put_model_object(&WotObject::Blob(BlobObject::Inline(b"leaked-secret".to_vec())))
+            .unwrap();
+        let good_blob = d
+            .store
+            .put_model_object(&WotObject::Blob(BlobObject::Inline(b"safe-content".to_vec())))
+            .unwrap();
+
+        // Populate `KvPartition::ReapiDigestMap` for both `bad_blob` and `good_blob`.
+        let sha_bad = [0xAAu8; 32];
+        let sha_good = [0xBBu8; 32];
+        let k_reapi_bad = wot_store::fjall_kv::reapi_digest_key("r", &sha_bad);
+        let k_reapi_good = wot_store::fjall_kv::reapi_digest_key("r", &sha_good);
+        d.store
+            .kv_put(KvPartition::ReapiDigestMap, &k_reapi_bad, bad_blob.as_bytes())
+            .unwrap();
+        d.store
+            .kv_put(KvPartition::ReapiDigestMap, &k_reapi_good, good_blob.as_bytes())
+            .unwrap();
+
+        // Populate `DERIVED_KIND_CHECK_RUNS` (`kind = 7`) JSON rows referencing `bad_blob` and `good_blob`.
+        let cid_bad = ChangeId::new_v7();
+        let cid_good = ChangeId::new_v7();
+        let synthetic_rev_bad = ObjectId::hash_bytes(b"rev-bad");
+        let synthetic_rev_good = ObjectId::hash_bytes(b"rev-good");
+        let mut sub_bad = cid_bad.as_bytes().to_vec();
+        sub_bad.extend_from_slice(synthetic_rev_bad.as_bytes());
+        let mut sub_good = cid_good.as_bytes().to_vec();
+        sub_good.extend_from_slice(synthetic_rev_good.as_bytes());
+        let k_cr_bad =
+            wot_store::fjall_kv::derived_key("r", wot_derived::DERIVED_KIND_CHECK_RUNS, &sub_bad);
+        let k_cr_good =
+            wot_store::fjall_kv::derived_key("r", wot_derived::DERIVED_KIND_CHECK_RUNS, &sub_good);
+
+        let cr_bad_json = serde_json::to_vec(&json!([{
+            "name": "lint",
+            "passed": false,
+            "exit_code": 1,
+            "action_result_ids": [bad_blob],
+            "cached": false
+        }]))
+        .unwrap();
+        let cr_good_json = serde_json::to_vec(&json!([{
+            "name": "lint",
+            "passed": true,
+            "exit_code": 0,
+            "action_result_ids": [good_blob],
+            "cached": false
+        }]))
+        .unwrap();
+        d.store
+            .kv_put(KvPartition::Derived, &k_cr_bad, &cr_bad_json)
+            .unwrap();
+        d.store
+            .kv_put(KvPartition::Derived, &k_cr_good, &cr_good_json)
+            .unwrap();
+
+        // Populate `DERIVED_KIND_HISTORY` (`kind = 1`) row for synthetic repo `r`.
+        let k_hist = wot_store::fjall_kv::derived_key(
+            "r",
+            wot_derived::DERIVED_KIND_HISTORY,
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+        );
+        d.store
+            .kv_put(KvPartition::Derived, &k_hist, &[0, 0, 0, 1])
+            .unwrap();
+
+        let rep = ok(&call(
+            &d,
+            "purge_blob",
+            json!({
+                "repo": "r",
+                "blob_id": bad_blob,
+                "epoch": 0,
+                "purged_ns": 123_456_789
+            }),
+        ));
+        assert_eq!(rep["reapi_digest_rows_dropped"], 1);
+        assert!(
+            d.store
+                .kv_get(KvPartition::ReapiDigestMap, &k_reapi_bad)
+                .unwrap()
+                .is_none(),
+            "ReapiDigestMap row referencing purged blob must be scrubbed"
+        );
+        assert!(
+            d.store
+                .kv_get(KvPartition::ReapiDigestMap, &k_reapi_good)
+                .unwrap()
+                .is_some(),
+            "unrelated ReapiDigestMap row must be preserved"
+        );
+        assert!(
+            d.store
+                .kv_get(KvPartition::Derived, &k_cr_bad)
+                .unwrap()
+                .is_none(),
+            "DERIVED_KIND_CHECK_RUNS row referencing purged blob must be scrubbed"
+        );
+        assert!(
+            d.store
+                .kv_get(KvPartition::Derived, &k_cr_good)
+                .unwrap()
+                .is_some(),
+            "unrelated DERIVED_KIND_CHECK_RUNS row must be preserved"
+        );
+        assert!(
+            d.store
+                .kv_get(KvPartition::Derived, &k_hist)
+                .unwrap()
+                .is_none(),
+            "DERIVED_KIND_HISTORY row for tainted repo must be scrubbed"
+        );
+    }
+
+    #[test]
+    fn direct_wire_ops_sccache_put_get_and_comment_resolve_work() {
+        let (_dir, d) = setup();
+        let dir = KvPrincipalDirectory::new(d.backend());
+        let key = b"k-alice".to_vec();
+        let fp = login_key_fingerprint(&key);
+        dir.put_user(
+            "alice",
+            &UserRecord {
+                display_name: "Alice".into(),
+                email: "alice@example.com".into(),
+                login_keys: vec![key],
+                brain_owner: true,
+                disabled: false,
+            },
+        )
+        .unwrap();
+        dir.put_session(
+            "tok-alice",
+            &SessionRecord {
+                principal_kind: wot_model::PrincipalKind::User,
+                user_id: "alice".into(),
+                via: Vec::new(),
+                grant: None,
+                expires_ns: i64::MAX / 2,
+                revoked: false,
+                login_key_fp: fp,
+                login_ns: 1,
+                hw_flags: wot_proto::SK_FLAG_USER_PRESENCE,
+                auth_method_u8: 0,
+                channel_u8: 0,
+            },
+        )
+        .unwrap();
+
+        // 1. Direct `reload_acls` & `collect_gc_roots` via WireRequest dispatch.
+        let acl_rep = ok(&call(
+            &d,
+            "reload_acls",
+            json!({ "acls_toml": "[[repos.r.rules]]\npath_prefix = \"\"\nread = [\"alice\"]\nwrite = [\"alice\"]\n" }),
+        ));
+        assert_eq!(acl_rep["ok"], true);
+        let gc_rep = ok(&call(&d, "collect_gc_roots", json!({})));
+        assert!(gc_rep["roots"].is_array());
+
+        // 2. `sccache_put` & `sccache_get`: enforce 8..=128 hex key length and domain isolation.
+        let domain_a = ObjectId::hash_bytes(b"domain-a");
+        let domain_b = ObjectId::hash_bytes(b"domain-b");
+        let (bad_key_code, _, _) = err(&call_raw(
+            &d,
+            &header(
+                "sccache_put",
+                json!({ "key_hex": "dead", "acl_domain_hash": domain_a }),
+            ),
+            b"obj-bytes".to_vec(),
+        ));
+        assert_eq!(bad_key_code, "path_invalid");
+
+        let put_ok = ok(&call_raw(
+            &d,
+            &header(
+                "sccache_put",
+                json!({ "key_hex": "deadbeef01234567", "acl_domain_hash": domain_a }),
+            ),
+            b"compiled-artifact".to_vec(),
+        ));
+        assert_eq!(put_ok["stored"], true);
+
+        let miss_other_domain = ok(&call(
+            &d,
+            "sccache_get",
+            json!({ "key_hex": "deadbeef01234567", "input_root": domain_b }),
+        ));
+        assert_eq!(miss_other_domain["hit"], false);
+
+        let hit_same_domain = call(
+            &d,
+            "sccache_get",
+            json!({ "key_hex": "deadbeef01234567", "input_root": domain_a }),
+        );
+        assert_eq!(hit_same_domain[0].0["data"]["hit"], true);
+        assert_eq!(hit_same_domain[0].1, b"compiled-artifact");
+
+        // 3. Direct `commit`, `comment`, `comment_resolve`, `comments` WireOp dispatch.
+        let ch = ok(&call_raw(
+            &d,
+            &header(
+                "commit",
+                json!({
+                    "token": "tok-alice",
+                    "repo": "r",
+                    "base_rev": ObjectId::ZERO,
+                    "edits": [{"kind": "write_bytes", "path": "a.txt", "total_bytes": 3}],
+                    "description": "direct wire op change"
+                }),
+            ),
+            b"hi\n".to_vec(),
+        ));
+        let cid = ch["change_id"].as_str().unwrap().to_owned();
+        let rev_id = ch["rev_id"].clone();
+        let cm = ok(&call(
+            &d,
+            "comment",
+            json!({
+                "token": "tok-alice",
+                "repo": "r",
+                "change_id": cid,
+                "revision_id": rev_id,
+                "body": "Direct WireOp::Comment"
+            }),
+        ));
+        let tid = cm["thread_id"].as_str().unwrap().to_owned();
+
+        // Read plane rejects mutating `comment_resolve` with `grant_denied`.
+        let ro_resolve_frame = Frame::from_header(
+            &header(
+                "comment_resolve",
+                json!({
+                    "token": "tok-alice",
+                    "repo": "r",
+                    "change_id": cid,
+                    "thread_id": tid,
+                    "resolved": true
+                }),
+            ),
+            Vec::new(),
+            FrameLimits::default(),
+        )
+        .unwrap();
+        let ro_res = d.handle_read_only_frame(&ro_resolve_frame)[0]
+            .header_value()
+            .unwrap();
+        assert_eq!(ro_res["ok"], false);
+        assert_eq!(ro_res["err"]["code"], "grant_denied");
+
+        // Write plane resolves thread, and read plane serves `comments` directly.
+        let resolved_rep = ok(&call(
+            &d,
+            "comment_resolve",
+            json!({
+                "token": "tok-alice",
+                "repo": "r",
+                "change_id": cid,
+                "thread_id": tid,
+                "resolved": true
+            }),
+        ));
+        assert_eq!(resolved_rep["resolved"], true);
+
+        let ro_comments_frame = Frame::from_header(
+            &header(
+                "comments",
+                json!({
+                    "token": "tok-alice",
+                    "repo": "r",
+                    "change_id": cid
+                }),
+            ),
+            Vec::new(),
+            FrameLimits::default(),
+        )
+        .unwrap();
+        let ro_comments = d.handle_read_only_frame(&ro_comments_frame)[0]
+            .header_value()
+            .unwrap();
+        assert_eq!(ro_comments["ok"], true);
+        assert_eq!(ro_comments["data"]["threads"][0]["resolved"], true);
     }
 }

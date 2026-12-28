@@ -18,12 +18,14 @@ use std::rc::Rc;
 
 use serde_json::{Value, json};
 use wot_model::{
-    BlobObject, CHUNK_MIN_BYTES, ChunkObject, EntryId, EntryKind, GitUnusualMode, MAX_TREE_ENTRIES,
-    Provenance, RevisionObject, Timestamps, TreeEntry, TreeObject, WotObject, chunk_blob_bytes,
-    validate_repo_id,
+    BlobObject, CHUNK_MIN_BYTES, CborValue, ChangeId, ChunkObject, EntryId, EntryKind,
+    GitUnusualMode, IntKeyMap, IntMapReader, MAX_TREE_ENTRIES, Provenance, RevisionObject,
+    Timestamps, TreeEntry, TreeObject, WotObject, chunk_blob_bytes, ref_genesis_sha256,
+    ref_log_entry_sha256, validate_repo_id,
 };
-use wot_proto::ObjectId;
-use wot_store::{KvPartition, StoreBackend, WriteBatch};
+use wot_proto::{ObjectId, Sha256Id};
+use wot_store::fjall_kv::{change_ids_fwd_key, change_ids_rev_key, ref_heads_key, ref_logs_key};
+use wot_store::{KvPartition, StoreBackend, WriteBatch, shard_for_ref};
 
 use crate::changes::{TreeCache, diff_trees};
 use crate::meta::{
@@ -596,11 +598,12 @@ pub fn import(
         };
         let changed = diff_trees(&mut trees, parent_tree.as_ref(), &tree.id)?;
 
+        let change_id = derive_change_id(repo, &d.oid, cs);
         let revision = RevisionObject {
             tree: tree.id,
             parents,
             changed,
-            change_id: derive_change_id(repo, &d.oid, cs),
+            change_id,
             description,
             by: by.clone(),
             provenance: Provenance::default(),
@@ -635,6 +638,7 @@ pub fn import(
         }
         let mut batch = WriteBatch::new();
         queue_map_entry(&mut batch, repo, &d.oid, &entry)?;
+        stage_change_id_index(&mut batch, repo, &change_id);
         store.kv_write_batch(batch)?;
 
         let landed = opts.landed_ns_override.unwrap_or_else(|| secs_to_ns(cs));
@@ -726,8 +730,10 @@ pub fn import(
             }
             if let Some((idx, first_seq)) = assign_from {
                 let mut batch = WriteBatch::new();
+                let mut last_landed_ns = 0i64;
                 for (seq, (g, rev)) in (first_seq..).zip(chain_revs.iter().skip(idx)) {
                     let (_, tree, landed) = done[g];
+                    last_landed_ns = landed;
                     batch.put(
                         KvPartition::MainSeq,
                         main_seq_key(repo, seq)?,
@@ -735,10 +741,29 @@ pub fn import(
                     );
                     main_entries.push((seq, *rev));
                 }
+                if let Some(&(last_seq, last_rev)) = main_entries.last() {
+                    stage_advance_main_ref(
+                        store,
+                        &mut batch,
+                        repo,
+                        last_rev,
+                        last_landed_ns,
+                        &format!("git_import main@{last_seq}"),
+                    )?;
+                }
+                stage_ensure_repo_record(store, &mut batch, repo)?;
                 if !batch.is_empty() {
                     store.kv_write_batch(batch)?;
                 }
             }
+        }
+    }
+
+    if store.kv_get(KvPartition::Repos, repo.as_bytes())?.is_none() {
+        let mut repo_batch = WriteBatch::new();
+        stage_ensure_repo_record(store, &mut repo_batch, repo)?;
+        if !repo_batch.is_empty() {
+            store.kv_write_batch(repo_batch)?;
         }
     }
 
@@ -756,4 +781,146 @@ pub fn import(
         commits_with_unusual_modes: commits_with_unusual,
         diverged,
     })
+}
+
+pub(crate) fn stage_change_id_index(batch: &mut WriteBatch, repo: &str, cid: &ChangeId) {
+    let disp = cid.display_bytes();
+    batch.put(
+        KvPartition::ChangeIds,
+        change_ids_fwd_key(repo, &disp),
+        cid.as_bytes().to_vec(),
+    );
+    batch.put(
+        KvPartition::ChangeIds,
+        change_ids_rev_key(&disp),
+        repo.as_bytes().to_vec(),
+    );
+}
+
+pub(crate) fn stage_ensure_repo_record(
+    store: &dyn StoreBackend,
+    batch: &mut WriteBatch,
+    repo: &str,
+) -> Result<()> {
+    if store.kv_get(KvPartition::Repos, repo.as_bytes())?.is_none() {
+        let mut m = IntKeyMap::new();
+        m.insert(1, CborValue::uint(0));
+        m.insert(2, CborValue::uint(0));
+        m.insert(3, CborValue::sint(0));
+        m.insert(4, CborValue::uint(0));
+        let encoded = m
+            .encode()
+            .map_err(|e| GitError::Invalid(format!("repo record encode failed: {e}")))?;
+        batch.put(KvPartition::Repos, repo.as_bytes().to_vec(), encoded);
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_advance_main_ref(
+    store: &dyn StoreBackend,
+    batch: &mut WriteBatch,
+    repo: &str,
+    new_rev: ObjectId,
+    when_ns: i64,
+    reason: &str,
+) -> Result<()> {
+    let ref_name = "main";
+    let shard = shard_for_ref(repo, ref_name);
+    let head_key = ref_heads_key(shard, repo, ref_name);
+    let (prev_sha, old_rev, next_seq) = match store.kv_get(KvPartition::RefHeads, &head_key)? {
+        Some(raw) => {
+            let v = CborValue::decode(&raw)
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads: {e}")))?;
+            let mut r = IntMapReader::from_value(&v)
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads map: {e}")))?;
+            let cur_head_bytes = match r
+                .take_req(0)
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads head: {e}")))?
+            {
+                CborValue::Bytes(b) => b.as_slice(),
+                _ => return Err(GitError::Invalid("corrupt ref_heads head type".into())),
+            };
+            let cur_head = ObjectId::from_slice(cur_head_bytes)
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads oid: {e}")))?;
+            if cur_head == new_rev {
+                return Ok(());
+            }
+            let cur_seq = r
+                .take_req(1)
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads seq: {e}")))?
+                .as_u64()
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads seq u64: {e}")))?;
+            let tip_bytes: [u8; 32] = match r
+                .take_req(2)
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads log_tip: {e}")))?
+            {
+                CborValue::Bytes(b) => b
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| GitError::Invalid("corrupt ref_heads log_tip len".into()))?,
+                _ => return Err(GitError::Invalid("corrupt ref_heads log_tip type".into())),
+            };
+            r.finish()
+                .map_err(|e| GitError::Invalid(format!("corrupt ref_heads trailing keys: {e}")))?;
+            (Sha256Id::from_bytes(tip_bytes), cur_head, cur_seq + 1)
+        }
+        None => {
+            let genesis_sha = ref_genesis_sha256(repo, ref_name);
+            let mut gm = IntKeyMap::new();
+            gm.insert(0, CborValue::bytes(Sha256Id::ZERO.as_bytes().to_vec()));
+            gm.insert(1, CborValue::text("@brain"));
+            gm.insert(2, CborValue::sint(when_ns));
+            gm.insert(3, CborValue::text("genesis"));
+            gm.insert(4, CborValue::bytes(ObjectId::ZERO.as_bytes().to_vec()));
+            gm.insert(5, CborValue::bytes(ObjectId::ZERO.as_bytes().to_vec()));
+            gm.insert(6, CborValue::bytes(genesis_sha.as_bytes().to_vec()));
+            let g_bytes = gm
+                .encode()
+                .map_err(|e| GitError::Invalid(format!("genesis ref_log encode: {e}")))?;
+            batch.put(
+                KvPartition::RefLogs,
+                ref_logs_key(shard, repo, ref_name, 0),
+                g_bytes,
+            );
+            (genesis_sha, ObjectId::ZERO, 1)
+        }
+    };
+    let who = "@brain";
+    let entry_sha = ref_log_entry_sha256(
+        next_seq,
+        &prev_sha,
+        who,
+        when_ns,
+        reason,
+        old_rev.as_bytes(),
+        new_rev.as_bytes(),
+    )
+    .map_err(|e| GitError::Invalid(format!("ref_log_entry_sha256: {e}")))?;
+
+    let mut rm = IntKeyMap::new();
+    rm.insert(0, CborValue::bytes(prev_sha.as_bytes().to_vec()));
+    rm.insert(1, CborValue::text(who));
+    rm.insert(2, CborValue::sint(when_ns));
+    rm.insert(3, CborValue::text(reason));
+    rm.insert(4, CborValue::bytes(old_rev.as_bytes().to_vec()));
+    rm.insert(5, CborValue::bytes(new_rev.as_bytes().to_vec()));
+    rm.insert(6, CborValue::bytes(entry_sha.as_bytes().to_vec()));
+    let r_bytes = rm
+        .encode()
+        .map_err(|e| GitError::Invalid(format!("ref_log encode: {e}")))?;
+    batch.put(
+        KvPartition::RefLogs,
+        ref_logs_key(shard, repo, ref_name, next_seq),
+        r_bytes,
+    );
+
+    let mut hm = IntKeyMap::new();
+    hm.insert(0, CborValue::bytes(new_rev.as_bytes().to_vec()));
+    hm.insert(1, CborValue::uint(next_seq));
+    hm.insert(2, CborValue::bytes(entry_sha.as_bytes().to_vec()));
+    let h_bytes = hm
+        .encode()
+        .map_err(|e| GitError::Invalid(format!("ref_head encode: {e}")))?;
+    batch.put(KvPartition::RefHeads, head_key, h_bytes);
+    Ok(())
 }

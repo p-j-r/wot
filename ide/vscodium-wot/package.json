@@ -24,13 +24,16 @@
   ],
   "main": "./out/extension.js",
   "scripts": {
-    "build": "tsc -p tsconfig.json"
+    "compile": "node -e \"const fs=require('node:fs'),cp=require('node:child_process'),p=require('node:path');const local=p.resolve('..','..','web','node_modules','typescript','bin','tsc');const r=fs.existsSync(local)?cp.spawnSync(process.execPath,[local,'-p','tsconfig.json'],{stdio:'inherit'}):cp.spawnSync('tsc',['-p','tsconfig.json'],{stdio:'inherit',shell:true});process.exit(r.status??1);\"",
+    "build": "npm run compile",
+    "test": "npm run compile && node --experimental-strip-types --test test/*.test.mts"
   },
   "activationEvents": [
     "workspaceContains:.wot-ws",
     "workspaceContains:**/.wot-ws",
     "workspaceContains:.wot/config.toml",
     "onCommand:wot.refresh",
+    "onCommand:wot.describe",
     "onCommand:wot.revertHunk",
     "onCommand:wot.toggleBlame",
     "onCommand:wot.showRadar"
@@ -40,6 +43,11 @@
       {
         "command": "wot.refresh",
         "title": "Refresh Status",
+        "category": "Wot"
+      },
+      {
+        "command": "wot.describe",
+        "title": "Describe Active Change (@)",
         "category": "Wot"
       },
       {
@@ -121,18 +129,12 @@
         "wot.scmSocketPath": {
           "type": "string",
           "default": "",
-          "description": "Override path to wot _daemon scm-server socket (~/.local/state/wot/scm.sock or \\\\.\\pipe\\wot-scm-<user>)."
+          "description": "Override path to wot _daemon scm-server socket (<ws>/.wot-ws/scm.sock in --plain workspaces, ~/.local/state/wot/scm.sock, or \\\\.\\pipe\\wot-scm-<user>[-<hash>])."
         },
         "wot.cookiePath": {
           "type": "string",
           "default": "",
-          "description": "Override path to the local scm-server authentication cookie token file."
-        },
-        "wot.protocol": {
-          "type": "string",
-          "enum": ["auto", "frame", "jsonl"],
-          "default": "auto",
-          "description": "Wire framing mode for scm-server (8-byte length-prefixed binary frames or newline-delimited JSON)."
+          "description": "Override path to the local scm-server authentication daemon.cookie file."
         },
         "wot.inlineBlame": {
           "type": "boolean",

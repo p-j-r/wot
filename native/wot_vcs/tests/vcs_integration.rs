@@ -4470,3 +4470,630 @@ fn impact_unindexed_returns_graph_indexed_flag_and_cold_index_next_cmd() {
         .data;
     assert_eq!(indexed["graph_indexed"], true);
 }
+
+#[test]
+fn fold_change_parent_child_and_child_parent_reparents_and_preserves_changed_files() {
+    let h = Harness::new(VcsConfig::default());
+    h.add_user("alice", "Alice", "alice@example.com", true);
+    let alice = h.user_session("alice", SK_FLAG_USER_PRESENCE);
+    let eng = h.engine();
+
+    let init = commit_files(
+        &eng,
+        &alice,
+        "fold-repo",
+        Some(ObjectId::ZERO),
+        &[
+            ("base.txt", b"base\n"),
+            ("shared.txt", b"top0\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nbot0\n"),
+        ],
+        "base commit",
+    )
+    .unwrap();
+    let init_cid = eng.parse_change("fold-repo", &init.change_id).unwrap();
+    let main1 = eng
+        .land(&alice, "fold-repo", &init_cid, Some(&init.rev_id))
+        .unwrap();
+
+    // 1. Parent -> Child fold: `c_parent` is a direct parent of `c_child`.
+    let c_parent = commit_files(
+        &eng,
+        &alice,
+        "fold-repo",
+        Some(main1.rev_id),
+        &[
+            ("src_only.txt", b"from parent\n"),
+            (
+                "shared.txt",
+                b"TOP_PARENT\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nbot0\n",
+            ),
+        ],
+        "parent change",
+    )
+    .unwrap();
+    let parent_cid = eng.parse_change("fold-repo", &c_parent.change_id).unwrap();
+
+    let c_child = commit_files(
+        &eng,
+        &alice,
+        "fold-repo",
+        Some(c_parent.rev_id),
+        &[
+            ("dst_only.txt", b"from child\n"),
+            (
+                "shared.txt",
+                b"TOP_PARENT\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nBOT_CHILD\n",
+            ),
+        ],
+        "child change",
+    )
+    .unwrap();
+    let child_cid = eng.parse_change("fold-repo", &c_child.change_id).unwrap();
+
+    let folded_rev_id = eng
+        .fold_change(&alice, "fold-repo", &child_cid, &parent_cid)
+        .unwrap();
+
+    let parent_meta = read_change_meta(&*h.store, "fold-repo", &parent_cid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent_meta.status, ChangeStatus::Dropped);
+
+    let folded_rev = load_revision(&*h.store, &folded_rev_id.rev_id).unwrap();
+    assert_eq!(
+        folded_rev.parents,
+        vec![main1.rev_id],
+        "dst must reparent onto src's parent rather than remaining parented on dropped src"
+    );
+    let changed_paths: BTreeSet<String> = folded_rev
+        .changed
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+        .collect();
+    assert_eq!(
+        changed_paths,
+        BTreeSet::from([
+            "dst_only.txt".to_owned(),
+            "shared.txt".to_owned(),
+            "src_only.txt".to_owned(),
+        ]),
+        "files modified only in src must remain in dst rev.changed"
+    );
+    assert_eq!(
+        eng.read("fold-repo", "src_only.txt", &At::Change(child_cid), &alice)
+            .unwrap()
+            .bytes,
+        b"from parent\n"
+    );
+    assert_eq!(
+        eng.read("fold-repo", "dst_only.txt", &At::Change(child_cid), &alice)
+            .unwrap()
+            .bytes,
+        b"from child\n"
+    );
+    assert_eq!(
+        eng.read("fold-repo", "shared.txt", &At::Change(child_cid), &alice)
+            .unwrap()
+            .bytes,
+        b"TOP_PARENT\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nBOT_CHILD\n"
+    );
+
+    // 2. Child -> Parent fold: `p2` is direct parent of `ch2`, fold `src = ch2` into `dst = p2`.
+    let p2 = commit_files(
+        &eng,
+        &alice,
+        "fold-repo",
+        Some(main1.rev_id),
+        &[("p2_only.txt", b"p2\n")],
+        "p2",
+    )
+    .unwrap();
+    let p2_cid = eng.parse_change("fold-repo", &p2.change_id).unwrap();
+    let ch2 = commit_files(
+        &eng,
+        &alice,
+        "fold-repo",
+        Some(p2.rev_id),
+        &[("ch2_only.txt", b"ch2\n")],
+        "ch2",
+    )
+    .unwrap();
+    let ch2_cid = eng.parse_change("fold-repo", &ch2.change_id).unwrap();
+
+    let p2_folded_id = eng
+        .fold_change(&alice, "fold-repo", &p2_cid, &ch2_cid)
+        .unwrap();
+    let ch2_meta = read_change_meta(&*h.store, "fold-repo", &ch2_cid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ch2_meta.status, ChangeStatus::Dropped);
+    let p2_folded = load_revision(&*h.store, &p2_folded_id.rev_id).unwrap();
+    assert_eq!(p2_folded.parents, vec![main1.rev_id]);
+    let p2_changed: BTreeSet<String> = p2_folded
+        .changed
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+        .collect();
+    assert_eq!(
+        p2_changed,
+        BTreeSet::from(["ch2_only.txt".to_owned(), "p2_only.txt".to_owned()])
+    );
+    assert_eq!(
+        eng.read("fold-repo", "p2_only.txt", &At::Change(p2_cid), &alice)
+            .unwrap()
+            .bytes,
+        b"p2\n"
+    );
+    assert_eq!(
+        eng.read("fold-repo", "ch2_only.txt", &At::Change(p2_cid), &alice)
+            .unwrap()
+            .bytes,
+        b"ch2\n"
+    );
+}
+
+#[test]
+fn api_call_split_change_honors_hunk_selectors_and_comment_resolve_persists() {
+    let h = Harness::new(VcsConfig::default());
+    h.add_user("alice", "Alice", "alice@example.com", true);
+    let alice = h.user_session("alice", SK_FLAG_USER_PRESENCE);
+    let eng = h.engine();
+
+    let orig_multi = "h1_old\nctx1\nctx2\nctx3\nctx4\nctx5\nctx6\nctx7\nctx8\nh2_old\n";
+    let edited_multi = "H1_NEW\nctx1\nctx2\nctx3\nctx4\nctx5\nctx6\nctx7\nctx8\nH2_NEW\n";
+
+    let base_c = commit_files(
+        &eng,
+        &alice,
+        "split-hunk-repo",
+        Some(ObjectId::ZERO),
+        &[
+            ("multi.txt", orig_multi.as_bytes()),
+            ("stay.txt", b"stay0\n"),
+        ],
+        "seed",
+    )
+    .unwrap();
+    let base_cid = eng
+        .parse_change("split-hunk-repo", &base_c.change_id)
+        .unwrap();
+    let m1 = eng
+        .land(&alice, "split-hunk-repo", &base_cid, Some(&base_c.rev_id))
+        .unwrap();
+
+    let work = commit_files(
+        &eng,
+        &alice,
+        "split-hunk-repo",
+        Some(m1.rev_id),
+        &[
+            ("multi.txt", edited_multi.as_bytes()),
+            ("stay.txt", b"stay1\n"),
+        ],
+        "two hunks + extra file",
+    )
+    .unwrap();
+    let work_cid = eng
+        .parse_change("split-hunk-repo", &work.change_id)
+        .unwrap();
+
+    // Split ONLY hunk 0 of `multi.txt` into a new change via `api_call("split_change")`.
+    let split_res = eng
+        .api_call(
+            "split_change",
+            &alice,
+            json!({
+                "repo": "split-hunk-repo",
+                "change_id": work.change_id,
+                "paths_or_hunks": [
+                    { "path": "multi.txt", "hunks": [0] }
+                ]
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    let new_cid = ChangeId::from_str(split_res["split_change_id"].as_str().unwrap()).unwrap();
+    let first_rev_id: ObjectId =
+        serde_json::from_value(split_res["first"]["rev_id"].clone()).unwrap();
+    let rest_rev_id: ObjectId =
+        serde_json::from_value(split_res["rest"]["rev_id"].clone()).unwrap();
+
+    let split_multi = String::from_utf8(
+        eng.read("split-hunk-repo", "multi.txt", &At::Change(new_cid), &alice)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert_eq!(
+        split_multi,
+        "H1_NEW\nctx1\nctx2\nctx3\nctx4\nctx5\nctx6\nctx7\nctx8\nh2_old\n"
+    );
+    assert_eq!(
+        eng.read("split-hunk-repo", "stay.txt", &At::Change(new_cid), &alice)
+            .unwrap()
+            .bytes,
+        b"stay0\n"
+    );
+
+    // Remaining change `work_cid` is stacked onto `first` (`new_cid`) and carries the remaining hunk + `stay.txt`.
+    let rest_rev = load_revision(&*h.store, &rest_rev_id).unwrap();
+    assert_eq!(rest_rev.parents, vec![first_rev_id]);
+    let rest_changed: BTreeSet<String> = rest_rev
+        .changed
+        .iter()
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
+        .collect();
+    assert_eq!(
+        rest_changed,
+        BTreeSet::from(["multi.txt".to_owned(), "stay.txt".to_owned()])
+    );
+    let cumulative_multi = String::from_utf8(
+        eng.read("split-hunk-repo", "multi.txt", &At::Change(work_cid), &alice)
+            .unwrap()
+            .bytes,
+    )
+    .unwrap();
+    assert_eq!(cumulative_multi, edited_multi);
+    assert_eq!(
+        eng.read("split-hunk-repo", "stay.txt", &At::Change(work_cid), &alice)
+            .unwrap()
+            .bytes,
+        b"stay1\n"
+    );
+
+    // Comment resolve persists on CBOR key 5 and survives subsequent thread replies.
+    let c1 = eng
+        .api_call(
+            "comment",
+            &alice,
+            json!({
+                "repo": "split-hunk-repo",
+                "change_id": work.change_id,
+                "path": "multi.txt",
+                "line": 10,
+                "body": "Please double-check hunk 2"
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    let tid = c1["thread_id"].as_str().unwrap().to_owned();
+
+    let res_ok = eng
+        .api_call(
+            "comment_resolve",
+            &alice,
+            json!({
+                "repo": "split-hunk-repo",
+                "change_id": work.change_id,
+                "thread_id": tid,
+                "resolved": true
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(res_ok["resolved"], true);
+    assert_eq!(res_ok["status"], "resolved");
+
+    // Reply on resolved thread preserves resolved status.
+    eng.api_call(
+        "comment",
+        &alice,
+        json!({
+            "repo": "split-hunk-repo",
+            "change_id": work.change_id,
+            "thread_id": tid,
+            "body": "Verified and addressed"
+        }),
+        &[],
+    )
+    .unwrap();
+
+    let threads = eng
+        .api_call(
+            "comments",
+            &alice,
+            json!({
+                "repo": "split-hunk-repo",
+                "change_id": work.change_id
+            }),
+            &[],
+        )
+        .unwrap()
+        .data["threads"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(threads.len(), 1);
+    assert_eq!(threads[0]["resolved"], true);
+    assert_eq!(threads[0]["status"], "resolved");
+    assert_eq!(threads[0]["comments"].as_array().unwrap().len(), 2);
+
+    // Unresolve back to open.
+    eng.api_call(
+        "comment_resolve",
+        &alice,
+        json!({
+            "repo": "split-hunk-repo",
+            "change_id": work.change_id,
+            "thread_id": tid,
+            "resolved": false
+        }),
+        &[],
+    )
+    .unwrap();
+    let reopened = eng.comments(&alice, "split-hunk-repo", &work_cid).unwrap();
+    assert_eq!(reopened[0]["resolved"], false);
+    assert_eq!(reopened[0]["status"], "open");
+}
+
+#[test]
+fn merge_base_predecessor_parity_and_optional_api_pagination_selectors() {
+    let h = Harness::new(VcsConfig {
+        derive_fence_timeout_ms: 5,
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@example.com", true);
+    let alice = h.user_session("alice", SK_FLAG_USER_PRESENCE);
+    let eng = h.engine();
+
+    let c1 = commit_files(
+        &eng,
+        &alice,
+        "lca-repo",
+        Some(ObjectId::ZERO),
+        &[
+            ("a.txt", b"l1\nl2\nl3\nl4\n"),
+            ("b.txt", b"b1\n"),
+            ("c.txt", b"c1\n"),
+        ],
+        "c1",
+    )
+    .unwrap();
+    let c1_cid = eng.parse_change("lca-repo", &c1.change_id).unwrap();
+    let l1 = eng
+        .land(&alice, "lca-repo", &c1_cid, Some(&c1.rev_id))
+        .unwrap();
+
+    // Advance main@2.
+    let c2 = commit_files(
+        &eng,
+        &alice,
+        "lca-repo",
+        Some(l1.rev_id),
+        &[("b.txt", b"b2\n")],
+        "c2",
+    )
+    .unwrap();
+    let c2_cid = eng.parse_change("lca-repo", &c2.change_id).unwrap();
+    let l2 = eng
+        .land(&alice, "lca-repo", &c2_cid, Some(&c2.rev_id))
+        .unwrap();
+    wot_derived::derive_step(&*h.store, "lca-repo", 2).unwrap();
+
+    // Create a rewritten revision with empty `parents` but `predecessors = [l1.main_rev]`,
+    // proving `merge_base(main@2, rev:rewritten)` finds `l1.main_rev` via `parents ∪ predecessors`
+    // instead of diverging on the main-seq fast path!
+    let l1_rev_obj = load_revision(&*h.store, &l1.rev_id).unwrap();
+    let rewritten_obj = RevisionObject {
+        parents: Vec::new(),
+        predecessors: vec![l1.rev_id],
+        description: "rewritten via predecessor".into(),
+        ..l1_rev_obj
+    };
+    let rewritten_id = h
+        .store
+        .put_model_object(&WotObject::Revision(rewritten_obj))
+        .unwrap();
+    let lca = eng
+        .merge_base(
+            "lca-repo",
+            &At::MainSeq(2),
+            &At::Rev(rewritten_id),
+            &alice,
+        )
+        .unwrap();
+    assert_eq!(lca, Some(l1.rev_id));
+
+    // Optional selectors & pagination across `list`, `blame`, `log`, `diff`, and repo-wide `status`.
+    let list_p1 = eng
+        .api_call(
+            "list",
+            &alice,
+            json!({ "repo": "lca-repo", "limit": 2 }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(list_p1["entries"].as_array().unwrap().len(), 2);
+    let next_cur = list_p1["next_cursor"].as_str().unwrap();
+    let list_p2 = eng
+        .api_call(
+            "list",
+            &alice,
+            json!({ "repo": "lca-repo", "limit": 2, "cursor": next_cur }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(list_p2["entries"].as_array().unwrap().len(), 1);
+    assert!(list_p2["next_cursor"].is_null());
+
+    let blame_slice = eng
+        .api_call(
+            "blame",
+            &alice,
+            json!({
+                "repo": "lca-repo",
+                "path": "a.txt",
+                "at": "main@tip",
+                "start_line": 2,
+                "end_line": 3
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    let blame_lines = blame_slice["lines"].as_array().unwrap();
+    assert_eq!(blame_lines.len(), 2);
+    assert_eq!(blame_lines[0]["line_no"], 2);
+    assert_eq!(blame_lines[1]["line_no"], 3);
+
+    let log_ranged = eng
+        .api_call(
+            "log",
+            &alice,
+            json!({ "repo": "lca-repo", "range": "main@1..main@2", "limit": 1 }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(log_ranged["entries"].as_array().unwrap().len(), 1);
+
+    let open_ch = commit_files(
+        &eng,
+        &alice,
+        "lca-repo",
+        Some(l2.rev_id),
+        &[("c.txt", b"c2_updated_content_here\n")],
+        "open status change",
+    )
+    .unwrap();
+    let diff_default_a = eng
+        .api_call(
+            "diff",
+            &alice,
+            json!({
+                "repo": "lca-repo",
+                "b": format!("change:{}", open_ch.change_id),
+                "max_bytes": 16
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(diff_default_a["truncated"], true);
+
+    let repo_status = eng
+        .api_call(
+            "status",
+            &alice,
+            json!({ "repo": "lca-repo", "limit": 10 }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    assert_eq!(repo_status["changes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn search_extended_globs_flow_bounded_limits_and_cursor_pagination_directly() {
+    let h = Harness::new(VcsConfig {
+        derive_fence_timeout_ms: 5,
+        ..VcsConfig::default()
+    });
+    h.add_user("alice", "Alice", "alice@example.com", true);
+    let alice = h.user_session("alice", SK_FLAG_USER_PRESENCE);
+    let eng = h.engine();
+
+    let c1 = commit_files(
+        &eng,
+        &alice,
+        "glob-search-repo",
+        Some(ObjectId::ZERO),
+        &[
+            (
+                "Cargo.toml",
+                b"# BOUNDED_GLOB_HIT root\n[workspace]\nmembers = [\"crates/alpha\"]\n",
+            ),
+            ("crates/alpha/src/a1.rs", b"// BOUNDED_GLOB_HIT a1\n"),
+            ("crates/alpha/src/b2.rs", b"// BOUNDED_GLOB_HIT b2\n"),
+            ("crates/alpha/src/9skip.rs", b"// BOUNDED_GLOB_HIT skip_digit\n"),
+            (
+                "crates/alpha/Cargo.toml",
+                b"# BOUNDED_GLOB_HIT alpha_toml\n[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n",
+            ),
+            ("crates/beta/src/c3.rs", b"// BOUNDED_GLOB_HIT c3\n"),
+            ("crates/web/app.ts", b"// BOUNDED_GLOB_HIT ts_skip\n"),
+        ],
+        "seed glob search repo",
+    )
+    .unwrap();
+    let cid = eng.parse_change("glob-search-repo", &c1.change_id).unwrap();
+    eng.land(&alice, "glob-search-repo", &cid, Some(&c1.rev_id))
+        .unwrap();
+    wot_derived::derive_step(&*h.store, "glob-search-repo", 1).unwrap();
+
+    // 1. Character-class + brace-alternation nested glob via `search_bounded` with bounded `limit = 2`.
+    let pat = vec!["crates/{alpha,beta}/**/[a-z]*.{rs,toml}".to_owned()];
+    let bounded = eng
+        .search_bounded(
+            "glob-search-repo",
+            "BOUNDED_GLOB_HIT",
+            &At::MainTip,
+            Some(&pat),
+            Some(2),
+            &alice,
+        )
+        .unwrap();
+    assert!(bounded.used_trigram_index);
+    assert_eq!(bounded.hits.len(), 2);
+    assert!(bounded.truncated);
+
+    // 2. Paginate through all 3 matching hits (`a1.rs`, `b2.rs`, `c3.rs`) via `api_call("search", ...)` `limit` + `cursor`!
+    let p1 = eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "glob-search-repo",
+                "regex": "BOUNDED_GLOB_HIT",
+                "paths": ["crates/{alpha,beta}/src/[a-z]*.{rs,toml}"],
+                "limit": 2
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    let p1_hits = p1["hits"].as_array().unwrap();
+    assert_eq!(p1_hits.len(), 2);
+    assert_eq!(p1["truncated"], true);
+    let cursor = p1["next_cursor"].as_str().unwrap();
+
+    let p2 = eng
+        .api_call(
+            "search",
+            &alice,
+            json!({
+                "repo": "glob-search-repo",
+                "regex": "BOUNDED_GLOB_HIT",
+                "paths": ["crates/{alpha,beta}/src/[a-z]*.{rs,toml}"],
+                "limit": 2,
+                "cursor": cursor
+            }),
+            &[],
+        )
+        .unwrap()
+        .data;
+    let p2_hits = p2["hits"].as_array().unwrap();
+    assert_eq!(p2_hits.len(), 1);
+    assert_eq!(p2["truncated"], false);
+    assert!(p2["next_cursor"].is_null());
+
+    let mut collected_paths: Vec<String> = p1_hits
+        .iter()
+        .chain(p2_hits.iter())
+        .map(|h| h["path"].as_str().unwrap().to_owned())
+        .collect();
+    collected_paths.sort();
+    assert_eq!(
+        collected_paths,
+        vec![
+            "crates/alpha/src/a1.rs".to_owned(),
+            "crates/alpha/src/b2.rs".to_owned(),
+            "crates/beta/src/c3.rs".to_owned(),
+        ]
+    );
+}

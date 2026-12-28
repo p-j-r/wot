@@ -173,6 +173,12 @@ pub fn graph_meta_key(repo: &str) -> Vec<u8> {
     derived_key(repo, DERIVED_KIND_CODE_GRAPH, &[0x07])
 }
 
+/// `0x08`: 32-byte `manifest_tree_hash` pointer to the latest `main@tip` `0x05` `PkgOwnersSnapshot`.
+#[must_use]
+pub fn latest_pkg_owners_snapshot_key(repo: &str) -> Vec<u8> {
+    derived_key(repo, DERIVED_KIND_CODE_GRAPH, &[0x08])
+}
+
 // ── Deterministic CBOR Storage Records (`0x02..0x07`) ───────────────────────
 
 /// Canonical graph node discriminant (`0=File, 1=Package, 2=Symbol`).
@@ -958,6 +964,35 @@ fn is_check_toml_path(path: &str) -> bool {
     path.starts_with(".wot/checks/") && path.ends_with(".toml")
 }
 
+/// Read the latest persisted `main@tip` `PkgOwnersSnapshot` via the `0x08 -> 0x05` pointer, if present.
+pub fn read_latest_pkg_owners_snapshot(
+    store: &dyn StoreBackend,
+    repo: &str,
+) -> Result<Option<PkgOwnersSnapshot>, DerivedError> {
+    let Some(ptr_bytes) = store.kv_get(
+        KvPartition::Derived,
+        &latest_pkg_owners_snapshot_key(repo),
+    )?
+    else {
+        return Ok(None);
+    };
+    let Ok(manifest_tree_hash) = ObjectId::from_slice(&ptr_bytes) else {
+        return Ok(None);
+    };
+    let Some(raw) = store.kv_get(
+        KvPartition::Derived,
+        &pkg_owners_snapshot_key(repo, &manifest_tree_hash),
+    )?
+    else {
+        return Ok(None);
+    };
+    let snap = PkgOwnersSnapshot::from_cbor_bytes(&raw)?;
+    if snap.schema_ver != CODE_GRAPH_SCHEMA_VER {
+        return Ok(None);
+    }
+    Ok(Some(snap))
+}
+
 /// Load a warm `PkgOwnersSnapshot` from `0x05 | manifest_tree_hash` or build it from
 /// `(base_tree, overlay)`. Never writes to `store` when `read_only == true` or `overlay` is non-empty.
 pub fn load_or_build_pkg_owners_snapshot(
@@ -966,6 +1001,30 @@ pub fn load_or_build_pkg_owners_snapshot(
     base_tree: Option<&ObjectId>,
     overlay: &BTreeMap<String, Option<WsOverlayFile>>,
     read_only: bool,
+) -> Result<PkgOwnersSnapshot, DerivedError> {
+    load_or_build_pkg_owners_snapshot_inner(store, repo, base_tree, overlay, read_only, false)
+}
+
+/// Strict variant of [`load_or_build_pkg_owners_snapshot`] that fails closed with
+/// [`DerivedError::ConfigParse`] if any `OWNERS`, `.wot/config.toml`, manifest/lockfile, or
+/// `.wot/checks/*.toml` file is malformed.
+pub fn load_or_build_pkg_owners_snapshot_strict(
+    store: &dyn StoreBackend,
+    repo: &str,
+    base_tree: Option<&ObjectId>,
+    overlay: &BTreeMap<String, Option<WsOverlayFile>>,
+    read_only: bool,
+) -> Result<PkgOwnersSnapshot, DerivedError> {
+    load_or_build_pkg_owners_snapshot_inner(store, repo, base_tree, overlay, read_only, true)
+}
+
+fn load_or_build_pkg_owners_snapshot_inner(
+    store: &dyn StoreBackend,
+    repo: &str,
+    base_tree: Option<&ObjectId>,
+    overlay: &BTreeMap<String, Option<WsOverlayFile>>,
+    read_only: bool,
+    strict: bool,
 ) -> Result<PkgOwnersSnapshot, DerivedError> {
     // Collect tree file inventory `(path -> blob_id)` + `.wot/checks/*.toml` + `.wot/config.toml`.
     let mut all_files: BTreeMap<String, EffectiveFile> = BTreeMap::new();
@@ -977,7 +1036,7 @@ pub fn load_or_build_pkg_owners_snapshot(
     let (manifest_entries, dir_counts) = compute_manifest_and_dir_summary(&all_files);
     let manifest_tree_hash = compute_manifest_tree_hash(&manifest_entries, &dir_counts);
 
-    // Fast path: warm `0x05 | manifest_tree_hash` cache hit!
+    // Fast path: warm `0x05 | manifest_tree_hash` cache hit (persisted only when 100% parse-clean)!
     let key = pkg_owners_snapshot_key(repo, &manifest_tree_hash);
     if let Some(raw) = store.kv_get(KvPartition::Derived, &key)?
         && let Ok(snap) = PkgOwnersSnapshot::from_cbor_bytes(&raw)
@@ -986,14 +1045,16 @@ pub fn load_or_build_pkg_owners_snapshot(
         return Ok(snap);
     }
 
-    let snap = build_pkg_owners_snapshot_from_effective(
+    let (snap, clean_parse) = build_pkg_owners_snapshot_from_effective(
         store,
         &all_files,
         manifest_tree_hash,
         &manifest_entries,
+        strict,
+        strict,
     )?;
 
-    if !read_only && overlay.is_empty() {
+    if !read_only && overlay.is_empty() && clean_parse {
         let mut batch = WriteBatch::new();
         batch.put(KvPartition::Derived, key, snap.to_cbor_bytes()?);
         store.kv_write_batch(batch)?;
@@ -1124,11 +1185,14 @@ fn build_pkg_owners_snapshot_from_effective(
     all_files: &BTreeMap<String, EffectiveFile>,
     manifest_tree_hash: ObjectId,
     manifest_entries: &BTreeMap<String, ObjectId>,
-) -> Result<PkgOwnersSnapshot, DerivedError> {
+    strict_manifests_and_owners: bool,
+    strict_checks: bool,
+) -> Result<(PkgOwnersSnapshot, bool), DerivedError> {
     let mut manifest_texts = BTreeMap::new();
     let mut owners_texts = BTreeMap::new();
     let mut checks = Vec::new();
     let mut manifest_blob_ids: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut clean_parse = true;
 
     for (path, oid) in manifest_entries {
         manifest_blob_ids.insert(*oid);
@@ -1144,16 +1208,32 @@ fn build_pkg_owners_snapshot_from_effective(
         if is_owners_or_config_path(path.as_bytes()) {
             owners_texts.insert(path.clone(), text.clone());
         }
-        if is_check_toml_path(path)
-            && let Ok(spec) = parse_check_toml(&text)
-        {
-            checks.push(spec);
+        if is_check_toml_path(path) {
+            match parse_check_toml(&text) {
+                Ok(spec) => checks.push(spec),
+                Err(e) if strict_checks => return Err(e),
+                Err(_) => clean_parse = false,
+            }
         }
     }
     checks.sort_by(|a, b| a.name.cmp(&b.name));
 
-    let pkg_graph = PackageGraph::build_from_file_map(&manifest_texts).unwrap_or_default();
-    let owners_map = OwnersMap::build_from_file_map(&owners_texts).unwrap_or_default();
+    let pkg_graph = match PackageGraph::build_from_file_map(&manifest_texts) {
+        Ok(pg) => pg,
+        Err(e) if strict_manifests_and_owners => return Err(e),
+        Err(_) => {
+            clean_parse = false;
+            PackageGraph::default()
+        }
+    };
+    let owners_map = match OwnersMap::build_from_file_map(&owners_texts) {
+        Ok(om) => om,
+        Err(e) if strict_manifests_and_owners => return Err(e),
+        Err(_) => {
+            clean_parse = false;
+            OwnersMap::default()
+        }
+    };
 
     let non_wot_paths = all_files
         .keys()
@@ -1161,15 +1241,18 @@ fn build_pkg_owners_snapshot_from_effective(
         .map(String::as_str);
     let dir_census = DirLanguageCensus::from_paths(non_wot_paths, DEFAULT_MAP_DEPTH);
 
-    Ok(PkgOwnersSnapshot {
-        schema_ver: CODE_GRAPH_SCHEMA_VER,
-        manifest_tree_hash,
-        pkg_graph,
-        owners_map,
-        checks,
-        dir_census,
-        manifest_blob_ids: manifest_blob_ids.into_iter().collect(),
-    })
+    Ok((
+        PkgOwnersSnapshot {
+            schema_ver: CODE_GRAPH_SCHEMA_VER,
+            manifest_tree_hash,
+            pkg_graph,
+            owners_map,
+            checks,
+            dir_census,
+            manifest_blob_ids: manifest_blob_ids.into_iter().collect(),
+        },
+        clean_parse,
+    ))
 }
 
 // ── Repository Architecture Map (`build_repo_map`) ──────────────────────────
@@ -1344,13 +1427,15 @@ pub fn build_repo_map(
     {
         s
     } else {
-        let built = build_pkg_owners_snapshot_from_effective(
+        let (built, clean_parse) = build_pkg_owners_snapshot_from_effective(
             store,
             &all_files,
             manifest_tree_hash,
             &manifest_entries,
+            false,
+            false,
         )?;
-        if !read_only && overlay.is_empty() && can_see.is_none() {
+        if !read_only && overlay.is_empty() && can_see.is_none() && clean_parse {
             let mut batch = WriteBatch::new();
             batch.put(KvPartition::Derived, snap_key, built.to_cbor_bytes()?);
             store.kv_write_batch(batch)?;
@@ -3996,27 +4081,56 @@ pub(crate) fn stage_code_graph_step(
     Ok(manifest_changed)
 }
 
-/// Stage `0x05 | manifest_tree_hash` `PkgOwnersSnapshot` for `(repo, tree_id)` into `batch`.
-pub(crate) fn stage_pkg_owners_snapshot(
+/// Stage `0x05 | manifest_tree_hash` `PkgOwnersSnapshot` and `0x08` latest pointer for
+/// `(repo, tree_id)` into `batch` (lenient fallback on malformed manifest/owners/checks).
+pub fn stage_pkg_owners_snapshot(
     store: &dyn StoreBackend,
     batch: &mut WriteBatch,
     repo: &str,
     tree_id: &ObjectId,
 ) -> Result<PkgOwnersSnapshot, DerivedError> {
+    stage_pkg_owners_snapshot_inner(store, batch, repo, tree_id, false)
+}
+
+/// Stage `0x05 | manifest_tree_hash` `PkgOwnersSnapshot` and `0x08` latest pointer for
+/// `(repo, tree_id)` into `batch`, failing closed on malformed manifests, `OWNERS`, or `.wot/config.toml`.
+pub fn stage_pkg_owners_snapshot_strict(
+    store: &dyn StoreBackend,
+    batch: &mut WriteBatch,
+    repo: &str,
+    tree_id: &ObjectId,
+) -> Result<PkgOwnersSnapshot, DerivedError> {
+    stage_pkg_owners_snapshot_inner(store, batch, repo, tree_id, true)
+}
+
+fn stage_pkg_owners_snapshot_inner(
+    store: &dyn StoreBackend,
+    batch: &mut WriteBatch,
+    repo: &str,
+    tree_id: &ObjectId,
+    strict_manifests_and_owners: bool,
+) -> Result<PkgOwnersSnapshot, DerivedError> {
     let mut all_files = BTreeMap::new();
     collect_effective_tree_files(store, tree_id, "", &mut all_files)?;
     let (manifest_entries, dir_counts) = compute_manifest_and_dir_summary(&all_files);
     let manifest_tree_hash = compute_manifest_tree_hash(&manifest_entries, &dir_counts);
-    let snap = build_pkg_owners_snapshot_from_effective(
+    let (snap, _clean) = build_pkg_owners_snapshot_from_effective(
         store,
         &all_files,
         manifest_tree_hash,
         &manifest_entries,
+        strict_manifests_and_owners,
+        false,
     )?;
     batch.put(
         KvPartition::Derived,
         pkg_owners_snapshot_key(repo, &manifest_tree_hash),
         snap.to_cbor_bytes()?,
+    );
+    batch.put(
+        KvPartition::Derived,
+        latest_pkg_owners_snapshot_key(repo),
+        manifest_tree_hash.as_bytes().to_vec(),
     );
     Ok(snap)
 }
@@ -4376,6 +4490,7 @@ pub fn purge_code_graph_and_scip_for_blobs(
     // Track repos where any checkpoint file in `0x02` was purged so `0x03` + `0x07` are scrubbed too.
     let mut purged_paths_by_repo: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut trigram_ckpt_tainted_repos: BTreeSet<String> = BTreeSet::new();
+    let mut tainted_snap_hashes_by_repo: BTreeMap<String, HashSet<ObjectId>> = BTreeMap::new();
 
     let all_rows = store.kv_prefix_scan(KvPartition::Derived, &[])?;
 
@@ -4519,11 +4634,23 @@ pub fn purge_code_graph_and_scip_for_blobs(
                                 .iter()
                                 .any(|b| gone_blobs.contains(b) || store.is_purged(b).unwrap_or(true));
                             if tainted && deleted_keys.insert(k.clone()) {
+                                tainted_snap_hashes_by_repo
+                                    .entry(r_name.to_owned())
+                                    .or_default()
+                                    .insert(snap.manifest_tree_hash);
                                 batch.delete(KvPartition::Derived, k.clone());
                                 report.kind8_dropped += 1;
                             }
                         }
                         Err(_) => {
+                            if subkey.len() == 33
+                                && let Ok(mh) = ObjectId::from_slice(&subkey[1..33])
+                            {
+                                tainted_snap_hashes_by_repo
+                                    .entry(r_name.to_owned())
+                                    .or_default()
+                                    .insert(mh);
+                            }
                             if deleted_keys.insert(k.clone()) {
                                 batch.delete(KvPartition::Derived, k.clone());
                                 report.kind8_dropped += 1;
@@ -4567,7 +4694,8 @@ pub fn purge_code_graph_and_scip_for_blobs(
         }
     }
 
-    // Second pass: scrub tainted trigram checkpoint (`0x00`/`0x01`/`0x02`) and scrub `0x03`
+    // Second pass: scrub tainted trigram checkpoint (`0x00`/`0x01`/`0x02`/`0x04`), scrub `0x08`
+    // latest `PkgOwnersSnapshot` pointers targeting dropped `0x05` snapshots, and scrub `0x03`
     // (`RefTokenBucket`) + `0x07` (`GraphMeta`) for any repo whose checkpoint lost purged files.
     for (k, v) in &all_rows {
         let Some((r_name, kind, subkey)) = parse_derived_key(k) else {
@@ -4575,11 +4703,26 @@ pub fn purge_code_graph_and_scip_for_blobs(
         };
         if kind == DERIVED_KIND_TRIGRAM
             && trigram_ckpt_tainted_repos.contains(r_name)
-            && subkey.first().is_some_and(|&t| t <= 0x02)
+            && subkey.first().is_some_and(|&t| t <= 0x02 || t == 0x04)
             && deleted_keys.insert(k.clone())
         {
             batch.delete(KvPartition::Derived, k.clone());
             report.kind3_dropped += 1;
+        }
+        if kind == DERIVED_KIND_CODE_GRAPH && subkey.first() == Some(&0x08) {
+            let drop_ptr = match ObjectId::from_slice(v) {
+                Ok(mh) => {
+                    tainted_snap_hashes_by_repo
+                        .get(r_name)
+                        .is_some_and(|set| set.contains(&mh))
+                        || deleted_keys.contains(&pkg_owners_snapshot_key(r_name, &mh))
+                }
+                Err(_) => true,
+            };
+            if drop_ptr && deleted_keys.insert(k.clone()) {
+                batch.delete(KvPartition::Derived, k.clone());
+                report.kind8_dropped += 1;
+            }
         }
         if kind == DERIVED_KIND_CODE_GRAPH
             && let Some(purged_paths) = purged_paths_by_repo.get(r_name)

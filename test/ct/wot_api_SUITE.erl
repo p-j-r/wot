@@ -28,7 +28,9 @@
     t_acl_pre_truncation_filtering/1,
     t_grant_mandatory_fs_deny/1,
     t_radar_collision_handoff_acl_and_comment_move/1,
-    t_radar_acl_filter_and_repo_access_gate/1
+    t_radar_acl_filter_and_repo_access_gate/1,
+    t_discussion_events_status_pagination_and_schema_fields/1,
+    t_radar_mock_ets_guarded_by_default/1
 ]).
 
 suite() ->
@@ -42,7 +44,9 @@ all() ->
         t_acl_pre_truncation_filtering,
         t_grant_mandatory_fs_deny,
         t_radar_collision_handoff_acl_and_comment_move,
-        t_radar_acl_filter_and_repo_access_gate
+        t_radar_acl_filter_and_repo_access_gate,
+        t_discussion_events_status_pagination_and_schema_fields,
+        t_radar_mock_ets_guarded_by_default
     ].
 
 init_per_suite(Config) ->
@@ -571,7 +575,8 @@ t_radar_collision_handoff_acl_and_comment_move(Config) ->
         <<"repo">> => Repo, <<"change_id">> => InitCid, <<"expected_change_rev">> => InitRev
     }, <<>>),
 
-    %% Update `wot_radar` workspace paths
+    %% Update `wot_radar` workspace paths (with explicit `radar_mock_enabled = true`)
+    ok = application:set_env(wot_api, radar_mock_enabled, true),
     ok = wot_radar:update_workspace(<<"ws-alice">>, Repo, [<<"src/engine.rs">>, <<"docs/design.md">>]),
     ok = wot_radar:update_workspace(<<"ws-bob">>, Repo, [<<"other/util.rs">>]),
 
@@ -694,6 +699,7 @@ t_radar_acl_filter_and_repo_access_gate(Config) ->
     ok = file:write_file(AclsPath, AclsToml),
     {ok, _} = wot_auth:reload_acls(AliceCtx, AclsPath),
 
+    ok = application:set_env(wot_api, radar_mock_enabled, true),
     ok = wot_radar:update_workspace(<<"ws-alice">>, <<"radar_repo">>, [<<"public/ok.rs">>, <<"secrets/hidden.rs">>]),
     {ok, #{<<"active">> := BobHits}} = wot_api_srv:dispatch(BobCtx, <<"radar">>, #{<<"repo">> => <<"radar_repo">>}, <<>>),
     BobRadarPaths = lists:flatmap(fun(H) -> maps:get(<<"paths">>, H, []) end, BobHits),
@@ -703,4 +709,139 @@ t_radar_acl_filter_and_repo_access_gate(Config) ->
     %% Unauthorized user is blocked at repo level even on pathless ops like `log` / `export_name_list`.
     ?assertEqual({error, acl_denied}, wot_api_srv:dispatch(BobCtx, <<"log">>, #{<<"repo">> => <<"alice_only">>}, <<>>)),
     ?assertEqual({error, acl_denied}, wot_api_srv:dispatch(BobCtx, <<"export_name_list">>, #{<<"repo">> => <<"alice_only">>}, <<>>)),
+    ok.
+
+t_discussion_events_status_pagination_and_schema_fields(Config) ->
+    TcDir = proplists:get_value(tc_dir, Config),
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    Repo = <<"wave1b_schema_repo">>,
+    {ok, #{<<"change_id">> := C1, <<"rev_id">> := R1}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"src/a.txt">>, <<"a\n">>, <<"c1">>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => C1, <<"expected_change_rev">> => R1
+    }, <<>>),
+
+    %% 1. `stat`, `show`, `reload_acls`, `radar`, and `session_delegate` expose Wave 1A canonical fields
+    AclsPath = filename:join(TcDir, "acls_schema.toml"),
+    ok = file:write_file(AclsPath, <<"[repos.wave1b_schema_repo]\nrules = [\n  { path_prefix = \"\", read = [\"*\"], write = [\"*\"] },\n  { path_prefix = \"src\", read = [\"*\"], write = [\"*\"] }\n]\n">>),
+    {ok, ReloadData} = wot_auth:reload_acls(AliceCtx, AclsPath),
+    ?assertEqual(true, maps:get(<<"reloaded">>, ReloadData)),
+    ?assert(is_integer(maps:get(<<"acl_epoch">>, ReloadData))),
+    ?assertMatch(<<"blake3:", _/binary>>, maps:get(<<"acl_domain_hash">>, ReloadData)),
+
+    {ok, StatData} = wot_api_srv:dispatch(AliceCtx, <<"stat">>, #{
+        <<"repo">> => Repo, <<"path">> => <<"src/a.txt">>, <<"at">> => <<"main@tip">>
+    }, <<>>),
+    lists:foreach(
+        fun(K) -> ?assert(maps:is_key(K, StatData)) end,
+        [<<"acl_epoch">>, <<"purge_epoch">>, <<"acl_domain_hash">>, <<"purged">>, <<"executable">>, <<"mode">>]
+    ),
+
+    {ok, ShowData} = wot_api_srv:dispatch(AliceCtx, <<"show">>, #{
+        <<"repo">> => Repo, <<"rev">> => R1
+    }, <<>>),
+    ?assertEqual([<<"src/a.txt">>], maps:get(<<"changed_paths">>, ShowData)),
+    ?assert(is_list(maps:get(<<"changed">>, ShowData))),
+
+    {ok, RadarData} = wot_api_srv:dispatch(AliceCtx, <<"radar">>, #{<<"repo">> => Repo}, <<>>),
+    lists:foreach(
+        fun(K) -> ?assert(maps:is_key(K, RadarData)) end,
+        [<<"active">>, <<"overlaps">>, <<"open_changes">>, <<"local_active">>]
+    ),
+
+    {ok, DelData} = wot_api_srv:dispatch(AliceCtx, <<"session_delegate">>, #{
+        <<"grant">> => #{<<"repos">> => [Repo], <<"ro">> => [<<>>], <<"rw">> => []},
+        <<"ttl_secs">> => 300
+    }, <<>>),
+    lists:foreach(
+        fun(K) -> ?assert(maps:is_key(K, DelData)) end,
+        [<<"session_id">>, <<"session_token">>, <<"expires_ns">>]
+    ),
+
+    %% 2. `status` supports `limit` / `cursor` pagination when `wot_land` is active
+    {ok, _} = wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"src/b.txt">>, <<"b\n">>, <<"open-1">>),
+    {ok, _} = wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"src/c.txt">>, <<"c\n">>, <<"open-2">>),
+    {ok, StatusPage1} = wot_api_srv:dispatch(AliceCtx, <<"status">>, #{
+        <<"repo">> => Repo, <<"limit">> => 1
+    }, <<>>),
+    Page1Changes = maps:get(<<"changes">>, StatusPage1, maps:get(<<"open_changes">>, StatusPage1, [])),
+    ?assertEqual(1, length(Page1Changes)),
+    ?assert(is_binary(maps:get(<<"landing_mode">>, StatusPage1))),
+    NextCur = maps:get(<<"next_cursor">>, StatusPage1),
+    ?assert(is_binary(NextCur) andalso NextCur =/= <<>>),
+    {ok, StatusPage2} = wot_api_srv:dispatch(AliceCtx, <<"status">>, #{
+        <<"repo">> => Repo, <<"limit">> => 1, <<"cursor">> => NextCur
+    }, <<>>),
+    Page2Changes = maps:get(<<"changes">>, StatusPage2, maps:get(<<"open_changes">>, StatusPage2, [])),
+    ?assertEqual(1, length(Page2Changes)),
+    ?assertNotEqual(maps:get(<<"change_id">>, hd(Page1Changes)), maps:get(<<"change_id">>, hd(Page2Changes))),
+
+    %% 3. Discussion thread lifecycle emits `discussion_created` and `discussion_updated` (not `issue_updated`)!
+    {ok, _, EvSeq0, _} = wot_events:events_since(0, #{caller_ctx => AliceCtx, repo => Repo}),
+    {ok, #{<<"num">> := DiscNum}} = wot_api_srv:dispatch(AliceCtx, <<"thread_create">>, #{
+        <<"repo">> => Repo,
+        <<"kind">> => <<"discussion">>,
+        <<"title">> => <<"Design Q&A">>,
+        <<"body">> => <<"Let us discuss">>
+    }, <<>>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"thread_edit">>, #{
+        <<"repo">> => Repo,
+        <<"num">> => DiscNum,
+        <<"title">> => <<"Design Q&A (revised)">>
+    }, <<>>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"thread_lock">>, #{
+        <<"repo">> => Repo,
+        <<"num">> => DiscNum,
+        <<"locked">> => true
+    }, <<>>),
+    {ok, DiscEvents, _, false} = wot_events:events_since(EvSeq0, #{caller_ctx => AliceCtx, repo => Repo}),
+    DiscEventNames = [maps:get(<<"event">>, E, <<>>) || E <- DiscEvents],
+    ?assert(lists:member(<<"discussion_created">>, DiscEventNames)),
+    ?assert(lists:member(<<"discussion_updated">>, DiscEventNames)),
+    ?assertNot(lists:member(<<"issue_updated">>, DiscEventNames)),
+    ok.
+
+%%--------------------------------------------------------------------
+%% 8. Wave 4B: `wot_radar` ETS mock data is guarded off by default
+%%    (`radar_mock_enabled = false`, `ws_mock_enabled = false`)
+%%--------------------------------------------------------------------
+
+t_radar_mock_ets_guarded_by_default(_Config) ->
+    {AlicePub, AlicePriv} = wot_ct_helpers:gen_ed25519_keypair(),
+    {ok, _} = wot_auth:init_brain(<<"alice">>, <<"alice@wot.local">>, wot_ct_helpers:openssh_ed25519_pubkey(AlicePub)),
+    {ok, _, _, AliceCtx} = wot_ct_helpers:login_user_ed25519(<<"alice">>, AlicePub, AlicePriv),
+
+    Repo = <<"radar_guard_repo">>,
+    {ok, #{<<"change_id">> := C1, <<"rev_id">> := R1}} =
+        wot_ct_helpers:commit_file(AliceCtx, Repo, undefined, undefined, <<"src/lib.rs">>, <<"pub fn f() {}\n">>, <<"seed">>),
+    {ok, _} = wot_api_srv:dispatch(AliceCtx, <<"land">>, #{
+        <<"repo">> => Repo, <<"change_id">> => C1, <<"expected_change_rev">> => R1
+    }, <<>>),
+
+    %% Seed mock workspace activity into `wot_radar` ETS while mock flags are at default `false`
+    ?assertEqual(false, application:get_env(wot_api, radar_mock_enabled, false)),
+    ?assertEqual(false, application:get_env(wot_api, ws_mock_enabled, false)),
+    ok = wot_radar:update_workspace(<<"ws-mock-ghost">>, Repo, [<<"src/lib.rs">>]),
+
+    %% Default (`false`): `radar` must NOT concatenate unguarded `wot_radar` ETS mock records!
+    {ok, DefaultRadar} = wot_api_srv:dispatch(AliceCtx, <<"radar">>, #{
+        <<"repo">> => Repo, <<"paths">> => [<<"src/lib.rs">>]
+    }, <<>>),
+    ?assertEqual([], maps:get(<<"local_active">>, DefaultRadar)),
+    ?assertEqual([], [H || H <- maps:get(<<"active">>, DefaultRadar), maps:get(<<"ws_id">>, H, undefined) =:= <<"ws-mock-ghost">>]),
+
+    %% Enabling `ws_mock_enabled = true` (or `radar_mock_enabled = true`) includes `wot_radar` hits
+    ok = application:set_env(wot_api, ws_mock_enabled, true),
+    try
+        {ok, MockRadar} = wot_api_srv:dispatch(AliceCtx, <<"radar">>, #{
+            <<"repo">> => Repo, <<"paths">> => [<<"src/lib.rs">>]
+        }, <<>>),
+        MockWsIds = [maps:get(<<"ws_id">>, H, <<>>) || H <- maps:get(<<"local_active">>, MockRadar)],
+        ?assert(lists:member(<<"ws-mock-ghost">>, MockWsIds))
+    after
+        application:unset_env(wot_api, ws_mock_enabled)
+    end,
     ok.

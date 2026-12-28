@@ -179,7 +179,8 @@ pub fn parse_check_toml(toml_str: &str) -> Result<CheckSpec, DerivedError> {
     })
 }
 
-/// Read all ratified `.wot/checks/*.toml` definitions strictly from `main@tip` (§10, §21.2).
+/// Read all ratified `.wot/checks/*.toml` definitions strictly from `main@tip` (§10, §21.2),
+/// reusing the warm `kind = 8 / 0x05` `PkgOwnersSnapshot` when cached.
 pub fn read_ratified_checks_at_main_tip(
     store: &dyn StoreBackend,
     repo: &str,
@@ -188,7 +189,14 @@ pub fn read_ratified_checks_at_main_tip(
     let Some((_, tip_entry)) = main_entries.last_key_value() else {
         return Ok(Vec::new());
     };
-    read_checks_from_tree(store, &tip_entry.tree_id)
+    let snap = crate::code_graph::load_or_build_pkg_owners_snapshot_strict(
+        store,
+        repo,
+        Some(&tip_entry.tree_id),
+        &BTreeMap::new(),
+        true,
+    )?;
+    Ok(snap.checks)
 }
 
 /// Read all `.wot/checks/*.toml` definitions from a given root `TreeObject`.
@@ -253,37 +261,39 @@ pub struct PackageGraph {
     pub root_files: BTreeSet<String>,
 }
 
-/// Build the §20.1 `kind = 4, subkey = "g"` key for `PackageGraph`.
+/// Build the legacy §20.1 `kind = 4, subkey = "g"` key for `PackageGraph` (retained for legacy
+/// on-disk read fallback and purge scrubbing; new snapshots unify onto `kind = 8 / 0x05`).
 #[must_use]
 pub fn pkg_graph_key(repo: &str) -> Vec<u8> {
     derived_key(repo, DERIVED_KIND_PKG_GRAPH, b"g")
 }
 
-/// Read persisted `PackageGraph` for `repo` from `KvPartition::Derived` (`kind = 4, subkey = "g"`).
+/// Read persisted `PackageGraph` for `repo` from unified `kind = 8` (`PkgOwnersSnapshot`), falling
+/// back to legacy `kind = 4, subkey = "g"` rows if present on disk.
 pub fn read_pkg_graph(
     store: &dyn StoreBackend,
     repo: &str,
 ) -> Result<Option<PackageGraph>, DerivedError> {
+    if let Some(snap) = crate::code_graph::read_latest_pkg_owners_snapshot(store, repo)? {
+        return Ok(Some(snap.pkg_graph));
+    }
     match store.kv_get(KvPartition::Derived, &pkg_graph_key(repo))? {
         Some(bytes) => Ok(Some(PackageGraph::from_cbor_bytes(&bytes)?)),
         None => Ok(None),
     }
 }
 
-/// Recompute and stage `PackageGraph` for `(repo, root_tree_id)` into `batch`.
+/// Recompute and stage `PackageGraph` for `(repo, root_tree_id)` into `batch` via unified
+/// `kind = 8` (`PkgOwnersSnapshot`, `0x05` + `0x08`) without writing legacy `kind = 4` rows.
 pub fn stage_pkg_graph(
     store: &dyn StoreBackend,
     batch: &mut WriteBatch,
     repo: &str,
     root_tree_id: &ObjectId,
 ) -> Result<PackageGraph, DerivedError> {
-    let graph = PackageGraph::build_from_tree(store, root_tree_id)?;
-    batch.put(
-        KvPartition::Derived,
-        pkg_graph_key(repo),
-        graph.to_cbor_bytes()?,
-    );
-    Ok(graph)
+    let snap =
+        crate::code_graph::stage_pkg_owners_snapshot_strict(store, batch, repo, root_tree_id)?;
+    Ok(snap.pkg_graph)
 }
 
 /// True if `path` is a manifest or lockfile whose modification requires refreshing `PackageGraph`.

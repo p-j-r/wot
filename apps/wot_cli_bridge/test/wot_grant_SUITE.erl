@@ -16,7 +16,8 @@
     all/0,
     suite/0,
     t_method_mutating_classification_and_read_only_grants/1,
-    t_filter_globs_allowed_and_fail_closed/1
+    t_filter_globs_allowed_and_fail_closed/1,
+    t_forge_issue_vs_discussion_scope_isolation_and_events/1
 ]).
 
 suite() ->
@@ -25,7 +26,8 @@ suite() ->
 all() ->
     [
         t_method_mutating_classification_and_read_only_grants,
-        t_filter_globs_allowed_and_fail_closed
+        t_filter_globs_allowed_and_fail_closed,
+        t_forge_issue_vs_discussion_scope_isolation_and_events
     ].
 
 t_method_mutating_classification_and_read_only_grants(_Config) ->
@@ -39,12 +41,19 @@ t_method_mutating_classification_and_read_only_grants(_Config) ->
     ?assertEqual(false, wot_grant:is_mutating_method(<<"search">>)),
     ?assertEqual(false, wot_grant:is_mutating_method(<<"symbols">>)),
 
-    %% Mutating ingestion method
+    %% Mutating ingestion, check, and git_export methods; non-mutating events_since
+    ?assertEqual(false, wot_grant:is_mutating_method(<<"events_since">>)),
+    ?assertEqual(false, wot_grant:is_mutating_method(events_since)),
+    ?assertEqual(false, wot_grant:is_mutating_method(<<"batch_read">>)),
+    ?assertEqual(true, wot_grant:is_mutating_method(<<"check">>)),
+    ?assertEqual(true, wot_grant:is_mutating_method(check)),
+    ?assertEqual(true, wot_grant:is_mutating_method(<<"git_export">>)),
+    ?assertEqual(true, wot_grant:is_mutating_method(git_export)),
     ?assertEqual(true, wot_grant:is_mutating_method(<<"symbols_ingest">>)),
     ?assertEqual(true, wot_grant:is_mutating_method(symbols_ingest)),
     ?assertEqual(true, wot_grant:is_mutating_method("symbols_ingest")),
 
-    %% `read_only` profile token allows `map` and `impact`, blocks `symbols_ingest`
+    %% `read_only` profile token allows `map`, `impact`, and `events_since`, blocks `symbols_ingest`, `check`, and `git_export`
     {ok, RoGrant} = wot_grant:parse(#{
         repos => [<<"wot">>],
         profile => read_only,
@@ -53,6 +62,9 @@ t_method_mutating_classification_and_read_only_grants(_Config) ->
     }),
     ?assertEqual(ok, wot_grant:check_call(RoGrant, <<"map">>, #{<<"repo">> => <<"wot">>})),
     ?assertEqual(ok, wot_grant:check_call(RoGrant, <<"impact">>, #{<<"repo">> => <<"wot">>})),
+    ?assertEqual(ok, wot_grant:check_call(RoGrant, <<"events_since">>, #{<<"repo">> => <<"wot">>, <<"after_seq">> => 0})),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(RoGrant, <<"check">>, #{<<"repo">> => <<"wot">>, <<"change_id">> => <<"c1">>})),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(RoGrant, <<"git_export">>, #{<<"repo">> => <<"wot">>, <<"target">> => <<"/tmp/r">>})),
     ?assertEqual(
         {error, grant_denied},
         wot_grant:check_call(RoGrant, <<"symbols_ingest">>, #{<<"repo">> => <<"wot">>})
@@ -265,5 +277,70 @@ t_filter_globs_allowed_and_fail_closed(_Config) ->
             <<"repo">> => <<"wot">>,
             <<"path">> => <<"*.rs">>
         })
+    ),
+    ok.
+
+t_forge_issue_vs_discussion_scope_isolation_and_events(_Config) ->
+    {ok, DiscOnlyGrant} = wot_grant:parse(#{
+        repos => [<<"wot">>],
+        ro => [<<>>],
+        rw => [<<>>],
+        cli_allow => [<<"discussion:read">>, <<"discussion:create">>, <<"discussion:comment">>]
+    }),
+    %% Discussion-scoped operations succeed
+    ?assertEqual(ok, wot_grant:check_call(DiscOnlyGrant, <<"thread_create">>, #{
+        <<"repo">> => <<"wot">>, <<"kind">> => <<"discussion">>, <<"title">> => <<"RFC">>
+    })),
+    ?assertEqual(ok, wot_grant:check_call(DiscOnlyGrant, <<"thread_list">>, #{
+        <<"repo">> => <<"wot">>, <<"kind">> => <<"discussion">>
+    })),
+    ?assertEqual(ok, wot_grant:check_call(DiscOnlyGrant, <<"thread_get">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1, <<"kind">> => <<"discussion">>
+    })),
+    ?assertEqual(ok, wot_grant:check_call(DiscOnlyGrant, <<"thread_post_create">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1, <<"kind">> => <<"discussion">>, <<"body">> => <<"reply">>
+    })),
+    ?assertEqual(ok, wot_grant:check_call(DiscOnlyGrant, <<"thread_edit">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1, <<"kind">> => <<"discussion">>, <<"title">> => <<"RFC v2">>
+    })),
+
+    %% Discussion scopes MUST NOT grant access to issues or unfiltered mixed thread operations
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_create">>, #{
+        <<"repo">> => <<"wot">>, <<"title">> => <<"Default is issue">>
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_create">>, #{
+        <<"repo">> => <<"wot">>, <<"kind">> => <<"issue">>, <<"title">> => <<"Explicit issue">>
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_list">>, #{
+        <<"repo">> => <<"wot">>, <<"kind">> => <<"issue">>
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_list">>, #{
+        <<"repo">> => <<"wot">>
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_get">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1, <<"kind">> => <<"issue">>
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_get">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_post_create">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1, <<"kind">> => <<"issue">>, <<"body">> => <<"no">>
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_edit">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1, <<"kind">> => <<"issue">>, <<"title">> => <<"no">>
+    })),
+    ?assertEqual({error, grant_denied}, wot_grant:check_call(DiscOnlyGrant, <<"thread_edit">>, #{
+        <<"repo">> => <<"wot">>, <<"num">> => 1, <<"kind">> => <<"discussion">>, <<"labels">> => [<<"p0">>]
+    })),
+
+    %% Canonical 19 domain SSE events (no duplicates, no stale legacy names)
+    Supported = wot_events:supported_events(),
+    ?assertEqual(19, length(Supported)),
+    ?assertEqual(19, length(lists:usort(Supported))),
+    ?assert(lists:member(discussion_updated, Supported)),
+    ?assert(lists:member(purge_epoch_advanced, Supported)),
+    lists:foreach(
+        fun(Stale) -> ?assertNot(lists:member(Stale, Supported)) end,
+        [main_advanced, change_updated, check_finished, workspace_conflict, review_comment, handoff]
     ),
     ok.

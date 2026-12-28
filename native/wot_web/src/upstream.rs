@@ -6,33 +6,31 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use ed25519_dalek::{Signature as Ed25519Signature, Verifier, VerifyingKey};
+use ed25519_dalek::VerifyingKey;
 use http::StatusCode;
 use interprocess::local_socket::prelude::*;
 #[cfg(unix)]
 use interprocess::local_socket::{GenericFilePath, ToFsName};
 #[cfg(windows)]
 use interprocess::local_socket::{GenericNamespaced, ToNsName};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, Error as TlsError, PeerIncompatible, SignatureScheme};
+use rustls::ClientConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use uuid::Uuid;
+use wot_proto::tls::PinnedEd25519ServerCertVerifier;
 use wot_proto::{
     AtSelector, BatchReadItem, Frame, FrameError, FrameLimits, ObjectId, WireErrorCode, WireOp,
     WireReply, WireRequest, try_decode_frame,
 };
-use x509_parser::prelude::FromDer;
 
-use crate::config::WebUpstreamConfig;
+use crate::config::{WebUpstreamConfig, validate_upstream_settings};
 use crate::security::{ApiHttpError, AuthChannel};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-const OID_ED25519: &str = "1.3.101.112";
 const MAX_STREAM_BLOB_CHUNK: u64 = 1024 * 1024;
 
 /// Blob metadata & live ACL/purge state returned prior to streaming content.
@@ -44,6 +42,7 @@ pub struct StatBlobInfo {
     pub acl_epoch: u64,
     pub purged: bool,
     pub purge_epoch: u64,
+    pub acl_domain_hash: String,
     pub filename: String,
 }
 
@@ -149,6 +148,7 @@ enum WotdTransport {
 impl LiveUpstreamClient {
     /// Construct from validated `[web.upstream]` configuration.
     pub fn from_config(cfg: &WebUpstreamConfig) -> Result<Self, String> {
+        validate_upstream_settings(cfg).map_err(|e| e.to_string())?;
         let wotd = if let Some(sock) = cfg
             .wotd_unix_socket
             .as_deref()
@@ -163,10 +163,28 @@ impl LiveUpstreamClient {
             .filter(|s| !s.is_empty())
         {
             let pk = parse_ed25519_pubkey(&cfg.brain_ed25519_pubkey)?;
+            let cert_path = cfg
+                .mtls_client_cert_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "web.upstream.mtls_client_cert_path is required when wotd_tls_addr is configured"
+                        .to_owned()
+                })?;
+            let key_path = cfg
+                .mtls_client_key_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "web.upstream.mtls_client_key_path is required when wotd_tls_addr is configured"
+                        .to_owned()
+                })?;
             let tls_config = Arc::new(build_pinned_client_config(
                 pk,
-                cfg.mtls_client_cert_path.as_deref(),
-                cfg.mtls_client_key_path.as_deref(),
+                Some(cert_path),
+                Some(key_path),
             )?);
             WotdTransport::Tls {
                 addr: addr.to_owned(),
@@ -361,10 +379,12 @@ impl UpstreamGateway for LiveUpstreamClient {
             let id: ObjectId = id_str.parse().map_err(|_| {
                 ApiHttpError::from_wire(WireErrorCode::MissingObject, "Invalid blob digest from upstream.")
             })?;
-            let size = stat_val.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            let size = parse_json_u64(stat_val.get("size")).unwrap_or(0);
             let purged = stat_val.get("purged").and_then(|v| v.as_bool()).unwrap_or(false);
-            let acl_epoch = stat_val.get("acl_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
-            let purge_epoch = stat_val.get("purge_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+            let acl_epoch = parse_json_u64(stat_val.get("acl_epoch")).unwrap_or(0);
+            let purge_epoch = parse_json_u64(stat_val.get("purge_epoch")).unwrap_or(0);
+            let acl_domain_hash = parse_acl_domain_hash(stat_val.get("acl_domain_hash"))
+                .unwrap_or_else(|| fallback_acl_domain_hash(repo, path, acl_epoch));
             let filename = path.rsplit('/').next().unwrap_or("blob.bin").to_owned();
             Ok(StatBlobInfo {
                 id,
@@ -373,6 +393,7 @@ impl UpstreamGateway for LiveUpstreamClient {
                 acl_epoch,
                 purged,
                 purge_epoch,
+                acl_domain_hash,
                 filename,
             })
         })
@@ -469,6 +490,44 @@ fn unwrap_wire_reply(reply: WireReply<Value>) -> Result<Value, ApiHttpError> {
         wot_proto::WireError::new(WireErrorCode::BrainUnreachable, "unknown upstream error")
     });
     Err(ApiHttpError::from_wire(err.code, err.msg))
+}
+
+fn parse_json_u64(val: Option<&Value>) -> Option<u64> {
+    let v = val?;
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+fn parse_acl_domain_hash(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(arr) = v.as_array()
+        && !arr.is_empty()
+    {
+        let mut bytes = Vec::with_capacity(arr.len());
+        for item in arr {
+            let b = u8::try_from(item.as_u64()?).ok()?;
+            bytes.push(b);
+        }
+        return Some(hex::encode(bytes));
+    }
+    None
+}
+
+fn fallback_acl_domain_hash(repo: &str, path: &str, acl_epoch: u64) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"wot-web-acl-domain-fallback-v1\0");
+    h.update(repo.as_bytes());
+    h.update(b"\0");
+    h.update(path.as_bytes());
+    h.update(b"\0");
+    h.update(&acl_epoch.to_be_bytes());
+    format!("blake3:{}", h.finalize().to_hex())
 }
 
 /// Name to connect to: a socket file, or on Windows a named pipe, as `wot-engine --read-sock` creates.
@@ -603,83 +662,6 @@ async fn write_all_and_read_frame<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-#[derive(Debug)]
-struct PinnedBrainCertVerifier {
-    expected_pubkey: [u8; 32],
-}
-
-fn extract_ed25519_pubkey_from_cert(cert: &CertificateDer<'_>) -> Result<[u8; 32], TlsError> {
-    let (_, parsed) = x509_parser::certificate::X509Certificate::from_der(cert.as_ref())
-        .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    let spki = parsed.public_key();
-    if spki.algorithm.algorithm.to_id_string() != OID_ED25519 {
-        return Err(TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding));
-    }
-    let bytes: [u8; 32] = spki
-        .subject_public_key
-        .data
-        .as_ref()
-        .try_into()
-        .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    VerifyingKey::from_bytes(&bytes)
-        .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-    Ok(bytes)
-}
-
-impl ServerCertVerifier for PinnedBrainCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, TlsError> {
-        let actual = extract_ed25519_pubkey_from_cert(end_entity)?;
-        if actual != self.expected_pubkey {
-            return Err(TlsError::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            ));
-        }
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        Err(TlsError::PeerIncompatible(PeerIncompatible::Tls12NotOffered))
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, TlsError> {
-        if dss.scheme != SignatureScheme::ED25519 {
-            return Err(TlsError::InvalidCertificate(rustls::CertificateError::BadSignature));
-        }
-        let pk = extract_ed25519_pubkey_from_cert(cert)?;
-        let vk = VerifyingKey::from_bytes(&pk)
-            .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
-        let sig_bytes: [u8; 64] = dss
-            .signature()
-            .try_into()
-            .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadSignature))?;
-        let sig = Ed25519Signature::from_bytes(&sig_bytes);
-        vk.verify(message, &sig)
-            .map_err(|_| TlsError::InvalidCertificate(rustls::CertificateError::BadSignature))?;
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
-    }
-}
-
 fn parse_ed25519_pubkey(raw: &str) -> Result<[u8; 32], String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -711,9 +693,7 @@ fn build_pinned_client_config(
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| e.to_string())?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedBrainCertVerifier {
-            expected_pubkey: brain_pubkey,
-        }));
+        .with_custom_certificate_verifier(PinnedEd25519ServerCertVerifier::arc(brain_pubkey));
 
     let mut cfg = if let (Some(cp), Some(kp)) = (cert_path, key_path) {
         let certs = load_pem_certs(cp)?;

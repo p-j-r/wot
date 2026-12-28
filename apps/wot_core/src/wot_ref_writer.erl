@@ -15,6 +15,8 @@
     start_link/1,
     start_link/2,
     writer_for_shard/1,
+    ensure_heads_table/0,
+    record_committed_rows/1,
     submit_cas/2,
     append_batch/2
 ]).
@@ -26,6 +28,8 @@
     handle_info/2,
     terminate/2
 ]).
+
+-define(HEADS_TAB, wot_ref_writer_heads).
 
 -record(state, {
     shard :: 0..63,
@@ -42,6 +46,54 @@
 -spec writer_for_shard(0..63) -> atom().
 writer_for_shard(Shard) when is_integer(Shard), Shard >= 0, Shard < 64 ->
     list_to_atom(lists:flatten(io_lib:format("wot_ref_writer_~2..0B", [Shard]))).
+
+-spec ensure_heads_table() -> ets:tid() | atom().
+ensure_heads_table() ->
+    case ets:whereis(?HEADS_TAB) of
+        undefined ->
+            HeirOpt = case whereis(wot_ref_reg) of
+                Pid when is_pid(Pid) -> [{heir, Pid, ?HEADS_TAB}];
+                undefined -> []
+            end,
+            try
+                ets:new(?HEADS_TAB, [
+                    named_table,
+                    public,
+                    set,
+                    {read_concurrency, true},
+                    {write_concurrency, true}
+                ] ++ HeirOpt)
+            catch
+                error:badarg -> ?HEADS_TAB
+            end;
+        Tab ->
+            Tab
+    end.
+
+-spec record_committed_rows([map()]) -> ok.
+record_committed_rows(Rows) when is_list(Rows) ->
+    _ = ensure_heads_table(),
+    lists:foreach(
+        fun
+            (Row) when is_map(Row) ->
+                Repo = wot_ref:to_bin(get_u(Row, <<"repo">>, repo, <<>>)),
+                Ref = wot_ref:to_bin(get_u(Row, <<"ref">>, ref, <<>>)),
+                Seq = get_u(Row, <<"seq">>, seq, 0),
+                NewRev = get_u(Row, <<"new_rev">>, new_rev, undefined),
+                case Repo =/= <<>> andalso Ref =/= <<>> andalso is_integer(Seq) andalso Seq > 0 of
+                    true ->
+                        ets:insert(?HEADS_TAB, {{Repo, Ref}, {Seq, NewRev}});
+                    false ->
+                        ok
+                end;
+            (_) ->
+                ok
+        end,
+        Rows
+    ),
+    ok;
+record_committed_rows(_) ->
+    ok.
 
 -spec start_link(0..63) -> {ok, pid()} | {error, term()}.
 start_link(Shard) ->
@@ -76,6 +128,7 @@ append_batch(Repo, Items) when is_list(Items) ->
 %%--------------------------------------------------------------------
 
 init({Shard, Opts}) ->
+    _ = ensure_heads_table(),
     WindowMs = maps:get(group_commit_window_ms, Opts,
         application:get_env(wot_core, group_commit_window_ms, 2)),
     EnginePort = maps:get(engine_port, Opts,
@@ -193,7 +246,7 @@ find_matching_row(Repo, Ref, [Other | Rest], Acc) ->
     find_matching_row(Repo, Ref, Rest, [Other | Acc]).
 
 commit_updates(Shard, EnginePort, Updates, MainAppend) ->
-    case wot_ra_machine:is_active() of
+    Res = case wot_ra_machine:is_active() of
         true ->
             wot_ra_machine:ra_commit_batch(Shard, Updates, MainAppend);
         false ->
@@ -214,7 +267,16 @@ commit_updates(Shard, EnginePort, Updates, MainAppend) ->
                 {error, _} = Err ->
                     Err
             end
-    end.
+    end,
+    case Res of
+        {ok, #{<<"rows">> := Rows}} when is_list(Rows) ->
+            record_committed_rows(Rows);
+        {ok, #{rows := Rows2}} when is_list(Rows2) ->
+            record_committed_rows(Rows2);
+        _ ->
+            ok
+    end,
+    Res.
 
 do_append_batch(Shard, EnginePort, RepoBin, Items) ->
     case wot_ra_machine:is_active() of
@@ -225,6 +287,7 @@ do_append_batch(Shard, EnginePort, RepoBin, Items) ->
     end.
 
 maybe_notify_append_batch(RepoBin, {ok, #{rows := Rows}}) when is_list(Rows), Rows =/= [] ->
+    record_committed_rows(Rows),
     case lists:last(Rows) of
         #{<<"seq">> := Seq, <<"new_rev">> := RevId} = LastRow ->
             TipOrTree = maps:get(<<"entry_sha256">>, LastRow, undefined),
@@ -306,6 +369,7 @@ do_append_atomic(Shard, EnginePort, RepoBin, Prepared, CurMainSeq, CurRefSeq, Cu
     },
     case wot_port:call(EnginePort, Req, <<>>, 30000) of
         {ok, #{<<"ok">> := true, <<"data">> := #{<<"rows">> := Rows}}, _, _} ->
+            record_committed_rows(Rows),
             case persist_main_seq_entries(EnginePort, RepoBin, MainSpecs) of
                 ok ->
                     lists:foreach(
@@ -511,38 +575,9 @@ normalize_update(Item) ->
 map_engine_error(#{<<"code">> := <<"cas_mismatch">>} = Err) ->
     {cas_mismatch, Err};
 map_engine_error(#{<<"code">> := Code} = Err) ->
-    {safe_error_code(Code), Err};
+    {wot_frame:safe_error_code(Code), Err};
 map_engine_error(Other) ->
     Other.
-
-safe_error_code(<<"not_found">>) -> not_found;
-safe_error_code(<<"cas_mismatch">>) -> cas_mismatch;
-safe_error_code(<<"missing_object">>) -> missing_object;
-safe_error_code(<<"grant_denied">>) -> grant_denied;
-safe_error_code(<<"acl_denied">>) -> acl_denied;
-safe_error_code(<<"unauthenticated">>) -> unauthenticated;
-safe_error_code(<<"purged">>) -> purged;
-safe_error_code(<<"lease_rejected">>) -> lease_rejected;
-safe_error_code(<<"purged_content_present">>) -> purged_content_present;
-safe_error_code(<<"path_invalid">>) -> path_invalid;
-safe_error_code(<<"case_collision">>) -> case_collision;
-safe_error_code(<<"size_limit_exceeded">>) -> size_limit_exceeded;
-safe_error_code(<<"exact_match_ambiguous">>) -> exact_match_ambiguous;
-safe_error_code(<<"exact_match_missing">>) -> exact_match_missing;
-safe_error_code(<<"ambiguous_prefix">>) -> ambiguous_prefix;
-safe_error_code(<<"waiting_on_parent">>) -> waiting_on_parent;
-safe_error_code(<<"check_failed">>) -> check_failed;
-safe_error_code(<<"owners_approval_missing">>) -> owners_approval_missing;
-safe_error_code(<<"enospc">>) -> enospc;
-safe_error_code(<<"frame_too_large">>) -> frame_too_large;
-safe_error_code(<<"brain_unreachable">>) -> brain_unreachable;
-safe_error_code(<<"windows_unsafe_path">>) -> windows_unsafe_path;
-safe_error_code(<<"user_session_required">>) -> user_session_required;
-safe_error_code(<<"hardware_key_required">>) -> hardware_key_required;
-safe_error_code(<<"capability_missing">>) -> capability_missing;
-safe_error_code(<<"attribution_mismatch">>) -> attribution_mismatch;
-safe_error_code(<<"not_implemented">>) -> not_implemented;
-safe_error_code(Other) when is_binary(Other) -> Other.
 
 cancel_timer_safe(undefined) -> ok;
 cancel_timer_safe(Ref) -> _ = erlang:cancel_timer(Ref), ok.
