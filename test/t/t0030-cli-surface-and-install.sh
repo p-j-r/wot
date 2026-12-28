@@ -77,7 +77,21 @@ test_expect_success PYTHON3 'wot schema and wot guide inside a --plain workspace
       and isinstance(data[\"restricted_commands\"], list)
       and \"purge\" in data[\"restricted_commands\"]
     " &&
-    test_assert_clean_wot_language "$TRASH_DIRECTORY/guide_agent.json"
+    test_assert_clean_wot_language "$TRASH_DIRECTORY/guide_agent.json" &&
+    wot guide --topic from-git --json >"$TRASH_DIRECTORY/guide_from_git.json" &&
+    test_json_check "$TRASH_DIRECTORY/guide_from_git.json" "
+      data[\"topic\"] == \"from-git\"
+      and len(data[\"sections\"]) == 1
+      and data[\"sections\"][0][\"id\"] == \"from-git\"
+    " &&
+    test_assert_clean_wot_language "$TRASH_DIRECTORY/guide_from_git.json" &&
+    wot guide --topic recipes --json >"$TRASH_DIRECTORY/guide_recipes.json" &&
+    test_json_check "$TRASH_DIRECTORY/guide_recipes.json" "
+      data[\"topic\"] == \"recipes\"
+      and len(data[\"sections\"]) == 1
+      and data[\"sections\"][0][\"id\"] == \"recipes\"
+    " &&
+    test_assert_clean_wot_language "$TRASH_DIRECTORY/guide_recipes.json"
   )
 '
 

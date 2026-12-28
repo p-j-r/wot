@@ -34,7 +34,7 @@ define ATOMIC_COPY_BINS
 	done
 endef
 
-.PHONY: all build-cli install-cli release-server build build-rust stage-bins build-web test-web gen-schema lint test-rust test-erlang test-t test-git-compat test perf-quick perf help
+.PHONY: all build-cli install-cli release-server build build-rust stage-bins build-web test-web gen-schema docs-build docs-serve lint test-rust test-erlang test-t test-git-compat test perf-quick perf help
 
 all: build
 
@@ -78,6 +78,12 @@ test-web: build-web
 gen-schema:
 	cd $(NATIVE_DIR) && cargo run --release -p wot_proto --example gen_schema
 
+docs-build:
+	mdbook build
+
+docs-serve:
+	mdbook serve --open
+
 build-rust:
 	cd $(NATIVE_DIR) && cargo build --release --bins
 
@@ -117,6 +123,8 @@ help:
 	@echo "User / Client Targets (Rust CLI only; no Erlang or server/node crates):"
 	@echo "  build-cli        Build wot and wot-git-shim release binaries"
 	@echo "  install-cli      Install wot, wot-git-shim, completions, and manpages to DESTDIR+PREFIX ($(PREFIX))"
+	@echo "  docs-build       Build searchable HTML documentation book into ./book (requires mdbook)"
+	@echo "  docs-serve       Serve documentation locally with live reload (requires mdbook)"
 	@echo ""
 	@echo "Operator / Developer Targets:"
 	@echo "  release-server   Build wot-engine/wot-git and assemble portable ERTS wotd release"

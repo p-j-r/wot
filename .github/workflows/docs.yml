@@ -1,0 +1,91 @@
+name: Docs
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'book.toml'
+      - 'docs/**'
+      - '.github/workflows/docs.yml'
+  pull_request:
+    paths:
+      - 'book.toml'
+      - 'docs/**'
+      - '.github/workflows/docs.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build mdBook
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup mdBook
+        uses: peaceiris/actions-mdbook@v2
+        with:
+          mdbook-version: '0.4.43'
+
+      - name: Validate docs links and Wot wording
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          docs_dir = root / "docs"
+          summary = (docs_dir / "SUMMARY.md").read_text(encoding="utf-8")
+          summary_targets = re.findall(r'\[[^\]]+\]\(([^)#]+\.md)\)', summary)
+          assert summary_targets, "No chapters found in docs/SUMMARY.md"
+
+          for target in summary_targets:
+              p = docs_dir / target
+              assert p.is_file(), f"Missing SUMMARY chapter: {p}"
+
+          md_files = sorted(docs_dir.glob("*.md")) + [root / "README.md"]
+          for p in md_files:
+              text = p.read_text(encoding="utf-8")
+              if p.parent == docs_dir:
+                  assert not re.search(r'\]\(\.\./', text), f"Disallowed ../ link in {p}"
+                  for link in re.findall(r'\]\(([^)#]+\.md)(?:#[^)]*)?\)', text):
+                      if "://" not in link:
+                          assert (docs_dir / link).is_file(), f"Broken doc link {link} in {p}"
+              for word in ("ours", "theirs"):
+                  assert not re.search(rf'\b{word}\b', text, re.IGNORECASE), (
+                      f"Forbidden conflict label '{word}' found in {p}"
+                  )
+          print(f"Validated {len(summary_targets)} SUMMARY chapters across {len(md_files)} markdown files.")
+          PY
+
+      - name: Build book
+        run: mdbook build
+
+      - name: Verify generated site output
+        run: test -f book/index.html && test -f book/searchindex.js
+
+      - name: Upload GitHub Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./book
+
+  deploy:
+    name: Deploy GitHub Pages
+    needs: build
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

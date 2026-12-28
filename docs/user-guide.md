@@ -1,8 +1,14 @@
-# Wot User Guide
+# Wot User Reference
 
-This guide covers everything human developers need to install, configure, and use Wot day to day—from standalone `--plain` repositories to team-connected stacks, reviews, conflict resolution, and offline bundles.
+This guide covers everything human developers need to configure and operate Wot day to day—from standalone `--plain` repositories to team-connected stacks, reviews, conflict resolution, and offline bundles.
 
-For editor extensions, see [`ide/vscodium-wot/README.md`](../ide/vscodium-wot/README.md) and [`ide/neovim-wot/README.md`](../ide/neovim-wot/README.md). For central brain and build-cluster administration, see the [Operator Guide](operator-guide.md).
+> **New to Wot?** Start with the friendly guides first:
+> - **[Your First 10 Minutes with Wot](getting-started.md)** — mental model and hands-on walkthrough (`wot guide --topic quickstart`)
+> - **[Coming from Git (Rosetta Stone)](from-git.md)** — side-by-side Git → Wot translation (`wot guide --topic from-git`)
+> - **[Everyday Workflows & Recipes](workflows.md)** — practical "How do I…?" guides (`wot guide --topic recipes`)
+> - **[One-Page Cheat Sheet](cheatsheet.md)** — everyday commands, revsets, and TUI keys
+
+For editor extensions and shell prompts, see [Editor & Shell Integration](ide.md) ([`ide/vscodium-wot/README.md`](https://github.com/p-j-r/wot/blob/main/ide/vscodium-wot/README.md) and [`ide/neovim-wot/README.md`](https://github.com/p-j-r/wot/blob/main/ide/neovim-wot/README.md)). For central brain and build-cluster administration, see the [Operator Guide](operator-guide.md).
 
 ---
 
@@ -10,15 +16,15 @@ For editor extensions, see [`ide/vscodium-wot/README.md`](../ide/vscodium-wot/RE
 
 End users only need the client artifacts—zero Erlang/OTP, server binaries, or build-cluster daemons are required:
 
-- **Linux / macOS installer script:** Run [`../install.sh`](../install.sh) to download, SHA-256 verify, and install `wot`, `wot-git-shim`, shell completions, and manpages from the `wot-client` release archive (supports `--prefix <dir>`, `--version <tag>`, `--from-archive <path>`, `--no-completions`, `--no-manpages`, and `--dry-run`).
+- **Linux / macOS installer script:** Run [`install.sh`](https://github.com/p-j-r/wot/blob/main/install.sh) to download, SHA-256 verify, and install `wot`, `wot-git-shim`, shell completions, and manpages from the `wot-client` release archive (supports `--prefix <dir>`, `--version <tag>`, `--from-archive <path>`, `--no-completions`, `--no-manpages`, and `--dry-run`).
   ```bash
   curl -fsSL https://raw.githubusercontent.com/p-j-r/wot/main/install.sh | sh
   ```
-- **Windows installer script (PowerShell):** Run [`../install.ps1`](../install.ps1) to download, SHA-256 verify, and install `wot.exe`, `wot-git-shim.exe`, and PowerShell completions to `%LOCALAPPDATA%\wot\bin` (automatically added to User `PATH` unless `-NoPath` is passed; supports `-Version`, `-Prefix`, `-FromArchive`, `-NoCompletions`, and `-DryRun`):
+- **Windows installer script (PowerShell):** Run [`install.ps1`](https://github.com/p-j-r/wot/blob/main/install.ps1) to download, SHA-256 verify, and install `wot.exe`, `wot-git-shim.exe`, and PowerShell completions to `%LOCALAPPDATA%\wot\bin` (automatically added to User `PATH` unless `-NoPath` is passed; supports `-Version`, `-Prefix`, `-FromArchive`, `-NoCompletions`, and `-DryRun`):
   ```powershell
   irm https://raw.githubusercontent.com/p-j-r/wot/main/install.ps1 | iex
   ```
-- **From source with Cargo (Linux / macOS / Windows):** `cargo install --git https://github.com/p-j-r/wot wot_cli` (Homebrew formula source lives in [`../packaging/homebrew/wot.rb`](../packaging/homebrew/wot.rb)).
+- **From source with Cargo (Linux / macOS / Windows):** `cargo install --git https://github.com/p-j-r/wot wot_cli` (Homebrew formula source lives in [`packaging/homebrew/wot.rb`](https://github.com/p-j-r/wot/blob/main/packaging/homebrew/wot.rb)).
 - **Build just the CLI from source (Rust stable):**
   ```bash
   make install-cli               # Installs binaries, completions, and manpages to ~/.local
@@ -47,7 +53,7 @@ wot completions powershell | Out-File -Encoding utf8 "$env:LOCALAPPDATA\wot\comp
 
 ## 2. Configuration (`workstation.toml` & Repository Settings)
 
-Wot reads its workstation configuration from `~/.config/wot/workstation.toml` (on Windows, `~/.config/wot/workstation.toml` if present, otherwise `%APPDATA%\wot\workstation.toml`), or from `--config <PATH>` / `WOT_CONFIG`. Start from the example template in [`../config/workstation.toml.example`](../config/workstation.toml.example):
+Wot reads its workstation configuration from `~/.config/wot/workstation.toml` (on Windows, `~/.config/wot/workstation.toml` if present, otherwise `%APPDATA%\wot\workstation.toml`), or from `--config <PATH>` / `WOT_CONFIG`. Start from the example template in [`config/workstation.toml.example`](https://github.com/p-j-r/wot/blob/main/config/workstation.toml.example):
 
 ```toml
 [user]
@@ -384,3 +390,32 @@ wot attach upload ./screenshot.png
 wot attach info <attachment_id>
 wot attach download <attachment_id> -o ./downloaded.png
 ```
+
+---
+
+## 12. Code Search, Symbols, Architecture Map & Impact Analysis
+
+Wot includes built-in structural code understanding (`wot inspect --map`, `wot search`, `wot symbols`, `wot inspect --impact`, and `wot check --affected --dry-run`) covering Rust, TypeScript/TSX, JavaScript/JSX, Python, Go, C/C++, and Erlang — plus compiler-exact `.scip` ingestion — with live `@` overlay:
+
+```bash
+# High-level repository architecture map (packages, directories, hubs, owners, checks)
+wot inspect --map
+wot inspect --map --detail full --compare main@tip
+
+# Fast trigram search (exits 0 even with 0 matches; respects ACLs and live `@` edits)
+wot search "RateLimiter"
+wot search -F "exact.literal" -p "src/**" --limit 30
+
+# Symbol definitions & references, or ingest a compiler-generated .scip file
+wot symbols "greet" --prefix --role def
+wot symbols --ingest ./index.scip
+
+# Transitive blast radius and shortest path between two targets
+wot inspect --impact -s greet -p src/lib.rs --direction both --depth 3
+wot inspect --impact --from auth::login --to audit::record
+
+# Preview affected packages and checks locally without executing a build
+wot check --affected --dry-run
+```
+
+For full JSON envelopes and field-projection flags (`--fields`, `--raw-fields`), see [Agent & Automation Guide](agent-guide.md) or run `wot guide --topic code`.

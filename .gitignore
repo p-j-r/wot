@@ -11,3 +11,4 @@ apps/wot_core/priv/bin/*
 tmp/
 web/node_modules/
 web/dist/
+/book/

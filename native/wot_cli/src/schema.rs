@@ -1337,6 +1337,8 @@ pub fn build_api_schema_json(topic: ApiSchemaTopic) -> serde_json::Value {
 pub enum GuideTopic {
     All,
     Quickstart,
+    FromGit,
+    Recipes,
     Agent,
     Code,
     Conflicts,
@@ -1349,6 +1351,8 @@ impl GuideTopic {
         match self {
             Self::All => "all",
             Self::Quickstart => "quickstart",
+            Self::FromGit => "from-git",
+            Self::Recipes => "recipes",
             Self::Agent => "agent",
             Self::Code => "code",
             Self::Conflicts => "conflicts",
@@ -1369,13 +1373,38 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
     let all = [
         GuideSection {
             id: "quickstart",
-            title: "Quickstart (Human & Local Plain Mode)",
+            title: "Quickstart (Your First 10 Minutes with Wot)",
             lines: vec![
-                "Wot manages local-first, content-addressed changes with zero colocated .git directory and zero staging index.",
-                "Standalone plain mode (no central brain needed): `wot open --plain <repo> [dir]`.",
-                "Connected workstation mode: `wot auth login`, then `wot open <repo> [dir]`.",
-                "Daily commands: `wot` (overview), `wot st`, `wot start -m \"<summary>\"`, `wot diff`, `wot desc`, `wot undo` / `wot redo`, `wot recover --list`.",
-                "Ship work to main@N: `wot check`, `wot submit` (or `wot sync` to pull main@N and push local changes).",
+                "Three core ideas: (1) zero .git folder and zero staging area — your working folder IS the active change `@`; (2) changes carry short `k..z` IDs (like `kmqw`) and stack without branch clutter; (3) every edit/rewrite goes in an undo journal so experimentation is always reversible.",
+                "Try locally right now (no server needed): `wot open --plain my-repo && cd my-repo`, edit a file, then run `wot st` and `wot desc -m \"feat: initial logic\"`.",
+                "Stack another change on top: `wot start -m \"test: cover initial logic\"`, edit tests, then view everything with `wot` or `wot graph` (`wot log`) and `wot diff --stat`.",
+                "Made a mistake? Preview and rewind with `wot undo --dry-run`, `wot undo`, `wot redo`, `wot history --restore <op_id>`, or `wot recover --list`.",
+                "When using a team brain (`wotd`): sign in with `wot auth login`, open a repo via `wot open <repo> [--local-full | --sparse --paths <dir>]`, sync via `wot sync`, check via `wot check`, and land via `wot submit --stack`.",
+            ],
+        },
+        GuideSection {
+            id: "from-git",
+            title: "Coming from Git (Rosetta Stone)",
+            lines: vec![
+                "`git init` -> `wot open --plain <repo> [dir]` | `git clone` -> `wot open <repo> [dir]` (zero `.git` folder; workspace marker is `.wot-ws/workspace.toml`).",
+                "`git add` + `git status` -> no staging index at all; `wot st` snapshots edits directly into `@` and respects `.gitignore` and `.wotignore` (`!negation`).",
+                "`git commit -m` / `--amend` -> edits go automatically into `@`; label it anytime with `wot desc -m \"...\"` and begin the next change with `wot start -m \"...\"`.",
+                "`git branch` / `git checkout` -> use anonymous stacked changes (`wot start`) and `wot switch <rev>` instead of naming throwaway branches.",
+                "`git stash` -> just run `wot start` for a clean change (switch back later with `wot switch`), or save a named snapshot without moving `@` via `wot checkpoint create <name>`.",
+                "`git rebase -i` / `cherry-pick` -> `wot split` (break a change apart), `wot fold` (squash `@` into `@-`), and `wot move <rev> --onto <dst>` (reparent any change or stack).",
+                "`git reflog` / `reset` / `fsck` -> `wot undo`, `wot history`, `wot recover <rev>`, and `wot verify --local`; `git grep` -> `wot search <pattern>`.",
+                "Moving a Git repo or running `git`-expecting build scripts: import via `wot admin git import <repo> <url>` (or `wot-git import`), export with `wot admin git export`, and put `wot-git-shim` on PATH as `git`.",
+            ],
+        },
+        GuideSection {
+            id: "recipes",
+            title: "Everyday Recipes (How Do I...?)",
+            lines: vec![
+                "Mixed two unrelated edits in `@`? Launch `wot split -i` (interactive hunk picker) or move specific paths into a parent change with `wot split path/a.rs -m \"feat: first change\" --second-message \"feat: second change\"` (preview first with `--dry-run`).",
+                "Forgot a fix in an earlier change in the stack? Either `wot switch <id>` and edit directly, or edit on `@` and squash upward with `wot fold --from @ --into <id>`.",
+                "Want to test a risky refactor safely? Save a snapshot via `wot checkpoint create try-idea`, test freely, and restore files anytime via `wot checkpoint restore try-idea` without rewriting history.",
+                "Need to rewind 2 steps or pull back a dropped draft? Run `wot history` then `wot history --restore <op_id>`, or `wot recover --list` then `wot recover <rev> --dry-run`.",
+                "Sharing work offline without a central brain? Pack a stack via `wot bundle create \"stack(@)\" -o feature.wotbundle` and unpack elsewhere with `wot bundle import feature.wotbundle` (`--allow-unrelated` across repos).",
             ],
         },
         GuideSection {
@@ -1394,10 +1423,10 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
             id: "code",
             title: "Code Search, Symbols, Architecture Map & Impact Analysis",
             lines: vec![
+                "Orient quickly on packages, directories, hubs, owners, and checks: `wot inspect --map [--detail brief|standard|full] [--compare <revset>] [--depth 1..=6]`.",
                 "Fast ACL-visible code search with live `@` overlay: `wot search <pattern> [-F|--fixed-strings] [-p <glob>] [--limit <N>] [--cursor <C>] [-r <revset>]` (exits 0 when no matches are found).",
                 "Query structural or compiler-exact `.scip` symbols: `wot symbols [query] [--prefix] [--kind <kind>] [--role <def|ref|all>] [-p <glob>] [--ingest <file.scip>] [-r <revset>]`.",
-                "Orient on repository layout, non-manifest directories, hubs, owners, and checks: `wot inspect --map [--detail brief|standard|full] [--compare <revset>] [--depth 1..=6]`.",
-                "Check blast radius or shortest paths before editing: `wot inspect --impact [-s <sym>] [-p <path>] [--from <target> --to <target>] [--direction callers|callees|both] [--depth 1..=6]` (renders Radar collisions, governance/checks, affected packages, and confidence-tagged callers/callees).",
+                "Check blast radius or shortest paths before editing: `wot inspect --impact [-s <sym>] [-p <path>] [--from <target> --to <target>] [--direction callers|callees|both] [--depth 1..=6]` (renders Radar collisions, governance/checks, affected packages, and callers/callees).",
                 "Preview affected packages and ratified checks locally without running builds: `wot check --affected --dry-run` (works in `--plain` and connected modes).",
                 "JSON field projection (`--fields hits.path,hits.line_no`) preserves `truncated`, `truncation_reason`, `next_cursor`, and `coverage` unless `--raw-fields` is set; unknown keys fail with exit 2 (`Run: wot schema --json`).",
             ],
@@ -1406,8 +1435,8 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
             id: "conflicts",
             title: "Conflict Resolution (Origin Labels)",
             lines: vec![
-                "Conflicts are non-blocking: Wot writes `your change:` / `base:` / `incoming:` markers (plus `.wot-conflict.<name>` sidecars) and never uses legacy conflict labels.",
-                "Interactive resolution: `wot resolve` (opens built-in TUI or configured `[ui].merge_tool`).",
+                "Conflicts are non-blocking: Wot never aborts mid-rebase or traps you in a detached state; it writes `your change:` / `base:` / `incoming:` markers (plus `.wot-conflict.<name>` sidecars) and keeps working normally.",
+                "Interactive resolution: `wot resolve` (opens the 3-pane / unified TUI or configured `[ui].merge_tool`).",
                 "Non-interactive resolution: `wot resolve <path> --keep-mine`, `--keep-incoming`, `--keep-base`, or `--file <resolved_path>`.",
                 "Recovery: `wot undo` restores the prior workspace state and working-copy tree; `wot recover <rev>` restores superseded or dropped local revisions; `wot checkpoint create/restore` manages named snapshots without altering `@`.",
             ],
@@ -1416,8 +1445,9 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
             id: "stacks",
             title: "Stacks, k..z Change IDs & Offline Bundles",
             lines: vec![
-                "Every change has a stable UUID and short `k..z` prefix; `@` denotes the active change and `@-` denotes its parent.",
+                "Every change has a stable UUID and short `k..z` prefix (shown beside commits); `@` denotes the active change and `@-` denotes its parent.",
                 "Inspect and reshape stacks: `wot graph` (`wot log`), `wot start`, `wot switch <rev>`, `wot split`, `wot fold`, `wot move <rev> --onto <dst>`, `wot drop <rev>`.",
+                "Revsets work anywhere `-r` / `<revset>` is accepted: `@`, `@-`, `main@tip`, `main@12`, `kmqw`, `x..y`, `mine()`, `stack(@)`, `conflicts()`, or a bare path like `src/lib.rs`.",
                 "Preview stack and undo rewrites safely with `--dry-run` on `undo`, `redo`, `recover`, `split`, `fold`, `move`, `drop`, and `sync`.",
                 "Share stacks offline without a brain: `wot bundle create <revset> -o stack.wotbundle` and `wot bundle import stack.wotbundle`.",
             ],
@@ -1427,7 +1457,7 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
             title: "Admin / Brain-Owner Only Commands (`wot admin`)",
             lines: vec![
                 "Canonical namespace: `wot admin <subcommand>` (top-level `machine`, `user`, `purge`, `flaky`, `release`, `git` remain supported aliases).",
-                "Subcommands: `wot admin machine`, `wot admin user`, `wot admin purge`, `wot admin flaky`, `wot admin release`, `wot admin git`.",
+                "Subcommands: `wot admin machine`, `wot admin user`, `wot admin purge`, `wot admin kek`, `wot admin flaky`, `wot admin release`, `wot admin git`.",
                 "Owner commands (plus `wot token create` and `wot verify --brain`) require a human user session without `WOT_AGENT_TOKEN`.",
                 "Safe diagnostic alternative for agents and developers: `wot verify --local` (or `--store <PATH>`).",
             ],
@@ -1438,6 +1468,8 @@ fn guide_sections(topic: GuideTopic) -> Vec<GuideSection> {
         .filter(|s| match topic {
             GuideTopic::All => true,
             GuideTopic::Quickstart => s.id == "quickstart",
+            GuideTopic::FromGit => s.id == "from-git",
+            GuideTopic::Recipes => s.id == "recipes",
             GuideTopic::Agent => s.id == "agent",
             GuideTopic::Code => s.id == "code",
             GuideTopic::Conflicts => s.id == "conflicts",
@@ -1522,6 +1554,11 @@ pub fn render_guide(
             let _ = writeln!(out, "  - {line}");
         }
     }
+
+    let _ = writeln!(
+        out,
+        "\nTip: run `wot guide --topic <quickstart|from-git|recipes|stacks|conflicts|code|agent|admin>` for a focused guide, or browse https://p-j-r.github.io/wot/"
+    );
 
     out.trim_end().to_owned()
 }
@@ -1675,6 +1712,8 @@ mod tests {
         for topic in [
             GuideTopic::All,
             GuideTopic::Quickstart,
+            GuideTopic::FromGit,
+            GuideTopic::Recipes,
             GuideTopic::Agent,
             GuideTopic::Code,
             GuideTopic::Conflicts,
@@ -1686,6 +1725,34 @@ mod tests {
             let json = render_guide(topic, true, None, false);
             assert_no_forbidden_terms(&json, "wot guide json");
         }
+    }
+
+    #[test]
+    fn guide_covers_from_git_and_recipes_topics() {
+        let from_git_txt = render_guide(GuideTopic::FromGit, false, None, false);
+        assert!(from_git_txt.contains("Coming from Git"));
+        assert!(from_git_txt.contains("wot open --plain"));
+        assert!(from_git_txt.contains("https://p-j-r.github.io/wot/"));
+
+        let from_git_json: serde_json::Value =
+            serde_json::from_str(&render_guide(GuideTopic::FromGit, true, None, false))
+                .expect("from-git guide json");
+        assert_eq!(from_git_json["topic"], "from-git");
+        let fg_secs = from_git_json["sections"].as_array().unwrap();
+        assert_eq!(fg_secs.len(), 1);
+        assert_eq!(fg_secs[0]["id"], "from-git");
+
+        let recipes_txt = render_guide(GuideTopic::Recipes, false, None, false);
+        assert!(recipes_txt.contains("Everyday Recipes"));
+        assert!(recipes_txt.contains("wot split -i"));
+
+        let recipes_json: serde_json::Value =
+            serde_json::from_str(&render_guide(GuideTopic::Recipes, true, None, false))
+                .expect("recipes guide json");
+        assert_eq!(recipes_json["topic"], "recipes");
+        let rec_secs = recipes_json["sections"].as_array().unwrap();
+        assert_eq!(rec_secs.len(), 1);
+        assert_eq!(rec_secs[0]["id"], "recipes");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 This guide defines the complete CLI, JSON, exit-code, sandbox, and `apps/wot_cli_bridge` delegation contract for autonomous coding agents.
 
-For the concise root entrypoint, see [`../AGENTS.md`](../AGENTS.md) and [`../SKILL.md`](../SKILL.md).
+For the concise root entrypoint, see [`AGENTS.md`](https://github.com/p-j-r/wot/blob/main/AGENTS.md) and [`SKILL.md`](https://github.com/p-j-r/wot/blob/main/SKILL.md).
 
 ---
 
@@ -25,7 +25,7 @@ wot guide --topic code --json
 - Supported `wot schema --audience` values: `everyone`, `agent-safe`, `owner-only`, `setup`.
 - Supported `wot schema --api` topics: `all`, `rpc`, `batch`, `events`, `errors`, `forge`, `media`, `auth`.
 - Pass global `--fields k1,k2` with `--json` to project minimal fields cleanly. Nested/list projections preserve pagination and coverage envelope keys (`truncated`, `truncation_reason`, `next_cursor`, `coverage`) unless `--raw-fields` is set; unknown `--fields` keys fail with exit `2` (`Run: wot schema --json`).
-- Supported `wot guide --topic` values: `all`, `quickstart`, `agent`, `code`, `conflicts`, `stacks`, `admin`.
+- Supported `wot guide --topic` values: `all`, `quickstart`, `from-git`, `recipes`, `agent`, `code`, `conflicts`, `stacks`, `admin`.
 
 ---
 
@@ -193,7 +193,7 @@ wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
 
 ## 6. `apps/wot_cli_bridge` Delegation & Event Bus
 
-### Grant Enforcement ([`../apps/wot_cli_bridge/src/wot_grant.erl`](../apps/wot_cli_bridge/src/wot_grant.erl))
+### Grant Enforcement ([`apps/wot_cli_bridge/src/wot_grant.erl`](https://github.com/p-j-r/wot/blob/main/apps/wot_cli_bridge/src/wot_grant.erl))
 
 `wot_grant` implements delegation grant parsing, subset verification, monotonic clamping, and local sandbox `fs.deny` protection:
 
@@ -205,7 +205,7 @@ wot token create --for alice --grant ./agent-grant.cbor --ttl-secs 3600
 - **Deterministic CBOR (`encode_cbor/1`):** Encodes `{0?: repos, 1: ro, 2: rw, 3: deny, 4?: cli_allow, 5: allow_owners_approval}` matching Rust `wot_vcs::traits::encode_grant_cbor`.
 - **Subset checks (`verify_subset/2`) & attenuation (`attenuate/2`):** Sub-agents can only narrow (`{repo, R}`, `{subdir, P}`, `read_only`, or a stricter child map), never widen `repos`, `ro`, `rw`, `deny`, `cli_allow`, `profile`, or `allow_owners_approval`.
 
-### Event Bus & Execution Pool Adapters ([`../apps/wot_cli_bridge/src/wot_events.erl`](../apps/wot_cli_bridge/src/wot_events.erl))
+### Event Bus & Execution Pool Adapters ([`apps/wot_cli_bridge/src/wot_events.erl`](https://github.com/p-j-r/wot/blob/main/apps/wot_cli_bridge/src/wot_events.erl))
 
 - **Canonical Events (`supported_events/0`):**
   `change_landed`, `change_failed_check`, `change_conflicted`, `post_submit_culprit`, `approval_requested`, `review_commented`, `handoff_requested`, `issue_created`, `issue_updated`, `issue_commented`, `discussion_created`, `discussion_commented`, `attachment_purged`, and `purge_epoch_advanced`.

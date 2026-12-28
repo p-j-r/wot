@@ -1,0 +1,27 @@
+:root {
+  --content-max-width: 820px;
+}
+
+.content blockquote {
+  border-left-width: 4px;
+  border-radius: 0 6px 6px 0;
+  padding: 0.65rem 1rem;
+  margin: 1.25rem 0;
+}
+
+.content table {
+  display: block;
+  overflow-x: auto;
+  max-width: 100%;
+  border-collapse: collapse;
+}
+
+.content table th,
+.content table td {
+  padding: 0.55rem 0.85rem;
+  vertical-align: top;
+}
+
+.content pre > code {
+  line-height: 1.5;
+}

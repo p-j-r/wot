@@ -1,0 +1,27 @@
+[book]
+title = "The Wot Book"
+description = "User-friendly guide to Wot — local-first, content-addressed version control for humans and AI agents."
+authors = ["Project Wot Contributors"]
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+default-theme = "rust"
+preferred-dark-theme = "navy"
+git-repository-url = "https://github.com/p-j-r/wot"
+edit-url-template = "https://github.com/p-j-r/wot/edit/main/{path}"
+site-url = "/wot/"
+additional-css = ["docs/theme/custom.css"]
+
+[output.html.search]
+enable = true
+limit-results = 30
+teaser-word-count = 30
+use-boolean-and = true
+boost-title = 2
+boost-hierarchy = 1
+boost-paragraph = 1

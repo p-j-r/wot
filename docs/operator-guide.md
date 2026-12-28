@@ -9,7 +9,7 @@ This guide covers deploying, configuring, securing, and administering Project Wo
 
 ## 1. Obtaining or Building Server & Node Binaries
 
-### Prebuilt Release Artifacts ([`.github/workflows/release.yml`](../.github/workflows/release.yml))
+### Prebuilt Release Artifacts ([`.github/workflows/release.yml`](https://github.com/p-j-r/wot/blob/main/.github/workflows/release.yml))
 
 Download only the archive matching the host's role:
 - **Central Brain:** `wot-server-<version>-<target>.tar.gz` (or `.zip` on Windows: `wotd` portable ERTS release, `wot-engine`/`wot-engine.exe`, `wot-git`/`wot-git.exe`, and sample `wotd.toml`, `acls.toml`, `sys.config`). On Windows, `wotd` serves TLS 1.3 (`:9443`) with Unix domain sockets automatically disabled.
@@ -38,7 +38,7 @@ cd native && cargo build --release -p wot_node
 
 ## 2. Central Brain Configuration (`wot-server`)
 
-### Server Settings ([`../config/wotd.toml`](../config/wotd.toml))
+### Server Settings ([`config/wotd.toml`](https://github.com/p-j-r/wot/blob/main/config/wotd.toml))
 
 | Section | Key Settings & Defaults | Operational Purpose |
 | :--- | :--- | :--- |
@@ -53,10 +53,10 @@ cd native && cargo build --release -p wot_node
 
 > **Fail-Closed Audit Guarantee:** `wot_audit` verifies that `audit_dir` and `<audit_dir>/audit.log` are writable and fsynced before any mutating operation proceeds. If `audit_dir` runs out of space or loses write permissions, all mutations fail closed with `enospc` (CLI exit `4`).
 
-### ACLs ([`../config/acls.toml`](../config/acls.toml)) & OTP Environment ([`../config/sys.config`](../config/sys.config))
+### ACLs ([`config/acls.toml`](https://github.com/p-j-r/wot/blob/main/config/acls.toml)) & OTP Environment ([`config/sys.config`](https://github.com/p-j-r/wot/blob/main/config/sys.config))
 
-- [`../config/acls.toml`](../config/acls.toml) defines `[groups]` and per-repo path-prefix rules (`[[repos.<repo>.rules]]` with `path_prefix`, `read`, `write`).
-- [`../config/sys.config`](../config/sys.config) sets `wot_core` and `wot_api` `config_path` (`config/wotd.toml`) and `acls_path` (`config/acls.toml`), along with shard/batch tuning.
+- [`config/acls.toml`](https://github.com/p-j-r/wot/blob/main/config/acls.toml) defines `[groups]` and per-repo path-prefix rules (`[[repos.<repo>.rules]]` with `path_prefix`, `read`, `write`).
+- [`config/sys.config`](https://github.com/p-j-r/wot/blob/main/config/sys.config) sets `wot_core` and `wot_api` `config_path` (`config/wotd.toml`) and `acls_path` (`config/acls.toml`), along with shard/batch tuning.
 
 ### TLS, Authentication, `tokens_file`, and Optional Raft Clustering
 
@@ -69,9 +69,9 @@ cd native && cargo build --release -p wot_node
 
 ## 3. Build Cluster Configuration & Pairing (`wot-node`)
 
-### Node Configuration ([`../config/node.toml`](../config/node.toml))
+### Node Configuration ([`config/node.toml`](https://github.com/p-j-r/wot/blob/main/config/node.toml))
 
-Update [`../config/node.toml`](../config/node.toml) for each runner host:
+Update [`config/node.toml`](https://github.com/p-j-r/wot/blob/main/config/node.toml) for each runner host:
 
 ```toml
 [node]
@@ -166,7 +166,7 @@ Fatal integrity checks (`bad_pack_header`, `bad_pack_footer`, `bad_record_crc`, 
 
 Deploy `wot-web` separately from `wotd` when browser access, Issues/Discussions UI, or WebAuthn passkeys are desired. Keeping `[web].enabled = false` leaves `wot-server` headless.
 
-1. **Configure upstream dual-plane & UI assets ([`../config/wot-web.toml`](../config/wot-web.toml)):**
+1. **Configure upstream dual-plane & UI assets ([`config/wot-web.toml`](https://github.com/p-j-r/wot/blob/main/config/wot-web.toml)):**
    - Unpack `wot-web-ui-<version>.tar.gz` into `static_dir` and set `static_manifest_pubkey_hex` from `static_manifest.pubkey.hex`.
    - Set `tls_mode = "pem"` with TLS 1.3 certs and explicit `public_origin` (`plain_loopback_only` refuses non-loopback `listen_addr`).
    - Connect `wot-web` to `wotd` (`[web.upstream]` `wotd_unix_socket` or SPKI-pinned `wotd_tls_addr` + `brain_ed25519_pubkey`) and optionally `engine_read_sock` (`wot-engine --read-sock`).

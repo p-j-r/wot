@@ -11,6 +11,20 @@ Start offline in seconds on a single repository (`wot open --plain`), or connect
 
 ---
 
+## New to Wot? Read the Guides
+
+Browse the searchable **[Wot Book](https://p-j-r.github.io/wot/)** online, or pick the guide matching what you need right now:
+
+| Goal | Guide | Terminal Shortcut |
+| :--- | :--- | :--- |
+| **Learn Wot from scratch in 10 minutes** | **[Your First 10 Minutes with Wot](docs/getting-started.md)** | `wot guide --topic quickstart` |
+| **Map Git habits & commands to Wot** | **[Coming from Git (Rosetta Stone)](docs/from-git.md)** | `wot guide --topic from-git` |
+| **Solve everyday tasks ("How do I…?")** | **[Everyday Workflows & Recipes](docs/workflows.md)** | `wot guide --topic recipes` |
+| **Keep a quick desk card nearby** | **[One-Page Cheat Sheet](docs/cheatsheet.md)** | `wot --help` |
+| **Configure prompt, VSCodium, or Neovim** | **[Editor & Shell Integration](docs/ide.md)** | `wot prompt` |
+
+---
+
 ## Why Wot?
 
 - **Zero `.git` & zero mutating Git verbs:** Workspaces are marked by `.wot-ws/workspace.toml` and snapshot edits automatically into `@`—no `clone`, `add`, `checkout`, or `stash`. Honors `.gitignore`, `.wotignore` (including `!negation` overrides), `.git/info/exclude`, OS/editor scratch defaults, and `~/.gitconfig` identity fallback.
@@ -200,10 +214,13 @@ See [`test/t/GIT_COVERAGE.md`](test/t/GIT_COVERAGE.md), [`test/git-compat/README
 
 ## Documentation & License
 
+Browse the full documentation site at **[https://p-j-r.github.io/wot/](https://p-j-r.github.io/wot/)**:
+
 | Audience | What You Need | Guides & References |
 | :--- | :--- | :--- |
-| **Human Developers** | Daily stacks, `-r`/`--rev`, conflicts (`your change:` / `base:` / `incoming:`), `undo`/`redo`/`recover`, offline bundles, `wot-git-shim` | [`docs/user-guide.md`](docs/user-guide.md) |
-| **IDE Users** | VSCodium/VS Code & Neovim gutter hunks, inline blame, and live collision radar | [`ide/vscodium-wot/README.md`](ide/vscodium-wot/README.md), [`ide/neovim-wot/README.md`](ide/neovim-wot/README.md) |
+| **Newcomers** | Core mental model, 5-minute walkthrough, Git → Wot translation, everyday recipes & cheat sheet | [**Getting Started**](docs/getting-started.md), [**Coming from Git**](docs/from-git.md), [**Workflows**](docs/workflows.md), [**Cheat Sheet**](docs/cheatsheet.md) |
+| **Human Developers** | Full CLI, `workstation.toml`, revsets, `your change:` / `base:` / `incoming:` conflicts, offline bundles, `wot-git-shim` | [`docs/user-guide.md`](docs/user-guide.md) |
+| **IDE & Shell Users** | Shell prompt (`wot prompt`), completions, VSCodium/VS Code & Neovim gutter hunks, inline blame, and collision radar | [`docs/ide.md`](docs/ide.md), [`ide/vscodium-wot/README.md`](ide/vscodium-wot/README.md), [`ide/neovim-wot/README.md`](ide/neovim-wot/README.md) |
 | **AI Agents & Automation** | `wot schema`, `wot guide`, `--json` / `--fields`, exit codes `0..=5`, `WOT_AGENT_TOKEN`, grant/event bridge | [`AGENTS.md`](AGENTS.md), [`SKILL.md`](SKILL.md), [`docs/agent-guide.md`](docs/agent-guide.md), [`llms.txt`](llms.txt) |
 | **Server, Web & Build Admins** | Deploying `wot-server` (`wotd` + `wot-engine` + `wot-git`), `wot-web`, and pairing `wot-node` + `wot-sandbox-exec` | [`docs/operator-guide.md`](docs/operator-guide.md), [`WOT_WEB_FORGE_SPEC.md`](WOT_WEB_FORGE_SPEC.md) |
 | **Contributors** | 17-crate Rust + Erlang/OTP monorepo structure, `Makefile` targets, design decisions, and separation boundaries | [`CONTRIBUTING.md`](CONTRIBUTING.md), [`DECISIONS.md`](DECISIONS.md), [`FEATURES.md`](FEATURES.md) |
